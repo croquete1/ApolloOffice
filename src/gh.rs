@@ -487,14 +487,22 @@ mod issue_listing_tests {
         assert!(overlap_paths(vec![renamed.clone()], 2).is_err());
         assert!(overlap_paths(vec![renamed.clone(), renamed], 2).is_err());
         for status in [Value::Null, json!("unknown"), json!(1)] {
-            assert!(overlap_paths(vec![json!({"filename":"src/new.rs","status":status})], 1).is_err());
+            assert!(
+                overlap_paths(vec![json!({"filename":"src/new.rs","status":status})], 1).is_err()
+            );
         }
         assert!(overlap_paths(vec![json!({"filename":"src/new.rs"})], 1).is_err());
-        let copied = json!({"filename":"src/new.rs","status":"copied","previous_filename":"src/old.rs"});
+        let copied =
+            json!({"filename":"src/new.rs","status":"copied","previous_filename":"src/old.rs"});
         assert_eq!(overlap_paths(vec![copied], 1).unwrap().len(), 2);
-        let previous = json!({"filename":"src/new.rs","status":"modified","previous_filename":"src/old.rs"});
+        let previous =
+            json!({"filename":"src/new.rs","status":"modified","previous_filename":"src/old.rs"});
         assert_eq!(overlap_paths(vec![previous], 1).unwrap().len(), 2);
-        assert!(overlap_paths(vec![json!({"filename":"src/new.rs","status":"modified","previous_filename":123})], 1).is_err());
+        assert!(overlap_paths(
+            vec![json!({"filename":"src/new.rs","status":"modified","previous_filename":123})],
+            1
+        )
+        .is_err());
         assert!(
             overlap_paths(vec![json!({"filename":"src/new.rs","status":"renamed"})], 1).is_err()
         );
@@ -693,7 +701,10 @@ fn overlap_paths(rows: Vec<Value>, expected: u64) -> Result<Vec<Value>, String> 
         }
         paths.insert(path.to_string());
         let status = row["status"].as_str().ok_or("Missing PR file status")?;
-        if !matches!(status, "added" | "removed" | "modified" | "renamed" | "copied" | "changed" | "unchanged") {
+        if !matches!(
+            status,
+            "added" | "removed" | "modified" | "renamed" | "copied" | "changed" | "unchanged"
+        ) {
             return Err("Invalid PR file status".into());
         }
         if matches!(status, "renamed" | "copied") || !row["previous_filename"].is_null() {
@@ -712,7 +723,10 @@ const OVERLAP_CACHE_MS: i64 = 900_000;
 fn cached_overlap_paths(entry: &Value, identity: &Value, at: i64) -> Option<Vec<Value>> {
     let verified = entry["verified_at"].as_i64()?;
     let age = at.checked_sub(verified)?;
-    if entry["schema"] != 2 || !(0..OVERLAP_CACHE_MS).contains(&age) || entry["identity"] != *identity {
+    if entry["schema"] != 2
+        || !(0..OVERLAP_CACHE_MS).contains(&age)
+        || entry["identity"] != *identity
+    {
         return None;
     }
     let paths = entry["paths"].as_array()?;
