@@ -49,3 +49,5 @@ Revisão de fontes (29/11/2026): confirmadas as referências oficiais AWS REL05-
 - Continuamente: KB-014 — atualizar registo e roadmap com evidências verificáveis.
 
 Limitação desta recolha: amostra de commits públicos recentes e inspeção estática de trechos do fork, não auditoria exaustiva, não foram executados testes novos nesta recolha; não constitui certificação de segurança nem aprovação de produção.
+
+Aplicação F09/F03 (29/11/2026): [#266](https://github.com/croquete1/ApolloOffice/pull/266) substitui lista limitada por inventários paginados coerentes (CI 46225364051 e pós-merge 46226156262 verdes). Reincidência Rustfmt no CI 46224578993: três hunks corrigidos, não reduzir gate; manter regra existente AGENTS. [#267](https://github.com/croquete1/ApolloOffice/pull/267) CI 46226200303 comprovou daemon real rejeitando HEAD divergente e falha de inventário, com controlo positivo. Nova prova F09: CLI simulada transmite 11 páginas/1001 PRs; falha na última página do segundo inventário e divergência de timestamp não suprimem consulta individual. Evidência do novo teste pendente; não confundir CLI simulada com API real ou critério F09 completo.
