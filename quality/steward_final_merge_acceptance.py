@@ -156,6 +156,9 @@ def scenario(source_binary):
         with closing(db_connection(root)) as db:
             assert db.execute("select merged from prs where repo='o/r' and num=1").fetchone() == (
                 "2026-01-01T00:00:00Z",)
+        receipt = read_value(root, "steward:merged:o/r#1")
+        assert receipt["head"] == HEAD and receipt["merge_sha"] == "e" * 40
+        assert receipt["merged_at"] == "2026-01-01T00:00:00Z"
         assert read_value(root, "steward:merge_error:o/r") is None
         print("F03 final merge: one SHA-bound protected PUT and confirmed receipt", flush=True)
 
