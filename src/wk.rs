@@ -1896,7 +1896,10 @@ async fn watch_pr(
                     // Cache an empty hint for this cycle, not a closed-PR decision.
                     a.say(
                         "watcher",
-                        &format!("{r}: PR inventory unavailable; checking individually: {}", crate::sh::head(&error, 180)),
+                        &format!(
+                            "{r}: PR inventory unavailable; checking individually: {}",
+                            crate::sh::head(&error, 180)
+                        ),
                         None,
                     );
                     std::collections::HashMap::new()

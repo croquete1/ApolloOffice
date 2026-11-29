@@ -207,7 +207,9 @@ fn normalize_open_pr_updates(
             .filter(|value| chrono::DateTime::parse_from_rfc3339(value).is_ok())
             .ok_or("PR inventory contains an invalid timestamp")?;
         if row["state"] != "open" || updates.insert(number, updated.to_string()).is_some() {
-            return Err(format!("PR #{number} changed state or was duplicated during pagination"));
+            return Err(format!(
+                "PR #{number} changed state or was duplicated during pagination"
+            ));
         }
     }
     Ok(updates)
@@ -355,7 +357,9 @@ mod issue_listing_tests {
         let mut closed = row(1);
         closed["state"] = json!("closed");
         assert!(normalize_open_pr_updates(vec![closed]).is_err());
-        assert!(reconcile_open_pr_updates(vec![], vec![]).unwrap().is_empty());
+        assert!(reconcile_open_pr_updates(vec![], vec![])
+            .unwrap()
+            .is_empty());
     }
 
     #[test]
