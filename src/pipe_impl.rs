@@ -1932,10 +1932,11 @@ async fn ci0(a: &Ax, j: &mut Job) -> R<String> {
         .map_err(|error| X::Defer(format!("CI job observation unavailable: {error}")))?;
     let observed: Value = serde_json::from_str(&previous_job_data)
         .map_err(|_| X::Defer("CI job observation invalid".into()))?;
-    if ci_budget_count(&observed) != ci_budget_count(&j.d)
-        || ci_budget_count(&observed).is_none()
-    {
-        return Err(X::Defer("CI retry budget observation changed or invalid".into()));
+    if ci_budget_count(&observed).is_none() || ci_budget_count(&j.d).is_none() {
+        return drop("CI retry budget invalid; owner intervention required");
+    }
+    if ci_budget_count(&observed) != ci_budget_count(&j.d) {
+        return Err(X::Defer("CI retry budget observation changed".into()));
     }
     j.d["known"] = json!([]);
     j.d["ci_tree"] = Value::Null;
