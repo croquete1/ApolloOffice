@@ -1874,6 +1874,55 @@ async fn record_ci_success(a: &Ax, j: &mut Job, expected: &(String, String), pre
     store_ci_job_data(a, j, previous)
 }
 
+// An outstanding reservation is charged if the process dies before a
+// definitive non-infrastructure result is persisted. The cap is job-wide:
+// a new candidate or a scheduler restart cannot replenish the budget.
+const CI_INFRA_BUDGET: u64 = 3;
+
+fn ci_budget_count(data: &Value) -> Option<u64> {
+    match data.as_object()?.get("ci_infra_attempts") {
+        None => Some(0),
+        Some(value) => value.as_u64().filter(|n| *n <= CI_INFRA_BUDGET),
+    }
+}
+
+fn reserve_ci_budget(data: &mut Value) -> R<()> {
+    let used = ci_budget_count(data)
+        .ok_or_else(|| X::Drop("CI retry budget invalid; owner intervention required".into()))?;
+    if used >= CI_INFRA_BUDGET {
+        return drop("CI retry budget exhausted; owner intervention required");
+    }
+    data["ci_infra_attempts"] = json!(used + 1);
+    Ok(())
+}
+
+fn settle_ci_budget(data: &mut Value, exit: i32, output: &str) -> R<Option<String>> {
+    let used = ci_budget_count(data)
+        .filter(|n| *n > 0)
+        .ok_or_else(|| X::Drop("CI retry budget invalid; owner intervention required".into()))?;
+    let failure = ci_infrastructure_failure(exit, output);
+    if failure.is_none() {
+        data["ci_infra_attempts"] = json!(used - 1);
+    }
+    Ok(failure)
+}
+
+fn ci_retry_error(data: &Value, stage: &str, reason: &str) -> X {
+    match ci_budget_count(data) {
+        Some(used) if used < CI_INFRA_BUDGET => {
+            X::Defer(format!("CI {stage} infrastructure unavailable: {reason}"))
+        }
+        _ => X::Drop(format!(
+            "CI retry budget exhausted; owner intervention required ({stage}: {reason})"
+        )),
+    }
+}
+
+fn reserve_ci_attempt(a: &Ax, j: &mut Job, previous: &mut String) -> R<()> {
+    reserve_ci_budget(&mut j.d)?;
+    store_ci_job_data(a, j, previous)
+}
+
 async fn ci0(a: &Ax, j: &mut Job) -> R<String> {
     a.db.jset(j.id, &[("st", json!("ci"))]);
     a.st("ci", "work", Some(j.id), "");
@@ -1881,22 +1930,30 @@ async fn ci0(a: &Ax, j: &mut Job) -> R<String> {
     let c = rp(a, &j.repo)["ci"].as_str().unwrap_or("").to_string();
     let mut previous_job_data = ci_job_data_raw(&a.db, j)
         .map_err(|error| X::Defer(format!("CI job observation unavailable: {error}")))?;
+    let observed: Value = serde_json::from_str(&previous_job_data)
+        .map_err(|_| X::Defer("CI job observation invalid".into()))?;
+    if ci_budget_count(&observed) != ci_budget_count(&j.d)
+        || ci_budget_count(&observed).is_none()
+    {
+        return Err(X::Defer("CI retry budget observation changed or invalid".into()));
+    }
     j.d["known"] = json!([]);
     j.d["ci_tree"] = Value::Null;
     j.d["ci_verified_at"] = Value::Null;
     j.d["ci_evidence"] = Value::Null;
     store_ci_job_data(a, j, &mut previous_job_data)?;
     let candidate = ci_snapshot(a, j).await?;
-    let mut ie = 0;
     let mut it = false;
     loop {
         a.say("ci", &format!("{c} running for {}", j.tag()), Some(j.id));
+        reserve_ci_attempt(a, j, &mut previous_job_data)?;
         let t0 = now();
         let (ec, o) = run_candidate_ci(a, j, &candidate, &c).await?;
+        let infrastructure = settle_ci_budget(&mut j.d, ec, &o)?;
         j.d["ci_evidence"] = ci_evidence(&j.kind, &j.d, &c, ec, &o, false);
         store_ci_job_data(a, j, &mut previous_job_data)?;
         let m = (now() - t0) / 60000;
-        if ec == 0 {
+        if ec == 0 && infrastructure.is_none() {
             // A prova local de integração vincula testes à árvore concreta,
             // não ao SHA que muda quando se faz squash dos commits da PR.
             record_ci_success(a, j, &candidate, &mut previous_job_data).await?;
@@ -1909,18 +1966,8 @@ async fn ci0(a: &Ax, j: &mut Job) -> R<String> {
             return Ok(format!("CI aborted after {} min (timeout)", CIT / 60));
         }
         a.say("ci", &format!("red (exit {ec}) after {m} min"), Some(j.id));
-        if let Some(m) = ci_infrastructure_failure(ec, &o) {
-            if ie < 2 {
-                ie += 1;
-                a.say(
-                    "ci",
-                    &format!("infra error on {} ({m}), restarting CI ({ie}/2)", j.h()),
-                    Some(j.id),
-                );
-                sl(30_000).await;
-                continue;
-            }
-            return Err(X::Back(format!("CI infrastructure unavailable on {}: {m}", j.h())));
+        if let Some(reason) = infrastructure {
+            return Err(ci_retry_error(&j.d, "candidate", &reason));
         }
         let fs = fails(&o);
         if fs.is_empty() {
@@ -1979,13 +2026,15 @@ async fn ci0(a: &Ax, j: &mut Job) -> R<String> {
                 ),
                 Some(j.id),
             );
+            reserve_ci_attempt(a, j, &mut previous_job_data)?;
             let (be, bo) = run_baseline_ci(a, j, &candidate, &baseline, &c).await?;
+            let infrastructure = settle_ci_budget(&mut j.d, be, &bo)?;
+            store_ci_job_data(a, j, &mut previous_job_data)?;
+            if let Some(reason) = infrastructure {
+                return Err(ci_retry_error(&j.d, "baseline", &reason));
+            }
             let Some((bred, bn)) = baseline_ci_result(be, &bo) else {
-                return Err(X::Back(format!(
-                    "CI baseline infrastructure unavailable on {} while checking {}",
-                    j.h(),
-                    j.s("mn")
-                )));
+                return drop("CI baseline result unavailable");
             };
             kill(a, j)?;
             persist_baseline_cache(
@@ -2003,17 +2052,19 @@ async fn ci0(a: &Ax, j: &mut Job) -> R<String> {
                     "default branch is green, rerunning once to rule out flaky tests",
                     Some(j.id),
                 );
+                reserve_ci_attempt(a, j, &mut previous_job_data)?;
                 let (e2, o2) = run_candidate_ci(a, j, &candidate, &c).await?;
+                let infrastructure = settle_ci_budget(&mut j.d, e2, &o2)?;
                 j.d["ci_evidence"] = ci_evidence(&j.kind, &j.d, &c, e2, &o2, true);
                 store_ci_job_data(a, j, &mut previous_job_data)?;
-                if e2 == 0 {
+                if e2 == 0 && infrastructure.is_none() {
                     record_ci_success(a, j, &candidate, &mut previous_job_data).await?;
                     a.st("ci", "idle", None, "ok");
                     a.say("ci", "green on rerun (flaky test)", Some(j.id));
                     return Ok(String::new());
                 }
-                if let Some(reason) = ci_infrastructure_failure(e2, &o2) {
-                    return Err(X::Back(format!("CI rerun infrastructure unavailable on {}: {reason}", j.h())));
+                if let Some(reason) = infrastructure {
+                    return Err(ci_retry_error(&j.d, "rerun", &reason));
                 }
                 a.st("ci", "idle", None, "sad");
                 return Ok(format!(
