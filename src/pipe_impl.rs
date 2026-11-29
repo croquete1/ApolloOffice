@@ -5082,10 +5082,18 @@ async fn go(a: &Ax, id: i64, h: &str) {
     match r {
         Ok(()) => {}
         Err(X::Defer(reason)) => {
-            let mut current=a.db.jg(id).unwrap_or(j.clone());
+            let observed = match a.db.observe_retry(id) {
+                Ok(observed) => observed,
+                Err(error) => {
+                    idle_all(a,id);
+                    a.say("ci",&format!("{}: could not observe deferred checkpoint: {error}",j.tag()),Some(id));
+                    return;
+                }
+            };
+            let mut current=observed.job.clone();
             let delay=deferred_delay(&mut current,initial_submit,rs,rpp);
             idle_all(a,id);
-            match a.db.defer_host_retry(&current,now().saturating_add(delay),&crate::hunt_health::safe_tail(&reason)) {
+            match a.db.defer_host_retry(&observed,&current,now().saturating_add(delay),&crate::hunt_health::safe_tail(&reason)) {
                 Ok(())=>a.say("ci",&format!("{} deferred for {} s: {}",current.tag(),delay/1000,crate::sh::head(&reason,180)),Some(id)),
                 Err(error)=>a.say("ci",&format!("{}: could not persist deferred checkpoint: {error}",current.tag()),Some(id)),
             }
@@ -5104,7 +5112,15 @@ async fn go(a: &Ax, id: i64, h: &str) {
         }
         Err(X::Host(hh, m)) => {
             crate::net::down(a, &hh);
-            let mut jj = a.db.jg(id).unwrap_or(j.clone());
+            let observed = match a.db.observe_retry(id) {
+                Ok(observed) => observed,
+                Err(error) => {
+                    idle_all(a,id);
+                    a.say("ci",&format!("{}: could not observe host retry: {error}",j.tag()),Some(id));
+                    return;
+                }
+            };
+            let mut jj = observed.job.clone();
             let n = jj.d["ir"].as_i64().unwrap_or(0) + 1;
             idle_all(a, id);
             if n > 5 {
@@ -5144,7 +5160,7 @@ async fn go(a: &Ax, id: i64, h: &str) {
                 }
                 let delay = host_retry_delay(n);
                 let reason = crate::hunt_health::safe_tail(&m);
-                if let Err(error) = a.db.defer_host_retry(&jj, now().saturating_add(delay), &reason) {
+                if let Err(error) = a.db.defer_host_retry(&observed, &jj, now().saturating_add(delay), &reason) {
                     a.say("ci", &format!("{}: could not persist host retry: {error}", jj.tag()), Some(id));
                     return;
                 }
