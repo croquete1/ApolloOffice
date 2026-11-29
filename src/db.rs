@@ -4040,8 +4040,7 @@ mod provider_cooldown_tests {
         }
         db.provider_failure("codex", "network", at).unwrap();
         let ready = at + 30_000;
-        let ProviderAdmission::Probe(ticket) =
-            db.provider_admission("codex", ready, 1000).unwrap()
+        let ProviderAdmission::Probe(ticket) = db.provider_admission("codex", ready, 1000).unwrap()
         else {
             panic!("expected recovery probe");
         };
