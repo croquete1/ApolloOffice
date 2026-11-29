@@ -161,20 +161,13 @@ class Handler(SimpleHTTPRequestHandler):
         assert(document.documentElement.scrollWidth <= window.innerWidth,
                "O dashboard móvel tem overflow horizontal");
       }
-      var stations = Array.from(document.querySelectorAll(".ao-station[data-role]"));
-      if (stations.length === 10) {
-        var columns = window.__AO_SMOKE_MOBILE__ ? 2 : 5;
-        stations[0].focus();
-        stations[0].dispatchEvent(new KeyboardEvent("keydown", {
-          key: "ArrowDown", bubbles: true, cancelable: true
-        }));
-        assert(document.activeElement === stations[columns], "Navegação vertical dos agentes incorreta");
-        stations[columns].dispatchEvent(new KeyboardEvent("keydown", {
-          key: "ArrowUp", bubbles: true, cancelable: true
-        }));
-        assert(document.activeElement === stations[0], "Navegação de retorno dos agentes incorreta");
-      }
-      var fixer = document.querySelector('.ao-station[data-role="fixer"]');
+      // The legacy station grid is intentionally hidden in the pixel dashboard.
+      // Exercise visible agent buttons, not hidden legacy controls.
+      var agentRows = Array.from(document.querySelectorAll("#aoAgentList .ao-agent-row"));
+      assert(agentRows.every(row => row.getClientRects().length > 0 && row.tabIndex >= 0),
+             "Os controlos visíveis dos agentes não estão acessíveis");
+      var fixer = document.querySelector('#aoAgentList .ao-agent-row[data-role="fixer"]');
+      assert(fixer && fixer.getClientRects().length > 0, "O controlo visível do Fixer não existe");
       if (window.__AO_SMOKE_ACTIVE__) {
         assert(document.getElementById("aoMetricWorkers").textContent.includes("1 / 10"),
                "A contagem de agentes ativos não reflete o Fixer");
@@ -222,9 +215,17 @@ class Handler(SimpleHTTPRequestHandler):
         fixer.click();
         var overlay = document.getElementById("aoAgentOverlay");
         assert(overlay && !overlay.hidden, "O detalhe do agente não abriu");
-        document.getElementById("aoDetailClose").click();
-        assert(overlay.hidden, "O detalhe do agente não fechou");
+        assert(document.activeElement === overlay.querySelector(".ao-agent-dialog"),
+               "O detalhe não recebeu foco");
+        document.activeElement.dispatchEvent(new KeyboardEvent("keydown", {
+          key: "Escape", bubbles: true, cancelable: true
+        }));
+        assert(overlay.hidden, "O detalhe do agente não fechou com Escape");
         assert(document.activeElement === fixer, "O foco não regressou ao agente");
+        fixer.click();
+        document.getElementById("aoDetailClose").click();
+        assert(overlay.hidden && document.activeElement === fixer,
+               "O botão de fechar não restaurou o foco");
       } else {
         assert(document.getElementById("aoMetricWorkers").textContent.includes("0 / 10"),
                "Um agente parado foi mostrado como ativo");

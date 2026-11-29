@@ -328,7 +328,7 @@ Evidência integrada consolidada a partir do arquivo e dos lotes até #173. Não
 
 ### F15 / P2 — Dashboard operacional
 
-Aceitação F15.1 em curso: o CI existente executava Chromium apenas em desktop (mobile condicionado à opção de screenshot). Este lote torna desktop/mobile, repouso/trabalho, raster efetivamente pintado, navegação por teclado e regresso de foco obrigatórios. Usa as fixtures sintéticas existentes e mantém todos os ficheiros `ui/` inalterados; CI do HEAD final e comparação com a interface aprovada ainda necessários para fechar o critério. Não declarar regressão visual pixel-a-pixel nem alterar a interface ou integrar #47.
+Aceitação F15.1 em curso: o CI existente executava Chromium apenas em desktop (mobile condicionado à opção de screenshot). Este lote torna desktop/mobile, repouso/trabalho, raster efetivamente pintado, teclado (Escape no diálogo visível) e regresso de foco obrigatórios. O primeiro CI (46304130911) detetou que a fixture focava postos antigos ocultos por CSS; usar os controlos visíveis e conservar os testes Node de navegação do grid legado. Usa as fixtures sintéticas existentes e mantém todos os ficheiros `ui/` inalterados; CI do HEAD final e comparação com a interface aprovada ainda necessários para fechar o critério. Não declarar regressão visual pixel-a-pixel nem alterar a interface ou integrar #47.
 
 - [ ] Manter a interface atual dos agentes visual e funcionalmente inalterada. Validar regressão desktop/mobile, canvas, disposição, personagens, animações, navegação e ações; não integrar a PR #47.
 - [ ] Apresentar próxima tarefa elegível, dependências, bloqueios, quota, cooldown, razões de seleção, histórico e tempos por fase, com dados reais ou desconhecidos.
