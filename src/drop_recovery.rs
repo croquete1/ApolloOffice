@@ -774,7 +774,9 @@ mod tests {
             (large.clone(), Ok(large), true),
             (
                 vec![json!({"number":123,"state":"open","title":"Unrelated","body":null})],
-                Ok(vec![json!({"number":123,"state":"open","title":"Unrelated","body":null})]),
+                Ok(vec![
+                    json!({"number":123,"state":"open","title":"Unrelated","body":null}),
+                ]),
                 true,
             ),
         ] {
