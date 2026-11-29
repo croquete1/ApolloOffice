@@ -880,6 +880,12 @@ mod t {
         assert!(reserve(first).unwrap());
         assert!(reserve(second).unwrap());
         assert!(!reserve(second).unwrap());
+        let mut stale = db.jg(second).unwrap();
+        let raw = ci_job_data_raw(&db,&stale).unwrap();
+        reserve_ci_budget(&mut stale.d).unwrap();
+        db.run("update jobs set st='drop' where id=?",pa![second]);
+        assert!(persist_ci_job_data(&db,&stale,&raw).is_err());
+        db.run("update jobs set st='ci' where id=?",pa![second]);
         let mut j = db.jg(second).unwrap();
         assert!(matches!(ensure_pr_ci_budget(&db,&j),Err(X::Drop(_))));
         assert_eq!(ci_budget_count(&j.d),Some(1));

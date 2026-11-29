@@ -645,7 +645,7 @@ fn init(c: &mut Connection) -> anyhow::Result<()> {
         tx.execute_batch(
             "insert into ci_pr_budget(repo,number,job,charged)
              select lower(repo),pr,id,case
-               when not json_valid(d) then 3
+               when d is null or not json_valid(d) then 3
                when json_type(d)<>'object' then 3
                when json_type(d,'$.ci_infra_attempts') is null then 0
                when json_type(d,'$.ci_infra_attempts')='integer'
@@ -3229,7 +3229,8 @@ mod strict_db_tests {
                 (2,'o/r',7,'{\"ci_infra_attempts\":3}'),
                 (3,'o/r',7,'{\"ci_infra_attempts\":null}'),
                 (4,'o/r',8,'{}'),
-                (5,'o/r',null,'{\"ci_infra_attempts\":3}');",
+                (5,'o/r',null,'{\"ci_infra_attempts\":3}'),
+                (6,'o/r',9,null);",
         )
         .unwrap();
         init(&mut c).unwrap();
@@ -3248,7 +3249,15 @@ mod strict_db_tests {
         let rows: i64 = c
             .query_row("select count(*) from ci_pr_budget", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(rows, 4);
+        assert_eq!(rows, 5);
+        let null_debt: i64 = c
+            .query_row(
+                "select charged from ci_pr_budget where repo='o/r' and number=9",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(null_debt, 3);
     }
 
     #[test]

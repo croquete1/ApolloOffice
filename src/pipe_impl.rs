@@ -1883,6 +1883,16 @@ fn persist_ci_job_data(db: &crate::db::Db, j: &Job, previous: &str) -> rusqlite:
     if !(-1..=1).contains(&delta) || !not_cancelled()? {
         return Err(rusqlite::Error::InvalidQuery);
     }
+    // Verify the observed job even when no write will be performed because
+    // of exhaustion. A stale worker must not report a definitive denial.
+    let current: bool = tx.query_row(
+        "select exists(select 1 from jobs where id=?1 and repo=?2 and kind=?3 and pr is ?4 and st='ci' and d=?5)",
+        rusqlite::params![j.id,j.repo,j.kind,j.pr,previous],
+        |row| row.get(0),
+    )?;
+    if !current {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
     let (total, own) = pr_ci_debt(&tx, j)?;
     if let Some(number) = j.pr {
         if own != before {
