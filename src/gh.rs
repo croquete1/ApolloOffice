@@ -233,7 +233,10 @@ pub async fn open_pr_summaries(repo: &str) -> Result<Vec<Value>, String> {
     reconcile_open_pr_summaries(apip(&endpoint).await?, apip(&endpoint).await?)
 }
 
-fn reconcile_open_pr_summaries(before: Vec<Value>, after: Vec<Value>) -> Result<Vec<Value>, String> {
+fn reconcile_open_pr_summaries(
+    before: Vec<Value>,
+    after: Vec<Value>,
+) -> Result<Vec<Value>, String> {
     let mut before = normalize_open_pr_summaries(before)?;
     let mut after = normalize_open_pr_summaries(after)?;
     before.sort_by_key(|row| row["number"].as_i64().unwrap_or(0));
