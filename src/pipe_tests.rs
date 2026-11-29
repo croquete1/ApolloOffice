@@ -865,6 +865,33 @@ mod t {
     }
 
     #[test]
+    fn interrupted_ci_reservations_survive_database_reopen() {
+        let path = std::env::temp_dir().join(format!("apollo-ci-budget-{}", rand::random::<u64>()));
+        std::fs::create_dir(&path).unwrap();
+        let file = path.join("state.db");
+        let id = {
+            let db = crate::db::Db::open(&file).unwrap();
+            db.jnew("o/r", 1, "review", "PR", "url", "ci", "test", json!({}), Some(1), -1.0)
+        };
+        for used in 0..CI_INFRA_BUDGET {
+            let db = crate::db::Db::open(&file).unwrap();
+            let mut job = db.jg(id).unwrap();
+            let previous = ci_job_data_raw(&db, &job).unwrap();
+            assert_eq!(available_ci_budget(&job.d).unwrap(), used);
+            reserve_ci_budget(&mut job.d).unwrap();
+            persist_ci_job_data(&db, &job, &previous).unwrap();
+            // Close without settlement, modelling an outstanding reservation.
+        }
+        {
+            let db = crate::db::Db::open(&file).unwrap();
+            let job = db.jg(id).unwrap();
+            assert_eq!(ci_budget_count(&job.d), Some(CI_INFRA_BUDGET));
+            assert!(matches!(available_ci_budget(&job.d), Err(X::Drop(_))));
+        }
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
     fn infrastructure_failures_cannot_establish_known_baseline_tests() {
         let red = "test example ... FAILED\n[exit 101]";
         assert_eq!(baseline_ci_result(101, red), Some((true, vec!["example".into()])));
