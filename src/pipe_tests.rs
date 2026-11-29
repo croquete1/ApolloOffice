@@ -959,9 +959,9 @@ mod t {
             (one.join().unwrap(),two.join().unwrap())
         });
         assert_ne!(won_a,won_b);
-        drop(left);
-        drop(right);
-        drop(db);
+        std::mem::drop(left);
+        std::mem::drop(right);
+        std::mem::drop(db);
         {
             let reopened = crate::db::Db::open(&file).unwrap();
             let a = reopened.jg(second).unwrap();
