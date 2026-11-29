@@ -1424,7 +1424,9 @@ fn pending_merge_attempts(db: &crate::db::Db, repo: &str) -> rusqlite::Result<Ve
                 || !record["base_sha"].as_str().is_some_and(valid_sha)
                 || !record["base"].as_str().is_some_and(|s| !s.is_empty())
                 || !record["author"].as_str().is_some_and(|s| !s.is_empty())
-                || !record["activation"].as_str().is_some_and(valid_merge_activation)
+                || !record["activation"]
+                    .as_str()
+                    .is_some_and(valid_merge_activation)
                 || !record["at"].as_i64().is_some_and(|at| at > 0)
             {
                 return Err(invalid());
@@ -1466,7 +1468,10 @@ async fn reconcile_merge_attempts(a: &Ax, repo: &str) -> Result<bool, String> {
             .map_err(|error| format!("Observed remote merge receipt failed: {error}"))?;
         a.say(
             "watcher",
-            &format!("Remote merge observed during reconciliation: {repo}#{}", expected.number),
+            &format!(
+                "Remote merge observed during reconciliation: {repo}#{}",
+                expected.number
+            ),
             None,
         );
     }
