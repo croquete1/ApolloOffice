@@ -1110,9 +1110,7 @@ impl Db {
             .as_str()
             .ok_or(rusqlite::Error::InvalidQuery)?
             .to_string();
-        let updated_at = row["t1"]
-            .as_i64()
-            .ok_or(rusqlite::Error::InvalidQuery)?;
+        let updated_at = row["t1"].as_i64().ok_or(rusqlite::Error::InvalidQuery)?;
         Ok(RetryObservation {
             job: Job::of(row),
             raw_data,
@@ -2888,7 +2886,9 @@ mod schedule_tests {
         let mut proposed = stale.job.clone();
         proposed.d["deferred_count"] = json!(1);
         db.jset(id, &[("d", json!({"ci_infra_attempts":2}))]);
-        assert!(db.defer_host_retry(&stale, &proposed, 1000, "stale").is_err());
+        assert!(db
+            .defer_host_retry(&stale, &proposed, 1000, "stale")
+            .is_err());
         assert_eq!(db.jg(id).unwrap().d["ci_infra_attempts"], 2);
         assert_eq!(db.n("select count(*) from job_schedule", vec![]), 0);
 
