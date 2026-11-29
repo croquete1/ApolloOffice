@@ -3974,12 +3974,48 @@ fn auto_merge_requested(prior: Option<&Value>, newly_created: bool, j: &Job, rep
 // publication fields, not the Watcher's observation or comment cursor.
 fn record_submitted_pr(db: &crate::db::Db, j: &Job, number: i64, title: &str, url: &str, newly_created: bool, publication: Value) -> rusqlite::Result<()> {
     use rusqlite::OptionalExtension;
-    if number <= 0 || !crate::db::valid_git_sha(publication["head_sha"].as_str().unwrap_or("")) {
+    if number <= 0 || publication["job"].as_i64() != Some(j.id)
+        || !crate::db::valid_git_sha(publication["head_sha"].as_str().unwrap_or("")) {
         return Err(rusqlite::Error::InvalidQuery);
     }
     let fields = publication.as_object().ok_or(rusqlite::Error::InvalidQuery)?;
     let mut c = db.0.lock().unwrap();
     let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    // A newly published fix had no PR number during its CI. Transfer its
+    // debt in the receipt transaction, before exposing the PR to Steward.
+    let (raw, bound): (String, Option<i64>) = tx.query_row(
+        "select d,pr from jobs where id=?1 and repo=?2 and kind=?3 and st='submit'",
+        rusqlite::params![j.id,j.repo,j.kind],
+        |row| Ok((row.get(0)?,row.get(1)?)),
+    )?;
+    let persisted: Value = serde_json::from_str(&raw).map_err(|_| rusqlite::Error::InvalidQuery)?;
+    let charged = ci_budget_count(&persisted).ok_or(rusqlite::Error::InvalidQuery)? as i64;
+    if ci_budget_count(&j.d).map(|n| n as i64) != Some(charged)
+        || bound != j.pr || bound.is_some_and(|n| n != number)
+    {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
+    let existing_debt: Option<i64> = tx.query_row(
+        "select charged from ci_pr_budget where repo=lower(?1) and number=?2 and job=?3",
+        rusqlite::params![j.repo,number,j.id],
+        |row| row.get(0),
+    ).optional()?;
+    let other_binding: bool = tx.query_row(
+        "select exists(select 1 from ci_pr_budget where job=?1 and (repo<>lower(?2) or number<>?3))",
+        rusqlite::params![j.id,j.repo,number],
+        |row| row.get(0),
+    )?;
+    if other_binding || existing_debt.is_some_and(|n| n != charged)
+        || (bound.is_some() && existing_debt.is_none() && charged != 0)
+    {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
+    if existing_debt.is_none() && tx.execute(
+        "insert into ci_pr_budget(repo,number,job,charged) values(lower(?1),?2,?3,?4)",
+        rusqlite::params![j.repo,number,j.id,charged],
+    )? != 1 {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
     let repo_enabled: bool = tx.query_row(
         "select coalesce(merge,1)=1 from rp where full=? and on_=1",
         [&j.repo], |row| row.get(0),
@@ -4017,10 +4053,23 @@ fn record_submitted_pr(db: &crate::db::Db, j: &Job, number: i64, title: &str, ur
         pd["merge_status"] = json!("off");
         pd.as_object_mut().unwrap().remove("merge_reason");
     }
-    tx.execute(
+    let encoded = pd.to_string();
+    if tx.execute(
         "insert into prs(repo,num,st,title,url,upd,d,t0) values(?,?,'open',?,?,?,?,?) on conflict(repo,num) do update set d=excluded.d where prs.st='open'",
-        rusqlite::params![j.repo,number,title,url,chrono::Utc::now().to_rfc3339(),pd.to_string(),now()],
+        rusqlite::params![j.repo,number,title,url,chrono::Utc::now().to_rfc3339(),encoded,now()],
+    )? != 1 {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
+    let retained: bool = tx.query_row(
+        "select exists(select 1 from ci_pr_budget where repo=lower(?1) and number=?2 and job=?3 and charged=?4)
+         and exists(select 1 from prs where repo=?1 and num=?2 and st='open' and d=?5)
+         and exists(select 1 from jobs where id=?3 and repo=?1 and kind=?6 and st='submit' and pr is ?7 and d=?8)",
+        rusqlite::params![j.repo,number,j.id,charged,encoded,j.kind,bound,raw],
+        |row| row.get(0),
     )?;
+    if !retained {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
     tx.commit()?;
     crate::app::chg();
     Ok(())

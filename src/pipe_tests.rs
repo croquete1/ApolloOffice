@@ -2299,6 +2299,7 @@ mod t {
         let published = "b".repeat(40);
         let j = Job::of(json!({"id":7,"repo":"o/r","kind":"fix","d":{}}));
         db.run("insert into rp(full) values('o/r')", pa![]);
+        db.run("insert into jobs(id,repo,kind,st) values(7,'o/r','fix','submit')",pa![]);
         db.run("insert into prs(repo,num,st,upd,d) values('o/r',1,'open','fresh',?)",pa![json!({"watcher_head":head,"comment_seen_at":"fresh","seen":true,"auto_merge":false,"head_sha":head}).to_string()]);
         db.ack_pr_comments_with_reply("o/r",1,"fresh",&head,&["r1".into()],&json!({"author":"owner","body":"Thanks"})).unwrap();
         let publication = json!({"job":7,"test_cmd":"cargo test","tests":["regression"],"branch":"fix","head":"o/r","head_sha":published,"base_branch":"main","watcher_head":"stale","comment_seen_at":"old","auto_merge":true});
@@ -2321,6 +2322,7 @@ mod t {
         let j = Job::of(json!({"id":7,"repo":"o/r","kind":"fix","d":{}}));
         let publication = json!({"job":7,"test_cmd":"cargo test","tests":["regression"],"branch":"fix","head":"o/r","head_sha":"a".repeat(40),"base_branch":"main"});
         db.run("insert into rp(full) values('o/r')",pa![]);
+        db.run("insert into jobs(id,repo,kind,st) values(7,'o/r','fix','submit')",pa![]);
         record_submitted_pr(&db,&j,1,"Title","https://example.test",true,publication.clone()).unwrap();
         assert_eq!(db.one("select d from prs where num=1",pa![]).unwrap()["d"]["auto_merge"],true);
         db.run("update prs set d='invalid' where num=1",pa![]);
@@ -2339,6 +2341,33 @@ mod t {
         let publication = json!({"job":7,"test_cmd":"cargo test","tests":["regression"],"branch":"fix","head":"o/r","head_sha":sha,"base_branch":"main"});
         let remote = json!({"id":123,"number":12,"state":"open","html_url":"https://github.com/o/r/pull/12","base":{"repo":{"full_name":"o/r"},"ref":"main"},"head":{"repo":{"full_name":"o/r"},"ref":"fix","sha":sha}});
         (db,j,publication,remote)
+    }
+
+    #[test]
+    fn publication_binds_pre_pr_ci_debt_atomically_and_idempotently() {
+        let (db,mut j,publication,_) = submission_fixture();
+        j.d["ci_infra_attempts"] = json!(2);
+        db.jd(&j);
+        let record = || record_submitted_pr(&db,&j,12,"Title","https://example.test",true,publication.clone());
+        db.0.lock().unwrap().execute_batch(
+            "create trigger lost_debt after insert on prs begin delete from ci_pr_budget; end;",
+        ).unwrap();
+        assert!(record().is_err());
+        assert_eq!(db.n("select count(*) from prs",pa![]),0);
+        assert_eq!(db.n("select count(*) from ci_pr_budget",pa![]),0);
+        db.run("drop trigger lost_debt",pa![]);
+        record().unwrap();
+        record().unwrap();
+        let other = db.jnew("o/r",12,"review","PR","","ci","",json!({}),Some(12),0.0);
+        let mut next = db.jg(other).unwrap();
+        let raw = ci_job_data_raw(&db,&next).unwrap();
+        assert_eq!(pr_ci_debt(&db.0.lock().unwrap(),&next).unwrap(),(2,0));
+        reserve_ci_budget(&mut next.d).unwrap();
+        assert!(persist_ci_job_data(&db,&next,&raw).unwrap());
+        let raw = ci_job_data_raw(&db,&next).unwrap();
+        reserve_ci_budget(&mut next.d).unwrap();
+        assert!(!persist_ci_job_data(&db,&next,&raw).unwrap());
+        assert!(record_submitted_pr(&db,&j,13,"Title","https://example.test",true,publication).is_err());
     }
 
     #[test]
