@@ -654,7 +654,10 @@ mod tests {
             "CI retry budget exhausted; owner intervention required (ECONNRESET)",
             json!({"ci_infra_attempts":3}),
         );
-        assert_eq!(retry(&a, id, true), Err("Drop não elegível para recuperação segura"));
+        assert_eq!(
+            retry(&a, id, true),
+            Err("Drop não elegível para recuperação segura")
+        );
         assert_eq!(a.db.jg(id).unwrap().d["ci_infra_attempts"], 3);
         assert_eq!(retry(&a, id, false), Ok(true));
         assert!(a.db.jg(id).unwrap().d.get("ci_infra_attempts").is_none());
