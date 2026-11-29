@@ -44,6 +44,10 @@ def github():
             return 1
         return out({"merged": True, "sha": "e" * 40})
     if args == ["api", "repos/o/r/pulls/1"] and (root / "merged").exists():
+        if stage == "lost-response" and not (root / "allow-reconciliation").exists():
+            record("reconciliation-unavailable")
+            print("fixture: confirmation unavailable before restart", file=sys.stderr)
+            return 1
         return out(dict(fixture["rest"], state="closed", merged=True,
                         merge_commit_sha="e" * 40, merged_at="2026-01-01T00:00:00Z"))
     if len(args) == 2 and args[0] == "api" and args[1].startswith("repos/o/r/pulls?state=open&") and (root / "merged").exists():
@@ -151,8 +155,15 @@ def scenario(source_binary, lost=False):
         (root / "stage").write_text(stage)
         if lost:
             with running(binary, root, env) as process:
-                wait_for(root, process, lambda: (root / "merged").exists(),
-                         "merge applied before lost response")
+                wait_for(root, process, lambda: (root / "merged").exists()
+                         and list(root.glob(f"{stage}-reconciliation-unavailable-*"))
+                         and (read_value(root, "steward:merge_error:o/r") or {}).get("phase") == "merge_reconciliation",
+                         "merge applied, confirmation unavailable")
+                assert read_value(root, "steward:merged:o/r#1") is None
+                assert len(list(root.glob(f"{stage}-mutation-*"))) == 1
+            # Confirmation becomes available only after the original process exits.
+            assert read_value(root, "steward:merge_attempt:o/r#1")["head"] == HEAD
+            (root / "allow-reconciliation").touch()
         with running(binary, root, env) as process:
             def confirmed():
                 with closing(db_connection(root)) as db:
@@ -173,7 +184,10 @@ def scenario(source_binary, lost=False):
         assert receipt["merged_at"] == "2026-01-01T00:00:00Z"
         if not lost:
             assert read_value(root, "steward:merge_error:o/r") is None
-        print("F03 final merge: one SHA-bound protected PUT and confirmed receipt", flush=True)
+        if lost:
+            print("F03 final merge: lost response recovered after restart without replay", flush=True)
+        else:
+            print("F03 final merge: one SHA-bound protected PUT and confirmed receipt", flush=True)
 
 
 if __name__ == "__main__":
