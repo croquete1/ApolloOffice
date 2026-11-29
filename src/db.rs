@@ -962,7 +962,8 @@ impl Db {
         if tx.execute(
             "update kv set v=?1 where k=?2 and v=?3",
             rusqlite::params![encoded, key, raw],
-        )? != 1 {
+        )? != 1
+        {
             return Err(rusqlite::Error::InvalidQuery);
         }
         let retained: bool = tx.query_row(

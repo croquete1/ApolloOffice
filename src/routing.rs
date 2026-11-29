@@ -727,11 +727,16 @@ mod adaptive_tests {
         a.db.provider_failure("codex", "network", at).unwrap();
         // Existing configurations must not gain a new fallback implicitly.
         assert!(adaptive_support(&a, "guard", "codex:").unwrap().is_none());
-        a.db.ks("set", &json!({"adaptive_support_routing":true,"md":{"guard":"codex:","fixer":"cc:sonnet"}}));
+        a.db.ks(
+            "set",
+            &json!({"adaptive_support_routing":true,"md":{"guard":"codex:","fixer":"cc:sonnet"}}),
+        );
         let route = adaptive_support(&a, "guard", "codex:").unwrap().unwrap();
         assert_eq!(route["model"], "cc:sonnet");
         assert_eq!(route["preferred"], "codex:");
-        assert!(adaptive_support(&a, "reviewer", "codex:").unwrap().is_none());
+        assert!(adaptive_support(&a, "reviewer", "codex:")
+            .unwrap()
+            .is_none());
         a.db.provider_failure("cc", "quota", at).unwrap();
         assert!(matches!(
             adaptive_support(&a, "guard", "codex:"),
