@@ -1407,7 +1407,10 @@ fn release_unsent_merge_attempt(
     expected: &ExpectedMerge<'_>,
     record: &str,
 ) -> rusqlite::Result<()> {
-    let key = format!("steward:merge_attempt:{}#{}", expected.repo, expected.number);
+    let key = format!(
+        "steward:merge_attempt:{}#{}",
+        expected.repo, expected.number
+    );
     let receipt_key = format!("steward:merged:{}#{}", expected.repo, expected.number);
     let mut conn = db.0.lock().unwrap();
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -2246,9 +2249,7 @@ mod tests {
         );
         let row = db.one("select merge_activation from rp", pa![]).unwrap();
         let activation = row["merge_activation"].as_str().unwrap();
-        let first = reserve_merge_attempt(&db, &e, activation)
-            .unwrap()
-            .unwrap();
+        let first = reserve_merge_attempt(&db, &e, activation).unwrap().unwrap();
         db.run(
             "create trigger ignore_release before delete on kv
              when old.k like 'steward:merge_attempt:%' begin select raise(ignore); end",
@@ -2263,9 +2264,7 @@ mod tests {
         db.run("update rp set auto_merge=1", pa![]);
         let row = db.one("select merge_activation from rp", pa![]).unwrap();
         let activation = row["merge_activation"].as_str().unwrap();
-        let second = reserve_merge_attempt(&db, &e, activation)
-            .unwrap()
-            .unwrap();
+        let second = reserve_merge_attempt(&db, &e, activation).unwrap().unwrap();
         assert_ne!(first, second);
         assert!(release_unsent_merge_attempt(&db, &e, &first).is_err());
         assert_eq!(pending_merge_attempts(&db, e.repo).unwrap().len(), 1);
