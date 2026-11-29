@@ -483,6 +483,9 @@ fn related_pr_inventory(rows: Vec<Value>) -> Result<RelatedPrInventory, String> 
             .as_i64()
             .filter(|n| *n > 0)
             .ok_or("Related PR inventory has invalid number")?;
+        if row.get("merged_at").is_none() || row.get("body").is_none() {
+            return Err(format!("PR #{number} has missing merge or body metadata"));
+        }
         let state = match (row["state"].as_str(), row["merged_at"].as_str()) {
             (Some("open"), None) if row["merged_at"].is_null() => "open",
             (Some("closed"), None) if row["merged_at"].is_null() => "closed",
@@ -551,6 +554,14 @@ fn related_pr_inventory_finds_matches_beyond_search_cap() {
     assert_ne!(before, related_pr_inventory(rows).unwrap());
     assert!(related_pr_inventory(vec![row(1, ""), row(1, "")]).is_err());
     assert!(related_pr_inventory(vec![json!({"number":1})]).is_err());
+    for field in ["merged_at", "body"] {
+        let mut incomplete = row(1, "Fixes #7");
+        incomplete.as_object_mut().unwrap().remove(field);
+        assert!(related_pr_inventory(vec![incomplete]).is_err());
+    }
+    let mut explicit_null = row(1, "");
+    explicit_null["body"] = Value::Null;
+    assert!(related_pr_inventory(vec![explicit_null]).is_ok());
 }
 
 pub fn live(x: Vec<Rf>) -> Vec<Rf> {
