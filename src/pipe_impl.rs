@@ -1886,12 +1886,17 @@ fn ci_budget_count(data: &Value) -> Option<u64> {
     }
 }
 
-fn reserve_ci_budget(data: &mut Value) -> R<()> {
+fn available_ci_budget(data: &Value) -> R<u64> {
     let used = ci_budget_count(data)
         .ok_or_else(|| X::Drop("CI retry budget invalid; owner intervention required".into()))?;
     if used >= CI_INFRA_BUDGET {
         return drop("CI retry budget exhausted; owner intervention required");
     }
+    Ok(used)
+}
+
+fn reserve_ci_budget(data: &mut Value) -> R<()> {
+    let used = available_ci_budget(data)?;
     data["ci_infra_attempts"] = json!(used + 1);
     Ok(())
 }
@@ -1943,6 +1948,8 @@ async fn ci0(a: &Ax, j: &mut Job) -> R<String> {
     j.d["ci_verified_at"] = Value::Null;
     j.d["ci_evidence"] = Value::Null;
     store_ci_job_data(a, j, &mut previous_job_data)?;
+    // Exhausted jobs must not start another remote candidate observation.
+    available_ci_budget(&j.d)?;
     let candidate = ci_snapshot(a, j).await?;
     let mut it = false;
     loop {
