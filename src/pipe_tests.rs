@@ -865,6 +865,43 @@ mod t {
     }
 
     #[test]
+    fn shared_pr_ci_budget_survives_jobs_and_only_refunds_own_debt() {
+        let db = crate::db::Db::mem();
+        let first = db.jnew("O/R",1,"review","PR","","ci","",json!({}),Some(7),0.0);
+        let second = db.jnew("o/r",2,"mergecheck","PR","","ci","",json!({}),Some(7),0.0);
+        let unrelated = db.jnew("o/r",7,"review","PR","","ci","",json!({}),Some(8),0.0);
+        let reserve = |id| {
+            let mut j = db.jg(id).unwrap();
+            let raw = ci_job_data_raw(&db,&j).unwrap();
+            reserve_ci_budget(&mut j.d).unwrap();
+            persist_ci_job_data(&db,&j,&raw)
+        };
+        assert!(reserve(first).unwrap());
+        assert!(reserve(first).unwrap());
+        assert!(reserve(second).unwrap());
+        assert!(!reserve(second).unwrap());
+        let mut j = db.jg(second).unwrap();
+        assert!(matches!(ensure_pr_ci_budget(&db,&j),Err(X::Drop(_))));
+        assert_eq!(ci_budget_count(&j.d),Some(1));
+        let raw = ci_job_data_raw(&db,&j).unwrap();
+        assert!(settle_ci_budget(&mut j.d,0,"ok\n[exit 0]").unwrap().is_none());
+        db.0.lock().unwrap().execute_batch(
+            "create trigger ci_budget_fault after update on jobs begin update ci_pr_budget set charged=0; end;",
+        ).unwrap();
+        assert!(persist_ci_job_data(&db,&j,&raw).is_err());
+        assert_eq!(pr_ci_debt(&db.0.lock().unwrap(),&j).unwrap(),(3,1));
+        db.run("drop trigger ci_budget_fault",pa![]);
+        assert!(persist_ci_job_data(&db,&j,&raw).unwrap());
+        assert_eq!(pr_ci_debt(&db.0.lock().unwrap(),&j).unwrap(),(2,0));
+        assert!(reserve(second).unwrap());
+        db.run("delete from jobs where id=?",pa![first]);
+        let third = db.jnew("o/r",3,"rebase","PR","","ci","",json!({}),Some(7),0.0);
+        assert!(!reserve(third).unwrap());
+        assert!(reserve(unrelated).unwrap());
+        assert_eq!(ci_budget_count(&db.jg(third).unwrap().d),Some(0));
+    }
+
+    #[test]
     fn interrupted_ci_reservations_survive_database_reopen() {
         let path = std::env::temp_dir().join(format!("apollo-ci-budget-{}", rand::random::<u64>()));
         std::fs::create_dir(&path).unwrap();

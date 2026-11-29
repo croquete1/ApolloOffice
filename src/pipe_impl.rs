@@ -1834,7 +1834,35 @@ fn ci_job_data_raw(db: &crate::db::Db, j: &Job) -> rusqlite::Result<String> {
     )
 }
 
-fn persist_ci_job_data(db: &crate::db::Db, j: &Job, previous: &str) -> rusqlite::Result<()> {
+// Keep a separate durable per-job contribution under the PR identity.
+// A new job, HEAD change or deletion of historical jobs cannot clear debt.
+fn pr_ci_debt(c: &rusqlite::Connection, j: &Job) -> rusqlite::Result<(i64, i64)> {
+    match j.pr {
+        None => Ok((0, 0)),
+        Some(number) if number > 0 && !j.repo.is_empty() => c.query_row(
+            "select coalesce(sum(charged),0),coalesce(sum(case when job=?3 then charged else 0 end),0)
+             from ci_pr_budget where repo=lower(?1) and number=?2",
+            rusqlite::params![j.repo,number,j.id],
+            |row| Ok((row.get(0)?,row.get(1)?)),
+        ),
+        Some(_) => Err(rusqlite::Error::InvalidQuery),
+    }
+}
+
+fn ensure_pr_ci_budget(db: &crate::db::Db, j: &Job) -> R<()> {
+    let (total, own) = pr_ci_debt(&db.0.lock().unwrap(), j)
+        .map_err(|error| X::Defer(format!("CI PR budget unavailable: {error}")))?;
+    if j.pr.is_some() && ci_budget_count(&j.d).map(|n| n as i64) != Some(own) {
+        return drop("CI retry budget inconsistent with PR ledger; owner intervention required");
+    }
+    if total >= CI_INFRA_BUDGET as i64 {
+        return drop("CI retry budget exhausted for PR; owner intervention required");
+    }
+    Ok(())
+}
+
+// False is a definitive shared-budget denial, not a storage outage.
+fn persist_ci_job_data(db: &crate::db::Db, j: &Job, previous: &str) -> rusqlite::Result<bool> {
     let mut c = db.0.lock().unwrap();
     let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let key = format!("kill:{}", j.id);
@@ -1848,6 +1876,29 @@ fn persist_ci_job_data(db: &crate::db::Db, j: &Job, previous: &str) -> rusqlite:
             .map(|cancelled| !cancelled)
             .map_err(|_| rusqlite::Error::InvalidQuery)
     };
+    let prior: Value = serde_json::from_str(previous).map_err(|_| rusqlite::Error::InvalidQuery)?;
+    let before = ci_budget_count(&prior).ok_or(rusqlite::Error::InvalidQuery)? as i64;
+    let after = ci_budget_count(&j.d).ok_or(rusqlite::Error::InvalidQuery)? as i64;
+    let delta = after - before;
+    if !(-1..=1).contains(&delta) || !not_cancelled()? {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
+    let (total, own) = pr_ci_debt(&tx, j)?;
+    if let Some(number) = j.pr {
+        if own != before {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
+        if delta > 0 && total >= CI_INFRA_BUDGET as i64 {
+            return Ok(false);
+        }
+        if delta != 0 && tx.execute(
+            "insert into ci_pr_budget(repo,number,job,charged) values(lower(?1),?2,?3,?4)
+             on conflict(repo,number,job) do update set charged=excluded.charged where charged=?5",
+            rusqlite::params![j.repo,number,j.id,after,before],
+        )? != 1 {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
+    }
     let data = j.d.to_string();
     let at = now();
     if !not_cancelled()? || tx.execute(
@@ -1861,18 +1912,23 @@ fn persist_ci_job_data(db: &crate::db::Db, j: &Job, previous: &str) -> rusqlite:
         rusqlite::params![j.id, j.repo, j.kind, j.pr, data, at],
         |row| row.get(0),
     )?;
-    if !persisted || !not_cancelled()? {
+    if !persisted || !not_cancelled()? || (j.pr.is_some()
+        && pr_ci_debt(&tx,j)? != (total + delta, after))
+    {
         return Err(rusqlite::Error::InvalidQuery);
     }
     tx.commit()?;
     crate::app::chg();
-    Ok(())
+    Ok(true)
 }
 
 fn store_ci_job_data(a: &Ax, j: &Job, previous: &mut String) -> R<()> {
     kill(a, j)?;
-    persist_ci_job_data(&a.db, j, previous)
-        .map_err(|error| X::Defer(format!("CI evidence storage unavailable or job data changed: {error}")))?;
+    if !persist_ci_job_data(&a.db, j, previous)
+        .map_err(|error| X::Defer(format!("CI evidence storage unavailable or job data changed: {error}")))?
+    {
+        return drop("CI retry budget exhausted for PR; owner intervention required");
+    }
     *previous = j.d.to_string();
     Ok(())
 }
@@ -1885,8 +1941,8 @@ async fn record_ci_success(a: &Ax, j: &mut Job, expected: &(String, String), pre
 }
 
 // An outstanding reservation is charged if the process dies before a
-// definitive non-infrastructure result is persisted. The cap is job-wide:
-// a new candidate or a scheduler restart cannot replenish the budget.
+// definitive non-infrastructure result is persisted. The cap applies to
+// each job and, when bound to a PR, all jobs sharing its PR ledger.
 const CI_INFRA_BUDGET: u64 = 3;
 
 fn ci_budget_count(data: &Value) -> Option<u64> {
@@ -1957,6 +2013,7 @@ async fn ci0(a: &Ax, j: &mut Job) -> R<String> {
     store_ci_job_data(a, j, &mut previous_job_data)?;
     // Exhausted jobs must not start another remote candidate observation.
     available_ci_budget(&j.d)?;
+    ensure_pr_ci_budget(&a.db,j)?;
     let candidate = ci_snapshot(a, j).await?;
     let mut it = false;
     loop {
