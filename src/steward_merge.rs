@@ -1262,12 +1262,20 @@ fn pr_current(pr: &Value, expected: &ExpectedMerge<'_>) -> bool {
         && (expected.mode != MergeMode::Local || pr["head"]["repo"]["full_name"] == expected.repo)
 }
 
-fn merge_confirmed(pr: &Value, expected: &ExpectedMerge<'_>) -> bool {
+fn merge_confirmed(pr: &Value, expected: &ExpectedMerge<'_>, merge_sha: &str) -> bool {
     expected.number > 0
+        && valid_sha(merge_sha)
         && pr["number"] == expected.number
+        && pr["state"] == "closed"
         && pr["merged"] == true
+        && pr["merge_commit_sha"] == merge_sha
+        && pr["merged_at"]
+            .as_str()
+            .is_some_and(|at| chrono::DateTime::parse_from_rfc3339(at).is_ok())
         && pr["head"]["sha"] == expected.head
+        && pr["base"]["ref"] == expected.base
         && pr["base"]["repo"]["full_name"] == expected.repo
+        && pr["user"]["login"] == expected.author
 }
 
 fn review_gate(reviews: &Value, expected: &ExpectedMerge<'_>) -> bool {
@@ -1654,15 +1662,19 @@ async fn try_one(a: &Ax, repo: &str, listed: &Value, assessed: &Value) -> Result
     if merged["merged"] != true {
         return Err(format!("GitHub não confirmou o merge de {repo}#{number}"));
     }
+    let merge_sha = merged["sha"]
+        .as_str()
+        .filter(|sha| valid_sha(sha))
+        .ok_or("GitHub merge response missing valid commit SHA")?;
     let confirm = ghj(&["api", &format!("repos/{repo}/pulls/{number}")], 40).await?;
-    if !merge_confirmed(&confirm, &expected) {
+    if !merge_confirmed(&confirm, &expected, merge_sha) {
         return Err(format!(
             "Merge de {repo}#{number} não confirmado por leitura"
         ));
     }
     a.db.run(
         "update prs set st='merged',merged=? where repo=? and num=?",
-        pa![chrono::Utc::now().to_rfc3339(), repo.to_string(), number],
+        pa![confirm["merged_at"].as_str().map(String::from), repo.to_string(), number],
     );
     a.say(
         "submit",
@@ -1884,18 +1896,29 @@ mod tests {
         assert!(!final_gate(Ok(snapshot), &e).unwrap());
 
         let mut pr = sample_final_reads().pr;
+        let merge_sha = "e".repeat(40);
         pr["merged"] = json!(true);
-        assert!(merge_confirmed(&pr, &e));
+        pr["state"] = json!("closed");
+        pr["merge_commit_sha"] = json!(merge_sha);
+        pr["merged_at"] = json!("2026-01-01T00:00:00Z");
+        assert!(merge_confirmed(&pr, &e, &merge_sha));
+        assert!(!merge_confirmed(&pr, &e, "invalid"));
         for (path, value) in [
             ("/number", json!(43)),
             ("/number", Value::Null),
             ("/merged", json!(false)),
+            ("/state", json!("open")),
+            ("/merge_commit_sha", json!("f".repeat(40))),
+            ("/merged_at", Value::Null),
+            ("/merged_at", json!("invalid")),
+            ("/base/ref", json!("release")),
+            ("/user/login", json!("other")),
             ("/head/sha", json!("c".repeat(40))),
             ("/base/repo/full_name", json!("other/repo")),
         ] {
             let mut changed = pr.clone();
             *changed.pointer_mut(path).unwrap() = value;
-            assert!(!merge_confirmed(&changed, &e));
+            assert!(!merge_confirmed(&changed, &e, &merge_sha));
         }
     }
 
