@@ -1,4 +1,4 @@
-"""Actual protected-mode Steward merge: late CI/review failures and positive control."""
+"""Actual protected-mode Steward merge: late CI/review/protection drift and positive control."""
 from contextlib import closing
 from datetime import datetime, timezone
 import json
@@ -41,9 +41,22 @@ def github():
     if len(args) == 2 and args[0] == "api" and args[1].startswith("repos/o/r/pulls?state=open&") and (root / "merged").exists():
         return out([])
     if args == ["api", "repos/o/r/branches/main"]:
-        return out({"name": "main", "protected": True, "commit": {"sha": BASE}})
+        previous = len(list(root.glob(f"{stage}-branch-*")))
+        record("branch")
+        branch = {"name": "main", "protected": True, "commit": {"sha": BASE}}
+        if previous % 2 == 1:
+            if stage == "late-protection-removed":
+                branch["protected"] = False
+            elif stage == "late-protection-missing":
+                del branch["protected"]
+        return out(branch)
     if args == ["api", "repos/o/r/branches/main/protection"]:
-        return out({"required_status_checks": {"contexts": ["test-suite"]}})
+        previous = len(list(root.glob(f"{stage}-protection-*")))
+        record("protection")
+        contexts = ["test-suite"]
+        if stage == "late-protection-rules" and previous % 2 == 1:
+            contexts.append("new-required-test")
+        return out({"required_status_checks": {"contexts": contexts}})
     if args == ["api", "repos/o/r/pulls/1/files?per_page=100"]:
         return out([{"filename": "src/fixture.rs", "status": "modified"}])
     if args[:2] == ["api", "--paginate"]:
@@ -107,14 +120,19 @@ def scenario(source_binary):
             db.execute("insert into rp(full,on_,hunt,iss,auto_merge,local_merge) values('o/r',1,0,0,1,0)")
             db.execute("insert into prs(repo,num,st,upd,d) values('o/r',1,'open',?,?)", (timestamp, "{}"))
 
-        for stage in ("late-ci", "late-review"):
+        for stage in ("late-ci", "late-review", "late-protection-rules",
+                      "late-protection-removed", "late-protection-missing"):
             (root / "stage").write_text(stage)
             with running(binary, root, env) as process:
                 # The third inventory begins only after the first complete
                 # scan returns; the two check/review reads prove final gate reached.
                 wait_for(root, process, lambda: len(list(root.glob(f"{stage}-inventory-*"))) >= 3
                          and len(list(root.glob(f"{stage}-checks-*"))) >= 2
-                         and len(list(root.glob(f"{stage}-reviews-*"))) >= 2, stage)
+                         and len(list(root.glob(f"{stage}-reviews-*"))) >= 2
+                         and len(list(root.glob(f"{stage}-branch-*"))) >= 2
+                         and len(list(root.glob(f"{stage}-protection-*"))) >= (
+                             1 if stage in ("late-protection-removed", "late-protection-missing") else 2
+                         ), stage)
             assert not list(root.glob(f"{stage}-mutation-*"))
             assert not (root / "merged").exists()
             with closing(db_connection(root)) as db:
@@ -131,6 +149,8 @@ def scenario(source_binary):
         assert not list(root.glob("*-unexpected-mutation-*"))
         assert len(list(root.glob("positive-checks-*"))) >= 2
         assert len(list(root.glob("positive-reviews-*"))) >= 2
+        assert len(list(root.glob("positive-branch-*"))) >= 2
+        assert len(list(root.glob("positive-protection-*"))) >= 2
         assert (root / "merged").exists()
         assert read_value(root, "steward:merge_error:o/r") is None
         print("F03 final merge: one SHA-bound protected PUT and confirmed receipt", flush=True)
