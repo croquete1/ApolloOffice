@@ -981,9 +981,10 @@ fn required_checks_satisfied(protection: &Value, checks: &Value, statuses: &Valu
     let Some(required) = required_status_checks(protection) else {
         return false;
     };
-    let (Some(runs), Some(contexts)) =
-        (checks["check_runs"].as_array(), statuses["statuses"].as_array())
-    else {
+    let (Some(runs), Some(contexts)) = (
+        checks["check_runs"].as_array(),
+        statuses["statuses"].as_array(),
+    ) else {
         return false;
     };
     required.into_iter().all(|(name, app)| {
@@ -1258,7 +1259,8 @@ fn check_gate(
         MergeMode::Blocked => false,
         MergeMode::Protected => {
             ci_verified(checks, statuses)
-                && protection.is_some_and(|rules| required_checks_satisfied(rules, checks, statuses))
+                && protection
+                    .is_some_and(|rules| required_checks_satisfied(rules, checks, statuses))
         }
         MergeMode::Local => remote_checks_clean(checks, statuses),
     }
