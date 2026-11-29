@@ -399,8 +399,20 @@ fn commit_retry(
              and recovery_activation=?13 and ci=?14
              and (?12=0 or auto_recover_drops=1)))",
         rusqlite::params![
-            job.id, next_state, message, serialized, updated, job.repo, job.num, job.t0,
-            job.title, job.url, kill, automatic, snapshot.activation, snapshot.ci
+            job.id,
+            next_state,
+            message,
+            serialized,
+            updated,
+            job.repo,
+            job.num,
+            job.t0,
+            job.title,
+            job.url,
+            kill,
+            automatic,
+            snapshot.activation,
+            snapshot.ci
         ],
         |row| row.get(0),
     )?;
