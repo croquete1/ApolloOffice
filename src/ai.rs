@@ -1206,12 +1206,11 @@ mod t {
         a.db.run("delete from cost", vec![]);
         cost(&a, &request, [1, 0, 0, 1], Some(0.1));
         assert_eq!(
-            a.db
-                .try_n(
-                    "select count(*) from cost where repo='o/r' and job is null and sub=1",
-                    vec![],
-                )
-                .unwrap(),
+            a.db.try_n(
+                "select count(*) from cost where repo='o/r' and job is null and sub=1",
+                vec![],
+            )
+            .unwrap(),
             1
         );
         assert!(owner_admission(&a, None, request.repo.as_deref()).is_ok());
