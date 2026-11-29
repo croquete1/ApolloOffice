@@ -2987,7 +2987,10 @@ mod schedule_tests {
             "ci_evidence":{"exit":0},"known":["old"],"ci_infra_attempts":2,"ap":true});
         db.jset(id, &[("st", json!("gate")), ("d", original.clone())]);
         let stale = db.observe_retry(id).unwrap();
-        db.run("update jobs set d=json_set(d,'$.concurrent',1) where id=?", crate::pa![id]);
+        db.run(
+            "update jobs set d=json_set(d,'$.concurrent',1) where id=?",
+            crate::pa![id],
+        );
         assert!(db.persist_gate_rebase(&stale, &next).is_err());
         assert_eq!(db.jg(id).unwrap().d["concurrent"], 1);
         db.jset(id, &[("d", original.clone())]);
@@ -3005,7 +3008,10 @@ mod schedule_tests {
             assert!(db.kg(&format!("kill:{id}")).is_null());
             db.run("drop trigger gate_fault", vec![]);
         }
-        db.run("insert into kv(k,v) values(?,'true')", crate::pa![format!("kill:{id}")]);
+        db.run(
+            "insert into kv(k,v) values(?,'true')",
+            crate::pa![format!("kill:{id}")],
+        );
         assert!(db.persist_gate_rebase(&current, &next).is_err());
         db.run("delete from kv where k=?", crate::pa![format!("kill:{id}")]);
         let updated = db.persist_gate_rebase(&current, &next).unwrap();
