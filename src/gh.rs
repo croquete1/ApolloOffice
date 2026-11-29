@@ -531,9 +531,7 @@ fn related_pr_matches(repo: &str, issue: i64, inventory: &RelatedPrInventory) ->
 #[cfg(test)]
 #[test]
 fn related_pr_inventory_finds_matches_beyond_search_cap() {
-    let row = |n, body: &str| {
-        json!({"number":n,"state":"open","merged_at":null,"title":"Fixture","body":body,"user":{"login":"owner"}})
-    };
+    let row = |n, body: &str| json!({"number":n,"state":"open","merged_at":null,"title":"Fixture","body":body,"user":{"login":"owner"}});
     let mut rows: Vec<Value> = (1..=1001).map(|n| row(n, "")).collect();
     rows[1000]["body"] = json!("Fixes #7");
     rows[999]["body"] = json!("Fixes #70");
