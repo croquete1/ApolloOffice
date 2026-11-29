@@ -261,9 +261,9 @@ fn remote_checks_clean(checks: &Value, status: &Value) -> bool {
 }
 
 fn review_login(value: &Value) -> Option<&str> {
-    value.as_str().filter(|login| {
-        !login.is_empty() && !login.chars().any(char::is_whitespace)
-    })
+    value
+        .as_str()
+        .filter(|login| !login.is_empty() && !login.chars().any(char::is_whitespace))
 }
 
 fn review_inventory(reviews: &Value) -> Option<&[Value]> {
