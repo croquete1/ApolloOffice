@@ -31,10 +31,17 @@ def github():
         record("mutation")
         expected = ["api", "-X", "PUT", "repos/o/r/pulls/1/merge",
                     "-f", "merge_method=squash", "-f", f"sha={HEAD}"]
-        if stage != "positive" or args != expected or (root / "merged").exists():
+        if stage not in ("positive", "lost-response") or args != expected or (root / "merged").exists():
+            record("unexpected-mutation")
+            return 98
+        reservation = read_value(root, "steward:merge_attempt:o/r#1")
+        if not reservation or reservation["head"] != HEAD or reservation["base_sha"] != BASE:
             record("unexpected-mutation")
             return 98
         (root / "merged").touch()
+        if stage == "lost-response":
+            print("fixture: response lost after merge", file=sys.stderr)
+            return 1
         return out({"merged": True, "sha": "e" * 40})
     if args == ["api", "repos/o/r/pulls/1"] and (root / "merged").exists():
         return out(dict(fixture["rest"], state="closed", merged=True,
@@ -86,7 +93,7 @@ def github():
     return fake_gh()
 
 
-def scenario(source_binary):
+def scenario(source_binary, lost=False):
     with tempfile.TemporaryDirectory(prefix="apollo-final-merge-") as directory:
         root = Path(directory)
         binary = root / "apollo-office"
@@ -121,8 +128,8 @@ def scenario(source_binary):
             db.execute("insert into rp(full,on_,hunt,iss,auto_merge,local_merge) values('o/r',1,0,0,1,0)")
             db.execute("insert into prs(repo,num,st,upd,d) values('o/r',1,'open',?,?)", (timestamp, "{}"))
 
-        for stage in ("late-ci", "late-review", "late-protection-rules",
-                      "late-protection-removed", "late-protection-missing"):
+        for stage in (() if lost else ("late-ci", "late-review", "late-protection-rules",
+                      "late-protection-removed", "late-protection-missing")):
             (root / "stage").write_text(stage)
             with running(binary, root, env) as process:
                 # The third inventory begins only after the first complete
@@ -140,18 +147,23 @@ def scenario(source_binary):
                 assert db.execute("select count(*) from jobs").fetchone() == (0,)
                 assert db.execute("select st from prs where repo='o/r' and num=1").fetchone() == ("open",)
             print(f"F03 final merge: {stage} rejected before PUT", flush=True)
-        (root / "stage").write_text("positive")
+        stage = "lost-response" if lost else "positive"
+        (root / "stage").write_text(stage)
+        if lost:
+            with running(binary, root, env) as process:
+                wait_for(root, process, lambda: (root / "merged").exists(),
+                         "merge applied before lost response")
         with running(binary, root, env) as process:
             def confirmed():
                 with closing(db_connection(root)) as db:
                     return db.execute("select st from prs where repo='o/r' and num=1").fetchone() == ("merged",)
             wait_for(root, process, confirmed, "confirmed protected merge")
-        assert len(list(root.glob("positive-mutation-*"))) == 1
+        assert len(list(root.glob(f"{stage}-mutation-*"))) == 1
         assert not list(root.glob("*-unexpected-mutation-*"))
-        assert len(list(root.glob("positive-checks-*"))) >= 2
-        assert len(list(root.glob("positive-reviews-*"))) >= 2
-        assert len(list(root.glob("positive-branch-*"))) >= 2
-        assert len(list(root.glob("positive-protection-*"))) >= 2
+        assert len(list(root.glob(f"{stage}-checks-*"))) >= 2
+        assert len(list(root.glob(f"{stage}-reviews-*"))) >= 2
+        assert len(list(root.glob(f"{stage}-branch-*"))) >= 2
+        assert len(list(root.glob(f"{stage}-protection-*"))) >= 2
         assert (root / "merged").exists()
         with closing(db_connection(root)) as db:
             assert db.execute("select merged from prs where repo='o/r' and num=1").fetchone() == (
@@ -159,7 +171,8 @@ def scenario(source_binary):
         receipt = read_value(root, "steward:merged:o/r#1")
         assert receipt["head"] == HEAD and receipt["merge_sha"] == "e" * 40
         assert receipt["merged_at"] == "2026-01-01T00:00:00Z"
-        assert read_value(root, "steward:merge_error:o/r") is None
+        if not lost:
+            assert read_value(root, "steward:merge_error:o/r") is None
         print("F03 final merge: one SHA-bound protected PUT and confirmed receipt", flush=True)
 
 
@@ -169,4 +182,6 @@ if __name__ == "__main__":
     isolated_network()
     if len(sys.argv) != 2:
         raise SystemExit("usage: steward_final_merge_acceptance.py /path/to/apollo-office")
-    scenario(Path(sys.argv[1]).resolve(strict=True))
+    binary = Path(sys.argv[1]).resolve(strict=True)
+    scenario(binary)
+    scenario(binary, lost=True)
