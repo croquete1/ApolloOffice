@@ -528,11 +528,7 @@ fn scan_policy(db: &crate::db::Db, repo: &str) -> Result<ScanPolicy, String> {
     })
 }
 
-fn persist_scan_report(
-    db: &crate::db::Db,
-    repo: &str,
-    report: &Value,
-) -> rusqlite::Result<()> {
+fn persist_scan_report(db: &crate::db::Db, repo: &str, report: &Value) -> rusqlite::Result<()> {
     let key = format!("steward:{repo}");
     let error_key = format!("steward:error:{repo}");
     let serialized = report.to_string();
