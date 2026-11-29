@@ -1228,7 +1228,9 @@ fn final_gate(
             MergeMode::Local => r.branch["protected"] == false && r.protection.is_none(),
             MergeMode::Protected => {
                 r.branch["protected"] == true
-                    && r.protection.as_ref().is_some_and(has_required_status_checks)
+                    && r.protection
+                        .as_ref()
+                        .is_some_and(has_required_status_checks)
             }
             MergeMode::Blocked => false,
         }
