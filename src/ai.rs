@@ -572,12 +572,7 @@ fn record_codex_terminal(terminal: &mut Option<bool>, event: &Value) {
     }
 }
 
-fn codex_result(
-    txt: String,
-    error: &str,
-    terminal: Option<bool>,
-    exit: i32,
-) -> R<(String, Value)> {
+fn codex_result(txt: String, error: &str, terminal: Option<bool>, exit: i32) -> R<(String, Value)> {
     if terminal != Some(true) || exit != 0 || txt.trim().is_empty() {
         if txt.trim().is_empty() && regex::Regex::new(LIM).unwrap().is_match(error) {
             return Err(X::Lim(crate::sh::head(error.trim(), 200)));
