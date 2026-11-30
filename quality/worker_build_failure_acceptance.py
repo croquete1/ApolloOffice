@@ -42,7 +42,7 @@ def fault_dockerfile(image, fragment, statuses, valid_archive=False):
 requests = []
 body = b'not the pinned fnm archive'
 shell = FRAGMENT
-if VALID_ARCHIVE:
+if __FIXTURE_VALID_ARCHIVE__:
     path = '/usr/local/bin/fnm'
     with open(path, 'rb') as binary:
         verified_binary = binary.read()
@@ -74,7 +74,7 @@ finally:
 print('APOLLO_FNM_FIXTURE_REQUESTS ' + repr(requests), flush=True)
 if requests != ([None, 'no-cache'] if len(STATUSES) == 2 else [None]):
     sys.exit(97)
-if VALID_ARCHIVE and result.returncode == 0:
+if __FIXTURE_VALID_ARCHIVE__ and result.returncode == 0:
     with open(path, 'rb') as binary:
         if binary.read() != verified_binary:
             sys.exit(98)
@@ -84,7 +84,7 @@ if VALID_ARCHIVE and result.returncode == 0:
 sys.exit(result.returncode)
 """
     program = (program.replace('STATUSES', repr(statuses))
-               .replace('VALID_ARCHIVE', repr(valid_archive))
+               .replace('__FIXTURE_VALID_ARCHIVE__', repr(valid_archive))
                .replace('FRAGMENT', repr(fragment))
                .replace('URL', repr(FNM_URL)))
     return f'FROM {image}\nRUN ' + json.dumps(['python3', '-c', program]) + '\n'
