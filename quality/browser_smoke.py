@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 import re
@@ -277,7 +278,7 @@ class Handler(SimpleHTTPRequestHandler):
             self.end_headers()
             return self.wfile.write(data)
         if urlsplit(self.path).path == "/__ao_smoke_result":
-            Handler.result = parse_qs(urlsplit(self.path).query).get("value", [""])[0]
+            type(self).result = parse_qs(urlsplit(self.path).query).get("value", [""])[0]
             self.send_response(204)
             self.end_headers()
             return
@@ -317,10 +318,14 @@ def capture_screenshot(browser: str, url: str, image: Path, viewport: str) -> No
 def run_case(browser: str, active: bool, screenshot: Path | None = None,
              viewport: str = "1366,768", query: str = "", modern: bool = True,
              telemetry: str = "", codex: dict | None = None) -> None:
-    Handler.state = fixture(active, telemetry, codex)
-    Handler.expected_mobile = int(viewport.split(",")[0]) <= 600
-    Handler.result = None
-    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    # Each case owns its HTTP state, result, ephemeral port and profile.
+    # A shared Handler class would mix desktop/mobile and idle/active cases.
+    class CaseHandler(Handler):
+        state = fixture(active, telemetry, codex)
+        expected_mobile = int(viewport.split(",")[0]) <= 600
+        result = None
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), CaseHandler)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     suffix = query or ("?ui=modern" if modern else (
@@ -373,10 +378,23 @@ def main() -> int:
             raise RuntimeError("Ficheiro da interface em falta: " + file)
     browser = choose_browser()
     print("Browser:", browser)
-    run_case(browser, active=False, viewport="1366,768")
-    run_case(browser, active=True, screenshot=args.screenshot, viewport="1656,1146")
-    run_case(browser, active=False, viewport="390,844")
-    run_case(browser, active=True, screenshot=args.mobile_screenshot, viewport="390,844")
+    cases = (
+        {"active": False, "viewport": "1366,768"},
+        {"active": True, "screenshot": args.screenshot, "viewport": "1656,1146"},
+        {"active": False, "viewport": "390,844"},
+        {"active": True, "screenshot": args.mobile_screenshot, "viewport": "390,844"},
+    )
+    started = time.monotonic()
+    # Optional screenshot output remains serial, including identical paths.
+    if args.screenshot or args.mobile_screenshot:
+        for case in cases:
+            run_case(browser, **case)
+    else:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            futures = [pool.submit(run_case, browser, **case) for case in cases]
+            for future in futures:
+                future.result()
+    print(f"CI Chromium smoke elapsed_ms={int((time.monotonic() - started) * 1000)}", flush=True)
     print("PASS: módulos, filtros, pipeline staged, produtividade e recursos.")
     return 0
 
