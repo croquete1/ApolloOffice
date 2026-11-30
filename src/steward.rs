@@ -500,10 +500,9 @@ pub(crate) async fn prepare_comment_review(
     let updated = evidence.updated;
     if has_pending {
         evidence.recheck().await?;
-        let retired = a
-            .db
-            .reconcile_review_receipts_for_base(repo, number, updated, target, received_ids)
-            .map_err(|e| X::E(e.to_string()))?;
+        let retired =
+            a.db.reconcile_review_receipts_for_base(repo, number, updated, target, received_ids)
+                .map_err(|e| X::E(e.to_string()))?;
         if retired > 0 {
             a.say(
                 "watcher",
@@ -521,10 +520,9 @@ pub(crate) async fn prepare_comment_review(
     if !pending {
         return Ok(ReviewPreparation::Empty);
     }
-    let attempt = a
-        .db
-        .claim_review_attempt_for_base(repo, number, updated, target, now())
-        .map_err(|e| X::E(e.to_string()))?;
+    let attempt =
+        a.db.claim_review_attempt_for_base(repo, number, updated, target, now())
+            .map_err(|e| X::E(e.to_string()))?;
     Ok(match attempt {
         Some(attempt) => ReviewPreparation::Reserved(attempt),
         None => ReviewPreparation::Deferred,
