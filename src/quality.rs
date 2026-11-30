@@ -374,8 +374,8 @@ mod tests {
         );
         let a = std::sync::Arc::new(crate::app::App::new(db, dd.clone(), 1, "x".into()));
         let mut job = a.db.jg(id).unwrap();
-        let result = tokio::time::timeout(std::time::Duration::from_secs(60), prepare(&a, &mut job))
-            .await;
+        let result =
+            tokio::time::timeout(std::time::Duration::from_secs(60), prepare(&a, &mut job)).await;
         std::env::remove_var("APOLLO_OFFICE_CLAUDE");
         std::env::remove_var("APOLLO_OFFICE_CODEX");
         result.expect("acceptance planner must complete").unwrap();
