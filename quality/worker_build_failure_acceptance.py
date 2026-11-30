@@ -34,15 +34,18 @@ def production_fragments():
     return fragment.removeprefix('RUN '), wrappers[0]
 
 
-def fault_dockerfile(image, fragment, status):
+def fault_dockerfile(image, fragment, statuses):
     # Only the download endpoint is replaced in the actual fnm shell block.
     # Run a loopback server and the block in one RUN, with no external network.
     program = """import http.server, subprocess, sys, threading
+requests = []
 class Handler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
-        self.send_response(STATUS)
+        requests.append(self.headers.get('Cache-Control'))
+        status = STATUSES[min(len(requests)-1, len(STATUSES)-1)]
+        self.send_response(status)
         self.end_headers()
-        if STATUS == 200:
+        if status == 200:
             self.wfile.write(b'not the pinned fnm archive')
 server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Handler)
 threading.Thread(target=server.serve_forever, daemon=True).start()
@@ -52,9 +55,12 @@ try:
 finally:
     server.shutdown()
     server.server_close()
+print('APOLLO_FNM_FIXTURE_REQUESTS ' + repr(requests), flush=True)
+if requests != ([None, 'no-cache'] if len(STATUSES) == 2 else [None]):
+    sys.exit(97)
 sys.exit(result.returncode)
 """
-    program = (program.replace('STATUS', str(status))
+    program = (program.replace('STATUSES', repr(statuses))
                .replace('FRAGMENT', repr(fragment))
                .replace('URL', repr(FNM_URL)))
     return f'FROM {image}\nRUN ' + json.dumps(['python3', '-c', program]) + '\n'
@@ -73,7 +79,8 @@ def run_acceptance():
     assert docker('image', 'inspect', '-f', '{{.Id}}', image).stdout.strip() == original[1]
     fragment, wrapper = production_fragments()
     fixture = name + '-build-failure'
-    tags = [f'apollo-office-ci-failure:{name}-{status}' for status in (404, 200)]
+    tags = [f'apollo-office-ci-failure:{name}-{label}'
+            for label in ('404', '200', '618-618', '618-200')]
     if docker('inspect', fixture, check=False).returncode == 0:
         raise RuntimeError('Fixture container already exists')
     for tag in tags:
@@ -84,10 +91,12 @@ def run_acceptance():
                image, 'sleep', 'infinity')
         before = worker_state(fixture)
         assert before[2]
-        for status, tag, marker in (
-                (404, tags[0], 'APOLLO_FNM_DOWNLOAD_FAILED curl=22 http=404'),
-                (200, tags[1], 'APOLLO_FNM_CHECKSUM_FAILED')):
-            df = fault_dockerfile(image, fragment, status)
+        for statuses, tag, marker in (
+                ([404], tags[0], 'APOLLO_FNM_DOWNLOAD_FAILED curl=22 http=404'),
+                ([200], tags[1], 'APOLLO_FNM_CHECKSUM_FAILED'),
+                ([618, 618], tags[2], 'APOLLO_FNM_DOWNLOAD_FAILED curl=22 http=618'),
+                ([618, 200], tags[3], 'APOLLO_FNM_CHECKSUM_FAILED')):
+            df = fault_dockerfile(image, fragment, statuses)
             shell = wrapper.format('fixture', ct=fixture, im=tag, DF=df,
                                    cpu=1, work=fixture+'-work', cargo=fixture+'-cargo',
                                    npm=fixture+'-npm-downloads')
@@ -102,11 +111,16 @@ def run_acceptance():
             # instruction itself is not evidence that the branch was executed.
             assert any(line.rstrip().endswith(marker)
                        for line in result.stdout.splitlines()), result.stdout
+            expected = [None, 'no-cache'] if len(statuses) == 2 else [None]
+            assert any(line.rstrip().endswith('APOLLO_FNM_FIXTURE_REQUESTS ' + repr(expected))
+                       for line in result.stdout.splitlines()), result.stdout
+            assert any(line.rstrip().endswith('APOLLO_FNM_REFRESH_618')
+                       for line in result.stdout.splitlines()) == (len(statuses) == 2)
             assert 'worker image build failed; existing container preserved' in result.stderr
             assert worker_state(fixture) == before
             assert worker_state(name) == original
             assert docker('image', 'inspect', tag, check=False).returncode != 0
-            print(f'F16 Docker failed build: HTTP {status}, preserved worker, '
+            print(f'F16 Docker failed build: HTTP {statuses}, preserved worker, '
                   f'{time.monotonic()-started:.3f}s', flush=True)
     finally:
         docker('rm', '-f', fixture, check=False)
