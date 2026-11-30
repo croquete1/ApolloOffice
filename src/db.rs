@@ -5192,10 +5192,13 @@ mod watcher_retry_tests {
             assert_eq!(db.n("select count(*) from watcher_retry", vec![]), 0);
             db.run("update jobs set st='done'", vec![]);
         }
-        db.0.lock().unwrap().execute_batch(
-            "create trigger analysis_conflict after insert on watcher_retry
+        db.0.lock()
+            .unwrap()
+            .execute_batch(
+                "create trigger analysis_conflict after insert on watcher_retry
              begin insert into jobs(repo,pr,kind,st) values('o/r',1,'rebase','ready'); end;",
-        ).unwrap();
+            )
+            .unwrap();
         assert!(claim().is_err());
         assert_eq!(db.n("select count(*) from watcher_retry", vec![]), 0);
         assert_eq!(
