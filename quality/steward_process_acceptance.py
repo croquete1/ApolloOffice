@@ -331,7 +331,8 @@ def scenario(source_binary, submit=False):
             # retry window, while the remote PR still presents its old HEAD.
             previous["at"] = 100
             with closing(db_connection(root)) as db, db:
-                db.execute("update kv set v=? where k=?", (json.dumps(previous), KEY))
+                db.execute("update kv set v=? where k=?",
+                           (json.dumps(previous, separators=(",", ":"), sort_keys=True), KEY))
             (root / "stage").write_text("aged-uncertain")
             before = read_value(root, "steward:o/r")["at"]
             with running(binary, root, env) as process:
