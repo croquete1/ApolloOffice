@@ -299,6 +299,8 @@ Evidência integrada consolidada a partir do arquivo e dos lotes até #173. Não
 
   - [#335 CI 46431460099](https://github.com/croquete1/ApolloOffice/actions/runs/46431460099/job/141892051678) verde: mergecheck exclui reservas remotas e análise ativa, incluindo conflitos introduzidos durante transação. Integrada em `651a5fd77109fe682e9ebdbcb3fe26615b981573`; pós-merge pendente. F03.1/2 continuam abertos.
 
+  - [#336 CI 46433195240](https://github.com/croquete1/ApolloOffice/actions/runs/46433195240/job/141898118733) verde: predicado comum para admissão independente de repair/rebase/mergecheck, conflitos e rollback verificados. Integrada em `6002ee38a992833ed83c51cc781770050f509269`; pós-merge pendente. F03.1/2 continuam abertos.
+
 ### F04 / P0 — SQLite
 - [ ] Result explícito em operações críticas, sem confundir erro com ausência de registos; migrações versionadas e transacionais.
 - [ ] Atomicidade, idempotência e constraints de admissão, transições, quotas, aprovação e merge.
