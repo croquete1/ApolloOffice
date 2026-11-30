@@ -2082,7 +2082,10 @@ mod tests {
     fn merge_policy_read_distinguishes_denial_from_database_failure() {
         let db = crate::db::Db::mem();
         assert!(!merge_policy_enabled(&db, "o/r", MergeMode::Protected).unwrap());
-        db.run("insert into rp(full,on_,auto_merge) values('o/r',1,1)", pa![]);
+        db.run(
+            "insert into rp(full,on_,auto_merge) values('o/r',1,1)",
+            pa![],
+        );
         assert!(merge_policy_enabled(&db, "o/r", MergeMode::Protected).unwrap());
         assert!(!merge_policy_enabled(&db, "o/r", MergeMode::Local).unwrap());
         db.run("update rp set local_merge=1 where full='o/r'", pa![]);
