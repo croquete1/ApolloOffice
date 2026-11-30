@@ -6055,13 +6055,13 @@ fn record_ci_admission(
         |row| row.get(0),
     )?;
     let pr_operation = matches!(kind.as_str(), "review" | "rebase" | "mergecheck");
-    let blocked = || -> rusqlite::Result<bool> {
+    let blocked = |tx: &rusqlite::Transaction<'_>| -> rusqlite::Result<bool> {
         match (pr_operation, number) {
-            (true, Some(number)) => crate::db::Db::pr_operation_blocks_job(&tx, repo, number),
+            (true, Some(number)) => crate::db::Db::pr_operation_blocks_job(tx, repo, number),
             _ => Ok(false),
         }
     };
-    if blocked()? {
+    if blocked(&tx)? {
         return Ok(false);
     }
     let reserved = json!(reserved).to_string();
@@ -6119,7 +6119,7 @@ fn record_ci_admission(
             rusqlite::params![id,repo,state,kind,raw,enabled,hunt,ci,at,number],
             |row| row.get(0),
         )?;
-        if !retained || blocked()? || !not_cancelled(&tx)? || (!pinned && ci_marker_rows(&tx, repo, suffix)? != rows) {
+        if !retained || blocked(&tx)? || !not_cancelled(&tx)? || (!pinned && ci_marker_rows(&tx, repo, suffix)? != rows) {
             return Err(rusqlite::Error::InvalidQuery);
         }
         if let Some(snapshot) = quota {

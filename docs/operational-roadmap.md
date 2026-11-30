@@ -301,6 +301,8 @@ Evidência integrada consolidada a partir do arquivo e dos lotes até #173. Não
 
   - [#336 CI 46433195240](https://github.com/croquete1/ApolloOffice/actions/runs/46433195240/job/141898118733) verde: predicado comum para admissão independente de repair/rebase/mergecheck, conflitos e rollback verificados. Integrada em `6002ee38a992833ed83c51cc781770050f509269`; pós-merge pendente. F03.1/2 continuam abertos.
 
+  - #336 pós-merge 46439270610 verde. #337 CI 46439627474 falhou E0505 (captura de transação por closure e commit que consome `tx`); correção passa referência explícita e preserva as duas verificações. Novo CI necessário. F03 aberto.
+
 ### F04 / P0 — SQLite
 - [ ] Result explícito em operações críticas, sem confundir erro com ausência de registos; migrações versionadas e transacionais.
 - [ ] Atomicidade, idempotência e constraints de admissão, transições, quotas, aprovação e merge.
