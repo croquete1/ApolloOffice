@@ -1930,6 +1930,36 @@ mod t {
         assert!(!wait_for_lane_event(signal.notified(), 1).await);
     }
 
+    #[tokio::test]
+    async fn picker_releases_lane_for_other_repo_during_durable_defer() {
+        let db = crate::db::Db::mem();
+        db.run("insert into hs(id,ssh,ln,dk,on_) values('local','',1,0,1)", pa![]);
+        db.run("insert into rp(full,ci,on_,maxo,maxd) values('o/a','true',1,0,0),('o/b','true',1,0,0)", pa![]);
+        let approved = json!({"h":"local","ap":true,"deferred_checkpoint":"submit"});
+        let first = db.jnew("o/a",1,"fix","approved","","submit","",approved.clone(),None,0.0);
+        let other = db.jnew("o/b",2,"fix","independent","","ready","",json!({}),None,0.0);
+        let a = std::sync::Arc::new(crate::app::App::new(db,std::env::temp_dir(),1,"x".into()));
+        let deadline = now().saturating_add(3_600_000);
+        let observed = a.db.observe_retry(first).unwrap();
+        a.db.defer_host_retry(&observed,&observed.job,deadline,"fixture offline").unwrap();
+        assert_eq!(pick(&a,"local",false).await,Some(other));
+        assert!(!a.lk.lock().unwrap().contains(&first));
+        assert_eq!(a.db.jg(first).unwrap().d,approved);
+        assert_eq!(a.db.try_n("select retry_after from job_schedule where job=?",pa![first]).unwrap(),deadline);
+        assert_eq!(a.db.try_n("select count(*) from job_schedule where job=? and admitted_at>0",pa![first]).unwrap(),0);
+        assert!(a.lk.lock().unwrap().remove(&other));
+        assert!(a.act.lock().unwrap().remove("o/b local"));
+        a.db.jset(other,&[("st",json!("done"))]);
+        assert_eq!(pick(&a,"local",false).await,None);
+        // Explicit fixture clock advancement: do not sleep or change the
+        // production backoff. The normal admission consumes the due receipt.
+        a.db.run("update job_schedule set retry_after=0 where job=?",pa![first]);
+        assert_eq!(pick(&a,"local",false).await,Some(first));
+        assert_eq!(a.db.jg(first).unwrap().d,approved);
+        assert_eq!(pick(&a,"local",false).await,None);
+        assert_eq!(a.db.try_n("select count(*) from job_schedule where job=? and admitted_at>0 and retry_after=0 and retry_reason=''",pa![first]).unwrap(),1);
+    }
+
     #[test]
     fn safe_defer_preserves_verified_checkpoint_and_approval() {
         let mut job=Job::of(json!({"id":1,"repo":"o/r","kind":"fix","st":"ci","d":{"h":"local","br":"fix","f0":{},"proof":{"b_exit":0,"fix_commit":"a".repeat(40)}}}));

@@ -1437,6 +1437,7 @@ impl Db {
         }
         tx.commit()?;
         crate::app::chg();
+        crate::app::schedule_wake();
         Ok(())
     }
 
@@ -2563,6 +2564,7 @@ impl Db {
         }
         tx.commit()?;
         crate::app::chg();
+        crate::app::schedule_wake();
         Ok(true)
     }
 
@@ -2673,6 +2675,7 @@ impl Db {
         }
         tx.commit()?;
         crate::app::chg();
+        crate::app::schedule_wake();
         Ok(true)
     }
 
