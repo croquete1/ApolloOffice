@@ -65,9 +65,15 @@ jobs:
           set -euo pipefail
           # Prefetch only the base image, not the Apollo worker image.
           # The real lifecycle test still builds the complete Dockerfile.
-          base="$(sed -n 's/^const DF: &str = r#"FROM \(.*\)$/\1/p' src/sh.rs)"
-          if [[ "$base" =~ ^[a-zA-Z0-9][a-zA-Z0-9._:/@-]*$ ]] &&
-             ! docker image inspect "$base" >/dev/null 2>&1; then
+          base="$(sed -nE 's/^(pub )?const DF: &str = r#"FROM ([^[:space:]]+)$/\2/p' src/sh.rs)"
+          if [[ ! "$base" =~ ^[a-zA-Z0-9][a-zA-Z0-9._:/@-]*$ ]]; then
+            echo "::warning::Docker base prefetch skipped: Dockerfile base not recognized"
+            cargo build --release --locked
+          elif docker image inspect "$base" >/dev/null 2>&1; then
+            echo "CI Docker base prefetch skipped: base already present"
+            cargo build --release --locked
+          else
+            echo "CI Docker base prefetch started: $base"
             started=$SECONDS
             timeout --kill-after=5s 120s docker pull "$base" &
             pull_pid=$!
@@ -84,8 +90,6 @@ jobs:
               echo "::warning::Docker base prefetch failed; mandatory worker build will retry normally"
             fi
             trap - EXIT
-          else
-            cargo build --release --locked
           fi
       - name: Watcher process restart acceptance (isolated network)
         if: runner.os == 'Linux'
