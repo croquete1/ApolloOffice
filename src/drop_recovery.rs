@@ -78,7 +78,10 @@ fn recovery_job(a: &Ax, id: i64) -> Result<(Job, RecoverySnapshot), &'static str
     let snapshot = RecoverySnapshot {
         updated: row["t1"].as_i64().ok_or(RECOVERY_INVALID)?,
         activation,
-        ci: row["recovery_ci"].as_str().ok_or(RECOVERY_INVALID)?.to_owned(),
+        ci: row["recovery_ci"]
+            .as_str()
+            .ok_or(RECOVERY_INVALID)?
+            .to_owned(),
     };
     if !row["d"].is_object() {
         return Err(RECOVERY_INVALID);
