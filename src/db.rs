@@ -3212,7 +3212,8 @@ mod issue_snapshot_tests {
         assert!(db.kg("iscan:o/r")["at"].is_null());
         db.replace_issue_snapshot("o/r", &[issue(1)], 20).unwrap();
         let rows = db.all("select * from github_issues", vec![]);
-        db.record_issue_scan_failure("o/r", "page failed", 30).unwrap();
+        db.record_issue_scan_failure("o/r", "page failed", 30)
+            .unwrap();
         let receipt = db.kg("iscan:o/r");
         assert_eq!(receipt["at"], 20);
         assert_eq!(receipt["count"], 1);
@@ -3224,7 +3225,9 @@ mod issue_snapshot_tests {
             "create trigger scan_fault after update on kv when new.k='iscan:o/r' begin update kv set v='{}' where k=new.k; end",
             vec![],
         );
-        assert!(db.record_issue_scan_failure("o/r", "write fault", 40).is_err());
+        assert!(db
+            .record_issue_scan_failure("o/r", "write fault", 40)
+            .is_err());
         assert_eq!(db.kg("iscan:o/r"), receipt);
         assert_eq!(db.all("select * from github_issues", vec![]), rows);
         db.run("drop trigger scan_fault", vec![]);
