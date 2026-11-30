@@ -60,7 +60,33 @@ jobs:
         run: cargo test --locked
       - name: Release build
         if: runner.os == 'Linux'
-        run: cargo build --release --locked
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Prefetch only the base image, not the Apollo worker image.
+          # The real lifecycle test still builds the complete Dockerfile.
+          base="$(sed -n 's/^const DF: &str = r#"FROM \(.*\)$/\1/p' src/sh.rs)"
+          if [[ "$base" =~ ^[a-zA-Z0-9][a-zA-Z0-9._:/@-]*$ ]] &&
+             ! docker image inspect "$base" >/dev/null 2>&1; then
+            started=$SECONDS
+            timeout --kill-after=5s 120s docker pull "$base" &
+            pull_pid=$!
+            cleanup() {
+              kill "$pull_pid" 2>/dev/null || true
+              wait "$pull_pid" 2>/dev/null || true
+            }
+            trap cleanup EXIT
+            cargo build --release --locked
+            release_elapsed=$((SECONDS - started))
+            if wait "$pull_pid"; then
+              echo "CI Docker base prefetch complete; release ${release_elapsed}s; combined $((SECONDS - started))s"
+            else
+              echo "::warning::Docker base prefetch failed; mandatory worker build will retry normally"
+            fi
+            trap - EXIT
+          else
+            cargo build --release --locked
+          fi
       - name: Watcher process restart acceptance (isolated network)
         if: runner.os == 'Linux'
         timeout-minutes: 5
