@@ -6056,12 +6056,10 @@ fn record_ci_admission(
     )?;
     let pr_operation = matches!(kind.as_str(), "review" | "rebase" | "mergecheck");
     let blocked = || -> rusqlite::Result<bool> {
-        if pr_operation {
-            if let Some(number) = number {
-                return crate::db::Db::pr_operation_blocks_job(&tx, repo, number);
-            }
+        match (pr_operation, number) {
+            (true, Some(number)) => crate::db::Db::pr_operation_blocks_job(&tx, repo, number),
+            _ => Ok(false),
         }
-        Ok(false)
     };
     if blocked()? {
         return Ok(false);
