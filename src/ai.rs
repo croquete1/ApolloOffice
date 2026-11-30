@@ -1204,7 +1204,8 @@ mod t {
             ask1(&a, request.clone()).await,
             Err(X::Defer(reason)) if reason == "provider job context unavailable"
         ));
-        let result = tokio::time::timeout(std::time::Duration::from_secs(2), ask(&a, request)).await;
+        let result =
+            tokio::time::timeout(std::time::Duration::from_secs(2), ask(&a, request)).await;
         assert!(matches!(
             result,
             Ok(Err(X::Defer(reason))) if reason == "provider job context unavailable"
