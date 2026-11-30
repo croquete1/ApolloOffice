@@ -1355,6 +1355,7 @@ impl Db {
         }
         tx.commit()?;
         crate::app::chg();
+        crate::app::schedule_wake();
         Ok(())
     }
 
@@ -1583,10 +1584,17 @@ impl Db {
         }
         p.push(Box::new(now()));
         p.push(Box::new(id));
-        self.run(
+        let result = self.run(
             &format!("update jobs set {}, t1=? where id=?", s.join(",")),
             p,
         );
+        if result >= 0
+            && f.iter().any(|(key, value)| {
+                *key == "st" && matches!(value.as_str(), Some("ready" | "submit"))
+            })
+        {
+            crate::app::schedule_wake();
+        }
     }
 
     pub fn jd(&self, j: &Job) {
@@ -2905,7 +2913,11 @@ impl Db {
         prio: f64,
     ) -> i64 {
         let t = now();
-        self.run("insert into jobs(repo,num,kind,title,url,st,why,d,pr,prio,t0,t1) values(?,?,?,?,?,?,?,?,?,?,?,?)", crate::pa![repo.to_string(), num, kind.to_string(), title.to_string(), url.to_string(), st.to_string(), why.to_string(), d.to_string(), pr, prio, t, t])
+        let id = self.run("insert into jobs(repo,num,kind,title,url,st,why,d,pr,prio,t0,t1) values(?,?,?,?,?,?,?,?,?,?,?,?)", crate::pa![repo.to_string(), num, kind.to_string(), title.to_string(), url.to_string(), st.to_string(), why.to_string(), d.to_string(), pr, prio, t, t]);
+        if id > 0 && matches!(st, "ready" | "submit") {
+            crate::app::schedule_wake();
+        }
+        id
     }
 }
 

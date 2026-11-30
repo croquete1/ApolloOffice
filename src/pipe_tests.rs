@@ -1864,6 +1864,73 @@ mod t {
     }
 
     #[test]
+    fn idle_lane_wakes_near_persisted_retry_without_early_admission() {
+        let db = crate::db::Db::mem();
+        let a = std::sync::Arc::new(crate::app::App::new(
+            db,
+            std::env::temp_dir(),
+            1,
+            "apollo-office".into(),
+        ));
+        let at = 100_000;
+        assert_eq!(lane_poll_delay(&a, at), 20_000);
+        let id = a.db.jnew(
+            "o/r",
+            1,
+            "fix",
+            "waiting",
+            "",
+            "ready",
+            "",
+            json!({}),
+            None,
+            0.0,
+        );
+        let terminal = a.db.jnew(
+            "o/r",
+            2,
+            "fix",
+            "done",
+            "",
+            "done",
+            "",
+            json!({}),
+            None,
+            0.0,
+        );
+        a.db.run(
+            "insert into job_schedule(job,retry_after) values(?,?),(?,?)",
+            pa![id, at + 5_000, terminal, at + 500],
+        );
+        assert_eq!(lane_poll_delay(&a, at), 5_000);
+        assert_eq!(lane_poll_delay(&a, at + 4_900), 1_000);
+        assert!(!a.db.schedule_eligible(id, "o/r", at + 4_999).unwrap());
+        assert!(a.db.schedule_eligible(id, "o/r", at + 5_000).unwrap());
+        assert_eq!(lane_poll_delay(&a, at + 5_000), 20_000);
+        a.db.run("alter table job_schedule rename to saved_schedule", pa![]);
+        assert_eq!(lane_poll_delay(&a, at), 20_000);
+        assert!(a.db.schedule_eligible(id, "o/r", at + 5_000).is_err());
+    }
+
+    #[tokio::test]
+    async fn lane_event_registered_before_wait_is_not_lost() {
+        let signal = tokio::sync::Notify::new();
+        let wake = signal.notified();
+        tokio::pin!(wake);
+        wake.as_mut().enable();
+        signal.notify_waiters();
+        assert!(
+            tokio::time::timeout(
+                std::time::Duration::from_secs(3),
+                wait_for_lane_event(wake, 20_000),
+            )
+            .await
+            .unwrap()
+        );
+        assert!(!wait_for_lane_event(signal.notified(), 1).await);
+    }
+
+    #[test]
     fn safe_defer_preserves_verified_checkpoint_and_approval() {
         let mut job=Job::of(json!({"id":1,"repo":"o/r","kind":"fix","st":"ci","d":{"h":"local","br":"fix","f0":{},"proof":{"b_exit":0,"fix_commit":"a".repeat(40)}}}));
         assert!(verified_checkpoint(&job));
