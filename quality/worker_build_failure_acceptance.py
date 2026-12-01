@@ -91,10 +91,16 @@ if __FIXTURE_VALID_ARCHIVE__ and result.returncode == 0:
     print('APOLLO_FNM_VALID_ARCHIVE_INSTALLED', flush=True)
 sys.exit(result.returncode)
 """
-    program = (program.replace('STATUSES', repr(statuses))
-               .replace('__FIXTURE_VALID_ARCHIVE__', repr(valid_archive))
-               .replace('FRAGMENT', repr(fragment))
-               .replace('URL', repr(FNM_URL)))
+    # Bind fixture inputs as Python literals instead of replacing arbitrary
+    # substrings in executable code (including diagnostic marker names).
+    program = '\n'.join((
+        f'STATUSES = {statuses!r}',
+        f'__FIXTURE_VALID_ARCHIVE__ = {valid_archive!r}',
+        f'FRAGMENT = {fragment!r}',
+        f'URL = {FNM_URL!r}',
+        program,
+    ))
+    compile(program, '<fnm Docker fixture>', 'exec')
     return f'FROM {image}\nRUN ' + json.dumps(['python3', '-c', program]) + '\n'
 
 
