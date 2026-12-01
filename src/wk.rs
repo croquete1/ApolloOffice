@@ -1905,11 +1905,7 @@ async fn watch_pr(
     };
     // An unacknowledged observation must not inherit the old polling
     // cooldown after a crash between metadata persistence and notification.
-    if gap > 0
-        && !has_pending
-        && p["d"]["seen"] == true
-        && p["d"]["comment_seen_at"] == p["upd"]
-    {
+    if gap > 0 && !has_pending && p["d"]["seen"] == true && p["d"]["comment_seen_at"] == p["upd"] {
         let sk = format!("ws:{r}#{n}");
         if !lu.contains_key(&r) {
             let m = match crate::gh::open_pr_updates(&r).await {

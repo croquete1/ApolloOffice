@@ -1221,22 +1221,35 @@ pub async fn scan(a: &Ax, repo: &str) -> Result<(), String> {
 // refresh their identity before entering the existing review workflow.
 async fn review_observed_pr(a: &Ax, p: Value, me: &str) -> crate::app::R<()> {
     use crate::app::X;
-    let repo = p["repo"].as_str().ok_or_else(|| X::E("missing PR repository".into()))?;
-    let number = p["num"].as_i64().filter(|n| *n > 0)
+    let repo = p["repo"]
+        .as_str()
+        .ok_or_else(|| X::E("missing PR repository".into()))?;
+    let number = p["num"]
+        .as_i64()
+        .filter(|n| *n > 0)
         .ok_or_else(|| X::E("missing PR number".into()))?;
-    let has_pending = a.db.has_pending_review(repo, number)
-        .map_err(|error| X::E(error.to_string()))?;
+    let has_pending =
+        a.db.has_pending_review(repo, number)
+            .map_err(|error| X::E(error.to_string()))?;
     if !has_pending && p["d"]["seen"] == true && p["d"]["comment_seen_at"] == p["upd"] {
         return Ok(());
     }
-    let Some(head) = p["d"]["watcher_head"].as_str().filter(|s| crate::db::valid_git_sha(s)) else {
+    let Some(head) = p["d"]["watcher_head"]
+        .as_str()
+        .filter(|s| crate::db::valid_git_sha(s))
+    else {
         return Ok(());
     };
-    let Some(base) = p["d"]["watcher_base_sha"].as_str().filter(|s| crate::db::valid_git_sha(s)) else {
+    let Some(base) = p["d"]["watcher_base_sha"]
+        .as_str()
+        .filter(|s| crate::db::valid_git_sha(s))
+    else {
         return Ok(());
     };
-    let Some(updated) = p["upd"].as_str()
-        .filter(|s| chrono::DateTime::parse_from_rfc3339(s).is_ok()) else {
+    let Some(updated) = p["upd"]
+        .as_str()
+        .filter(|s| chrono::DateTime::parse_from_rfc3339(s).is_ok())
+    else {
         return Ok(());
     };
     let fresh = ghj(
@@ -1267,11 +1280,13 @@ async fn review_observations(a: &Ax) -> crate::app::R<()> {
     if me.trim().is_empty() {
         return Err(X::E("GitHub identity unavailable".into()));
     }
-    let rows = a.db.try_all(
-        "select prs.* from prs join rp on rp.full=prs.repo
+    let rows =
+        a.db.try_all(
+            "select prs.* from prs join rp on rp.full=prs.repo
          where prs.st='open' and rp.on_=1 order by prs.repo,prs.num",
-        pa![],
-    ).map_err(|error| X::E(error.to_string()))?;
+            pa![],
+        )
+        .map_err(|error| X::E(error.to_string()))?;
     for p in rows {
         if a.hold("watcher") || a.drain.load(std::sync::atomic::Ordering::SeqCst) {
             break;
@@ -1280,7 +1295,10 @@ async fn review_observations(a: &Ax) -> crate::app::R<()> {
         if let Err(error) = review_observed_pr(a, p, &me).await {
             a.say(
                 "watcher",
-                &format!("{tag}: processing deferred: {}", crate::sh::head(&crate::wk::errm(&error), 200)),
+                &format!(
+                    "{tag}: processing deferred: {}",
+                    crate::sh::head(&crate::wk::errm(&error), 200)
+                ),
                 None,
             );
         }
