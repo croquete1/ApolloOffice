@@ -2519,7 +2519,14 @@ mod tests {
         let branch = branch_update_reservation(activation, target, 100);
         assert!(reserve_branch_update(&db, repo, number, activation, true, target, 100).unwrap());
         let branch_current = || {
-            reservation_current(&db, repo, number, true, activation, RemoteReservation::Branch(&branch))
+            reservation_current(
+                &db,
+                repo,
+                number,
+                true,
+                activation,
+                RemoteReservation::Branch(&branch),
+            )
         };
         assert!(branch_current().unwrap());
         db.ks(&branch_key, &json!({"status":"corrupt"}));
@@ -2538,7 +2545,14 @@ mod tests {
 
         let ticket = reserve_merge_attempt(&db, &e, activation).unwrap().unwrap();
         let merge_current = || {
-            reservation_current(&db, repo, number, true, activation, RemoteReservation::Merge(&ticket))
+            reservation_current(
+                &db,
+                repo,
+                number,
+                true,
+                activation,
+                RemoteReservation::Merge(&ticket),
+            )
         };
         assert!(merge_current().unwrap());
         let record: Value = serde_json::from_str(&ticket).unwrap();
