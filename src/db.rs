@@ -970,11 +970,13 @@ impl Db {
     // and equal timestamps cannot authorize a replacement.
     fn issue_scan_is_newer(prior: &Value, at: i64) -> bool {
         prior.is_object()
-            && ["at", "error_at"].iter().all(|field| match prior.get(*field) {
-                None => *field == "error_at",
-                Some(Value::Null) => true,
-                Some(value) => value.as_i64().is_some_and(|t| t >= 0 && t < at),
-            })
+            && ["at", "error_at"]
+                .iter()
+                .all(|field| match prior.get(*field) {
+                    None => *field == "error_at",
+                    Some(Value::Null) => true,
+                    Some(value) => value.as_i64().is_some_and(|t| t >= 0 && t < at),
+                })
     }
 
     /// Record a failed scan without replacing the last successful inventory.
@@ -3537,8 +3539,13 @@ mod issue_snapshot_tests {
         db.replace_issue_snapshot("o/r", &[issue(2)], 40).unwrap();
         assert_eq!(db.kg("iscan:o/r")["at"], 40);
         assert!(db.kg("iscan:o/r")["error_at"].is_null());
-        assert!(db.record_issue_scan_failure("o/r", "late failure", 40).is_err());
-        assert_eq!(db.n("select num from github_issues where is_open=1", vec![]), 2);
+        assert!(db
+            .record_issue_scan_failure("o/r", "late failure", 40)
+            .is_err());
+        assert_eq!(
+            db.n("select num from github_issues where is_open=1", vec![]),
+            2
+        );
     }
 
     #[test]
