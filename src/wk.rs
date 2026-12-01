@@ -1817,7 +1817,9 @@ pub(crate) async fn recheck_review_evidence(
 
 // Guard's existing per-input limit is 3500 bytes. Never authorize a human
 // comment based on only its prefix, or acknowledge its deferred receipt.
-pub(crate) fn defer_oversized_comments(rows: &mut Vec<Value>) -> std::collections::BTreeSet<String> {
+pub(crate) fn defer_oversized_comments(
+    rows: &mut Vec<Value>,
+) -> std::collections::BTreeSet<String> {
     let mut deferred = std::collections::BTreeSet::new();
     rows.retain(|row| {
         if row["t"].as_str().is_none_or(|text| text.len() > 3500) {

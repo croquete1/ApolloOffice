@@ -581,7 +581,9 @@ pub(crate) async fn process_open_review(
 ) -> crate::app::R<()> {
     use crate::ai::wrap;
     use crate::app::X;
-    use crate::wk::{comments, defer_oversized_comments, errm, guard_repo, pending_checked, pushers};
+    use crate::wk::{
+        comments, defer_oversized_comments, errm, guard_repo, pending_checked, pushers,
+    };
 
     let r = p["repo"]
         .as_str()
@@ -661,26 +663,19 @@ pub(crate) async fn process_open_review(
         comments: &observed_comments,
         authorized_review_ids: &cr,
     };
-    let attempt = match prepare_comment_review(
-        a,
-        &evidence,
-        target,
-        has_pending,
-        &received_ids,
-    )
-    .await?
-    {
-        ReviewPreparation::Reserved(attempt) => Some(attempt),
-        ReviewPreparation::Empty => None,
-        ReviewPreparation::Deferred => {
-            a.say(
-                "watcher",
-                &format!("{tag}: review analysis deferred by admission gate"),
-                None,
-            );
-            return Ok(());
-        }
-    };
+    let attempt =
+        match prepare_comment_review(a, &evidence, target, has_pending, &received_ids).await? {
+            ReviewPreparation::Reserved(attempt) => Some(attempt),
+            ReviewPreparation::Empty => None,
+            ReviewPreparation::Deferred => {
+                a.say(
+                    "watcher",
+                    &format!("{tag}: review analysis deferred by admission gate"),
+                    None,
+                );
+                return Ok(());
+            }
+        };
     let mut batch_acked = false;
     let mut outbound = Value::Null;
     if first && !nw.is_empty() {
