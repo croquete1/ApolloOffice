@@ -3345,6 +3345,13 @@ mod t {
             assert_eq!(load_submit_publication(&db,&j).unwrap(),Some(checkpoint.clone()));
             db.run("drop trigger fault",pa![]);
             persist_confirmed_publication_sha(&db,&mut j,&checkpoint).unwrap();
+            let mut drifted = j.clone();
+            drifted.d["publish_tree"] = json!("e".repeat(40));
+            db.jd(&drifted);
+            assert!(finish_submit_job(&db,&j,"https://github.com/o/r/pull/12",12).is_err());
+            assert_eq!(db.jg(id).unwrap().st,"submit");
+            assert_eq!(load_submit_publication(&db,&j).unwrap(),Some(checkpoint.clone()));
+            db.jd(&j);
             finish_submit_job(&db,&j,"https://github.com/o/r/pull/12",12).unwrap();
             assert_eq!(db.jg(id).unwrap().pr,Some(12));
         }

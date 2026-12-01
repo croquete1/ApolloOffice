@@ -4442,8 +4442,10 @@ fn finish_submit_job(db: &crate::db::Db, j: &Job, url: &str, number: i64) -> rus
         } else {
             let receipt: Value = serde_json::from_str(checkpoint.as_deref().ok_or_else(invalid)?)
                 .map_err(|_| invalid())?;
-            if !update_publication_matches(j,&receipt) || j.pr != Some(number)
-                || receipt["publication"]["head_sha"] != proof {
+            let mut stored = j.clone();
+            stored.d = data.clone();
+            if !update_publication_matches(j,&receipt) || !update_publication_matches(&stored,&receipt)
+                || j.pr != Some(number) || receipt["publication"]["head_sha"] != proof {
                 return Err(invalid());
             }
         }
