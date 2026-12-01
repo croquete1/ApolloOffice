@@ -938,9 +938,33 @@ mod t {
         assert!(matches!(publish_approval(&a, &j, "waiting"), Err(X::Drop(_))));
         assert_eq!(a.db.jg(1).unwrap().st, "ready");
         a.db.kd("kill:1");
+        let before = a.db.try_all("select * from jobs where id=1",pa![]).unwrap();
+        for fault in [
+            "create trigger fault before update on jobs when new.st='approve' begin select raise(ignore); end",
+            "create trigger fault after update on jobs when new.st='approve' begin update jobs set d=old.d where id=new.id; end",
+            "create trigger fault after update on jobs when new.st='approve' begin update jobs set why='wrong' where id=new.id; end",
+            "create trigger fault after update on jobs when new.st='approve' begin insert into kv(k,v) values('kill:1','true'); end",
+            "create trigger fault after update on jobs when new.st='approve' begin insert into kv(k,v) values('submit_publication:1','{}'); end",
+        ] {
+            a.db.0.lock().unwrap().execute_batch(fault).unwrap();
+            assert!(matches!(publish_approval(&a,&j,"waiting"),Err(X::Defer(_))),"{fault}");
+            assert_eq!(a.db.try_all("select * from jobs where id=1",pa![]).unwrap(),before);
+            assert!(a.db.kg("kill:1").is_null());
+            assert!(a.db.kg("submit_publication:1").is_null());
+            a.db.run("drop trigger fault",pa![]);
+        }
+        a.db.ks("submit_publication:1",&json!({}));
+        assert!(publish_approval(&a,&j,"waiting").is_err());
+        a.db.kd("submit_publication:1");
+        a.db.run("update jobs set d=json_set(d,'$.ap',json('true')) where id=1",pa![]);
+        assert!(publish_approval(&a,&j,"waiting").is_err());
+        assert_eq!(a.db.jg(1).unwrap().d["ap"],true);
+        a.db.run("update jobs set d='{}' where id=1",pa![]);
         assert!(publish_approval(&a, &j, "waiting").is_ok());
         assert_eq!(a.db.jg(1).unwrap().st, "approve");
         assert_eq!(a.db.jg(1).unwrap().d["pt"], "complete preview");
+        assert!(publish_approval(&a,&j,"repeated").is_err());
+        assert_eq!(a.db.jg(1).unwrap().why,"waiting");
     }
 
     #[test]
