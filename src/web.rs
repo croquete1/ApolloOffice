@@ -3966,11 +3966,9 @@ mod t {
             });
             (first.join().unwrap(), second.join().unwrap())
         });
-        assert_ne!(a.is_ok(), b.is_ok());
-        let rejected = if a.is_err() {
-            a.unwrap_err()
-        } else {
-            b.unwrap_err()
+        let rejected = match (a, b) {
+            (Ok((_, true)), Err(error)) | (Err(error), Ok((_, true))) => error,
+            other => panic!("expected exactly one new report and one rejection: {other:?}"),
         };
         assert_eq!(rejected.0, StatusCode::TOO_MANY_REQUESTS);
         assert_eq!(db.n("select count(*) from jobs", pa![]), 20);
