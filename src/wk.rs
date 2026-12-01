@@ -2586,21 +2586,19 @@ mod t {
             "title": "Fixture", "url": "fixture",
             "labels": [], "assignees": []
         });
+        let issues = std::slice::from_ref(&issue);
         a.db.run("insert into rp(full,ci) values('o/r','test')", pa![]);
-        a.db.replace_issue_snapshot("o/r", &[issue.clone()], 10)
-            .unwrap();
+        a.db.replace_issue_snapshot("o/r", issues, 10).unwrap();
         assert!(scout_issue_current(&a, "o/r", 10, &issue));
         a.db.record_issue_scan_failure("o/r", "newer failure", 20)
             .unwrap();
         assert!(!scout_issue_current(&a, "o/r", 10, &issue));
-        a.db.replace_issue_snapshot("o/r", &[issue.clone()], 30)
-            .unwrap();
+        a.db.replace_issue_snapshot("o/r", issues, 30).unwrap();
         assert!(!scout_issue_current(&a, "o/r", 10, &issue));
         assert!(scout_issue_current(&a, "o/r", 30, &issue));
         a.db.run("update github_issues set is_open=0 where repo='o/r'", pa![]);
         assert!(!scout_issue_current(&a, "o/r", 30, &issue));
-        a.db.replace_issue_snapshot("o/r", &[issue.clone()], 40)
-            .unwrap();
+        a.db.replace_issue_snapshot("o/r", issues, 40).unwrap();
         a.db.run("update rp set iss=0 where full='o/r'", pa![]);
         assert!(!scout_issue_current(&a, "o/r", 40, &issue));
     }
