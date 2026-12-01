@@ -84,7 +84,7 @@ class RustfmtPreflightTests(unittest.TestCase):
         git("config", "core.autocrlf", "false")
         path = self.root / "a.rs"
         path.write_text("fn main() {}\n", encoding="utf-8")
-        git("add", "a.rs")
+        git("add", "a.rs", "quality/rust-version.txt")
         git("commit", "-qm", "base")
         path.write_text('fn main(){println!("hello");}\n', encoding="utf-8")
         git("add", "a.rs")
