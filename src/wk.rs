@@ -554,11 +554,7 @@ async fn scout1(a: &Ax) -> R<()> {
         if let Some(baseline) = probe {
             match crate::gh::issue_changes_since(&r, &baseline.0).await {
                 Ok(false) if scout_probe_since(a, &r, now()).as_ref() == Some(&baseline) => {
-                    a.say(
-                        "scout",
-                        &format!("{r}: idle issue probe unchanged"),
-                        None,
-                    );
+                    a.say("scout", &format!("{r}: idle issue probe unchanged"), None);
                     continue;
                 }
                 Ok(_) => {}
