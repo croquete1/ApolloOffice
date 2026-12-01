@@ -184,6 +184,7 @@ pub fn adaptive_fixer(
     let raw = a.db.kg("set");
     let reviewer = a.md("reviewer");
     let mut candidates = Vec::new();
+    let mut excluded = Vec::new();
     for role in ["fixer", "big"] {
         if role == "big" && settings["big"] != true {
             continue;
@@ -192,22 +193,37 @@ pub fn adaptive_fixer(
             continue;
         };
         let provider = crate::prov::parse(model).0;
-        if !support_subscription(model)
-            || !matches!(provider, "cc" | "codex")
-            || !independent_model(model, &reviewer)
-        {
-            continue;
-        }
-        if !candidates.contains(&model)
-            && subscription_available(a, model)
-            && (!job.opt() || !a.codex_low_priority_blocked(model))
-        {
+        let blocker = if !support_subscription(model) || !matches!(provider, "cc" | "codex") {
+            Some("unsupported_subscription")
+        } else if !independent_model(model, &reviewer) {
+            Some("reviewer_not_independent")
+        } else if !subscription_available(a, model) {
+            Some("provider_unavailable")
+        } else if job.opt() {
+            a.codex_background_policy_reason(model)
+        } else {
+            None
+        };
+        if let Some(reason) = blocker {
+            excluded.push(json!({"role":role,"model":model,"reason":reason}));
+        } else if !candidates.contains(&model) {
             candidates.push(model);
         }
     }
     if candidates.is_empty() {
-        return Err(X::Lim("Adaptive Fixer: no available explicitly configured subscription model independent of the reviewer".into()));
+        let reasons = excluded
+            .iter()
+            .filter_map(|row| row["reason"].as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Err(X::Lim(format!(
+            "Adaptive Fixer: no eligible explicitly configured subscription model ({reasons})"
+        )));
     }
+    let preferred_blocker = excluded
+        .iter()
+        .find(|row| row["model"] == preferred)
+        .and_then(|row| row["reason"].as_str());
     let baseline = candidates
         .iter()
         .copied()
@@ -248,7 +264,8 @@ pub fn adaptive_fixer(
     Ok(Some(
         json!({"model":selected,"preferred":preferred,"reason":reason,
         "samples":samples.iter().filter(|r|candidates.iter().any(|m|r["model"]==*m)).collect::<Vec<_>>(),
-        "reviewer":reviewer,"at":crate::db::now()}),
+        "reviewer":reviewer,"preferred_blocker":preferred_blocker,"excluded":excluded,
+        "at":crate::db::now()}),
     ))
 }
 
@@ -784,6 +801,8 @@ mod adaptive_tests {
             .unwrap();
         assert_eq!(chosen["model"], "cc:sonnet");
         assert_eq!(chosen["reason"], "preferred_unavailable_or_not_independent");
+        assert_eq!(chosen["preferred_blocker"], "forecast_risk");
+        assert_eq!(chosen["excluded"][0]["reason"], "forecast_risk");
         assert_eq!(
             adaptive_fixer(&a, &ordinary, "codex:", false, 0)
                 .unwrap()
@@ -798,12 +817,11 @@ mod adaptive_tests {
             "codex:"
         );
         a.codex_usage.lock().unwrap()["five_hour"]["remaining"] = json!(10);
-        assert_eq!(
-            adaptive_fixer(&a, &opt, "codex:", false, 0)
-                .unwrap()
-                .unwrap()["model"],
-            "cc:sonnet"
-        );
+        let measured = adaptive_fixer(&a, &opt, "codex:", false, 0)
+            .unwrap()
+            .unwrap();
+        assert_eq!(measured["model"], "cc:sonnet");
+        assert_eq!(measured["preferred_blocker"], "measured_reserve");
         for unsupported in [
             "unknown:sonnet",
             "ollama:qwen3:8b",
@@ -815,10 +833,11 @@ mod adaptive_tests {
                 &json!({"adaptive_routing":true,"big":true,
                     "md":{"fixer":"codex:","big":unsupported,"reviewer":"cc:haiku"}}),
             );
-            assert!(matches!(
-                adaptive_fixer(&a, &opt, "codex:", false, 0),
-                Err(X::Lim(_))
-            ));
+            let Err(X::Lim(reason)) = adaptive_fixer(&a, &opt, "codex:", false, 0) else {
+                panic!("unexpected eligible route");
+            };
+            assert!(reason.contains("measured_reserve"));
+            assert!(reason.contains("unsupported_subscription"));
         }
         a.codex_usage.lock().unwrap()["status"] = json!("stale");
         assert_eq!(
