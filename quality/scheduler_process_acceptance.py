@@ -178,9 +178,16 @@ def startup_recovery_scenario(source_binary):
             db.executemany(
                 "insert into job_schedule(job,manual_priority,retry_after,retry_reason,admitted_at) "
                 "values(?,1,?,'offline',42)", [(i, future) for i in range(1, 5)])
+            # Db::open legitimately retires retry receipts without an open PR.
+            # Seed the parent inventory before the receipt so status does not
+            # mistake this fixture for an orphan left by a closed PR.
+            stamp = "2026-01-01T00:00:00Z"
+            head = "a" * 40
+            db.execute("insert into prs(repo,num,st,upd,d) values('fixture/r',1,'open',?,?)",
+                       (stamp, json.dumps({"watcher_head": head})))
             db.execute(
                 "insert into watcher_retry(repo,num,head,snapshot,attempts,next_attempt_at,analysis_ticket) "
-                "values('fixture/r',1,?,'fixture',3,?,'stale-ticket')", ("a" * 40, future))
+                "values('fixture/r',1,?,?,3,?,'stale-ticket')", (head, stamp, future))
 
         def state():
             with closing(db_connection(root)) as db:
@@ -195,7 +202,8 @@ def startup_recovery_scenario(source_binary):
         # Opening the database for status is not a recovery operation.
         subprocess.run([*command, "status"], env=env, cwd=root, check=True,
                        capture_output=True, timeout=20)
-        assert state() == before
+        observed = state()
+        assert observed == before, ("status modified recovery evidence", before, observed)
         # The second recovered row mutates a previously recovered row.
         # Startup must roll back both jobs and the earlier ticket reset.
         with closing(db_connection(root)) as db, db:
@@ -206,7 +214,8 @@ def startup_recovery_scenario(source_binary):
                                 capture_output=True, text=True, timeout=20)
         assert failed.returncode != 0, failed
         assert "job recovery failed; workers not started" in failed.stderr, failed.stderr
-        assert state() == before, "startup failure lost persisted recovery evidence"
+        observed = state()
+        assert observed == before, ("startup failure lost recovery evidence", before, observed)
         with closing(db_connection(root)) as db, db:
             db.execute("drop trigger corrupt_recovery")
 
