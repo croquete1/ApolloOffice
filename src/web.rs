@@ -3916,7 +3916,8 @@ mod t {
 
     #[test]
     fn report_admission_serializes_independent_connections() {
-        let path = std::env::temp_dir().join(format!("apollo-report-race-{}", rand::random::<u64>()));
+        let path =
+            std::env::temp_dir().join(format!("apollo-report-race-{}", rand::random::<u64>()));
         std::fs::create_dir(&path).unwrap();
         let file = path.join("state.db");
         let db = crate::db::Db::open(&file).unwrap();
@@ -3927,36 +3928,57 @@ mod t {
         }
         let left = crate::db::Db::open(&file).unwrap();
         let right = crate::db::Db::open(&file).unwrap();
-        right.0.lock().unwrap().busy_timeout(std::time::Duration::ZERO).unwrap();
+        right
+            .0
+            .lock()
+            .unwrap()
+            .busy_timeout(std::time::Duration::ZERO)
+            .unwrap();
         {
             let mut connection = left.0.lock().unwrap();
-            let tx = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).unwrap();
-            assert_eq!(admit_report(&right, "o/r", 20, "t", "reported", &data).unwrap_err().0,StatusCode::SERVICE_UNAVAILABLE);
+            let tx = connection
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .unwrap();
+            assert_eq!(
+                admit_report(&right, "o/r", 20, "t", "reported", &data)
+                    .unwrap_err()
+                    .0,
+                StatusCode::SERVICE_UNAVAILABLE
+            );
             tx.rollback().unwrap();
         }
         assert_eq!(db.n("select count(*) from jobs", pa![]), 19);
-        right.0.lock().unwrap().busy_timeout(std::time::Duration::from_secs(5)).unwrap();
+        right
+            .0
+            .lock()
+            .unwrap()
+            .busy_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
         let barrier = std::sync::Barrier::new(2);
-        let (a,b) = std::thread::scope(|scope| {
+        let (a, b) = std::thread::scope(|scope| {
             let first = scope.spawn(|| {
                 barrier.wait();
-                admit_report(&left,"o/r",20,"t","reported",&data)
+                admit_report(&left, "o/r", 20, "t", "reported", &data)
             });
             let second = scope.spawn(|| {
                 barrier.wait();
-                admit_report(&right,"o/r",21,"t","reported",&data)
+                admit_report(&right, "o/r", 21, "t", "reported", &data)
             });
-            (first.join().unwrap(),second.join().unwrap())
+            (first.join().unwrap(), second.join().unwrap())
         });
-        assert_ne!(a.is_ok(),b.is_ok());
-        let rejected = if a.is_err() { a.unwrap_err() } else { b.unwrap_err() };
-        assert_eq!(rejected.0,StatusCode::TOO_MANY_REQUESTS);
-        assert_eq!(db.n("select count(*) from jobs",pa![]),20);
+        assert_ne!(a.is_ok(), b.is_ok());
+        let rejected = if a.is_err() {
+            a.unwrap_err()
+        } else {
+            b.unwrap_err()
+        };
+        assert_eq!(rejected.0, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(db.n("select count(*) from jobs", pa![]), 20);
         std::mem::drop(left);
         std::mem::drop(right);
         std::mem::drop(db);
         let reopened = crate::db::Db::open(&file).unwrap();
-        assert_eq!(reopened.n("select count(*) from jobs",pa![]),20);
+        assert_eq!(reopened.n("select count(*) from jobs", pa![]), 20);
         std::mem::drop(reopened);
         std::fs::remove_dir_all(path).unwrap();
     }
