@@ -735,9 +735,7 @@ mod adaptive_tests {
                 "md":{"fixer":"codex:","big":"cc:sonnet","reviewer":"cc:haiku"}}),
         );
         let add_job = |repo: &str, data: Value| {
-            a.db.jnew(
-                repo, 1, "fix", "fixture", "", "done", "", data, None, 0.0,
-            )
+            a.db.jnew(repo, 1, "fix", "fixture", "", "done", "", data, None, 0.0)
         };
         let add_attempt = |job: i64, model: &str, started: i64, finished: i64, outcome: &str| {
             a.db.run(
