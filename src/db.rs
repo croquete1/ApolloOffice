@@ -443,7 +443,8 @@ fn init(c: &mut Connection) -> anyhow::Result<()> {
     ",
     )?;
     // In-flight Scout observations cannot survive a repository policy lifecycle.
-    tx.execute_batch("
+    tx.execute_batch(
+        "
         create trigger if not exists scout_scan_repo_changed
         after update of full,on_,iss,ci,feat,skl on rp
         when old.full is not new.full or old.on_ is not new.on_
@@ -469,7 +470,8 @@ fn init(c: &mut Connection) -> anyhow::Result<()> {
           select case when exists(select 1 from kv where k='iscan_attempt:'||new.full)
             then raise(abort,'Scout scan revocation failed') end;
         end;
-    ")?;
+    ",
+    )?;
     // Cancel unsent replies when repository authorization is revoked. Never
     // discard uncertain deliveries: they may already have reached GitHub.
     tx.execute_batch("
@@ -1040,7 +1042,11 @@ impl Db {
         tx.query_row(
             "select exists(select 1 from kv where k=?1 and v=?2)
              and exists(select 1 from rp where full=?3 and on_=1 and iss=1 and ci<>'')",
-            rusqlite::params![format!("iscan_attempt:{repo}"), json!(ticket).to_string(), repo],
+            rusqlite::params![
+                format!("iscan_attempt:{repo}"),
+                json!(ticket).to_string(),
+                repo
+            ],
             |row| row.get(0),
         )
     }
@@ -1249,7 +1255,8 @@ impl Db {
             rusqlite::params![key, scan, repo],
             |row| row.get(0),
         )?;
-        if observed != expected || !retained || !Self::issue_scan_ticket_current(&tx, repo, ticket)? {
+        if observed != expected || !retained || !Self::issue_scan_ticket_current(&tx, repo, ticket)?
+        {
             return Err(rusqlite::Error::InvalidQuery);
         }
         tx.commit()?;

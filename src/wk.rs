@@ -301,7 +301,13 @@ fn scout_issue_current(a: &Ax, repo: &str, at: i64, issue: &Value) -> bool {
     matches!(
         a.db.try_n(
             SCOUT_CURRENT_SQL,
-            pa![repo.to_string(), num, updated.to_string(), at, i64::from(cfg!(test))],
+            pa![
+                repo.to_string(),
+                num,
+                updated.to_string(),
+                at,
+                i64::from(cfg!(test))
+            ],
         ),
         Ok(1)
     )
@@ -516,7 +522,11 @@ async fn scout1(a: &Ax) -> R<()> {
         let ticket = match a.db.begin_issue_scan(&r) {
             Ok(ticket) => ticket,
             Err(error) => {
-                a.say("scout", &format!("{r}: falha ao iniciar scan: {error}"), None);
+                a.say(
+                    "scout",
+                    &format!("{r}: falha ao iniciar scan: {error}"),
+                    None,
+                );
                 continue;
             }
         };
