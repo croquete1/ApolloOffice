@@ -2864,10 +2864,8 @@ mod t {
 
     #[test]
     fn scout_admission_competes_across_connections_and_survives_reopen() {
-        let path = std::env::temp_dir().join(format!(
-            "apollo-scout-race-{}",
-            rand::random::<u64>()
-        ));
+        let path =
+            std::env::temp_dir().join(format!("apollo-scout-race-{}", rand::random::<u64>()));
         std::fs::create_dir(&path).unwrap();
         let file = path.join("state.db");
         let open = || {
@@ -2906,7 +2904,8 @@ mod t {
                 },
             )
         };
-        left.db.0
+        left.db
+            .0
             .lock()
             .unwrap()
             .busy_timeout(std::time::Duration::ZERO)
@@ -2924,7 +2923,8 @@ mod t {
             transaction.rollback().unwrap();
         }
         assert_eq!(a.db.n("select count(*) from jobs", pa![]), 0);
-        left.db.0
+        left.db
+            .0
             .lock()
             .unwrap()
             .busy_timeout(std::time::Duration::from_secs(5))
