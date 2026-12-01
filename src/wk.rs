@@ -488,7 +488,7 @@ fn admit_scout_issue(a: &Ax, request: ScoutAdmission<'_>) -> rusqlite::Result<Op
 
 // Only use a short-lived, ticketed full snapshot to choose an idle probe.
 // Never advance the full-scan timestamp from a partial observation.
-fn scout_probe_since(a: &Ax, repo: &str, at: i64) -> Option<String> {
+fn scout_probe_since(a: &Ax, repo: &str, at: i64) -> Option<(String, Value)> {
     let receipt = a.db.kg(&format!("iscan:{repo}"));
     let full_at = receipt["at"].as_i64()?;
     let ticket = receipt["ticket"].as_str()?;
@@ -508,8 +508,10 @@ fn scout_probe_since(a: &Ax, repo: &str, at: i64) -> Option<String> {
     }
     // Overlap two minutes and use the start of the full observation, not its
     // completion, to tolerate timestamp precision and short delivery delays.
-    chrono::DateTime::from_timestamp_millis(full_at - 120_000)
-        .map(|time| time.format("%Y-%m-%dT%H:%M:%SZ").to_string())
+    let since = chrono::DateTime::from_timestamp_millis(full_at - 120_000)?
+        .format("%Y-%m-%dT%H:%M:%SZ")
+        .to_string();
+    Some((since, receipt))
 }
 
 async fn scout1(a: &Ax) -> R<()> {
@@ -544,11 +546,14 @@ async fn scout1(a: &Ax) -> R<()> {
         a.st("scout", "work", None, "");
         // A probe never authorizes admissions or changes the historical
         // snapshot. When intake is possible, always fetch a full inventory.
-        if (!capacity || cooling_down)
-            && let Some(since) = scout_probe_since(a, &r, now())
-        {
-            match crate::gh::issue_changes_since(&r, &since).await {
-                Ok(false) if scout_probe_since(a, &r, now()).as_deref() == Some(&since) => {
+        let probe = if !capacity || cooling_down {
+            scout_probe_since(a, &r, now())
+        } else {
+            None
+        };
+        if let Some(baseline) = probe {
+            match crate::gh::issue_changes_since(&r, &baseline.0).await {
+                Ok(false) if scout_probe_since(a, &r, now()).as_ref() == Some(&baseline) => {
                     a.say(
                         "scout",
                         &format!("{r}: idle issue probe unchanged"),

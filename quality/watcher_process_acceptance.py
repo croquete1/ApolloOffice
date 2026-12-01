@@ -45,6 +45,14 @@ def fake_gh():
                 return 1
             if scout_phase == "probe-changed":
                 print(json.dumps([{"number": 1, "state": "closed"}]))
+            elif scout_phase == "probe-invalid":
+                print(json.dumps({"unexpected": []}))
+            elif scout_phase == "probe-revoked":
+                with closing(db_connection(root)) as db, db:
+                    db.execute("update rp set iss=0 where full='o/r'")
+                    db.execute("update rp set iss=1 where full='o/r'")
+                    assert db.execute("select count(*) from kv where k='iscan_attempt:o/r'").fetchone() == (0,)
+                print("[]")
             else:
                 print("[]")
             return 0
@@ -593,7 +601,8 @@ def scout_pagination_scenario(source_binary):
 
         # A recently completed full scan can be used only as a read-only
         # hint baseline while no lanes exist. It is not marked fresh by a probe.
-        for phase in ("probe-empty", "probe-changed", "probe-error", "probe-due"):
+        for phase in ("probe-empty", "probe-changed", "probe-error", "probe-invalid",
+                      "probe-revoked", "probe-due"):
             if phase == "probe-due":
                 with closing(db_connection(root)) as db, db:
                     db.execute("update kv set v=json_set(v,'$.at',?) where k='iscan:o/r'",
@@ -629,8 +638,13 @@ def scout_pagination_scenario(source_binary):
                     assert db.execute("select * from github_issues order by num").fetchall() == rows_before
             else:
                 assert len(scans) >= 2, phase
-                assert receipt()["count"] == 501 and receipt()["error"] is None
+                scan = receipt()
+                assert scan["count"] == 501 and scan["error"] is None
+                assert scan["ticket"] != before["ticket"], phase
                 assert bool(probes) == (phase != "probe-due"), phase
+                with closing(db_connection(root)) as db:
+                    assert json.loads(db.execute("select v from kv where k='iscan_attempt:o/r'").fetchone()[0]) == scan["ticket"]
+                    assert db.execute("select num from github_issues where repo='o/r' and is_open=1 order by num").fetchall() == [(n,) for n in range(1, 502)], phase
             assert not list(root.glob(f"scout-{phase}-mutation-*")), phase
             with closing(db_connection(root)) as db:
                 assert db.execute("select count(*) from jobs").fetchone() == (0,)
