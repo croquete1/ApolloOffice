@@ -1119,6 +1119,43 @@ mod t {
     }
 
     #[test]
+    fn red_precommit_requires_exact_persistence_and_current_authorization() {
+        let db = crate::db::Db::mem();
+        db.run("insert into rp(full,on_) values('o/r',1)", pa![]);
+        let original = json!({"base":"a".repeat(40),"br":"fix/1","unrelated":1});
+        let id = db.jnew("o/r",1,"fix","fixture","","fix","",original.clone(),None,0.0);
+        let mut j = db.jg(id).unwrap();
+        let marker = json!({"test_cmd":"test","tests":["failure"],"stage":"pending"});
+        for fault in [
+            "create trigger fault before update on jobs begin select raise(ignore); end",
+            "create trigger fault after update on jobs begin update jobs set d=old.d where id=new.id; end",
+            "create trigger fault after update on jobs begin update rp set on_=0 where full='o/r'; end",
+        ] {
+            db.0.lock().unwrap().execute_batch(fault).unwrap();
+            assert!(persist_red_precommit(&db,&mut j,"staged_red",marker.clone()).is_err());
+            assert_eq!(j.d,original);
+            assert_eq!(db.jg(id).unwrap().d,original);
+            assert_eq!(db.n("select on_ from rp where full='o/r'",pa![]),1);
+            db.run("drop trigger fault",pa![]);
+        }
+        db.run("update jobs set d=json_set(d,'$.unrelated',2) where id=?",pa![id]);
+        persist_red_precommit(&db,&mut j,"staged_red",marker.clone()).unwrap();
+        assert_eq!(j.d["unrelated"],2);
+        assert_eq!(db.jg(id).unwrap().d,j.d);
+        db.ks(&format!("kill:{id}"),&json!(true));
+        assert!(persist_red_precommit(&db,&mut j,"red_output",json!("failure")).is_err());
+        db.kd(&format!("kill:{id}"));
+        let mut stale = j.clone();
+        db.run("update jobs set d=json_set(d,'$.staged_red.stage','committed') where id=?",pa![id]);
+        assert!(persist_red_precommit(&db,&mut stale,"red_output",json!("failure")).is_err());
+        assert_eq!(db.jg(id).unwrap().d["staged_red"]["stage"],"committed");
+        db.run("update jobs set d=json_set(d,'$.staged_red.stage','pending') where id=?",pa![id]);
+        persist_red_precommit(&db,&mut j,"red_output",json!("failure")).unwrap();
+        assert_eq!(db.jg(id).unwrap().d,j.d);
+        assert_eq!(j.d["red_output"],"failure");
+    }
+
+    #[test]
     fn approved_lessons_reach_production_prompts_after_database_reopen() {
         let path = std::env::temp_dir().join(format!("apollo-lesson-prompt-{}", rand::random::<u64>()));
         std::fs::create_dir(&path).unwrap();
