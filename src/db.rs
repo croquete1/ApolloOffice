@@ -3240,10 +3240,12 @@ mod tests {
             "insert into prs(repo,num,st,title,upd,d) values('o/r',1,'open','old','t',?)",
             pa![json!({"watcher_head":head,"watcher_base_sha":base,"comment_seen_at":"t","extra":"keep"}).to_string()],
         );
-        let remote = json!({"number":1,"state":"OPEN","headRefOid":head,"baseRefOid":base,"updatedAt":"t"});
+        let remote =
+            json!({"number":1,"state":"OPEN","headRefOid":head,"baseRefOid":base,"updatedAt":"t"});
         let snapshot = || db.try_all("select * from prs", pa![]).unwrap().remove(0);
         let before = snapshot();
-        let persist = || db.persist_watcher_merge_diagnosis("o/r", 1, &remote, ("waiting", "fixture"));
+        let persist =
+            || db.persist_watcher_merge_diagnosis("o/r", 1, &remote, ("waiting", "fixture"));
         for sql in [
             "create trigger fault before update on prs begin select raise(ignore); end",
             "create trigger fault after update of d on prs begin update prs set d=old.d where repo=new.repo and num=new.num; end",

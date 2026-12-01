@@ -1642,14 +1642,13 @@ fn observe_auto_merge(
         return Ok(());
     }
     let head = pr["headRefOid"].as_str().unwrap_or("");
-    let repo_enabled = a
-        .db
-        .try_n(
+    let repo_enabled =
+        a.db.try_n(
             "select count(*) from rp where full=? and on_=1 and auto_merge=1",
             pa![repo.to_string()],
         )
         .map_err(|error| X::E(format!("Watcher merge policy unavailable: {error}")))?
-        == 1;
+            == 1;
     let job = if repo_enabled {
         if let Some(id) = saved["job"].as_i64() {
             a.db.try_all("select * from jobs where id=?", pa![id])
@@ -1691,7 +1690,11 @@ fn observe_auto_merge(
         // Update only diagnostic fields, never overwrite the comment cursor or
         // other metadata persisted by concurrent reconciliation.
         a.db.persist_watcher_merge_diagnosis(repo, number, pr, (status, reason))
-            .map_err(|error| X::E(format!("Could not persist Watcher merge diagnosis: {error}")))?;
+            .map_err(|error| {
+                X::E(format!(
+                    "Could not persist Watcher merge diagnosis: {error}"
+                ))
+            })?;
         a.say("watcher", &format!("{repo}#{number}: {reason}"), None);
         if repo_enabled {
             a.steward_wake.notify_one();
