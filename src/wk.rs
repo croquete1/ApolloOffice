@@ -486,6 +486,32 @@ fn admit_scout_issue(a: &Ax, request: ScoutAdmission<'_>) -> rusqlite::Result<Op
     Ok(Some(id))
 }
 
+// Only use a short-lived, ticketed full snapshot to choose an idle probe.
+// Never advance the full-scan timestamp from a partial observation.
+fn scout_probe_since(a: &Ax, repo: &str, at: i64) -> Option<String> {
+    let receipt = a.db.kg(&format!("iscan:{repo}"));
+    let full_at = receipt["at"].as_i64()?;
+    let ticket = receipt["ticket"].as_str()?;
+    if full_at <= 120_000
+        || full_at > at
+        || at - full_at >= 15 * 60_000
+        || receipt.get("error") != Some(&Value::Null)
+        || receipt.get("error_at") != Some(&Value::Null)
+        || receipt["truncated"] != false
+        || !receipt["count"].as_i64().is_some_and(|count| count >= 0)
+        || ticket.len() != 32
+        || !ticket.bytes().all(|byte| byte.is_ascii_hexdigit())
+        || a.db.kg(&format!("iscan_attempt:{repo}")) != ticket
+        || !scout_repo_enabled(a, repo)
+    {
+        return None;
+    }
+    // Overlap two minutes and use the start of the full observation, not its
+    // completion, to tolerate timestamp precision and short delivery delays.
+    chrono::DateTime::from_timestamp_millis(full_at - 120_000)
+        .map(|time| time.format("%Y-%m-%dT%H:%M:%SZ").to_string())
+}
+
 async fn scout1(a: &Ax) -> R<()> {
     need(a, "scout", &["gh"]).await?;
     a.st("scout", "work", None, "");
@@ -516,6 +542,33 @@ async fn scout1(a: &Ax) -> R<()> {
         let capacity = b > 0 && qn(a, &r, "'vet','ready'") < 4 * b;
         a.held("scout").await;
         a.st("scout", "work", None, "");
+        // A probe never authorizes admissions or changes the historical
+        // snapshot. When intake is possible, always fetch a full inventory.
+        if (!capacity || cooling_down)
+            && let Some(since) = scout_probe_since(a, &r, now())
+        {
+            match crate::gh::issue_changes_since(&r, &since).await {
+                Ok(false) if scout_probe_since(a, &r, now()).as_deref() == Some(&since) => {
+                    a.say(
+                        "scout",
+                        &format!("{r}: idle issue probe unchanged"),
+                        None,
+                    );
+                    continue;
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    a.say(
+                        "scout",
+                        &format!(
+                            "{r}: issue probe unavailable; full scan: {}",
+                            crate::sh::head(&error, 120)
+                        ),
+                        None,
+                    );
+                }
+            }
+        }
         // Order observations by when I/O starts, not when a late result
         // happens to finish. Both success and failure use this same timestamp.
         let scan_started = now();
