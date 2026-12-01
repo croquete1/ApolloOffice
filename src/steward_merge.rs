@@ -1827,7 +1827,12 @@ async fn try_one(a: &Ax, repo: &str, listed: &Value, assessed: &Value) -> Result
     if !review_threads_resolved(repo, number).await? || !review_gate(&reviews, &expected) {
         return Ok(false);
     }
-    let mut local_evidence = None;
+    // Bind both merge modes to the actual commit object, not just an
+    // echoed HEAD in PR/check metadata. Local proof must use this tree too.
+    let commit = ghj(&["api", &format!("repos/{repo}/git/commits/{head}")], 45).await?;
+    let Some(tree) = commit_tree_for_head(&commit, &head) else {
+        return Ok(false);
+    };
     if mode == MergeMode::Local {
         // A árvore testada tem de já conter a main atual como ancestral.
         // Caso contrário, o update-branch cria um commit normal (sem force-push),
@@ -1876,17 +1881,12 @@ async fn try_one(a: &Ax, repo: &str, listed: &Value, assessed: &Value) -> Result
             return Ok(false);
         }
 
-        let commit = ghj(&["api", &format!("repos/{repo}/git/commits/{head}")], 45).await?;
-        let Some(tree) = commit_tree_for_head(&commit, &head) else {
-            return Ok(false);
-        };
         if !current_local_proof(&a.db, repo, number, activation, &head, base_sha, tree)
             .map_err(|error| format!("local merge proof database unavailable: {error}"))?
         {
             queue_recheck(a, repo, number, &head, base_sha, &detail);
             return Ok(false);
         }
-        local_evidence = Some((activation.to_string(), tree.to_string()));
     }
 
     // Reconfirmar a configuração e os SHAs imediatamente antes de um ato mutável.
@@ -1914,6 +1914,10 @@ async fn try_one(a: &Ax, repo: &str, listed: &Value, assessed: &Value) -> Result
         let (checks, statuses) = all_checks(repo, &head).await?;
         let branch = ghj(&["api", &format!("repos/{repo}/branches/{base}")], 40).await?;
         let (mode, protection) = merge_mode(repo, base, &branch, local_enabled).await?;
+        let current_commit = ghj(&["api", &format!("repos/{repo}/git/commits/{head}")], 45).await?;
+        if commit_tree_for_head(&current_commit, &head) != Some(tree) {
+            return Err("PR commit tree unavailable or inconsistent before merge".into());
+        }
         let pr = ghj(&["api", &format!("repos/{repo}/pulls/{number}")], 40).await?;
         if pr["changed_files"].as_u64() != Some(changed) {
             return Err("PR file count changed before merge".into());
@@ -1939,12 +1943,11 @@ async fn try_one(a: &Ax, repo: &str, listed: &Value, assessed: &Value) -> Result
     if a.hold("watcher") || !merge_policy_enabled(&a.db, repo, mode)? {
         return Ok(false);
     }
-    if let Some((activation, tree)) = local_evidence {
-        if !current_local_proof(&a.db, repo, number, &activation, &head, base_sha, &tree)
+    if mode == MergeMode::Local
+        && !current_local_proof(&a.db, repo, number, activation, &head, base_sha, tree)
             .map_err(|error| format!("final local merge proof unavailable: {error}"))?
-        {
-            return Ok(false);
-        }
+    {
+        return Ok(false);
     }
     if !update_policy_allows(a, repo, number, mode == MergeMode::Local, activation)? {
         return Ok(false);
