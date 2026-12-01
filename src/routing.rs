@@ -192,13 +192,16 @@ pub fn adaptive_fixer(
             continue;
         };
         let provider = crate::prov::parse(model).0;
-        if !matches!(provider, "cc" | "codex")
-            || model.starts_with("ollama:")
+        if !support_subscription(model)
+            || !matches!(provider, "cc" | "codex")
             || !independent_model(model, &reviewer)
         {
             continue;
         }
-        if !candidates.contains(&model) && subscription_available(a, model) {
+        if !candidates.contains(&model)
+            && subscription_available(a, model)
+            && (!job.opt() || !a.codex_low_priority_blocked(model))
+        {
             candidates.push(model);
         }
     }
@@ -750,6 +753,80 @@ mod adaptive_tests {
             adaptive_support(&a, "guard", "codex:"),
             Err(X::Lim(_))
         ));
+    }
+
+    #[test]
+    fn adaptive_optimization_respects_quota_and_explicit_author_routes() {
+        let a = std::sync::Arc::new(App::new(
+            crate::db::Db::mem(),
+            std::env::temp_dir(),
+            1,
+            "apollo-office".into(),
+        ));
+        let ordinary = crate::db::Job::of(json!({"id":1,"repo":"o/r","kind":"fix","d":{}}));
+        let opt = crate::db::Job::of(json!({"id":2,"repo":"o/r","kind":"fix","d":{"opt":true}}));
+        a.db.ks(
+            "set",
+            &json!({"adaptive_routing":true,"big":true,"codex_forecast_deferral":true,
+                "md":{"fixer":"codex:","big":"cc:sonnet","reviewer":"cc:haiku"}}),
+        );
+        let at = crate::db::now();
+        *a.codex_usage.lock().unwrap() = json!({
+            "status":"ok","updated_at":at,
+            "five_hour":{"remaining":60,"resets_at":at/1000+3600},
+            "weekly":{"remaining":60,"resets_at":at/1000+86400},
+            "weekly_forecast":{"status":"at_risk","estimated":true,
+                "method":"recent_24h","observed_hours":4.0,
+                "projected_exhaust_at":at/1000+7200}
+        });
+        let chosen = adaptive_fixer(&a, &opt, "codex:", false, 0)
+            .unwrap()
+            .unwrap();
+        assert_eq!(chosen["model"], "cc:sonnet");
+        assert_eq!(chosen["reason"], "preferred_unavailable_or_not_independent");
+        assert_eq!(
+            adaptive_fixer(&a, &ordinary, "codex:", false, 0)
+                .unwrap()
+                .unwrap()["model"],
+            "codex:"
+        );
+        a.codex_usage.lock().unwrap()["weekly_forecast"]["status"] = json!("on_track");
+        assert_eq!(
+            adaptive_fixer(&a, &opt, "codex:", false, 0)
+                .unwrap()
+                .unwrap()["model"],
+            "codex:"
+        );
+        a.codex_usage.lock().unwrap()["five_hour"]["remaining"] = json!(10);
+        assert_eq!(
+            adaptive_fixer(&a, &opt, "codex:", false, 0)
+                .unwrap()
+                .unwrap()["model"],
+            "cc:sonnet"
+        );
+        for unsupported in [
+            "unknown:sonnet",
+            "ollama:qwen3:8b",
+            "openai:gpt-6",
+            "garbage",
+        ] {
+            a.db.ks(
+                "set",
+                &json!({"adaptive_routing":true,"big":true,
+                    "md":{"fixer":"codex:","big":unsupported,"reviewer":"cc:haiku"}}),
+            );
+            assert!(matches!(
+                adaptive_fixer(&a, &opt, "codex:", false, 0),
+                Err(X::Lim(_))
+            ));
+        }
+        a.codex_usage.lock().unwrap()["status"] = json!("stale");
+        assert_eq!(
+            adaptive_fixer(&a, &opt, "codex:", false, 0)
+                .unwrap()
+                .unwrap()["model"],
+            "codex:"
+        );
     }
 
     #[test]
