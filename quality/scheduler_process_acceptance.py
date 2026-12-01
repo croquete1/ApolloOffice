@@ -435,8 +435,8 @@ print(json.dumps({"id":2,"result":json.loads(Path(sys.argv[0]).with_name("quota.
             assert policy["fresh"] is True and policy["scope"] == "codex_background", policy
             configured = request("/api/cfg")["set"]
             assert configured["codex_forecast_deferral"] is enabled
-            for key, value in settings.items():
-                assert configured[key] == value, key
+            for key in ("codex_hunt_reserve_percent", "tokday", "budday", "md"):
+                assert configured[key] == original[key], key
             with closing(db_connection(root)) as db:
                 assert db.execute("select count(*) from jobs").fetchone() == (0,)
                 assert db.execute("select count(*) from cost").fetchone() == (0,)
@@ -444,6 +444,11 @@ print(json.dumps({"id":2,"result":json.loads(Path(sys.argv[0]).with_name("quota.
 
         with running(binary, root, env, port=port) as process:
             wait_for(root, process, observed, "quota RPC startup")
+            original = request("/api/cfg")["set"]
+            for key in ("codex_hunt_reserve_percent", "tokday", "budday"):
+                assert original[key] == settings[key], key
+            for role, model in settings["md"].items():
+                assert original["md"][role] == model, role
             assert verify(None, False)["weekly_forecast"]["status"] == "at_risk"
             request("/api/set", {"codex_forecast_deferral": True})
             assert verify("forecast_risk", True)["weekly"]["remaining"] == 50
