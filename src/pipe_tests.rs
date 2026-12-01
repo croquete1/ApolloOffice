@@ -925,7 +925,10 @@ mod t {
     #[test]
     fn approval_publication_preserves_cancellation_and_complete_preview() {
         let db = crate::db::Db::mem();
-        db.run("insert into jobs(id,st,kind) values(1,'ready','fix')", pa![]);
+        // Exercise the production job constructor: repo, num and t0 must
+        // survive the identity check, rather than relying on NULL defaults.
+        db.run("insert into rp(full) values('o/r')",pa![]);
+        assert_eq!(db.jnew("o/r",12,"fix","Fixture","","ready","",json!({}),None,0.0),1);
         let a = std::sync::Arc::new(crate::app::App::new(
             db,
             std::env::temp_dir(),
@@ -965,6 +968,34 @@ mod t {
         assert_eq!(a.db.jg(1).unwrap().d["pt"], "complete preview");
         assert!(publish_approval(&a,&j,"repeated").is_err());
         assert_eq!(a.db.jg(1).unwrap().why,"waiting");
+    }
+
+    #[test]
+    fn approval_preview_rejects_incomplete_or_changed_job_identity() {
+        let db = crate::db::Db::mem();
+        db.run("insert into jobs(id,st,kind) values(1,'ready','fix')",pa![]);
+        let mut j = db.jg(1).unwrap();
+        j.d["pt"] = json!("complete preview");
+        let before = db.try_all("select * from jobs where id=1",pa![]).unwrap();
+        assert!(persist_approval_preview(&db,&j,"waiting").is_err());
+        assert_eq!(db.try_all("select * from jobs where id=1",pa![]).unwrap(),before);
+        db.run("insert into rp(full) values('o/r')",pa![]);
+        let id = db.jnew("o/r",12,"fix","Fixture","","ready","",json!({}),None,0.0);
+        let mut j = db.jg(id).unwrap();
+        j.d["pt"] = json!("complete preview");
+        for (sql,restore) in [
+            ("update jobs set repo='other/r' where id=2","update jobs set repo='o/r' where id=2"),
+            ("update jobs set num=13 where id=2","update jobs set num=12 where id=2"),
+            ("update jobs set t0=t0+1 where id=2","update jobs set t0=t0-1 where id=2"),
+        ] {
+            db.run(sql,pa![]);
+            let before = db.try_all("select * from jobs where id=2",pa![]).unwrap();
+            assert!(persist_approval_preview(&db,&j,"waiting").is_err(),"{sql}");
+            assert_eq!(db.try_all("select * from jobs where id=2",pa![]).unwrap(),before);
+            db.run(restore,pa![]);
+        }
+        persist_approval_preview(&db,&j,"waiting").unwrap();
+        assert_eq!(db.jg(id).unwrap().d["pt"],"complete preview");
     }
 
     #[test]
