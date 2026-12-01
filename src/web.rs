@@ -1451,18 +1451,29 @@ fn admit_report(
     use rusqlite::OptionalExtension;
     let storage = |error: rusqlite::Error| {
         eprintln!("report admission: {error}");
-        (StatusCode::SERVICE_UNAVAILABLE, "report storage unavailable".to_string())
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "report storage unavailable".to_string(),
+        )
     };
     let conflict = || (StatusCode::CONFLICT, "report admission changed".to_string());
     let mut c = db.0.lock().unwrap();
-    let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+    let tx = c
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .map_err(storage)?;
-    let enabled = || tx.query_row(
-        "select exists(select 1 from rp where full=? and on_=1)",
-        [repo], |row| row.get::<_, bool>(0),
-    ).map_err(storage);
+    let enabled = || {
+        tx.query_row(
+            "select exists(select 1 from rp where full=? and on_=1)",
+            [repo],
+            |row| row.get::<_, bool>(0),
+        )
+        .map_err(storage)
+    };
     if !enabled()? {
-        return Err((StatusCode::BAD_REQUEST, "this repository is not added to the office or is switched off".into()));
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "this repository is not added to the office or is switched off".into(),
+        ));
     }
     let fp = data["ext"]["fp"].as_str().unwrap_or("");
     let duplicate: Option<(i64, String)> = if issue > 0 {
@@ -1474,8 +1485,11 @@ fn admit_report(
         tx.query_row(
             "select id,d from jobs where repo=? and json_extract(d,'$.api')=1
              and json_extract(d,'$.ext.fp')=? and st not in ('done','drop') order by id limit 1",
-            rusqlite::params![repo, fp], |row| Ok((row.get(0)?, row.get(1)?)),
-        ).optional().map_err(storage)?
+            rusqlite::params![repo, fp],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .map_err(storage)?
     } else {
         None
     };
@@ -1489,10 +1503,12 @@ fn admit_report(
             let count = current["ext"]["n"].as_i64().unwrap_or(1);
             current["ext"]["n"] = json!(count.checked_add(1).ok_or_else(conflict)?);
             let expected = current.to_string();
-            let changed = tx.execute(
-                "update jobs set d=?,t1=? where id=? and d=? and st not in ('done','drop')",
-                rusqlite::params![expected, now(), id, raw],
-            ).map_err(storage)?;
+            let changed = tx
+                .execute(
+                    "update jobs set d=?,t1=? where id=? and d=? and st not in ('done','drop')",
+                    rusqlite::params![expected, now(), id, raw],
+                )
+                .map_err(storage)?;
             let exact = tx.query_row(
                 "select exists(select 1 from jobs where id=? and repo=? and d=? and st not in ('done','drop'))",
                 rusqlite::params![id, repo, expected], |row| row.get::<_, bool>(0),
@@ -1509,25 +1525,35 @@ fn admit_report(
         [], |row| row.get(0),
     ).map_err(storage)?;
     if count >= 20 {
-        return Err((StatusCode::TOO_MANY_REQUESTS, "20 reports are already open, try again later".into()));
+        return Err((
+            StatusCode::TOO_MANY_REQUESTS,
+            "20 reports are already open, try again later".into(),
+        ));
     }
-    let url = if issue > 0 { format!("https://github.com/{repo}/issues/{issue}") }
-              else { format!("https://github.com/{repo}") };
+    let url = if issue > 0 {
+        format!("https://github.com/{repo}/issues/{issue}")
+    } else {
+        format!("https://github.com/{repo}")
+    };
     let at = now();
     let raw = data.to_string();
-    let changed = tx.execute(
-        "insert into jobs(repo,num,kind,title,url,st,why,d,prio,t0,t1)
+    let changed = tx
+        .execute(
+            "insert into jobs(repo,num,kind,title,url,st,why,d,prio,t0,t1)
          values(?,?,'fix',?,?,'vet',?,?,-0.7,?,?)",
-        rusqlite::params![repo, issue, title, url, why, raw, at, at],
-    ).map_err(storage)?;
+            rusqlite::params![repo, issue, title, url, why, raw, at, at],
+        )
+        .map_err(storage)?;
     let id = tx.last_insert_rowid();
-    let exact = tx.query_row(
-        "select exists(select 1 from jobs where id=? and repo=? and num=? and kind='fix'
+    let exact = tx
+        .query_row(
+            "select exists(select 1 from jobs where id=? and repo=? and num=? and kind='fix'
          and title=? and url=? and st='vet' and why=? and d=? and pr is null
          and prio=-0.7 and t0=? and t1=?)",
-        rusqlite::params![id, repo, issue, title, url, why, raw, at, at],
-        |row| row.get::<_, bool>(0),
-    ).map_err(storage)?;
+            rusqlite::params![id, repo, issue, title, url, why, raw, at, at],
+            |row| row.get::<_, bool>(0),
+        )
+        .map_err(storage)?;
     if changed != 1 || id <= 0 || !exact || !enabled()? {
         return Err(conflict());
     }
@@ -1553,13 +1579,22 @@ fn rep(a: &Ax, b: &Value) -> Result<Value, (StatusCode, String)> {
         if n <= 0 {
             return bad("issue must be a positive number");
         }
-        let why = format!("sent through the API{}", if src.is_empty() {
-            String::new()
-        } else {
-            format!(" by {src}")
-        });
-        let (id, new) = admit_report(&a.db, &r, n, &format!("Issue #{n}"), &why,
-            &json!({"api":1,"gi":true}))?;
+        let why = format!(
+            "sent through the API{}",
+            if src.is_empty() {
+                String::new()
+            } else {
+                format!(" by {src}")
+            }
+        );
+        let (id, new) = admit_report(
+            &a.db,
+            &r,
+            n,
+            &format!("Issue #{n}"),
+            &why,
+            &json!({"api":1,"gi":true}),
+        )?;
         if !new {
             return Ok(json!({"id":id,"new":false}));
         }
@@ -1606,7 +1641,14 @@ fn rep(a: &Ax, b: &Value) -> Result<Value, (StatusCode, String)> {
     if !lg.is_empty() {
         body.push_str(&format!("\n\nLogs:\n```\n{}\n```", cut(lg, 20000)));
     }
-    let why = format!("reported{}", if src.is_empty() { String::new() } else { format!(" by {src}") });
+    let why = format!(
+        "reported{}",
+        if src.is_empty() {
+            String::new()
+        } else {
+            format!(" by {src}")
+        }
+    );
     let data = json!({"api":1,"ext":{"src":if src.is_empty() {"an external tool".to_string()} else {src.clone()},"where":wh,"fp":fp},"title":ti,"body":body});
     let (id, new) = admit_report(&a.db, &r, 0, &ti, &why, &data)?;
     if !new {
@@ -3843,21 +3885,80 @@ mod t {
             assert_eq!(db.n("select on_ from rp where full='o/r'",pa![]),1);
             db.run("drop trigger fault",pa![]);
         }
-        let (id, new) = admit_report(&db,"o/r",0,"t","reported",&data).unwrap();
+        let (id, new) = admit_report(&db, "o/r", 0, "t", "reported", &data).unwrap();
         assert!(new);
         db.0.lock().unwrap().execute_batch(
             "create trigger fault after update on jobs begin update jobs set d=old.d where id=new.id; end"
         ).unwrap();
-        assert!(admit_report(&db,"o/r",0,"t","reported",&data).is_err());
-        assert_eq!(db.jg(id).unwrap().d,data);
-        db.run("drop trigger fault",pa![]);
+        assert!(admit_report(&db, "o/r", 0, "t", "reported", &data).is_err());
+        assert_eq!(db.jg(id).unwrap().d, data);
+        db.run("drop trigger fault", pa![]);
         for issue in 1..20 {
-            assert!(admit_report(&db,"o/r",issue,"t","reported",&json!({"api":1})).unwrap().1);
+            assert!(
+                admit_report(&db, "o/r", issue, "t", "reported", &json!({"api":1}))
+                    .unwrap()
+                    .1
+            );
         }
-        assert_eq!(admit_report(&db,"o/r",20,"t","reported",&json!({"api":1})).unwrap_err().0,StatusCode::TOO_MANY_REQUESTS);
-        assert_eq!(admit_report(&db,"o/r",0,"t","reported",&data).unwrap(),(id,false));
-        assert_eq!(db.jg(id).unwrap().d["ext"]["n"],2);
+        assert_eq!(
+            admit_report(&db, "o/r", 20, "t", "reported", &json!({"api":1}))
+                .unwrap_err()
+                .0,
+            StatusCode::TOO_MANY_REQUESTS
+        );
+        assert_eq!(
+            admit_report(&db, "o/r", 0, "t", "reported", &data).unwrap(),
+            (id, false)
+        );
+        assert_eq!(db.jg(id).unwrap().d["ext"]["n"], 2);
+        assert_eq!(db.n("select count(*) from jobs", pa![]), 20);
+    }
+
+    #[test]
+    fn report_admission_serializes_independent_connections() {
+        let path = std::env::temp_dir().join(format!("apollo-report-race-{}", rand::random::<u64>()));
+        std::fs::create_dir(&path).unwrap();
+        let file = path.join("state.db");
+        let db = crate::db::Db::open(&file).unwrap();
+        db.run("insert into rp(full,on_) values('o/r',1)", pa![]);
+        let data = json!({"api":1});
+        for issue in 1..20 {
+            admit_report(&db, "o/r", issue, "t", "reported", &data).unwrap();
+        }
+        let left = crate::db::Db::open(&file).unwrap();
+        let right = crate::db::Db::open(&file).unwrap();
+        right.0.lock().unwrap().busy_timeout(std::time::Duration::ZERO).unwrap();
+        {
+            let mut connection = left.0.lock().unwrap();
+            let tx = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).unwrap();
+            assert_eq!(admit_report(&right, "o/r", 20, "t", "reported", &data).unwrap_err().0,StatusCode::SERVICE_UNAVAILABLE);
+            tx.rollback().unwrap();
+        }
+        assert_eq!(db.n("select count(*) from jobs", pa![]), 19);
+        right.0.lock().unwrap().busy_timeout(std::time::Duration::from_secs(5)).unwrap();
+        let barrier = std::sync::Barrier::new(2);
+        let (a,b) = std::thread::scope(|scope| {
+            let first = scope.spawn(|| {
+                barrier.wait();
+                admit_report(&left,"o/r",20,"t","reported",&data)
+            });
+            let second = scope.spawn(|| {
+                barrier.wait();
+                admit_report(&right,"o/r",21,"t","reported",&data)
+            });
+            (first.join().unwrap(),second.join().unwrap())
+        });
+        assert_ne!(a.is_ok(),b.is_ok());
+        let rejected = if a.is_err() { a.unwrap_err() } else { b.unwrap_err() };
+        assert_eq!(rejected.0,StatusCode::TOO_MANY_REQUESTS);
         assert_eq!(db.n("select count(*) from jobs",pa![]),20);
+        std::mem::drop(left);
+        std::mem::drop(right);
+        std::mem::drop(db);
+        let reopened = crate::db::Db::open(&file).unwrap();
+        assert_eq!(reopened.n("select count(*) from jobs",pa![]),20);
+        std::mem::drop(reopened);
+        std::fs::remove_dir_all(path).unwrap();
     }
 
     #[test]
