@@ -285,6 +285,9 @@ const SCOUT_CURRENT_SQL: &str = "select count(*) from github_issues i join rp r 
      json_type(k.v,'$.at')='integer' and json_extract(k.v,'$.at')=?4
      and json_type(k.v,'$.error')='null' and json_type(k.v,'$.error_at')='null'
      and json_type(k.v,'$.truncated')='false'
+     and (json_type(k.v,'$.ticket') is null or exists(
+          select 1 from kv a where a.k='iscan_attempt:'||i.repo
+          and a.v=json_quote(json_extract(k.v,'$.ticket'))))
      else 0 end";
 
 // Test the common inventory predicate independently of writes.
@@ -508,6 +511,13 @@ async fn scout1(a: &Ax) -> R<()> {
         // Order observations by when I/O starts, not when a late result
         // happens to finish. Both success and failure use this same timestamp.
         let scan_started = now();
+        let ticket = match a.db.begin_issue_scan(&r) {
+            Ok(ticket) => ticket,
+            Err(error) => {
+                a.say("scout", &format!("{r}: falha ao iniciar scan: {error}"), None);
+                continue;
+            }
+        };
         let is = match crate::gh::open_issues(&r).await {
             Ok(items) => items,
             Err(error) => {
@@ -515,7 +525,12 @@ async fn scout1(a: &Ax) -> R<()> {
                 if !scout_repo_enabled(a, &r) {
                     continue;
                 }
-                if let Err(db_error) = a.db.record_issue_scan_failure(&r, &error, scan_started) {
+                if let Err(db_error) = a.db.record_issue_scan_failure_with_ticket(
+                    &r,
+                    &error,
+                    scan_started,
+                    Some(&ticket),
+                ) {
                     a.say(
                         "scout",
                         &format!("{r}: falha ao guardar erro de sincronização: {db_error}"),
@@ -530,7 +545,9 @@ async fn scout1(a: &Ax) -> R<()> {
                 continue;
             }
         };
-        if let Err(error) = a.db.replace_issue_snapshot(&r, &is, scan_started) {
+        if let Err(error) =
+            a.db.replace_issue_snapshot_with_ticket(&r, &is, scan_started, Some(&ticket))
+        {
             a.say(
                 "scout",
                 &format!("{r}: falha ao guardar snapshot de issues: {error}"),
