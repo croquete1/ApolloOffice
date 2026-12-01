@@ -3907,11 +3907,8 @@ mod t {
             47304,
             "apollo-office".into(),
         ));
-        for (id, started, finished) in [
-            (5, at, at - 1),
-            (6, at, at + 86_400_000),
-            (7, at, at + 1),
-        ] {
+        for (id, started, finished) in [(5, at, at - 1), (6, at, at + 86_400_000), (7, at, at + 1)]
+        {
             let job = a.db.jnew(
                 "o/r",
                 id,
