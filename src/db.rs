@@ -828,12 +828,18 @@ impl Db {
     ) -> rusqlite::Result<()> {
         let invalid = || rusqlite::Error::InvalidQuery;
         let repo = prior["repo"].as_str().ok_or_else(invalid)?;
-        let number = prior["num"].as_i64().filter(|n| *n > 0).ok_or_else(invalid)?;
+        let number = prior["num"]
+            .as_i64()
+            .filter(|n| *n > 0)
+            .ok_or_else(invalid)?;
         let old_state = prior["st"].as_str().ok_or_else(invalid)?;
         let old_updated = prior["upd"].as_str();
         let (state, updated, base) = target;
         if remote["number"] != number
-            || !matches!((old_state, state), ("open", "open" | "closed" | "merged") | ("merged", "merged"))
+            || !matches!(
+                (old_state, state),
+                ("open", "open" | "closed" | "merged") | ("merged", "merged")
+            )
             || !prior["d"].is_object()
         {
             return Err(invalid());
@@ -853,18 +859,22 @@ impl Db {
         {
             return Err(invalid());
         }
-        let (title, merged, expected): (Option<String>, Option<String>, String) =
-            if old_state == "merged" {
-                let expected = tx.query_row(
-                    "select json_set(?1,'$.base',?2,'$.default_branch',?3)",
-                    rusqlite::params![raw, base, default_branch],
-                    |r| r.get(0),
-                )?;
-                (old_title, old_merged, expected)
-            } else {
-                let head = remote["headRefOid"].as_str().filter(|s| valid_git_sha(s)).unwrap_or("");
-                let base_sha = remote["baseRefOid"].as_str();
-                let expected = tx.query_row(
+        let (title, merged, expected): (Option<String>, Option<String>, String) = if old_state
+            == "merged"
+        {
+            let expected = tx.query_row(
+                "select json_set(?1,'$.base',?2,'$.default_branch',?3)",
+                rusqlite::params![raw, base, default_branch],
+                |r| r.get(0),
+            )?;
+            (old_title, old_merged, expected)
+        } else {
+            let head = remote["headRefOid"]
+                .as_str()
+                .filter(|s| valid_git_sha(s))
+                .unwrap_or("");
+            let base_sha = remote["baseRefOid"].as_str();
+            let expected = tx.query_row(
                     "select json_set(?1,'$.base',?2,'$.default_branch',?3,
                      '$.comment_seen_at',case when json_extract(?1,'$.watcher_head') is not ?4
                      or json_extract(?1,'$.watcher_base_sha') is not ?5 then null
@@ -872,13 +882,17 @@ impl Db {
                     rusqlite::params![raw, base, default_branch, head, base_sha],
                     |r| r.get(0),
                 )?;
-                (Some(remote["title"].as_str().unwrap_or("").to_string()),
-                 remote["mergedAt"].as_str().map(String::from), expected)
-            };
+            (
+                Some(remote["title"].as_str().unwrap_or("").to_string()),
+                remote["mergedAt"].as_str().map(String::from),
+                expected,
+            )
+        };
         if tx.execute(
             "update prs set st=?3,title=?4,upd=?5,merged=?6,d=?7 where repo=?1 and num=?2",
             rusqlite::params![repo, number, state, title, updated, merged, expected],
-        )? != 1 {
+        )? != 1
+        {
             return Err(invalid());
         }
         let persisted: bool = tx.query_row(
@@ -3129,12 +3143,16 @@ mod tests {
         db.run("insert into rp(full,on_) values('o/r',1)", pa![]);
         db.run(
             "insert into prs(repo,num,st,title,upd,d) values('o/r',1,'open','old','t',?)",
-            pa![json!({"watcher_head":head,"watcher_base_sha":base,"comment_seen_at":"t"}).to_string()],
+            pa![
+                json!({"watcher_head":head,"watcher_base_sha":base,"comment_seen_at":"t"})
+                    .to_string()
+            ],
         );
         let snapshot = || db.try_all("select * from prs", pa![]).unwrap().remove(0);
         let prior = snapshot();
         let remote = json!({"number":1,"title":"new","headRefOid":next,"baseRefOid":base});
-        let persist = || db.persist_watcher_pr_metadata(&prior, &remote, ("open", "t", "main"), "main");
+        let persist =
+            || db.persist_watcher_pr_metadata(&prior, &remote, ("open", "t", "main"), "main");
         db.run("update prs set d=json_set(d,'$.extra','keep')", pa![]);
         let before = snapshot();
         for sql in [
@@ -3163,13 +3181,17 @@ mod tests {
         let snapshot = || db.try_all("select * from prs", pa![]).unwrap().remove(0);
         let prior = snapshot();
         let remote = json!({"number":1});
-        let persist = || db.persist_watcher_pr_metadata(&prior, &remote, ("merged", "new", "main"), "main");
+        let persist =
+            || db.persist_watcher_pr_metadata(&prior, &remote, ("merged", "new", "main"), "main");
         db.0.lock().unwrap().execute_batch(
             "create trigger fault after update of d on prs begin update prs set upd=old.upd where repo=new.repo and num=new.num; end",
         ).unwrap();
         assert!(persist().is_err());
         assert_eq!(snapshot(), prior);
-        db.0.lock().unwrap().execute_batch("drop trigger fault").unwrap();
+        db.0.lock()
+            .unwrap()
+            .execute_batch("drop trigger fault")
+            .unwrap();
         persist().unwrap();
         let saved = snapshot();
         assert_eq!(saved["upd"], "new");
