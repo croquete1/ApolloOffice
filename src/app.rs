@@ -850,7 +850,7 @@ mod quota_reservation_tests {
                     }
                     acquired.wait();
                     release.wait();
-                    drop(permit);
+                    std::mem::drop(permit);
                 });
             }
             start.wait();
