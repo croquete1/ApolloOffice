@@ -504,10 +504,11 @@ def scout_pagination_scenario(source_binary):
                 return json.loads(db.execute("select v from kv where k='iscan:o/r'").fetchone()[0])
 
         for phase in ("page-failure", "drift", "duplicate", "rate-limit", "missing-body", "stale-success", "stable"):
-            # Clear only diagnostics so each negative phase must produce a
-            # fresh failure receipt; retain the prior successful observation.
-            with closing(db_connection(root)) as db, db:
-                db.execute("update kv set v=json_set(v,'$.error',null,'$.error_at',null) where k='iscan:o/r'")
+            # Isolate negative phases, but let the final stable scan clear the
+            # concurrent failure itself. Otherwise recovery would not be proved.
+            if phase != "stable":
+                with closing(db_connection(root)) as db, db:
+                    db.execute("update kv set v=json_set(v,'$.error',null,'$.error_at',null) where k='iscan:o/r'")
             with running(binary, root, {**env, "SCOUT_PAGINATION_PHASE": phase}) as process:
                 deadline = time.monotonic() + 45
                 while True:
