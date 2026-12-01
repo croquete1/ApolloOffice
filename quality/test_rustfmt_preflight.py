@@ -96,6 +96,19 @@ class RustfmtPreflightTests(unittest.TestCase):
         git("add", "a.rs")
         require_staged_format_snapshot(self.root)
         self.assertEqual(git("diff", "--name-only").stdout, b"")
+        config = self.root / "rustfmt.toml"
+        config.write_text("max_width = 80\n", encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "restage explicitly"):
+            require_staged_format_snapshot(self.root)
+        git("add", "rustfmt.toml")
+        require_staged_format_snapshot(self.root)
+        config.write_text("max_width = 100\n", encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "restage explicitly"):
+            require_staged_format_snapshot(self.root)
+        git("add", "rustfmt.toml")
+        require_staged_format_snapshot(self.root)
+        git("reset", "-q", "HEAD", "--", "rustfmt.toml")
+        config.unlink()
         path.write_text("fn main() {}\n", encoding="utf-8")
         git("reset", "-q", "HEAD", "--", "a.rs")
         require_staged_format_snapshot(self.root)

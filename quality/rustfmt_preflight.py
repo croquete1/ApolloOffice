@@ -29,7 +29,11 @@ def require_staged_format_snapshot(root):
     unstaged = subprocess.run(
         ["git", "diff", *options], cwd=root, check=True, capture_output=True,
     ).stdout
-    if set(staged.split(b"\0")) & (set(unstaged.split(b"\0")) - {b""}):
+    untracked = subprocess.run(
+        ["git", "ls-files", "--others", "--exclude-standard", "-z", "--", *FORMAT_PATHS],
+        cwd=root, check=True, capture_output=True,
+    ).stdout
+    if unstaged or untracked:
         raise ValueError("Staged formatting inputs differ from the checked worktree; review and restage explicitly")
 
 
