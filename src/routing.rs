@@ -397,12 +397,13 @@ fn valid_hash(value: &Value, length: usize) -> bool {
 }
 
 pub fn lessons(a: &Ax) -> Result<Vec<Value>, String> {
-    let rows = a.db.try_all(
-        "select k,v from kv where k like 'lesson:%'
+    let rows =
+        a.db.try_all(
+            "select k,v from kv where k like 'lesson:%'
          order by case when json_valid(v) then json_extract(v,'$.t') end desc,k limit 100",
-        vec![],
-    )
-    .map_err(|e| e.to_string())?;
+            vec![],
+        )
+        .map_err(|e| e.to_string())?;
     let at = crate::db::now();
     Ok(rows
         .into_iter()
