@@ -241,7 +241,9 @@ def scenario(source_binary, lost=False, revoke=False, failure=None, negative_gro
                              and len(list(root.glob(f"{stage}-checks-*"))) >= 2
                              and len(list(root.glob(f"{stage}-reviews-*"))) >= 2
                              and len(list(root.glob(f"{stage}-threads-*"))) >= 2
-                             and len(list(root.glob(f"{stage}-protection-*"))) >= 2,
+                             and len(list(root.glob(f"{stage}-protection-*"))) >= 2
+                             and (read_value(root, "steward:merge_error:o/r") or {}).get("reason")
+                             == "PR commit tree unavailable or inconsistent before merge",
                              stage)
                 assert not list(root.glob(f"{stage}-mutation-*"))
                 assert not (root / "merged").exists()

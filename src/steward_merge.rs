@@ -1391,6 +1391,30 @@ fn persist_merge_receipt(
     if !exact {
         return Err(rusqlite::Error::InvalidQuery);
     }
+    // A confirmed merge resolves a previous merge-gate diagnostic for
+    // this PR only. Keep other PRs' and reconciliation diagnostics.
+    use rusqlite::OptionalExtension;
+    let error_key = format!("steward:merge_error:{}", expected.repo);
+    let diagnostic: Option<String> = tx
+        .query_row("select v from kv where k=?", [&error_key], |row| row.get(0))
+        .optional()?;
+    if let Some(raw) = diagnostic.filter(|value| {
+        serde_json::from_str::<Value>(value)
+            .is_ok_and(|error| error["pr"] == expected.number && error["phase"] == "merge")
+    }) {
+        let deleted = tx.execute(
+            "delete from kv where k=? and v=?",
+            rusqlite::params![error_key, raw],
+        )?;
+        let remains: bool = tx.query_row(
+            "select exists(select 1 from kv where k=? and v=?)",
+            rusqlite::params![error_key, raw],
+            |row| row.get(0),
+        )?;
+        if deleted != 1 || remains {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
+    }
     tx.commit()?;
     crate::app::chg();
     Ok(())
@@ -2465,6 +2489,9 @@ mod tests {
             "insert into prs(repo,num,st,d) values(?,?,'open','{}')",
             pa![e.repo.to_string(), e.number],
         );
+        let error_key = format!("steward:merge_error:{}", e.repo);
+        let diagnostic = json!({"pr":e.number,"phase":"merge","reason":"tree mismatch"});
+        db.ks(&error_key, &diagnostic);
         for sql in [
             "create trigger merge_bad before update of st on prs
              when new.st='merged' begin select raise(ignore); end",
@@ -2472,9 +2499,12 @@ mod tests {
              when new.k like 'steward:merged:%' begin
                update kv set v='{}' where k=new.k;
              end",
+            "create trigger merge_bad before delete on kv
+             when old.k like 'steward:merge_error:%' begin select raise(ignore); end",
         ] {
             db.0.lock().unwrap().execute_batch(sql).unwrap();
             assert!(persist_merge_receipt(&db, &e, &sha, &pr).is_err());
+            assert_eq!(db.kg(&error_key), diagnostic);
             assert!(db.kg(&key).is_null());
             assert_eq!(db.n("select count(*) from prs where st='open'", pa![]), 1);
             db.run("drop trigger merge_bad", pa![]);
@@ -2483,7 +2513,15 @@ mod tests {
         let receipt = db.kg(&key);
         assert_eq!(receipt["merge_sha"], sha);
         assert_eq!(receipt["merged_at"], "2026-01-01T00:00:00Z");
-        persist_merge_receipt(&db, &e, &sha, &pr).unwrap();
+        assert!(db.kg(&error_key).is_null());
+        for unrelated in [
+            json!({"pr":e.number+1,"phase":"merge","reason":"other PR"}),
+            json!({"pr":e.number,"phase":"reconciliation","reason":"branch update"}),
+        ] {
+            db.ks(&error_key, &unrelated);
+            persist_merge_receipt(&db, &e, &sha, &pr).unwrap();
+            assert_eq!(db.kg(&error_key), unrelated);
+        }
         let other_sha = "f".repeat(40);
         pr["merge_commit_sha"] = json!(other_sha);
         assert!(persist_merge_receipt(&db, &e, &other_sha, &pr).is_err());
