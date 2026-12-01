@@ -4303,6 +4303,34 @@ print(json.dumps({'type':'turn.completed','usage':{'input_tokens':10,'output_tok
         (a, id, dd, repo)
     }
 
+    // Direct RED tests must establish the same persisted checkpoint as staged_author.
+    #[cfg(unix)]
+    async fn red_fixture_commit(a: &Ax, job: &mut Job, tc: &str, tests: &[String], title: &str) -> R<Option<String>> {
+        persist_red_precommit(&a.db, job, "staged_red", json!({"test_cmd":tc,"tests":tests,"title":title,"stage":"pending"})).unwrap();
+        red_commit(a, job, tc, tests, title).await
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn red_commit_does_not_change_head_when_evidence_write_fails() {
+        let (a, id, dd, repo) = staged_fixture();
+        let mut job = a.db.jg(id).unwrap();
+        let base = job.s("base");
+        let tc = "bash t/run.sh";
+        let tests = vec!["sum".to_string()];
+        std::fs::write(repo.join("t/sum_test.sh"), RED_FAIL).unwrap();
+        persist_red_precommit(&a.db, &mut job, "staged_red", json!({"test_cmd":tc,"tests":tests,"title":"t","stage":"pending"})).unwrap();
+        a.db.0.lock().unwrap().execute_batch("create trigger fault before update on jobs begin select raise(ignore); end").unwrap();
+        assert!(matches!(red_commit(&a, &mut job, tc, &tests, "t").await, Err(X::Defer(_))));
+        let git = || String::from_utf8_lossy(&std::process::Command::new("git").args(["rev-parse","HEAD"]).current_dir(&repo).output().unwrap().stdout).trim().to_string();
+        assert_eq!(git(), base);
+        assert!(a.db.jg(id).unwrap().d["red_output"].is_null());
+        a.db.run("drop trigger fault", pa![]);
+        assert!(red_commit(&a, &mut job, tc, &tests, "t").await.unwrap().is_none());
+        assert_ne!(git(), base);
+        std::fs::remove_dir_all(dd).unwrap();
+    }
+
     #[cfg(unix)]
     const RED_FAIL: &str = "source ./add.sh\n[ \"$(add 2 3)\" = 5 ] && echo 'ok 1 - sum' || { echo 'not ok 1 - sum'; exit 1; }\n";
 
@@ -4315,7 +4343,7 @@ print(json.dumps({'type':'turn.completed','usage':{'input_tokens':10,'output_tok
         let git = |args: &[&str]| String::from_utf8_lossy(&std::process::Command::new("git").args(args).current_dir(&repo).output().unwrap().stdout).trim().to_string();
         // RED: author writes only the failing test.
         std::fs::write(repo.join("t/sum_test.sh"), RED_FAIL).unwrap();
-        let fb = red_commit(&a, &mut job, "bash t/run.sh", &["sum".to_string()], "add returns a wrong sum").await.unwrap();
+        let fb = red_fixture_commit(&a, &mut job, "bash t/run.sh", &["sum".to_string()], "add returns a wrong sum").await.unwrap();
         assert!(fb.is_none(), "RED should be accepted: {fb:?}");
         assert_eq!(git(&["rev-list", "--count", &format!("{base}..HEAD")]), "1");
         assert!(git(&["diff", "--name-only", &base, "HEAD"]).lines().all(|l| l == "t/sum_test.sh"));
@@ -4345,7 +4373,7 @@ print(json.dumps({'type':'turn.completed','usage':{'input_tokens':10,'output_tok
         let mut job = a.db.jg(id).unwrap();
         std::fs::write(repo.join("t/sum_test.sh"), RED_FAIL).unwrap();
         std::fs::write(repo.join("add.sh"), "add() { echo $(( $1 + $2 )); }\n").unwrap(); // sneaks the fix in
-        let fb = red_commit(&a, &mut job, "bash t/run.sh", &["sum".to_string()], "t").await.unwrap();
+        let fb = red_fixture_commit(&a, &mut job, "bash t/run.sh", &["sum".to_string()], "t").await.unwrap();
         assert!(fb.as_deref().unwrap_or("").contains("test files only"), "{fb:?}");
         assert_eq!(String::from_utf8_lossy(&std::process::Command::new("git").args(["rev-list", "--count", &format!("{}..HEAD", job.s("base"))]).current_dir(&repo).output().unwrap().stdout).trim(), "0", "no commit on rejection");
         std::fs::remove_dir_all(dd).unwrap();
@@ -4357,7 +4385,7 @@ print(json.dumps({'type':'turn.completed','usage':{'input_tokens':10,'output_tok
         let (a, id, dd, repo) = staged_fixture();
         let mut job = a.db.jg(id).unwrap();
         std::fs::write(repo.join("t/sum_test.sh"), "echo 'ok 1 - sum'\n").unwrap();
-        let fb = red_commit(&a, &mut job, "bash t/run.sh", &["sum".to_string()], "t").await.unwrap();
+        let fb = red_fixture_commit(&a, &mut job, "bash t/run.sh", &["sum".to_string()], "t").await.unwrap();
         assert!(fb.as_deref().unwrap_or("").contains("must fail"), "{fb:?}");
         std::fs::remove_dir_all(dd).unwrap();
     }
@@ -4370,7 +4398,7 @@ print(json.dumps({'type':'turn.completed','usage':{'input_tokens':10,'output_tok
         std::fs::write(repo.join("t/sum_test.sh"), "echo placeholder\n").unwrap();
         // A test that does not load (here a missing import) is not a real failing
         // test. Python's error text is locale-independent, unlike a shell's.
-        let fb = red_commit(&a, &mut job, "python3 -c 'import nonexistent_mod_xyz'", &["sum".to_string()], "t").await.unwrap();
+        let fb = red_fixture_commit(&a, &mut job, "python3 -c 'import nonexistent_mod_xyz'", &["sum".to_string()], "t").await.unwrap();
         assert!(fb.as_deref().unwrap_or("").contains("compile or load"), "{fb:?}");
         std::fs::remove_dir_all(dd).unwrap();
     }
@@ -4382,7 +4410,7 @@ print(json.dumps({'type':'turn.completed','usage':{'input_tokens':10,'output_tok
         let mut job = a.db.jg(id).unwrap();
         let base = job.s("base");
         std::fs::write(repo.join("t/sum_test.sh"), RED_FAIL).unwrap();
-        assert!(red_commit(&a, &mut job, "bash t/run.sh", &["sum".to_string()], "t").await.unwrap().is_none());
+        assert!(red_fixture_commit(&a, &mut job, "bash t/run.sh", &["sum".to_string()], "t").await.unwrap().is_none());
         let red_files: Vec<String> = String::from_utf8_lossy(&std::process::Command::new("git").args(["diff", "--name-only", &base, "HEAD"]).current_dir(&repo).output().unwrap().stdout).lines().map(|l| l.to_string()).collect();
         let test_commit = String::from_utf8_lossy(&std::process::Command::new("git").args(["rev-parse", "HEAD"]).current_dir(&repo).output().unwrap().stdout).trim().to_string();
         // GREEN weakens the test and adds the fix.
@@ -4399,7 +4427,7 @@ print(json.dumps({'type':'turn.completed','usage':{'input_tokens':10,'output_tok
         let (a, id, dd, repo) = staged_fixture();
         let mut job = a.db.jg(id).unwrap();
         std::fs::write(repo.join("t/sum_test.sh"), RED_FAIL).unwrap();
-        assert!(red_commit(&a, &mut job, "bash t/run.sh", &["sum".to_string()], "t").await.unwrap().is_none());
+        assert!(red_fixture_commit(&a, &mut job, "bash t/run.sh", &["sum".to_string()], "t").await.unwrap().is_none());
         let test_commit = String::from_utf8_lossy(&std::process::Command::new("git").args(["rev-parse", "HEAD"]).current_dir(&repo).output().unwrap().stdout).trim().to_string();
         std::fs::write(repo.join("add.sh"), "add() { echo 0; }\n").unwrap(); // allowlisted but not an actual fix
         let fb = green_commit(&a, &mut job, &["t/sum_test.sh".to_string()], &test_commit, "bash t/run.sh", &["sum".to_string()], "x").await.unwrap();
@@ -4483,7 +4511,7 @@ print(json.dumps({'type':'turn.completed','usage':{'input_tokens':10,'output_tok
         git(&["add", "."]);
         git(&["-c", "user.name=x", "-c", "user.email=x@y", "commit", "-qm", "test: forged"]);
         std::fs::write(repo.join("add.sh"), "add() { echo $(( $1 + $2 )); }\n").unwrap();
-        let fb = red_commit(&a, &mut job, "bash t/run.sh", &["sum".to_string()], "t").await.unwrap();
+        let fb = red_fixture_commit(&a, &mut job, "bash t/run.sh", &["sum".to_string()], "t").await.unwrap();
         assert!(fb.as_deref().unwrap_or("").contains("history changed"), "{fb:?}");
         std::fs::remove_dir_all(dd).unwrap();
     }
@@ -4495,7 +4523,7 @@ print(json.dumps({'type':'turn.completed','usage':{'input_tokens':10,'output_tok
         let mut job = a.db.jg(id).unwrap();
         let base = job.s("base");
         std::fs::write(repo.join("t/sum_test.sh"), RED_FAIL).unwrap();
-        assert!(red_commit(&a, &mut job, "bash t/run.sh", &["sum".to_string()], "t").await.unwrap().is_none());
+        assert!(red_fixture_commit(&a, &mut job, "bash t/run.sh", &["sum".to_string()], "t").await.unwrap().is_none());
         let red_files: Vec<String> = String::from_utf8_lossy(&std::process::Command::new("git").args(["diff", "--name-only", &base, "HEAD"]).current_dir(&repo).output().unwrap().stdout).lines().map(|l| l.to_string()).collect();
         let stale = String::from_utf8_lossy(&std::process::Command::new("git").args(["rev-parse", "HEAD"]).current_dir(&repo).output().unwrap().stdout).trim().to_string();
         // Author amends the committed test commit behind the controller's back.
@@ -4519,7 +4547,7 @@ print(json.dumps({'type':'turn.completed','usage':{'input_tokens':10,'output_tok
         std::fs::write(repo.join("t/sum_test.sh"), RED_FAIL).unwrap();
         let seen = changed_paths(&a, &job).await.unwrap();
         assert!(seen.iter().any(|p| p == "testkit/runner.py"), "new-dir files must be expanded: {seen:?}");
-        let fb = red_commit(&a, &mut job, "bash t/run.sh", &["sum".to_string()], "t").await.unwrap();
+        let fb = red_fixture_commit(&a, &mut job, "bash t/run.sh", &["sum".to_string()], "t").await.unwrap();
         assert!(fb.as_deref().unwrap_or("").contains("test files only"), "hidden non-test file must be caught: {fb:?}");
         std::fs::remove_dir_all(dd).unwrap();
     }
@@ -4529,7 +4557,7 @@ print(json.dumps({'type':'turn.completed','usage':{'input_tokens':10,'output_tok
     #[cfg(unix)]
     async fn red_ok(a: &Ax, job: &mut Job, repo: &std::path::Path) -> (String, Vec<String>) {
         std::fs::write(repo.join("t/sum_test.sh"), RED_FAIL).unwrap();
-        assert!(red_commit(a, job, "bash t/run.sh", &["sum".to_string()], "t").await.unwrap().is_none(), "RED fixture must be accepted");
+        assert!(red_fixture_commit(a, job, "bash t/run.sh", &["sum".to_string()], "t").await.unwrap().is_none(), "RED fixture must be accepted");
         let base = job.s("base");
         let test_commit = String::from_utf8_lossy(&std::process::Command::new("git").args(["rev-parse", "HEAD"]).current_dir(repo).output().unwrap().stdout).trim().to_string();
         let red_files: Vec<String> = String::from_utf8_lossy(&std::process::Command::new("git").args(["diff", "--name-only", &base, "HEAD"]).current_dir(repo).output().unwrap().stdout).lines().map(|l| l.to_string()).collect();
@@ -4568,7 +4596,7 @@ print(json.dumps({'type':'turn.completed','usage':{'input_tokens':10,'output_tok
         std::fs::write(repo.join("t/sum_test.sh"), RED_FAIL).unwrap();
         // The test command writes to production as a side effect.
         let tc = "printf 'add() { echo $(( $1 + $2 )); }\\n' > add.sh; bash t/run.sh";
-        let fb = red_commit(&a, &mut job, tc, &["sum".to_string()], "t").await.unwrap();
+        let fb = red_fixture_commit(&a, &mut job, tc, &["sum".to_string()], "t").await.unwrap();
         assert!(fb.as_deref().unwrap_or("").contains("non-test files"), "production mutation by test_cmd must be caught: {fb:?}");
         assert_eq!(String::from_utf8_lossy(&std::process::Command::new("git").args(["rev-list", "--count", &format!("{}..HEAD", job.s("base"))]).current_dir(&repo).output().unwrap().stdout).trim(), "0", "no commit on rejection");
         std::fs::remove_dir_all(dd).unwrap();
@@ -4586,7 +4614,7 @@ print(json.dumps({'type':'turn.completed','usage':{'input_tokens':10,'output_tok
         assert!(std::process::Command::new("git").args(["mv", "add.sh", "t/add_test.sh"]).current_dir(&repo).output().unwrap().status.success());
         let seen = changed_paths(&a, &job).await.unwrap();
         assert!(seen.iter().any(|p| p == "add.sh"), "rename origin must be surfaced: {seen:?}");
-        let fb = red_commit(&a, &mut job, "bash t/run.sh", &["sum".to_string()], "t").await.unwrap();
+        let fb = red_fixture_commit(&a, &mut job, "bash t/run.sh", &["sum".to_string()], "t").await.unwrap();
         assert!(fb.as_deref().unwrap_or("").contains("test files only"), "production rename must be rejected: {fb:?}");
         std::fs::remove_dir_all(dd).unwrap();
     }
@@ -4599,7 +4627,7 @@ print(json.dumps({'type':'turn.completed','usage':{'input_tokens':10,'output_tok
         let (a, id, dd, repo) = staged_fixture();
         let mut job = a.db.jg(id).unwrap();
         std::fs::write(repo.join("t/sum_test.sh"), RED_FAIL).unwrap();
-        let fb = red_commit(&a, &mut job, "git reset --hard HEAD~1; bash t/run.sh", &["sum".to_string()], "t").await.unwrap();
+        let fb = red_fixture_commit(&a, &mut job, "git reset --hard HEAD~1; bash t/run.sh", &["sum".to_string()], "t").await.unwrap();
         assert!(fb.as_deref().unwrap_or("").contains("only run the tests"), "git in test_cmd must be refused: {fb:?}");
         std::fs::remove_dir_all(dd).unwrap();
     }
@@ -4830,7 +4858,7 @@ print(json.dumps({'type':'turn.completed','usage':{'input_tokens':10,'output_tok
         let mut job = a.db.jg(id).unwrap();
         // RED: a real failing test under test/ (node assertion).
         std::fs::write(repo.join("test/subtraction.test.cjs"), "const {test}=require('node:test');const assert=require('node:assert/strict');const {subtract}=require('../src/calc.cjs');\ntest('subtraction',()=>assert.equal(subtract(7,3),4));\n").unwrap();
-        let red = red_commit(&a, &mut job, "npm test", &["subtraction".to_string()], "cover subtraction").await.unwrap();
+        let red = red_fixture_commit(&a, &mut job, "npm test", &["subtraction".to_string()], "cover subtraction").await.unwrap();
         assert!(red.is_none(), "RED must be accepted: {red:?}");
         let test_commit = git(&["rev-parse", "HEAD"]);
         let red_files = vec!["test/subtraction.test.cjs".to_string()];
