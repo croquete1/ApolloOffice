@@ -4314,6 +4314,22 @@ fn update_publication_matches(j: &Job, checkpoint: &Value) -> bool {
         && ci_tree_verified(&j.d,tree) && j.d["publish_tree"] == tree
 }
 
+// Validate the exact intent and job snapshot immediately before dispatch.
+fn update_dispatch_current(db: &crate::db::Db, j: &Job, checkpoint: &Value) -> rusqlite::Result<bool> {
+    if !update_publication_matches(j,checkpoint) { return Ok(false); }
+    let c = db.0.lock().unwrap();
+    c.query_row(
+        "select exists(select 1 from jobs where id=?1 and repo=?2 and num=?3 and kind=?4
+         and pr is ?5 and t0=?6 and st='submit' and d=?7)
+         and exists(select 1 from kv where k=?8 and v=?9)
+         and exists(select 1 from rp where full=?2 and on_=1)
+         and coalesce((select v from kv where k=?10),'false')='false'",
+        rusqlite::params![j.id,j.repo,j.num,j.kind,j.pr,j.t0,j.d.to_string(),
+            submit_publication_key(j),checkpoint.to_string(),format!("kill:{}",j.id)],
+        |row| row.get(0),
+    )
+}
+
 fn confirmed_update_target(j: &Job, checkpoint: &Value, remote: &Value, commit: &Value) -> bool {
     let p = &checkpoint["publication"];
     update_publication_matches(j,checkpoint)
@@ -4837,31 +4853,34 @@ async fn submit(a: &Ax, j: &mut Job) -> R<(String, i64)> {
     // Keep this exact candidate and reconcile by read-only queries before
     // allowing any further publication or stage retry.
     let lease = submit_branch_lease(&j.kind,&br,rem.as_deref(),&sha,&j.s("old"))?;
-    let update_checkpoint = if let Some(publication) = update.as_ref() {
+    let refspec = if lease.is_some() || update.is_some() {
         let imported_tree = lok(a,&j.repo,&["rev-parse",&format!("{sha}^{{tree}}")],false,60).await?;
-        tested_publication_refspec(j,&sha,&imported_tree,&br)?;
+        Some(tested_publication_refspec(j,&sha,&imported_tree,&br)?)
+    } else { None };
+    if lease.is_some() || update.is_some() {
         check_human_review_remote(j).await?;
         kill(a,j)?;
+    }
+    let update_checkpoint = if let Some(publication) = update.as_ref() {
         Some(begin_submit_publication(&a.db,j,&ti,publication,j.pr)
             .map_err(|e| X::Defer(format!("could not persist PR update intent: {e}")))?)
     } else { None };
     let push_result = if let Some(fo) = lease {
-        let imported_tree = lok(
-            a,
-            &j.repo,
-            &["rev-parse", &format!("{sha}^{{tree}}")],
-            false,
-            60,
-        ).await?;
-        let refspec = tested_publication_refspec(j, &sha, &imported_tree, &br)?;
-        if update_checkpoint.is_none() {
-            check_human_review_remote(j).await?;
-            kill(a, j)?;
+        let refspec = refspec.as_deref().ok_or_else(|| X::Defer("publication refspec unavailable; no push".into()))?;
+        if let Some(checkpoint) = update_checkpoint.as_ref() {
+            // No awaited preparation between the final local gates and push.
+            // Retain the intent if a gate fails; never treat it as permission
+            // to resend a potentially dispatched update after a restart.
+            kill(a,j)?;
+            if needs_owner_approval(a,j) || !update_dispatch_current(&a.db,j,checkpoint)
+                .map_err(|e| X::Defer(format!("PR update intent unavailable: {e}")))? {
+                return Err(X::Defer("PR update intent or authorization changed; no push".into()));
+            }
         }
         lok(
             a,
             &j.repo,
-            &["push", "-q", &fo, &url, &refspec],
+            &["push", "-q", &fo, &url, refspec],
             true,
             600,
         )
