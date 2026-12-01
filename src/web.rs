@@ -784,7 +784,11 @@ fn state(a: &Ax) -> Value {
         }
     }
     let settings = a.set();
-    let mut codex_usage = a.codex_usage.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let mut codex_usage = a
+        .codex_usage
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
     let at = now();
     codex_usage["background_policy"] =
         crate::codex_usage::background_status(&codex_usage, at, &settings);
