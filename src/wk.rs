@@ -280,8 +280,7 @@ fn scout_repo_enabled(a: &Ax, repo: &str) -> bool {
 // A completed inventory may become obsolete while Scout or Guard awaits I/O.
 // Reject a superseded receipt, disabled repository or issue no longer open.
 fn scout_issue_current(a: &Ax, repo: &str, at: i64, issue: &Value) -> bool {
-    let (Some(num), Some(updated)) = (issue["number"].as_i64(), issue["updatedAt"].as_str())
-    else {
+    let (Some(num), Some(updated)) = (issue["number"].as_i64(), issue["updatedAt"].as_str()) else {
         return false;
     };
     matches!(
@@ -2588,26 +2587,19 @@ mod t {
             "labels": [], "assignees": []
         });
         a.db.run("insert into rp(full,ci) values('o/r','test')", pa![]);
-        a.db
-            .replace_issue_snapshot("o/r", &[issue.clone()], 10)
+        a.db.replace_issue_snapshot("o/r", &[issue.clone()], 10)
             .unwrap();
         assert!(scout_issue_current(&a, "o/r", 10, &issue));
-        a.db
-            .record_issue_scan_failure("o/r", "newer failure", 20)
+        a.db.record_issue_scan_failure("o/r", "newer failure", 20)
             .unwrap();
         assert!(!scout_issue_current(&a, "o/r", 10, &issue));
-        a.db
-            .replace_issue_snapshot("o/r", &[issue.clone()], 30)
+        a.db.replace_issue_snapshot("o/r", &[issue.clone()], 30)
             .unwrap();
         assert!(!scout_issue_current(&a, "o/r", 10, &issue));
         assert!(scout_issue_current(&a, "o/r", 30, &issue));
-        a.db.run(
-            "update github_issues set is_open=0 where repo='o/r'",
-            pa![],
-        );
+        a.db.run("update github_issues set is_open=0 where repo='o/r'", pa![]);
         assert!(!scout_issue_current(&a, "o/r", 30, &issue));
-        a.db
-            .replace_issue_snapshot("o/r", &[issue.clone()], 40)
+        a.db.replace_issue_snapshot("o/r", &[issue.clone()], 40)
             .unwrap();
         a.db.run("update rp set iss=0 where full='o/r'", pa![]);
         assert!(!scout_issue_current(&a, "o/r", 40, &issue));
