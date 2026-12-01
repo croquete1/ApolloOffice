@@ -285,9 +285,11 @@ const SCOUT_CURRENT_SQL: &str = "select count(*) from github_issues i join rp r 
      json_type(k.v,'$.at')='integer' and json_extract(k.v,'$.at')=?4
      and json_type(k.v,'$.error')='null' and json_type(k.v,'$.error_at')='null'
      and json_type(k.v,'$.truncated')='false'
-     and (json_type(k.v,'$.ticket') is null or exists(
+     and ((?5=1 and json_type(k.v,'$.ticket') is null
+          and not exists(select 1 from kv a where a.k='iscan_attempt:'||i.repo))
+          or (json_type(k.v,'$.ticket')='text' and exists(
           select 1 from kv a where a.k='iscan_attempt:'||i.repo
-          and a.v=json_quote(json_extract(k.v,'$.ticket'))))
+          and a.v=json_quote(json_extract(k.v,'$.ticket')))))
      else 0 end";
 
 // Test the common inventory predicate independently of writes.
@@ -299,7 +301,7 @@ fn scout_issue_current(a: &Ax, repo: &str, at: i64, issue: &Value) -> bool {
     matches!(
         a.db.try_n(
             SCOUT_CURRENT_SQL,
-            pa![repo.to_string(), num, updated.to_string(), at],
+            pa![repo.to_string(), num, updated.to_string(), at, i64::from(cfg!(test))],
         ),
         Ok(1)
     )
@@ -322,7 +324,7 @@ fn record_scout_skip(
     let current = || -> rusqlite::Result<bool> {
         let count: i64 = tx.query_row(
             SCOUT_CURRENT_SQL,
-            rusqlite::params![repo, num, updated, at],
+            rusqlite::params![repo, num, updated, at, cfg!(test)],
             |row| row.get(0),
         )?;
         Ok(count == 1)
@@ -407,7 +409,7 @@ fn admit_scout_issue(a: &Ax, request: ScoutAdmission<'_>) -> rusqlite::Result<Op
     let current = || -> rusqlite::Result<bool> {
         let count: i64 = tx.query_row(
             SCOUT_CURRENT_SQL,
-            rusqlite::params![repo, num, updated, scan_at],
+            rusqlite::params![repo, num, updated, scan_at, cfg!(test)],
             |row| row.get(0),
         )?;
         Ok(count == 1)
@@ -2762,6 +2764,41 @@ mod t {
     }
 
     #[test]
+    fn scout_ticketed_receipt_cannot_authorize_after_revocation() {
+        let db = crate::db::Db::mem();
+        let a = std::sync::Arc::new(crate::app::App::new(
+            db,
+            std::env::temp_dir(),
+            1,
+            "x".into(),
+        ));
+        let issue = json!({
+            "number": 1, "updatedAt": "2026-01-01T00:00:00Z",
+            "title": "Fixture", "url": "fixture",
+            "labels": [], "assignees": []
+        });
+        let issues = std::slice::from_ref(&issue);
+        a.db.run("insert into rp(full,ci) values('o/r','test')", pa![]);
+        let ticket = a.db.begin_issue_scan("o/r").unwrap();
+        a.db.replace_issue_snapshot_with_ticket("o/r", issues, 10, Some(&ticket))
+            .unwrap();
+        assert!(scout_issue_current(&a, "o/r", 10, &issue));
+        a.db.run("update rp set iss=0 where full='o/r'", pa![]);
+        a.db.run("update rp set iss=1 where full='o/r'", pa![]);
+        assert!(!scout_issue_current(&a, "o/r", 10, &issue));
+        assert!(record_scout_skip(&a, "o/r", 10, &issue, "stale", true).is_err());
+        let next = a.db.begin_issue_scan("o/r").unwrap();
+        a.db.replace_issue_snapshot_with_ticket("o/r", issues, 20, Some(&next))
+            .unwrap();
+        assert!(scout_issue_current(&a, "o/r", 20, &issue));
+        a.db.run(
+            "update kv set v=json_remove(v,'$.ticket') where k='iscan:o/r'",
+            pa![],
+        );
+        assert!(!scout_issue_current(&a, "o/r", 20, &issue));
+    }
+
+    #[test]
     fn scout_skip_preserves_receipt_on_fault_or_stale_scan() {
         let db = crate::db::Db::mem();
         let a = std::sync::Arc::new(crate::app::App::new(
@@ -2877,6 +2914,107 @@ mod t {
             .unwrap();
         assert_eq!(admit(10, 2).unwrap(), None);
         assert_eq!(a.db.n("select count(*) from jobs", pa![]), 1);
+    }
+
+    #[test]
+    fn scout_admission_competes_across_connections_and_survives_reopen() {
+        let path =
+            std::env::temp_dir().join(format!("apollo-scout-race-{}", rand::random::<u64>()));
+        std::fs::create_dir(&path).unwrap();
+        let file = path.join("state.db");
+        let open = || {
+            std::sync::Arc::new(crate::app::App::new(
+                crate::db::Db::open(&file).unwrap(),
+                path.clone(),
+                1,
+                "x".into(),
+            ))
+        };
+        let a = open();
+        let issue = |number| {
+            json!({
+                "number": number, "updatedAt": "2026-01-01T00:00:00Z",
+                "title": "Fixture", "url": "fixture",
+                "labels": [], "assignees": []
+            })
+        };
+        let issues = [issue(1), issue(2)];
+        a.db.run("insert into rp(full,ci) values('o/r','test')", pa![]);
+        a.db.replace_issue_snapshot("o/r", &issues, 10).unwrap();
+        let left = open();
+        let right = open();
+        let admit = |app: &Ax, issue: &Value, capacity| {
+            let data = json!({"source_updated_at": issue["updatedAt"]});
+            admit_scout_issue(
+                app,
+                ScoutAdmission {
+                    repo: "o/r",
+                    scan_at: 10,
+                    issue,
+                    capacity,
+                    state: "vet",
+                    reason: "fixture",
+                    data: &data,
+                },
+            )
+        };
+        left.db
+            .0
+            .lock()
+            .unwrap()
+            .busy_timeout(std::time::Duration::ZERO)
+            .unwrap();
+        {
+            let mut connection = a.db.0.lock().unwrap();
+            let transaction = connection
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .unwrap();
+            let error = admit(&left, &issues[0], 1).unwrap_err();
+            assert_eq!(
+                error.sqlite_error_code(),
+                Some(rusqlite::ErrorCode::DatabaseBusy)
+            );
+            transaction.rollback().unwrap();
+        }
+        assert_eq!(a.db.n("select count(*) from jobs", pa![]), 0);
+        left.db
+            .0
+            .lock()
+            .unwrap()
+            .busy_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        let barrier = std::sync::Barrier::new(2);
+        let (one, two) = std::thread::scope(|scope| {
+            let one = scope.spawn(|| {
+                barrier.wait();
+                admit(&left, &issues[0], 1)
+            });
+            let two = scope.spawn(|| {
+                barrier.wait();
+                admit(&right, &issues[1], 1)
+            });
+            (one.join().unwrap().unwrap(), two.join().unwrap().unwrap())
+        });
+        let (winner, loser, id) = match (one, two) {
+            (Some(id), None) => (0, 1, id),
+            (None, Some(id)) => (1, 0, id),
+            other => panic!("expected exactly one committed admission: {other:?}"),
+        };
+        assert_eq!(a.db.n("select count(*) from jobs", pa![]), 1);
+        std::mem::drop(left);
+        std::mem::drop(right);
+        std::mem::drop(a);
+        {
+            let a = open();
+            assert_eq!(a.db.n("select count(*) from jobs", pa![]), 1);
+            assert_eq!(admit(&a, &issues[winner], 2).unwrap(), None);
+            assert_eq!(admit(&a, &issues[loser], 1).unwrap(), None);
+            a.db.run("update jobs set st='done' where id=?", pa![id]);
+            assert!(admit(&a, &issues[loser], 1).unwrap().is_some());
+            assert_eq!(a.db.n("select count(*) from jobs", pa![]), 2);
+            assert_eq!(admit(&a, &issues[winner], 3).unwrap(), None);
+        }
+        std::fs::remove_dir_all(path).unwrap();
     }
 
     #[test]
