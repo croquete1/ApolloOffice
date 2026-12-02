@@ -365,19 +365,27 @@ Regras técnicas reutilizáveis:
 - Aprendizagem registada / riscos / custos:
 ```
 
-## 10. Prompt inicial para o Codex (copiar integralmente)
+## 10. Objetivo de execução para o Codex
 
-```text
-Continua o desenvolvimento do fork croquete1/ApolloOffice segundo AGENTS.md, docs/operational-roadmap.md e o documento ApolloOffice_Roadmap_Codex.md. Antes de editar, confirma o estado remoto atual, as PRs abertas, main/HEAD/base, CI e possíveis sessões/automação concorrentes. Não assumas que a fotografia de 02/12/2026 está atualizada.
+Continua o desenvolvimento do fork `croquete1/ApolloOffice` seguindo `AGENTS.md` e `docs/operational-roadmap.md`. Acelera o encerramento efetivo dos critérios sem concentrar todo o trabalho numa única fase. Antes de editar, confirma o estado remoto atual: main, PRs abertas, HEAD, base, CI e possíveis sessões ou automações concorrentes. Não uses a fotografia histórica como estado atual.
 
-Começa pela conclusão segura da #403 (se ainda estiver aberta) e pelo CI pós-merge da #402. Revê o diff, valida a aceitação real e a retoma diferida; corrige lacunas materiais no mesmo lote. Depois executa até três frentes independentes: F04/F05 com prioridade P0, F07.2 e F09.1, ajustando pelos ficheiros partilhados e dependências. Audita funcionalidades existentes e fecha critérios individualmente com evidência. Não abras PRs redundantes de documentação ou formatação; entrega melhorias funcionais e regressões em lote. O objetivo é concluir os 25 critérios pendentes, não aumentar indefinidamente o número de PRs.
+Organiza o desenvolvimento em até três frentes independentes:
 
-Mantém o processo de 70% entrega funcional/aceitação, 20% validação/correções, 10% aprendizagem aplicada, adaptado ao risco. Usa a toolchain Rust pinada, preflight oficial, Rustfmt, Clippy -D warnings, testes Rust/Node/Python e gates de aceitação do workflow. Nunca reduzas checks, suprimás avisos, ignores regressões ou aumentes timeout para mascarar falhas. Corrige a causa-raiz, aprende e aplica padrões reutilizáveis também noutros consumidores relevantes.
+- **Frente A (prioridade):** concluir F04 e avançar para F05.
+- **Frente B:** concluir F07 e avançar para F08.
+- **Frente C:** concluir F09 e avançar para F10.
 
-Trabalha apenas no fork, em branches próprias. Serializa alterações a ficheiros críticos e merges; integra um PR de cada vez somente após CI integral no HEAD exato, base atual, diff revisto, findings resolvidos e proteção cumprida. Confirma o CI push pós-merge exato antes do próximo merge. Não confundas autorização de manutenção do fork com aprovação automática dos jobs internos. Se faltar ferramenta, acesso, validação ou revisão obrigatória, mantém draft e indica o bloqueio; continua trabalho independente autorizado.
+Mantém a F04 como prioridade, sem bloquear a F07 e a F09 quando puderem avançar de forma independente. Não mantenhas três frentes abertas por obrigação. Se uma frente ficar bloqueada, regista o bloqueio e passa para a próxima que possa fechar um critério. Serializa alterações a ficheiros críticos e documentação partilhada.
 
-Preserva integralmente a UI dos agentes, não integres #47, não uses Qwen/Ollama, não cries custos adicionais ou pedidos CodeRabbit sem plano OSS e allowance confirmados; não publiques releases nem alteres produção sem autorização e gates aplicáveis. Nunca reenvies efeitos remotos incertos sem reconciliação. Mantém roadmap e engineering-learning-register atualizados com evidências verificadas e apresenta relatório de cada lote com SHAs, runs, testes, limitações, critérios fechados e próximo bloqueio.
-```
+Antes de cada lote, identifica o critério a fechar, a evidência que já existe e o teste de aceitação que falta. Audita o código e os testes existentes antes de implementar. Dá prioridade aos critérios parcialmente concluídos. Se faltar apenas a prova, produz essa prova sem reescrever o que já funciona.
+
+Entrega lotes funcionalmente completos. Corrige as causas dos erros, acrescenta testes de regressão e aplica as aprendizagens reutilizáveis. Usa a toolchain Rust definida pelo projeto, o preflight oficial e os testes Rust, Node, Python e de aceitação aplicáveis. Recorre ao Docker para as validações Linux indisponíveis no Windows. Otimiza o CI sem remover checks, regredir cobertura, suprimir avisos ou mascarar falhas.
+
+Trabalha apenas no fork, em branches próprias. Revê o diff e integra uma PR de cada vez, apenas com CI integral no HEAD exato, base atual, findings resolvidos e proteções respeitadas. Confirma o CI pós-merge antes da próxima integração. Só considera um critério concluído depois de a alteração estar na main e a evidência de aceitação estar confirmada. Se faltar acesso, ferramenta, validação ou revisão obrigatória, mantém a PR em draft, indica o bloqueio e continua trabalho independente autorizado.
+
+Atualiza o roadmap operacional e o documento de continuidade a cada lote. Regista no registo de aprendizagem o que for reutilizável e documenta SHAs, runs, testes, limitações, critérios fechados e o próximo bloqueio. Mede o progresso pelos critérios comprovados na main, pelo tempo entre fechos, pela estabilidade e pela redução de regressões. Não uses o número de PRs ou testes como medida principal.
+
+Aplica as restrições da secção 8. Não introduzas novos custos, permissões ou dependências desnecessárias. Implementa, testa e integra as melhorias elegíveis. Não te limites a elaborar planos.
 
 ## 11. Limites deste handoff
 
