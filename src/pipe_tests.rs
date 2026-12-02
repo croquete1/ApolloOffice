@@ -4003,7 +4003,7 @@ print(json.dumps({'type':'item.completed','item':{'type':'agent_message','text':
 print(json.dumps({'type':'turn.completed','usage':{'input_tokens':10,'output_tokens':10}}))
 "##).unwrap();
         std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let _provider_env_lock = lock_provider_command_env();
+        let _provider_env_lock = lock_provider_command_env().await;
         let _codex_env = EnvVarGuard::set("APOLLO_OFFICE_CODEX", cli.as_os_str());
         let db = crate::db::Db::mem();
         db.ks("set", &json!({"free_first":true}));
@@ -4471,7 +4471,7 @@ print(json.dumps({"type":"item.completed","item":{"type":"agent_message","text":
 print(json.dumps({"type":"turn.completed","usage":{"input_tokens":10,"output_tokens":10}}))
 "##).unwrap();
         std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let _provider_env_lock = lock_provider_command_env();
+        let _provider_env_lock = lock_provider_command_env().await;
         let _codex_env = EnvVarGuard::set("APOLLO_OFFICE_CODEX", cli.as_os_str());
         let _marker_env = EnvVarGuard::set("APOLLO_FIXTURE_FIXER_MARKER", invocations.as_os_str());
         let _free_first_env = EnvVarGuard::set("APOLLO_OFFICE_FREE_FIRST", std::ffi::OsStr::new("0"));
@@ -4796,7 +4796,7 @@ print(json.dumps({"type":"item.completed","item":{"type":"agent_message","text":
 print(json.dumps({"type":"turn.completed","usage":{"input_tokens":10,"output_tokens":10}}))
 "##).unwrap();
         std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let _provider_env_lock = lock_provider_command_env();
+        let _provider_env_lock = lock_provider_command_env().await;
         let _codex_env = EnvVarGuard::set("APOLLO_OFFICE_CODEX", cli.as_os_str());
         let _marker_env = EnvVarGuard::set("APOLLO_FIXTURE_REVIEW_MARKER", review_marker.as_os_str());
 

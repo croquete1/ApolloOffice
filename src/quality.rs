@@ -351,7 +351,7 @@ mod tests {
         for p in [&cc, &cx] {
             std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o700)).unwrap();
         }
-        let _provider_env_lock = crate::test_support::lock_provider_command_env();
+        let _provider_env_lock = crate::test_support::lock_provider_command_env().await;
         let _claude_env =
             crate::test_support::EnvVarGuard::set("APOLLO_OFFICE_CLAUDE", cc.as_os_str());
         let _codex_env =

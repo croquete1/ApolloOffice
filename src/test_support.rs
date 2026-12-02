@@ -1,12 +1,10 @@
 use std::ffi::{OsStr, OsString};
-use std::sync::{Mutex, MutexGuard};
+use tokio::sync::{Mutex, MutexGuard};
 
-static PROVIDER_COMMAND_ENV_LOCK: Mutex<()> = Mutex::new(());
+static PROVIDER_COMMAND_ENV_LOCK: Mutex<()> = Mutex::const_new(());
 
-pub(crate) fn lock_provider_command_env() -> MutexGuard<'static, ()> {
-    PROVIDER_COMMAND_ENV_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+pub(crate) async fn lock_provider_command_env() -> MutexGuard<'static, ()> {
+    PROVIDER_COMMAND_ENV_LOCK.lock().await
 }
 
 pub(crate) struct EnvVarGuard {
