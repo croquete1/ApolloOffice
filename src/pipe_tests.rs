@@ -1,32 +1,8 @@
 #[cfg(test)]
 mod t {
     use super::*;
-
     #[cfg(unix)]
-    struct EnvVarGuard {
-        key: &'static str,
-        previous: Option<std::ffi::OsString>,
-    }
-
-    #[cfg(unix)]
-    impl EnvVarGuard {
-        fn set(key: &'static str, value: &std::ffi::OsStr) -> Self {
-            let previous = std::env::var_os(key);
-            std::env::set_var(key, value);
-            Self { key, previous }
-        }
-    }
-
-    #[cfg(unix)]
-    impl Drop for EnvVarGuard {
-        fn drop(&mut self) {
-            if let Some(value) = &self.previous {
-                std::env::set_var(self.key, value);
-            } else {
-                std::env::remove_var(self.key);
-            }
-        }
-    }
+    use crate::test_support::{lock_provider_command_env, EnvVarGuard};
 
     #[tokio::test]
     async fn scheduler_ci_hold_rechecks_marker_after_remote_observation() {
@@ -4025,7 +4001,8 @@ print(json.dumps({'type':'item.completed','item':{'type':'agent_message','text':
 print(json.dumps({'type':'turn.completed','usage':{'input_tokens':10,'output_tokens':10}}))
 "##).unwrap();
         std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o700)).unwrap();
-        std::env::set_var("APOLLO_OFFICE_CODEX", &cli);
+        let _provider_env_lock = lock_provider_command_env();
+        let _codex_env = EnvVarGuard::set("APOLLO_OFFICE_CODEX", cli.as_os_str());
         let db = crate::db::Db::mem();
         db.ks("set", &json!({"free_first":true}));
         db.run(
@@ -4046,7 +4023,6 @@ print(json.dumps({'type':'turn.completed','usage':{'input_tokens':10,'output_tok
         let mut job = a.db.jg(id).unwrap();
         let mut f = json!({"title":"Fix addition","cause":"subtraction","fix":"hardcode five"});
         let feedback = review(&a, &mut job, &mut f).await.unwrap();
-        std::env::remove_var("APOLLO_OFFICE_CODEX");
         assert!(feedback.contains("Replace hardcoded 5"));
         assert_eq!(a.db.jg(id).unwrap().d["last_review"]["model"], "codex:");
         assert_eq!(
@@ -4478,23 +4454,37 @@ print(json.dumps({'type':'turn.completed','usage':{'input_tokens':10,'output_tok
     #[tokio::test]
     async fn fixer_defers_before_next_model_when_attempt_finish_is_ignored() {
         let (app, id, data_dir, _) = staged_fixture();
-        app.db.ks("set", &json!({"staged_tdd":false}));
+        app.db.ks("set", &json!({"staged_tdd":false,"free_first":false,"md":{"fixer":"codex:"}}));
+        let cli = data_dir.join("fixer-cli");
+        let invocations = data_dir.join("fixer-invocations");
+        std::fs::write(&cli, r##"#!/usr/bin/python3
+import json, os, pathlib, sys
+
+with open(os.environ["APOLLO_FIXTURE_FIXER_MARKER"], "a", encoding="utf-8") as marker:
+    marker.write("call\n")
+args = sys.argv[1:]
+answer = "null"
+pathlib.Path(args[args.index("-o") + 1]).write_text(answer, encoding="utf-8")
+print(json.dumps({"type":"item.completed","item":{"type":"agent_message","text":answer}}))
+print(json.dumps({"type":"turn.completed","usage":{"input_tokens":10,"output_tokens":10}}))
+"##).unwrap();
+        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let _provider_env_lock = lock_provider_command_env();
+        let _codex_env = EnvVarGuard::set("APOLLO_OFFICE_CODEX", cli.as_os_str());
+        let _marker_env = EnvVarGuard::set("APOLLO_FIXTURE_FIXER_MARKER", invocations.as_os_str());
+        let _free_first_env = EnvVarGuard::set("APOLLO_OFFICE_FREE_FIRST", std::ffi::OsStr::new("0"));
         app.db.0.lock().unwrap().execute_batch(
             "create trigger ignore_fix_attempt_rejection before update on fix_attempts
              when new.outcome='rejected' begin select raise(ignore); end;",
         ).unwrap();
-        app.sim.lock().unwrap().extend([
-            Value::Null,
-            json!({"give_up":"this response must stay queued"}),
-        ]);
         let mut job = app.db.jg(id).unwrap();
 
         let result = fix(&app, &mut job, String::new(), 0).await;
-        let queued_responses = app.sim.lock().unwrap().len();
+        let model_invocations = std::fs::read_to_string(&invocations).unwrap_or_default();
         let attempts = fix_attempt_rows(&app.db.0.lock().unwrap(), id).unwrap();
 
         assert!(matches!(result, Err(X::Defer(_))), "result={result:?}");
-        assert_eq!(queued_responses, 1, "a failed receipt must stop the retry loop");
+        assert_eq!(model_invocations.lines().count(), 1, "a failed receipt must stop the retry loop");
         assert_eq!(attempts.len(), 1);
         assert_eq!(attempts[0].outcome, "running");
         assert!(attempts[0].finished.is_none());
@@ -4804,6 +4794,7 @@ print(json.dumps({"type":"item.completed","item":{"type":"agent_message","text":
 print(json.dumps({"type":"turn.completed","usage":{"input_tokens":10,"output_tokens":10}}))
 "##).unwrap();
         std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let _provider_env_lock = lock_provider_command_env();
         let _codex_env = EnvVarGuard::set("APOLLO_OFFICE_CODEX", cli.as_os_str());
         let _marker_env = EnvVarGuard::set("APOLLO_FIXTURE_REVIEW_MARKER", review_marker.as_os_str());
 
