@@ -357,9 +357,12 @@ mod tests {
     #[test]
     fn rejects_ambiguous_windows_in_either_order() {
         for duration in [FIVE_HOURS, WEEK] {
-            let exhausted = json!({"usedPercent":99,"windowDurationMins":duration,"resetsAt":1780000000});
-            let available = json!({"usedPercent":1,"windowDurationMins":duration,"resetsAt":1780000000});
-            let invalid = json!({"usedPercent":"1","windowDurationMins":duration,"resetsAt":1780000000});
+            let exhausted =
+                json!({"usedPercent":99,"windowDurationMins":duration,"resetsAt":1780000000});
+            let available =
+                json!({"usedPercent":1,"windowDurationMins":duration,"resetsAt":1780000000});
+            let invalid =
+                json!({"usedPercent":"1","windowDurationMins":duration,"resetsAt":1780000000});
             for (primary, secondary) in [
                 (exhausted.clone(), available.clone()),
                 (available.clone(), exhausted.clone()),
@@ -386,7 +389,10 @@ mod tests {
             assert!(parse_limits(&raw, 100).is_err());
         }
         let raw = json!({"rateLimits":legacy,"rateLimitsByLimitId":{"other":{}}});
-        assert_eq!(parse_limits(&raw, 100).unwrap()["five_hour"]["remaining"],90.0);
+        assert_eq!(
+            parse_limits(&raw, 100).unwrap()["five_hour"]["remaining"],
+            90.0
+        );
         let mut malformed_id = legacy;
         malformed_id["limitId"] = json!(42);
         assert!(parse_limits(&json!({"rateLimits":malformed_id}), 100).is_err());
