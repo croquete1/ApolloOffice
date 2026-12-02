@@ -2448,6 +2448,28 @@ async fn diagnosis(a: &Ax, j: &mut Job, f: &mut Value) -> R<String> {
     }
 }
 
+fn review_feedback_only_was_added(persisted: &Value, observed: &Value) -> bool {
+    let (Some(persisted_object), Some(observed_object)) =
+        (persisted.as_object(), observed.as_object())
+    else {
+        return false;
+    };
+    if persisted_object.contains_key("verification_feedback")
+        || !observed_object.contains_key("verification_feedback")
+        || !observed_object
+            .get("verification_feedback")
+            .is_some_and(Value::is_string)
+    {
+        return false;
+    }
+    let mut observed_without_feedback = observed.clone();
+    let Some(observed_object) = observed_without_feedback.as_object_mut() else {
+        return false;
+    };
+    observed_object.remove("verification_feedback");
+    observed_without_feedback == *persisted
+}
+
 fn review_phase_admit_tx(a: &Ax, j: &mut Job) -> rusqlite::Result<bool> {
     let started = crate::db::now();
     if started <= 0
@@ -2471,9 +2493,15 @@ fn review_phase_admit_tx(a: &Ax, j: &mut Job) -> rusqlite::Result<bool> {
     )?;
     let persisted_data: Value =
         serde_json::from_str(&raw_data).map_err(|_| rusqlite::Error::InvalidQuery)?;
-    if persisted_data != j.d {
+    let payload_unchanged = persisted_data == j.d;
+    if !payload_unchanged && !review_feedback_only_was_added(&persisted_data, &j.d) {
         return Err(rusqlite::Error::InvalidQuery);
     }
+    let next_raw_data = if payload_unchanged {
+        raw_data.clone()
+    } else {
+        j.d.to_string()
+    };
     let allowed = matches!(
         (j.kind.as_str(), persisted_state.as_str()),
         ("fix" | "review", "fix" | "ci" | "review")
@@ -2485,15 +2513,15 @@ fn review_phase_admit_tx(a: &Ax, j: &mut Job) -> rusqlite::Result<bool> {
 
     let updated_t1 = previous_t1.max(started);
     if tx.execute(
-        "update jobs set st='review',t1=?1 where id=?2 and repo=?3 and num=?4 and kind=?5 and title=?6 and url=?7 and why=?8 and pr is ?9 and t0=?10 and st=?11 and t1=?12 and d=?13",
-        rusqlite::params![updated_t1,j.id,j.repo,j.num,j.kind,j.title,j.url,j.why,j.pr,j.t0,persisted_state,previous_t1,raw_data],
+        "update jobs set st='review',t1=?1,d=?2 where id=?3 and repo=?4 and num=?5 and kind=?6 and title=?7 and url=?8 and why=?9 and pr is ?10 and t0=?11 and st=?12 and t1=?13 and d=?14",
+        rusqlite::params![updated_t1,next_raw_data,j.id,j.repo,j.num,j.kind,j.title,j.url,j.why,j.pr,j.t0,persisted_state,previous_t1,raw_data],
     )? != 1
     {
         return Err(rusqlite::Error::InvalidQuery);
     }
     let persisted = tx.query_row(
         "select exists(select 1 from jobs where id=?1 and repo=?2 and num=?3 and kind=?4 and title=?5 and url=?6 and why=?7 and pr is ?8 and t0=?9 and st='review' and t1=?10 and d=?11)",
-        rusqlite::params![j.id,j.repo,j.num,j.kind,j.title,j.url,j.why,j.pr,j.t0,updated_t1,raw_data],
+        rusqlite::params![j.id,j.repo,j.num,j.kind,j.title,j.url,j.why,j.pr,j.t0,updated_t1,next_raw_data],
         |row| row.get::<_, bool>(0),
     )?;
     if !persisted {

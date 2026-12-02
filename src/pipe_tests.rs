@@ -4106,6 +4106,80 @@ print(json.dumps({'type':'turn.completed','usage':{'input_tokens':10,'output_tok
         assert_eq!(persisted.d, json!({"version":"changed"}));
     }
 
+    #[test]
+    fn review_phase_admission_persists_verification_feedback_atomically() {
+        let db = crate::db::Db::mem();
+        let id = db.jnew("o/r", 0, "fix", "fixture", "", "fix", "", json!({}), None, 0.0);
+        let app = std::sync::Arc::new(crate::app::App::new(
+            db,
+            std::env::temp_dir(),
+            1,
+            "apollo-office".into(),
+        ));
+        let mut job = app.db.jg(id).unwrap();
+        job.d["verification_feedback"] = json!("Executed regression proof and repository CI passed.");
+
+        assert!(review_phase_admit_tx(&app, &mut job).unwrap());
+        assert_eq!(job.st, "review");
+        let persisted = app.db.jg(id).unwrap();
+        assert_eq!(persisted.st, "review");
+        assert_eq!(
+            persisted.d["verification_feedback"],
+            "Executed regression proof and repository CI passed."
+        );
+    }
+
+    #[test]
+    fn review_phase_admission_rejects_stale_verification_feedback() {
+        let db = crate::db::Db::mem();
+        let id = db.jnew(
+            "o/r",
+            0,
+            "fix",
+            "fixture",
+            "",
+            "fix",
+            "",
+            json!({"verification_feedback":"persisted"}),
+            None,
+            0.0,
+        );
+        let app = std::sync::Arc::new(crate::app::App::new(
+            db,
+            std::env::temp_dir(),
+            1,
+            "apollo-office".into(),
+        ));
+        let mut job = app.db.jg(id).unwrap();
+        job.d["verification_feedback"] = json!("stale overwrite");
+
+        assert!(review_phase_admit_tx(&app, &mut job).is_err());
+        assert_eq!(job.st, "fix");
+        let persisted = app.db.jg(id).unwrap();
+        assert_eq!(persisted.st, "fix");
+        assert_eq!(persisted.d["verification_feedback"], "persisted");
+    }
+
+    #[test]
+    fn review_phase_admission_rejects_non_string_verification_feedback() {
+        let db = crate::db::Db::mem();
+        let id = db.jnew("o/r", 0, "fix", "fixture", "", "fix", "", json!({}), None, 0.0);
+        let app = std::sync::Arc::new(crate::app::App::new(
+            db,
+            std::env::temp_dir(),
+            1,
+            "apollo-office".into(),
+        ));
+        let mut job = app.db.jg(id).unwrap();
+        job.d["verification_feedback"] = json!({"unexpected":"object"});
+
+        assert!(review_phase_admit_tx(&app, &mut job).is_err());
+        assert_eq!(job.st, "fix");
+        let persisted = app.db.jg(id).unwrap();
+        assert_eq!(persisted.st, "fix");
+        assert_eq!(persisted.d, json!({}));
+    }
+
     #[tokio::test]
     async fn diagnosis_propagates_review_phase_admission_failure() {
         let db = crate::db::Db::mem();
@@ -4149,10 +4223,13 @@ print(json.dumps({'type':'turn.completed','usage':{'input_tokens':10,'output_tok
             "apollo-office".into(),
         ));
         let mut job = app.db.jg(id).unwrap();
+        job.d["verification_feedback"] = json!("passed verification");
 
         assert!(review_phase_admit_tx(&app, &mut job).is_err());
         assert_eq!(job.st, "fix");
-        assert_eq!(app.db.jg(id).unwrap().st, "fix");
+        let persisted = app.db.jg(id).unwrap();
+        assert_eq!(persisted.st, "fix");
+        assert_eq!(persisted.d, json!({}));
     }
 
     #[test]
@@ -4219,6 +4296,8 @@ print(json.dumps({"type":"turn.completed","usage":{"input_tokens":10,"output_tok
         assert_eq!(job.d, observed_data);
         assert_eq!(app.db.jg(id).unwrap().d, json!({"tampered": true}));
         app.db.jset(id, &[("d", observed_data)]);
+        job.d["verification_feedback"] =
+            json!("Executed regression proof and repository CI passed.");
 
         app.db.0.lock().unwrap().execute_batch(&format!(
             "create trigger ignore_review_phase before update of st on jobs
@@ -4248,6 +4327,10 @@ print(json.dumps({"type":"turn.completed","usage":{"input_tokens":10,"output_tok
         let accepted = review(&app, &mut job, &mut report).await.unwrap();
         assert!(accepted.is_empty());
         assert_eq!(app.db.jg(id).unwrap().st, "review");
+        assert_eq!(
+            app.db.jg(id).unwrap().d["verification_feedback"],
+            "Executed regression proof and repository CI passed."
+        );
         assert_eq!(std::fs::read_to_string(&marker).unwrap().lines().count(), 1);
 
         app.db.run(
