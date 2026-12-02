@@ -1488,7 +1488,15 @@ fn admit_report(
              and json_extract(d,'$.api')=1 and json_extract(d,'$.ext.fp')=?
              and st not in ('done','drop') order by id limit 1",
             rusqlite::params![repo, fp],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            },
         )
         .optional()
         .map_err(storage)?
@@ -3945,17 +3953,31 @@ mod t {
             assert_eq!(db.one("select * from jobs where id=?", pa![id]).unwrap(), before);
             db.run("drop trigger fault", pa![]);
         }
-        for counter in [json!(0), json!(-1), json!("2"), Value::Null, json!(i64::MAX)] {
+        for counter in [
+            json!(0),
+            json!(-1),
+            json!("2"),
+            Value::Null,
+            json!(i64::MAX),
+        ] {
             let malformed = json!({"api":1,"ext":{"fp":"event","n":counter}});
-            db.run("update jobs set d=? where id=?", pa![malformed.to_string(), id]);
+            db.run(
+                "update jobs set d=? where id=?",
+                pa![malformed.to_string(), id],
+            );
             assert_eq!(
-                admit_report(&db, "o/r", 0, "t", "reported", &data).unwrap_err().0,
+                admit_report(&db, "o/r", 0, "t", "reported", &data)
+                    .unwrap_err()
+                    .0,
                 StatusCode::CONFLICT
             );
             assert_eq!(db.jg(id).unwrap().d, malformed);
         }
         db.run("update jobs set d=? where id=?", pa![data.to_string(), id]);
-        assert_eq!(admit_report(&db, "o/r", 0, "t", "reported", &data).unwrap(), (id, false));
+        assert_eq!(
+            admit_report(&db, "o/r", 0, "t", "reported", &data).unwrap(),
+            (id, false)
+        );
         assert_eq!(db.jg(id).unwrap().d["ext"]["n"], 2);
     }
 
