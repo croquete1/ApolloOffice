@@ -3,6 +3,8 @@ mod t {
     use super::*;
     #[cfg(unix)]
     use crate::test_support::{lock_provider_command_env, EnvVarGuard};
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
 
     #[tokio::test]
     async fn scheduler_ci_hold_rechecks_marker_after_remote_observation() {
