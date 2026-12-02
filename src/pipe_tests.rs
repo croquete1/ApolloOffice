@@ -1162,27 +1162,27 @@ mod t {
             "create trigger fault after update on jobs begin update rp set on_=0 where full='o/r'; end",
         ] {
             db.0.lock().unwrap().execute_batch(fault).unwrap();
-            assert!(finish_staged_acceptance(&db,&mut job,&f,Some((attempt,started))).is_err());
+            assert!(finish_fix_acceptance_tx(&db,&mut job,&f,true,Some((attempt,started))).is_err());
             assert_eq!(job.d,original);
             assert_eq!(db.jg(id).unwrap().d,original);
             assert_eq!(db.n("select count(*) from fix_attempts where id=? and finished is null and outcome='running'",pa![attempt]),1);
             assert_eq!(db.n("select on_ from rp where full='o/r'",pa![]),1);
             db.run("drop trigger fault",pa![]);
         }
-        assert!(finish_staged_acceptance(&db,&mut job,&f,Some((attempt,started+1))).is_err());
-        assert!(finish_staged_acceptance(&db,&mut job,&f,Some((attempt+1,started))).is_err());
+        assert!(finish_fix_acceptance_tx(&db,&mut job,&f,true,Some((attempt,started+1))).is_err());
+        assert!(finish_fix_acceptance_tx(&db,&mut job,&f,true,Some((attempt+1,started))).is_err());
         assert_eq!(job.d,original);
         db.ks(&format!("kill:{id}"),&json!(true));
-        assert!(finish_staged_acceptance(&db,&mut job,&f,Some((attempt,started))).is_err());
+        assert!(finish_fix_acceptance_tx(&db,&mut job,&f,true,Some((attempt,started))).is_err());
         db.kd(&format!("kill:{id}"));
-        finish_staged_acceptance(&db,&mut job,&f,Some((attempt,started))).unwrap();
+        finish_fix_acceptance_tx(&db,&mut job,&f,true,Some((attempt,started))).unwrap();
         assert_eq!(db.jg(id).unwrap().d,job.d);
         assert_eq!(job.d["f"],f);
         assert!(job.d["staged_red"].is_null() && job.d["staged_green"].is_null());
         assert!(job.d["red_output"].is_null());
         assert!(!has_staged_checkpoint(&job));
         assert_eq!(db.n("select count(*) from fix_attempts where id=? and finished is not null and outcome='accepted'",pa![attempt]),1);
-        assert!(finish_staged_acceptance(&db,&mut job,&f,Some((attempt,started))).is_err());
+        assert!(finish_fix_acceptance_tx(&db,&mut job,&f,true,Some((attempt,started))).is_err());
     }
 
     #[test]
@@ -4472,6 +4472,152 @@ print(json.dumps({'type':'turn.completed','usage':{'input_tokens':10,'output_tok
         assert_eq!(remaining_simulated_responses, 1, "Fixer must not be invoked before its attempt receipt is durable");
         assert_eq!(app.db.n("select count(*) from fix_attempts where job=?", pa![id]), 0);
         std::fs::remove_dir_all(data_dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn fixer_defers_before_next_model_when_attempt_finish_is_ignored() {
+        let (app, id, data_dir, _) = staged_fixture();
+        app.db.ks("set", &json!({"staged_tdd":false}));
+        app.db.0.lock().unwrap().execute_batch(
+            "create trigger ignore_fix_attempt_rejection before update on fix_attempts
+             when new.outcome='rejected' begin select raise(ignore); end;",
+        ).unwrap();
+        app.sim.lock().unwrap().extend([
+            Value::Null,
+            json!({"give_up":"this response must stay queued"}),
+        ]);
+        let mut job = app.db.jg(id).unwrap();
+
+        let result = fix(&app, &mut job, String::new(), 0).await;
+        let queued_responses = app.sim.lock().unwrap().len();
+        let attempts = fix_attempt_rows(&app.db.0.lock().unwrap(), id).unwrap();
+
+        assert!(matches!(result, Err(X::Defer(_))), "result={result:?}");
+        assert_eq!(queued_responses, 1, "a failed receipt must stop the retry loop");
+        assert_eq!(attempts.len(), 1);
+        assert_eq!(attempts[0].outcome, "running");
+        assert!(attempts[0].finished.is_none());
+        std::fs::remove_dir_all(data_dir).unwrap();
+    }
+
+    fn fix_attempt_fixture() -> (Ax, i64) {
+        let db = crate::db::Db::mem();
+        db.run("insert into rp(full,ci) values('o/r','')", pa![]);
+        let id = db.jnew("o/r", 0, "fix", "fixture", "", "fix", "", json!({}), None, 0.0);
+        db.jset(id, &[("st", json!("review"))]);
+        let app = std::sync::Arc::new(crate::app::App::new(
+            db,
+            std::env::temp_dir(),
+            1,
+            "apollo-office".into(),
+        ));
+        (app, id)
+    }
+
+    #[test]
+    fn fix_attempt_finish_fails_closed_when_update_is_ignored_and_recovers() {
+        let (app, id) = fix_attempt_fixture();
+        let job = app.db.jg(id).unwrap();
+        let (attempt, started) = fix_attempt_start(&app, &job, 1, "codex:").unwrap();
+        app.db
+            .0
+            .lock()
+            .unwrap()
+            .execute_batch(
+                "create trigger ignore_fix_attempt_rejection before update on fix_attempts
+                 when new.outcome='rejected' begin select raise(ignore); end;",
+            )
+            .unwrap();
+
+        let failed = fix_attempt_finish(&app, id, attempt, started, "rejected", "output");
+        let receipt = fix_attempt_rows(&app.db.0.lock().unwrap(), id).unwrap();
+        assert!(matches!(failed, Err(X::Defer(_))), "result={failed:?}");
+        assert_eq!(receipt.len(), 1);
+        assert_eq!(receipt[0].outcome, "running");
+        assert!(receipt[0].finished.is_none());
+
+        app.db.run("drop trigger ignore_fix_attempt_rejection", pa![]);
+        fix_attempt_finish(&app, id, attempt, started, "rejected", "output").unwrap();
+        let receipt = fix_attempt_rows(&app.db.0.lock().unwrap(), id).unwrap();
+        assert_eq!(receipt[0].outcome, "rejected");
+        assert!(receipt[0].finished.is_some());
+    }
+
+    #[test]
+    fn nonstaged_acceptance_rolls_back_ignored_job_write_and_recovers() {
+        let (app, id) = fix_attempt_fixture();
+        let mut job = app.db.jg(id).unwrap();
+        let (attempt, started) = fix_attempt_start(&app, &job, 1, "codex:").unwrap();
+        let result = json!({"title":"accepted result","cause":"cause","fix":"change"});
+        app.db.0.lock().unwrap().execute_batch(&format!(
+            "create trigger ignore_accepted_job before update on jobs
+             when old.id={id} and json_extract(new.d,'$.f.title')='accepted result'
+             begin select raise(ignore); end;"
+        )).unwrap();
+
+        let failed = finish_fix_acceptance(&app, &mut job, &result, false, Some((attempt, started)));
+        let persisted = app.db.jg(id).unwrap();
+        let receipt = fix_attempt_rows(&app.db.0.lock().unwrap(), id).unwrap();
+
+        assert!(matches!(failed, Err(X::Defer(_))), "result={failed:?}");
+        assert!(persisted.d["f"].is_null());
+        assert_eq!(receipt.len(), 1);
+        assert_eq!(receipt[0].outcome, "running");
+        assert!(receipt[0].finished.is_none());
+
+        app.db.run("drop trigger ignore_accepted_job", pa![]);
+        let mut retry = app.db.jg(id).unwrap();
+        finish_fix_acceptance(&app, &mut retry, &result, false, Some((attempt, started))).unwrap();
+        let accepted = app.db.jg(id).unwrap();
+        let receipt = fix_attempt_rows(&app.db.0.lock().unwrap(), id).unwrap();
+        assert_eq!(accepted.d["f"], result);
+        assert_eq!(receipt[0].outcome, "accepted");
+        assert!(receipt[0].finished.is_some());
+    }
+
+    #[test]
+    fn nonstaged_acceptance_rejects_cross_table_receipt_mutation() {
+        let (app, id) = fix_attempt_fixture();
+        let mut job = app.db.jg(id).unwrap();
+        let (attempt, started) = fix_attempt_start(&app, &job, 1, "codex:").unwrap();
+        let result = json!({"title":"accepted result","cause":"cause","fix":"change"});
+        app.db.0.lock().unwrap().execute_batch(&format!(
+            "create trigger mutate_receipt_after_acceptance after update on jobs
+             when old.id={id} and json_extract(new.d,'$.f.title')='accepted result'
+             begin update fix_attempts set outcome='failed' where id={attempt}; end;"
+        )).unwrap();
+
+        let failed = finish_fix_acceptance(&app, &mut job, &result, false, Some((attempt, started)));
+        let persisted = app.db.jg(id).unwrap();
+        let receipt = fix_attempt_rows(&app.db.0.lock().unwrap(), id).unwrap();
+
+        assert!(matches!(failed, Err(X::Defer(_))), "result={failed:?}");
+        assert!(persisted.d["f"].is_null());
+        assert_eq!(receipt[0].outcome, "running");
+        assert!(receipt[0].finished.is_none());
+
+        app.db.run("drop trigger mutate_receipt_after_acceptance", pa![]);
+        let mut retry = app.db.jg(id).unwrap();
+        finish_fix_acceptance(&app, &mut retry, &result, false, Some((attempt, started))).unwrap();
+        let accepted = app.db.jg(id).unwrap();
+        let receipt = fix_attempt_rows(&app.db.0.lock().unwrap(), id).unwrap();
+        assert_eq!(accepted.d["f"], result);
+        assert_eq!(receipt[0].outcome, "accepted");
+        assert!(receipt[0].finished.is_some());
+    }
+
+    #[test]
+    fn nonstaged_legacy_acceptance_without_attempt_history_still_succeeds() {
+        let (app, id) = fix_attempt_fixture();
+        let mut job = app.db.jg(id).unwrap();
+        let result = json!({"title":"legacy accepted result","cause":"cause","fix":"change"});
+
+        finish_fix_acceptance(&app, &mut job, &result, false, None).unwrap();
+
+        let accepted = app.db.jg(id).unwrap();
+        assert_eq!(accepted.d["f"], result);
+        assert_eq!(app.db.n("select count(*) from fix_attempts where job=?", pa![id]), 0);
     }
 
     // Direct RED tests must establish the same persisted checkpoint as staged_author.
