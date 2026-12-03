@@ -772,12 +772,12 @@ impl Db {
         let c = self.0.lock().unwrap();
         let total: Option<f64> = match r {
             Some(repo) => c.query_row(
-                "select case when count(case when sub is null or sub not in (0,1) or (sub=0 and (usd is null or typeof(usd) not in ('integer','real'))) then 1 end)>0 then null else coalesce(sum(case when sub=0 then usd end),0.0) end from cost where day=? and repo=?",
+                "select case when count(case when sub is null or sub not in (0,1) or (sub=0 and (usd is null or usd<0 or typeof(usd) not in ('integer','real'))) then 1 end)>0 then null else coalesce(sum(case when sub=0 then usd end),0.0) end from cost where day=? and repo=?",
                 rusqlite::params![day(), repo],
                 |row| row.get(0),
             )?,
             None => c.query_row(
-                "select case when count(case when sub is null or sub not in (0,1) or (sub=0 and (usd is null or typeof(usd) not in ('integer','real'))) then 1 end)>0 then null else coalesce(sum(case when sub=0 then usd end),0.0) end from cost where day=?",
+                "select case when count(case when sub is null or sub not in (0,1) or (sub=0 and (usd is null or usd<0 or typeof(usd) not in ('integer','real'))) then 1 end)>0 then null else coalesce(sum(case when sub=0 then usd end),0.0) end from cost where day=?",
                 [day()],
                 |row| row.get(0),
             )?,
@@ -4525,6 +4525,18 @@ mod strict_db_tests {
         let db = Db::mem();
         db.run(
             "insert into cost(day,repo,sub,usd) values(?, 'o/r', 0, 'corrupt')",
+            crate::pa![day()],
+        );
+
+        assert!(db.try_usd(None).is_err());
+        assert!(db.try_usd(Some("o/r")).is_err());
+    }
+
+    #[test]
+    fn negative_paid_cost_fails_closed_for_daily_budgets() {
+        let db = Db::mem();
+        db.run(
+            "insert into cost(day,repo,sub,usd) values(?, 'o/r', 0, -0.25)",
             crate::pa![day()],
         );
 
