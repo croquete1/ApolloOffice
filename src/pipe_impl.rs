@@ -6072,7 +6072,7 @@ async fn reconcile_local_rewrite(a:&Ax,j:&mut Job)->R<()> {
         let partial=j.kind=="fix" && head==parents;
         if !(partial || head==source && head_tree==tree)
             || ok(a,j,"git write-tree",60).await?!=tree
-            || ok(a,j,"git ls-files --others --exclude-standard",60).await?!=""
+            || !ok(a,j,"git ls-files --others --exclude-standard",60).await?.is_empty()
             || x(a,j,"git diff --quiet --",60).await.c!=0
         {
             return Err(X::Defer("Local rewrite checkout differs from intent; no replay".into()));
