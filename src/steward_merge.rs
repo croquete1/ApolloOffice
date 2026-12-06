@@ -611,11 +611,9 @@ fn reservation_current(
             return Ok(false);
         }
         let pending = pending_merge_attempts_on(&tx, repo)?;
-        let expected = crate::codex_usage::unique_json(&record)
-            .map_err(|_| rusqlite::Error::InvalidQuery)?;
-        pending.len() != 1
-            || pending[0] != expected
-            || pending_branch_update(&tx, repo, number)?
+        let expected =
+            crate::codex_usage::unique_json(&record).map_err(|_| rusqlite::Error::InvalidQuery)?;
+        pending.len() != 1 || pending[0] != expected || pending_branch_update(&tx, repo, number)?
     } else {
         tx.query_row(
             "select exists(select 1 from kv where k=?)",
@@ -1698,8 +1696,9 @@ fn pending_merge_attempts_on(c: &rusqlite::Connection, repo: &str) -> rusqlite::
             return Err(invalid());
         }
         if has_receipt {
-            let receipt = crate::codex_usage::unique_json(receipt_raw.as_deref().ok_or_else(invalid)?)
-                .map_err(|_| invalid())?;
+            let receipt =
+                crate::codex_usage::unique_json(receipt_raw.as_deref().ok_or_else(invalid)?)
+                    .map_err(|_| invalid())?;
             if !receipt["merge_sha"].as_str().is_some_and(valid_sha)
                 || !receipt["merged_at"]
                     .as_str()
