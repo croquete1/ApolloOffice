@@ -611,8 +611,10 @@ fn reservation_current(
             return Ok(false);
         }
         let pending = pending_merge_attempts_on(&tx, repo)?;
+        let expected = crate::codex_usage::unique_json(&record)
+            .map_err(|_| rusqlite::Error::InvalidQuery)?;
         pending.len() != 1
-            || pending[0] != crate::codex_usage::unique_json(&record).map_err(|_| rusqlite::Error::InvalidQuery)?
+            || pending[0] != expected
             || pending_branch_update(&tx, repo, number)?
     } else {
         tx.query_row(
@@ -1515,8 +1517,10 @@ fn persist_merge_receipt(
         rusqlite::params![key, receipt, expected.repo, expected.number, merged_at],
         |row| row.get(0),
     )?;
-    if !exact || pending_merge_attempts_on(&tx, expected.repo)?
-        .iter().any(|attempt| attempt["number"] == expected.number)
+    if !exact
+        || pending_merge_attempts_on(&tx, expected.repo)?
+            .iter()
+            .any(|attempt| attempt["number"] == expected.number)
     {
         return Err(rusqlite::Error::InvalidQuery);
     }
@@ -1580,7 +1584,8 @@ fn reserve_merge_attempt(
         rusqlite::params![key, receipt_key],
         |row| row.get(0),
     )?;
-    if occupied || !pending_merge_attempts_on(&tx, expected.repo)?.is_empty()
+    if occupied
+        || !pending_merge_attempts_on(&tx, expected.repo)?.is_empty()
         || pending_branch_update(&tx, expected.repo, expected.number)?
     {
         return Ok(None);
@@ -1599,8 +1604,13 @@ fn reserve_merge_attempt(
     )?;
     let branch_pending = pending_branch_update(&tx, expected.repo, expected.number)?;
     let pending = pending_merge_attempts_on(&tx, expected.repo)?;
-    if !exact || !authorized()? || branch_pending || pending.len() != 1
-        || pending[0] != crate::codex_usage::unique_json(&record).map_err(|_| rusqlite::Error::InvalidQuery)?
+    let expected_record =
+        crate::codex_usage::unique_json(&record).map_err(|_| rusqlite::Error::InvalidQuery)?;
+    if !exact
+        || !authorized()?
+        || branch_pending
+        || pending.len() != 1
+        || pending[0] != expected_record
     {
         return Err(rusqlite::Error::InvalidQuery);
     }
@@ -1657,14 +1667,20 @@ fn pending_merge_attempts_on(c: &rusqlite::Connection, repo: &str) -> rusqlite::
          left join kv as receipt on receipt.k=?2 || substr(attempt.k,length(?1)+1)
          where substr(attempt.k,1,length(?1))=?1 order by attempt.k",
     )?;
-    let rows = statement.query_map(rusqlite::params![prefix,receipt_prefix], |row| {
-        Ok((row.get::<_,String>(0)?,row.get::<_,String>(1)?,row.get::<_,bool>(2)?,row.get::<_,Option<String>>(3)?))
+    let rows = statement.query_map(rusqlite::params![prefix, receipt_prefix], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, bool>(2)?,
+            row.get::<_, Option<String>>(3)?,
+        ))
     })?;
     let mut pending = Vec::new();
     for row in rows {
         let (key, raw, has_receipt, receipt_raw) = row?;
         let invalid = || rusqlite::Error::InvalidQuery;
-        let number = key.strip_prefix(&prefix)
+        let number = key
+            .strip_prefix(&prefix)
             .and_then(|suffix| suffix.parse::<i64>().ok())
             .filter(|n| *n > 0 && key == format!("{prefix}{n}"))
             .ok_or_else(invalid)?;
@@ -1674,7 +1690,9 @@ fn pending_merge_attempts_on(c: &rusqlite::Connection, repo: &str) -> rusqlite::
             || !record["base_sha"].as_str().is_some_and(valid_sha)
             || !record["base"].as_str().is_some_and(|s| !s.is_empty())
             || !record["author"].as_str().is_some_and(|s| !s.is_empty())
-            || !record["activation"].as_str().is_some_and(valid_merge_activation)
+            || !record["activation"]
+                .as_str()
+                .is_some_and(valid_merge_activation)
             || !record["at"].as_i64().is_some_and(|at| at > 0)
         {
             return Err(invalid());
@@ -1683,8 +1701,12 @@ fn pending_merge_attempts_on(c: &rusqlite::Connection, repo: &str) -> rusqlite::
             let receipt = crate::codex_usage::unique_json(receipt_raw.as_deref().ok_or_else(invalid)?)
                 .map_err(|_| invalid())?;
             if !receipt["merge_sha"].as_str().is_some_and(valid_sha)
-                || !receipt["merged_at"].as_str().is_some_and(|at| chrono::DateTime::parse_from_rfc3339(at).is_ok())
-                || ["head","base","base_sha","author"].iter().any(|field| receipt[*field] != record[*field])
+                || !receipt["merged_at"]
+                    .as_str()
+                    .is_some_and(|at| chrono::DateTime::parse_from_rfc3339(at).is_ok())
+                || ["head", "base", "base_sha", "author"]
+                    .iter()
+                    .any(|field| receipt[*field] != record[*field])
             {
                 return Err(invalid());
             }
@@ -2529,7 +2551,10 @@ mod tests {
         let ticket = reserve_merge_attempt(&db, &e, activation).unwrap().unwrap();
         let receipt_key = format!("steward:merged:{}#{}", e.repo, e.number);
         let attempt_key = format!("steward:merge_attempt:{}#{}", e.repo, e.number);
-        for invalid in [json!({}), json!({"head":e.head,"base":e.base,"base_sha":e.base_sha,"author":e.author,"merge_sha":"bad","merged_at":"2026-01-01T00:00:00Z"})] {
+        for invalid in [
+            json!({}),
+            json!({"head":e.head,"base":e.base,"base_sha":e.base_sha,"author":e.author,"merge_sha":"bad","merged_at":"2026-01-01T00:00:00Z"}),
+        ] {
             db.ks(&receipt_key, &invalid);
             assert!(pending_merge_attempts(&db, e.repo).is_err());
             assert!(reserve_merge_attempt(&db, &other, activation).is_err());
@@ -2537,12 +2562,28 @@ mod tests {
             db.kd(&receipt_key);
         }
         assert_eq!(pending_merge_attempts(&db, e.repo).unwrap().len(), 1);
-        assert!(reservation_current(&db,e.repo,e.number,true,activation,RemoteReservation::Merge(&ticket)).unwrap());
+        assert!(reservation_current(
+            &db,
+            e.repo,
+            e.number,
+            true,
+            activation,
+            RemoteReservation::Merge(&ticket),
+        )
+        .unwrap());
         let other_key = format!("steward:merge_attempt:{}#{}", other.repo, other.number);
         let mut competing: Value = serde_json::from_str(&ticket).unwrap();
         competing["number"] = json!(other.number);
-        db.ks(&other_key,&competing);
-        assert!(!reservation_current(&db,e.repo,e.number,true,activation,RemoteReservation::Merge(&ticket)).unwrap());
+        db.ks(&other_key, &competing);
+        assert!(!reservation_current(
+            &db,
+            e.repo,
+            e.number,
+            true,
+            activation,
+            RemoteReservation::Merge(&ticket),
+        )
+        .unwrap());
         db.kd(&other_key);
         let sha = "e".repeat(40);
         let mut pr = sample_final_reads().pr;
@@ -2550,10 +2591,15 @@ mod tests {
         pr["state"] = json!("closed");
         pr["merge_commit_sha"] = json!(sha);
         pr["merged_at"] = json!("2026-01-01T00:00:00Z");
-        persist_merge_receipt(&db,&e,&sha,&pr).unwrap();
-        assert!(pending_merge_attempts(&db,e.repo).unwrap().is_empty());
-        assert!(reserve_merge_attempt(&db,&other,activation).unwrap().is_some());
-        assert_eq!(db.kg(&attempt_key),serde_json::from_str::<Value>(&ticket).unwrap());
+        persist_merge_receipt(&db, &e, &sha, &pr).unwrap();
+        assert!(pending_merge_attempts(&db, e.repo).unwrap().is_empty());
+        assert!(reserve_merge_attempt(&db, &other, activation)
+            .unwrap()
+            .is_some());
+        assert_eq!(
+            db.kg(&attempt_key),
+            serde_json::from_str::<Value>(&ticket).unwrap()
+        );
     }
 
     #[test]
