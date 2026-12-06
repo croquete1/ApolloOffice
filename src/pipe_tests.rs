@@ -6956,9 +6956,18 @@ print(json.dumps({"type": "turn.completed", "usage": {"input_tokens": 10, "outpu
         recover(&a).unwrap();
         let mut job = a.db.jg(id).unwrap();
         assert!(job.d["rs"] == true && !verified_checkpoint(&job));
+        assert!(matches!(restore_legacy_ci_proof(&a,&mut job,&description).await,Err(X::Defer(_))));
+        assert_eq!(job.st,"ready");
+        assert!(job.d["proof"].is_null());
         a.db.resume_ci_state(&job).unwrap();
+        let mut stale = job.clone();
+        stale.d["ap"] = json!(false);
+        assert!(matches!(restore_legacy_ci_proof(&a,&mut stale,&description).await,Err(X::Defer(_))));
+        assert_eq!(stale.st,"ready");
+        assert!(a.db.jg(id).unwrap().d["proof"].is_null());
         assert!(try_slot(&a, "local", true));
         restore_legacy_ci_proof(&a, &mut job, &description).await.unwrap();
+        assert_eq!(job.st,"ci");
         assert_eq!(job.d["proof"]["fix_commit"], candidate);
         assert_eq!(job.d["ap"], true);
         assert!(matches!(ci(&a, &mut job).await, Err(X::Defer(reason)) if reason.contains("CI capacity")));

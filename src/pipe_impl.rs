@@ -6795,10 +6795,26 @@ async fn desc(a: &Ax, j: &mut Job) -> R<Value> {
     Ok(js)
 }
 
+// CI admission takes &Job. Both recovery entry points must synchronize
+// the worker against the committed observation before verifying a candidate.
+fn sync_resumed_ci(a: &Ax, j: &mut Job) -> R<()> {
+    kill(a, j)?;
+    let observed = observe_worker_retry(a, j)
+        .map_err(|error| X::Defer(format!("CI resume observation unavailable: {error}")))?;
+    if !(j.st == "ci" || (j.st == "ready" && j.d["rs"] == true))
+        || observed.job.st != "ci" || observed.job.d != j.d
+        || observed.job.title != j.title || observed.job.url != j.url || observed.job.why != j.why
+    {
+        return Err(X::Defer("CI resume observation changed".into()));
+    }
+    j.st = "ci".into();
+    Ok(())
+}
+
 // Older active rows may predate the durable regression proof. Rebuild that
 // proof on the reserved, unchanged checkout before admitting repository CI.
 async fn restore_legacy_ci_proof(a: &Ax, j: &mut Job, f: &Value) -> R<()> {
-    kill(a, j)?;
+    sync_resumed_ci(a, j)?;
     if j.kind != "fix" || j.d["sq"] == true || !f.is_object()
         || !crate::db::valid_git_sha(&j.s("base")) || j.h().is_empty() || j.s("br").is_empty()
     {
@@ -6829,16 +6845,7 @@ async fn restore_legacy_ci_proof(a: &Ax, j: &mut Job, f: &Value) -> R<()> {
 }
 
 async fn resume(a: &Ax, j: &mut Job) -> R<Value> {
-    // The durable CI admission deliberately takes &Job; synchronize the
-    // worker only after checking the exact committed candidate.
-    let observed = observe_worker_retry(a, j)
-        .map_err(|error| X::Defer(format!("CI resume observation unavailable: {error}")))?;
-    if observed.job.st != "ci" || observed.job.d != j.d
-        || observed.job.title != j.title || observed.job.url != j.url || observed.job.why != j.why
-    {
-        return Err(X::Defer("CI resume observation changed".into()));
-    }
-    j.st = "ci".into();
+    sync_resumed_ci(a, j)?;
     a.say(
         "ci",
         &format!("[{}] resuming {} after a restart", j.h(), j.tag()),
