@@ -503,7 +503,10 @@ mod t {
         a.db.run("drop trigger quota_fault",pa![]);
         // Zero remains the explicit unlimited policy; negative and malformed
         // limits must not be interpreted as unlimited.
-        for value in [json!(-1),json!("invalid")] {
+        for value in [
+            rusqlite::types::Value::Integer(-1),
+            rusqlite::types::Value::Text("invalid".into()),
+        ] {
             a.db.run("update rp set maxo=? where full='o/r'",pa![value]);
             assert!(pick_quota_available(&a,"o/r").is_err());
             assert!(!admit(&a,"o/r","other",second));

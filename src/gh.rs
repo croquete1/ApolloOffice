@@ -1,6 +1,5 @@
 use crate::app::App;
 use crate::db::{now, CiMarkerRow};
-use crate::pa;
 use crate::sh::{apip, ghj};
 use serde_json::{json, Value};
 use std::time::{Duration, Instant};
