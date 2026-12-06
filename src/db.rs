@@ -7023,32 +7023,66 @@ mod strict_db_tests {
         )
         .unwrap();
         assert!(init(&mut c).is_err());
-        let version: i64 = c.pragma_query_value(None,"user_version",|row| row.get(0)).unwrap();
-        assert_eq!(version,15);
-        let columns: i64 = c.query_row(
-            "select count(*) from pragma_table_info('cost') where name='codex_background'",
-            [], |row| row.get(0),
-        ).unwrap();
-        assert_eq!(columns,0);
-        let state: String = c.query_row("select state from cost where attempt='legacy'",[],|row| row.get(0)).unwrap();
-        assert_eq!(state,"reserved");
+        let version: i64 = c
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, 15);
+        let columns: i64 = c
+            .query_row(
+                "select count(*) from pragma_table_info('cost') where name='codex_background'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(columns, 0);
+        let state: String = c
+            .query_row("select state from cost where attempt='legacy'", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(state, "reserved");
 
-        c.execute_batch("drop index cost_codex_background_slot").unwrap();
+        c.execute_batch("drop index cost_codex_background_slot")
+            .unwrap();
         init(&mut c).unwrap();
         init(&mut c).unwrap();
-        assert_eq!(c.pragma_query_value(None,"user_version",|row| row.get::<_,i64>(0)).unwrap(),SCHEMA_VERSION);
-        assert!(c.execute("insert into cost(attempt) values('legacy')",[]).is_err());
-        c.execute("insert into cost(attempt,state,codex_background) values('one','reserved',1)",[]).unwrap();
-        assert!(c.execute("insert into cost(attempt,state,codex_background) values('two','reserved',1)",[]).is_err());
-        c.execute("insert into cost(attempt,state,codex_background) values('two','reserved',0)",[]).unwrap();
+        assert_eq!(
+            c.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
+                .unwrap(),
+            SCHEMA_VERSION
+        );
+        assert!(c
+            .execute("insert into cost(attempt) values('legacy')", [])
+            .is_err());
+        c.execute(
+            "insert into cost(attempt,state,codex_background) values('one','reserved',1)",
+            [],
+        )
+        .unwrap();
+        assert!(c
+            .execute(
+                "insert into cost(attempt,state,codex_background) values('two','reserved',1)",
+                []
+            )
+            .is_err());
+        c.execute(
+            "insert into cost(attempt,state,codex_background) values('two','reserved',0)",
+            [],
+        )
+        .unwrap();
 
         // A v16 database with a same-name but non-unique index must also
         // fail startup instead of silently operating without the constraint.
-        c.execute_batch("drop index cost_attempt_unique; create index cost_attempt_unique on cost(attempt)").unwrap();
+        c.execute_batch(
+            "drop index cost_attempt_unique; create index cost_attempt_unique on cost(attempt)",
+        )
+        .unwrap();
         assert!(init(&mut c).is_err());
         c.execute_batch("drop index cost_attempt_unique").unwrap();
         init(&mut c).unwrap();
-        assert!(c.execute("insert into cost(attempt) values('legacy')",[]).is_err());
+        assert!(c
+            .execute("insert into cost(attempt) values('legacy')", [])
+            .is_err());
     }
 
     #[test]
