@@ -5826,7 +5826,14 @@ print(json.dumps({"type":"turn.completed","usage":{"input_tokens":10,"output_tok
             "apollo-office".into(),
         ));
         let mut job = a.db.jg(id).unwrap();
-        let feedback=verify(&a,&mut job,&json!({"tests":["positive_addition"],"test_cmd":"PYTHONDONTWRITEBYTECODE=1 python3 author_test.py"})).await.unwrap();
+        let report=json!({"tests":["positive_addition"],"test_cmd":"PYTHONDONTWRITEBYTECODE=1 python3 author_test.py"});
+        a.db.0.lock().unwrap().execute_batch("create trigger fault before update on jobs when json_extract(new.d,'$.acceptance_proof.ok') is not null begin select raise(ignore); end").unwrap();
+        assert!(matches!(verify(&a,&mut job,&report).await,Err(X::Defer(_))));
+        assert!(job.d["acceptance_proof"].is_null());
+        assert!(a.db.jg(id).unwrap().d["acceptance_proof"].is_null());
+        assert_eq!(job.d["proof"]["b_exit"],0);
+        a.db.0.lock().unwrap().execute_batch("drop trigger fault").unwrap();
+        let feedback=verify(&a,&mut job,&report).await.unwrap();
         assert_eq!(
             job.d["proof"]["b_exit"], 0,
             "author's tests must really be green"
@@ -7069,6 +7076,15 @@ print(json.dumps({"type": "turn.completed", "usage": {"input_tokens": 10, "outpu
         assert_eq!(git(&["rev-list", "--count", &format!("{base}..HEAD")]), "2");
         assert!(git(&["log", "-1", "--format=%s"]).starts_with("fix:"));
         assert!(git(&["diff", "--name-only", "HEAD~1", "HEAD"]).lines().all(|l| l == "add.sh"), "fix commit must not touch the test");
+        // A real RED/GREEN success is not sufficient if its receipt cannot commit.
+        let saved = job.d.clone();
+        let candidate = head_sha(&repo);
+        a.db.0.lock().unwrap().execute_batch("create trigger fault before update on jobs when json_extract(new.d,'$.proof') is not null begin select raise(ignore); end").unwrap();
+        assert!(matches!(verify(&a,&mut job,&js).await,Err(X::Defer(_))));
+        assert_eq!(job.d,saved);
+        assert_eq!(a.db.jg(id).unwrap().d,saved);
+        assert_eq!(head_sha(&repo),candidate);
+        a.db.0.lock().unwrap().execute_batch("drop trigger fault").unwrap();
         // The authoritative two-commit gate agrees.
         let v = verify(&a, &mut job, &js).await.unwrap();
         assert_eq!(v, "", "verify must confirm red on the test commit and green on the fix commit");
