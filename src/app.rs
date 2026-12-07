@@ -66,6 +66,9 @@ pub struct Rn {
 
 pub struct App {
     pub db: Db,
+    /// Last settings read successfully, and whether the latest read failed.
+    settings_cache: Mutex<Option<Value>>,
+    settings_unavailable: std::sync::atomic::AtomicBool,
     pub dd: PathBuf,
     pub port: u16,
     pub me: PathBuf,
@@ -323,12 +326,53 @@ impl App {
             oa: Mutex::new(HashMap::new()),
             #[cfg(test)]
             sim: Mutex::new(std::collections::VecDeque::new()),
+            settings_cache: Mutex::new(None),
+            settings_unavailable: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
+    /// Effective settings. A failed read never silently falls back to the
+    /// defaults (which would drop working hours, models and providers): the
+    /// last settings read successfully are kept and `tick` pauses the office.
     pub fn set(&self) -> Value {
-        let mut d = dset();
-        let s = self.db.kg("set");
+        let s = match self.db.try_kg("set") {
+            Ok(stored) => {
+                self.settings_unavailable
+                    .store(false, std::sync::atomic::Ordering::SeqCst);
+                stored.unwrap_or(Value::Null)
+            }
+            Err(error) => {
+                if !self
+                    .settings_unavailable
+                    .swap(true, std::sync::atomic::Ordering::SeqCst)
+                {
+                    eprintln!("settings could not be read: {error}");
+                }
+                return self
+                    .settings_cache
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone()
+                    .unwrap_or_else(dset);
+            }
+        };
+        let d = merge_settings(&s);
+        *self
+            .settings_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(d.clone());
+        d
+    }
+
+    pub fn settings_unavailable(&self) -> bool {
+        self.settings_unavailable
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+fn merge_settings(s: &Value) -> Value {
+    let mut d = dset();
+    {
         if let Some(o) = s.as_object() {
             for (k, v) in o {
                 if k == "md" {
@@ -344,9 +388,11 @@ impl App {
                 }
             }
         }
-        d
     }
+    d
+}
 
+impl App {
     pub fn md(&self, w: &str) -> String {
         if crate::routing::enabled(self) {
             if matches!(w, "fixer" | "repro") {
@@ -487,6 +533,7 @@ impl App {
         };
         let free_first = crate::routing::enabled(self);
         let settings = self.set();
+        let settings_unavailable = self.settings_unavailable();
         // Only a Claude-only configuration needs the legacy global pause.
         // An explicitly configured alternative must remain usable.
         let mixed_providers = settings["md"].as_object().is_some_and(|models| {
@@ -505,7 +552,9 @@ impl App {
         }
         let lim = l.o.rl != "allowed" && l.o.rl != "allowed_warning" && l.o.rst > n;
         l.o.warn = l.o.rl == "allowed_warning";
-        l.o.pause = if limits.is_none() || used.is_none() || bu.is_none() {
+        l.o.pause = if settings_unavailable {
+            "settings unavailable; paused until the database recovers".into()
+        } else if limits.is_none() || used.is_none() || bu.is_none() {
             "budget configuration invalid or ledger unavailable; paused until repaired".into()
         } else if lim && !free_first && !mixed_providers {
             format!(
@@ -867,6 +916,72 @@ mod provider_limit_tests {
         assert_eq!(a.md("fixer"), "codex:");
         a.lv.lock().unwrap().o.man = true;
         assert!(a.hold("fixer"));
+    }
+
+    #[test]
+    fn unreadable_settings_keep_last_known_values_and_pause_the_office() {
+        let a = App::new(Db::mem(), std::env::temp_dir(), 1, "x".into());
+        a.db.ks(
+            "set",
+            &json!({"md":{"fixer":"codex:"},"wh":{"on":true,"from":"00:00","to":"23:59"}}),
+        );
+        assert_eq!(a.set()["md"]["fixer"], "codex:");
+        assert!(!a.settings_unavailable());
+        a.db.0
+            .lock()
+            .unwrap()
+            .execute_batch("alter table kv rename to unavailable_kv")
+            .unwrap();
+        let during = a.set();
+        assert_eq!(
+            during["md"]["fixer"], "codex:",
+            "no silent fallback to defaults"
+        );
+        assert_eq!(during["wh"]["on"], true, "working hours preserved");
+        assert!(a.settings_unavailable());
+        a.tick();
+        assert!(a
+            .lv
+            .lock()
+            .unwrap()
+            .o
+            .pause
+            .contains("settings unavailable"));
+        assert!(a.hold("fixer"));
+        a.db.0
+            .lock()
+            .unwrap()
+            .execute_batch("alter table unavailable_kv rename to kv")
+            .unwrap();
+        a.db.ks("set", &json!({"md":{"fixer":"codex:"}}));
+        a.tick();
+        assert!(!a.settings_unavailable());
+        assert!(!a
+            .lv
+            .lock()
+            .unwrap()
+            .o
+            .pause
+            .contains("settings unavailable"));
+    }
+
+    #[test]
+    fn unreadable_settings_without_a_previous_read_still_pause() {
+        let a = App::new(Db::mem(), std::env::temp_dir(), 1, "x".into());
+        a.db.0
+            .lock()
+            .unwrap()
+            .execute_batch("alter table kv rename to unavailable_kv")
+            .unwrap();
+        assert_eq!(a.set()["md"], dset()["md"]);
+        a.tick();
+        assert!(a
+            .lv
+            .lock()
+            .unwrap()
+            .o
+            .pause
+            .contains("settings unavailable"));
     }
 
     #[test]

@@ -554,3 +554,5 @@ A libertação da lane deve ser independente de SQLite e usar a identidade imut�
 **Lição F04.1 — pré-verificação de recibo antes de custo:** mesmo com a transação final a impedir duplicação, uma pré-verificação de recibo que confunde falha com ausência gasta chamadas pagas (Guard) e GitHub. Ler recibos de deduplicação com `try_kg` e parar em erro antes de qualquer efeito com custo.
 
 **Lição F04.1 — valor vazio num executor é aprovação:** um comando lido com fallback para vazio e passado a `bash -c` termina com 0 e transforma uma falha de leitura em prova de sucesso. Qualquer valor que alimente um gate tem de ser lido com `Result` e validado como não vazio antes da execução.
+
+**Lição F04.1 — defaults não são fallback de leitura:** devolver valores por omissão quando a leitura da configuração falha muda silenciosamente a política (horário, modelos, fornecedores). Manter o último valor lido com sucesso para os consumidores e pausar a admissão até a leitura recuperar.
