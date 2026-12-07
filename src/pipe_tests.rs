@@ -555,6 +555,8 @@ mod t {
             "o/approve", 3, "fix", "fixture", "", "approve", "", json!({"h":"fixture"}), None, 0.0,
         );
         let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        // Unresolvable assignments protect the checkout instead of disabling
+        // the guard for every host.
         for raw in [
             r#"{"h":"fixture","h":"other"}"#,
             r#"{"h":42}"#,
@@ -567,26 +569,50 @@ mod t {
                 pa![raw.to_string(), ready],
             );
             let counter = calls.clone();
-            let result = disk_with(&a, &host, move |_, _, _, _| {
+            let before = calls.load(std::sync::atomic::Ordering::SeqCst);
+            let result = disk_with(&a, &host, move |_, _, script, _| {
                 counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                async {
+                let protected = script.matches("-e 'o__ready/'").count() == 2;
+                async move {
                     Out {
-                        c: 0,
+                        c: if protected { 0 } else { 9 },
                         o: String::new(),
                         e: String::new(),
                     }
                 }
             })
             .await;
-            assert_eq!(result.c, -1, "ambiguous inventory: {raw}");
-            assert!(result.e.contains("disk guard protected inventory unavailable"));
-            assert_eq!(
-                calls.load(std::sync::atomic::Ordering::SeqCst),
-                0,
-                "remote execution must not start: {raw}"
-            );
+            assert_eq!(result.c, 0, "ambiguous assignment must be protected in both passes: {raw}");
+            assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), before + 1);
             assert!(a.cache_maintenance.lock().unwrap().is_empty());
         }
+        // An active claim on a removed host is protected, not fatal.
+        a.db.run("update jobs set d=? where id=?", pa![r#"{"h":"fixture"}"#, ready]);
+        a.act.lock().unwrap().insert("o/gone gone-host".to_string());
+        let counter = calls.clone();
+        let result = disk_with(&a, &host, move |_, _, script, _| {
+            counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let protected = script.matches("-e 'o__gone/'").count() == 2;
+            async move { Out { c: if protected { 0 } else { 9 }, o: String::new(), e: String::new() } }
+        })
+        .await;
+        assert_eq!(result.c, 0, "claim on unknown host must be protected");
+        a.act.lock().unwrap().clear();
+        // A pending row without a repository cannot name its checkout.
+        a.db.run("update jobs set repo='' where id=?", pa![ready]);
+        let before = calls.load(std::sync::atomic::Ordering::SeqCst);
+        let counter = calls.clone();
+        let result = disk_with(&a, &host, move |_, _, _, _| {
+            counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            async { Out { c: 0, o: String::new(), e: String::new() } }
+        })
+        .await;
+        assert_eq!(result.c, -1);
+        assert!(result.e.contains("disk guard protected inventory unavailable"));
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), before);
+        assert!(a.cache_maintenance.lock().unwrap().is_empty());
+        a.db.run("update jobs set repo='o/ready' where id=?", pa![ready]);
+        let baseline = calls.load(std::sync::atomic::Ordering::SeqCst);
 
         a.db.0
             .lock()
@@ -609,7 +635,7 @@ mod t {
         assert!(result.e.contains("disk guard protected inventory unavailable"));
         assert_eq!(
             calls.load(std::sync::atomic::Ordering::SeqCst),
-            0,
+            baseline,
             "SQLite failure must not invoke the worker"
         );
         assert!(a.cache_maintenance.lock().unwrap().is_empty());
@@ -635,8 +661,36 @@ mod t {
         })
         .await;
         assert_eq!(recovered.c, 0);
-        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), baseline + 1);
         assert!(a.cache_maintenance.lock().unwrap().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn disk_probe_reports_without_mutating() {
+        let root = std::env::temp_dir().join(format!(
+            "apollo-probe-{}",
+            hex::encode(rand::random::<[u8; 8]>())
+        ));
+        let _cleanup = TempDirGuard::new(root.clone());
+        std::fs::create_dir_all(root.join("o__r/target")).unwrap();
+        let run = |gb: &str| {
+            let out = std::process::Command::new("sh")
+                .arg("-c")
+                .arg(disk_probe_script(root.to_str().unwrap(), gb))
+                .output()
+                .unwrap();
+            String::from_utf8(out.stdout).unwrap()
+        };
+        // A negative quota can never be met: cleanup is needed.
+        assert!(run("-1").starts_with("need\n"));
+        assert!(root.join("o__r/target").is_dir(), "probe must not delete");
+        let missing = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(disk_probe_script(root.join("absent").to_str().unwrap(), 10))
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8(missing.stdout).unwrap(), "ok\n");
     }
 
     #[cfg(unix)]

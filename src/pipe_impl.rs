@@ -9270,9 +9270,10 @@ impl LaneReservationGuard {
 
 impl Drop for LaneReservationGuard {
     fn drop(&mut self) {
-        self.a.lv.lock().unwrap().ln.remove(&self.id);
-        self.a.act.lock().unwrap().remove(&self.claim);
-        self.a.lk.lock().unwrap().remove(&self.id);
+        // Drop may run while unwinding: a poisoned mutex must not abort.
+        self.a.lv.lock().unwrap_or_else(|e| e.into_inner()).ln.remove(&self.id);
+        self.a.act.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.claim);
+        self.a.lk.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.id);
         crate::app::schedule_wake();
     }
 }
@@ -9621,20 +9622,23 @@ fn pending_disk_checkouts(
             .as_str()
             .filter(|repo| !repo.is_empty())
             .ok_or(rusqlite::Error::InvalidQuery)?;
-        let raw = row["raw_data"]
+        // An assignment that cannot be resolved to a current host (malformed
+        // or duplicated data, a non-string value, a removed host) might still
+        // own a checkout on this target. Over-protecting only skips cleanup of
+        // that checkout; aborting would disable the guard for every host.
+        let assigned = row["raw_data"]
             .as_str()
-            .ok_or(rusqlite::Error::InvalidQuery)?;
-        let data = crate::codex_usage::unique_json(raw)
-            .map_err(|_| rusqlite::Error::InvalidQuery)?;
-        let object = data.as_object().ok_or(rusqlite::Error::InvalidQuery)?;
-        if let Some(value) = object.get("h") {
-            let assigned = value.as_str().ok_or(rusqlite::Error::InvalidQuery)?;
-            if !known_hosts.contains(assigned) {
-                return Err(rusqlite::Error::InvalidQuery);
+            .and_then(|raw| crate::codex_usage::unique_json(raw).ok())
+            .and_then(|data| data.as_object().map(|object| object.get("h").cloned()));
+        let protect = match assigned {
+            Some(None) => false,
+            Some(Some(Value::String(host))) if known_hosts.contains(host.as_str()) => {
+                aliases.contains(host.as_str())
             }
-            if aliases.contains(assigned) {
-                protected.push(slug(repo));
-            }
+            _ => true,
+        };
+        if protect {
+            protected.push(slug(repo));
         }
     }
     Ok(protected)
@@ -9694,10 +9698,11 @@ fn claim_disk_inventory(
         let active = a.act.lock().map_err(|_| invalid())?;
         for claim in active.iter() {
             let (repo, host) = claim.split_once(' ').ok_or_else(invalid)?;
-            if repo.is_empty() || !known_hosts.contains(host) {
+            if repo.is_empty() {
                 return Err(invalid());
             }
-            if aliases.contains(host) {
+            // An active claim on an unknown host is protected, not fatal.
+            if aliases.contains(host) || !known_hosts.contains(host) {
                 protected.push(slug(repo));
             }
         }
@@ -9758,7 +9763,19 @@ where
     }
 }
 
+/// Read-only probe: no reservation, so admission is not blocked while `du`
+/// walks the office directory on hosts that have enough space.
+fn disk_probe_script(base: &str, gb: impl std::fmt::Display) -> String {
+    format!(
+        "cd \"{base}\" 2>/dev/null || {{ echo ok; exit 0; }}\nfr=$(df -Pk . | awk 'NR==2{{print int($4/1048576)}}')\nus=$(du -sk . 2>/dev/null | awk '{{print int($1/1048576)}}')\nif [ \"$fr\" -ge 20 ] && [ \"$us\" -le {gb} ]; then echo ok; else echo need; fi\necho \"free $fr GB, office $us GB\""
+    )
+}
+
 async fn disk(a: &Ax, h: &crate::sh::Ho) -> Out {
+    let probe = hx(a, &h.id, &disk_probe_script(&hb(a, h), h.gb), 300).await;
+    if probe.c == 0 && probe.o.lines().next() == Some("ok") {
+        return probe;
+    }
     disk_with(a, h, |a, id, script, timeout| async move {
         hx(&a, &id, &script, timeout).await
     })
@@ -9912,6 +9929,9 @@ async fn clean_idle_npm_cache(a: &Ax, host: &crate::sh::Ho) {
 }
 
 pub async fn guard(a: Ax) {
+    // Hosts whose cleanup is currently refused, so the alert fires once per
+    // outage instead of every cycle.
+    let mut blocked: HashSet<String> = HashSet::new();
     loop {
         for h in hosts(&a) {
             if !h.on || !a.net(&h.id) {
@@ -9922,8 +9942,19 @@ pub async fn guard(a: Ax) {
             clean_idle_npm_cache(&a, &h).await;
             let r = disk(&a, &h).await;
             if r.c != 0 {
+                if r.e.contains("disk guard protected inventory unavailable") {
+                    a.say("ci", &format!("[{}] disk guard skipped: {}", h.id, r.e), None);
+                    if blocked.insert(h.id.clone()) {
+                        a.note(
+                            "Disk guard paused",
+                            &format!("{}: cleanup refused, inventory unavailable · {}", h.id, r.e),
+                            4,
+                        );
+                    }
+                }
                 continue;
             }
+            blocked.remove(&h.id);
             let rm: Vec<&str> = r.o.lines().filter_map(|l| l.strip_prefix("rm ")).collect();
             let tl = r.o.trim().lines().last().unwrap_or("").to_string();
             if !rm.is_empty() {
