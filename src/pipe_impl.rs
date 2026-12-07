@@ -8781,8 +8781,11 @@ pub(crate) fn admit(a: &Ax, repo: &str, host: &str, id: i64) -> bool {
     } else {
         0
     };
-    if docker_cache_target_for(&host_config)
-        .is_some_and(|target| a.cache_maintenance.lock().unwrap().contains(&target))
+    let target = checkout_target_for(&host_config);
+    if !a
+        .cache_maintenance
+        .lock()
+        .is_ok_and(|maintenance| !maintenance.contains(&target))
     {
         return false;
     }
@@ -8798,7 +8801,6 @@ pub(crate) fn admit(a: &Ax, repo: &str, host: &str, id: i64) -> bool {
         return false;
     }
     let claim = format!("{repo} {host}");
-    let target=checkout_target_for(&host_config);
     if active.iter().any(|entry|entry.split_once(' ').is_none_or(|(r,h)|r==repo && !checkout_target(a,h).is_ok_and(|other|other!=target))) || locked.contains(&id) {
         return false;
     }
@@ -9586,7 +9588,29 @@ pub async fn lanes(a: Ax) {
     }
 }
 
-fn pending_disk_checkouts(a: &Ax, host: &str) -> rusqlite::Result<Vec<String>> {
+// Shares the maintenance registry with Docker cache/setup and admission.
+// A reservation belongs to a configured checkout target, not a host ID.
+struct DiskCleanupReservation {
+    a: Ax,
+    target: String,
+}
+
+impl Drop for DiskCleanupReservation {
+    fn drop(&mut self) {
+        self.a
+            .cache_maintenance
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .remove(&self.target);
+        crate::app::schedule_wake();
+    }
+}
+
+fn pending_disk_checkouts(
+    a: &Ax,
+    aliases: &HashSet<&str>,
+    known_hosts: &HashSet<&str>,
+) -> rusqlite::Result<Vec<String>> {
     let rows = a.db.try_all(
         "select repo, d as raw_data from jobs where st in ('ready','submit','approve') order by id",
         pa![],
@@ -9605,7 +9629,10 @@ fn pending_disk_checkouts(a: &Ax, host: &str) -> rusqlite::Result<Vec<String>> {
         let object = data.as_object().ok_or(rusqlite::Error::InvalidQuery)?;
         if let Some(value) = object.get("h") {
             let assigned = value.as_str().ok_or(rusqlite::Error::InvalidQuery)?;
-            if assigned == host {
+            if !known_hosts.contains(assigned) {
+                return Err(rusqlite::Error::InvalidQuery);
+            }
+            if aliases.contains(assigned) {
                 protected.push(slug(repo));
             }
         }
@@ -9613,21 +9640,79 @@ fn pending_disk_checkouts(a: &Ax, host: &str) -> rusqlite::Result<Vec<String>> {
     Ok(protected)
 }
 
+fn claim_disk_inventory(
+    a: &Ax,
+    expected: &crate::sh::Ho,
+) -> rusqlite::Result<(DiskCleanupReservation, Vec<String>)> {
+    let invalid = || rusqlite::Error::InvalidQuery;
+    // Serialize the fresh inventory and reservation with final admission and
+    // machine configuration. No synchronous mutex is held across an await.
+    let _transition = a.update_transition.lock().map_err(|_| invalid())?;
+    if a.drain.load(std::sync::atomic::Ordering::SeqCst) {
+        return Err(invalid());
+    }
+    let hosts = crate::sh::try_hosts(a)?;
+    if !expected.on || !hosts.iter().any(|host| host == expected) {
+        return Err(invalid());
+    }
+    let target = checkout_target_for(expected);
+    let known_hosts: HashSet<&str> = hosts.iter().map(|host| host.id.as_str()).collect();
+    let aliases: HashSet<&str> = hosts
+        .iter()
+        .filter(|host| checkout_target_for(host) == target)
+        .map(|host| host.id.as_str())
+        .collect();
+    {
+        let setup = a.host_setup.lock().map_err(|_| invalid())?;
+        for alias in &aliases {
+            if setup.contains(*alias)
+                || a.db.try_n(
+                    "select exists(select 1 from kv where k=?)",
+                    pa![format!("host_setup:{alias}")],
+                )? != 0
+            {
+                return Err(invalid());
+            }
+        }
+    }
+    if !a
+        .cache_maintenance
+        .lock()
+        .map_err(|_| invalid())?
+        .insert(target.clone())
+    {
+        return Err(invalid());
+    }
+    let reservation = DiskCleanupReservation {
+        a: a.clone(),
+        target,
+    };
+    // Capture active claims first: a finishing job can move to pending
+    // between the two reads, but no new admission can enter this target.
+    let mut protected = Vec::new();
+    {
+        let active = a.act.lock().map_err(|_| invalid())?;
+        for claim in active.iter() {
+            let (repo, host) = claim.split_once(' ').ok_or_else(invalid)?;
+            if repo.is_empty() || !known_hosts.contains(host) {
+                return Err(invalid());
+            }
+            if aliases.contains(host) {
+                protected.push(slug(repo));
+            }
+        }
+    }
+    protected.extend(pending_disk_checkouts(a, &aliases, &known_hosts)?);
+    Ok((reservation, protected))
+}
+
 async fn disk_with<F, Fut>(a: &Ax, h: &crate::sh::Ho, execute: F) -> Out
 where
-    F: FnOnce(Ax, String, String, u64) -> Fut,
-    Fut: std::future::Future<Output = Out>,
+    F: FnOnce(Ax, String, String, u64) -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = Out> + Send + 'static,
 {
-    let ac: Vec<String> = a
-        .act
-        .lock()
-        .unwrap()
-        .iter()
-        .filter(|k| k.ends_with(&format!(" {}", h.id)))
-        .map(|k| slug(k.split(' ').next().unwrap_or("")))
-        .collect();
-    let pending = match pending_disk_checkouts(a, &h.id) {
-        Ok(protected) => protected,
+    let (reservation, protected) = match claim_disk_inventory(a, h) {
+        Ok(inventory) => inventory,
         Err(error) => {
             let message = format!("disk guard protected inventory unavailable for {}: {error}", h.id);
             eprintln!("{message}");
@@ -9638,8 +9723,6 @@ where
             };
         }
     };
-    let mut protected = ac;
-    protected.extend(pending);
     // Both cleanup passes must exclude the complete inventory. Excluding only
     // checkout roots in the second pass still lets the first remove their builds.
     let exclusions = std::iter::once("-e __none__/".to_string())
@@ -9651,12 +9734,28 @@ where
         .collect::<Vec<_>>()
         .join(" ");
     let script = format!(
-        "cd \"{b}\" 2>/dev/null || exit 0\nfr() {{ df -Pk . | awk 'NR==2{{print int($4/1048576)}}'; }}\nus() {{ du -sk . 2>/dev/null | awk '{{print int($1/1048576)}}'; }}\ngd() {{ [ \"$(fr)\" -ge 20 ] && [ \"$(us)\" -le {gb} ]; }}\nwhile ! gd; do t=$(ls -1td */ 2>/dev/null | grep -v -x {exclusions} | while read d; do for x in target node_modules .venv build dist; do [ -d \"$d$x\" ] && echo \"$d$x\"; done; done | tail -1); [ -z \"$t\" ] && break; echo \"rm $t\"; rm -rf \"$t\"; done\nwhile ! gd; do o=$(ls -1td */ 2>/dev/null | grep -v -x {exclusions} | tail -1); [ -z \"$o\" ] && break; echo \"rm $o\"; rm -rf \"$o\"; done\nf=$(fr); if [ \"$f\" -lt 5 ]; then echo \"hard $f\"; fi\necho \"free $(fr) GB, office $(us) GB\"",
+        "cd \"{b}\" 2>/dev/null || exit 0\nfr() {{ df -Pk . | awk 'NR==2{{print int($4/1048576)}}'; }}\nus() {{ du -sk . 2>/dev/null | awk '{{print int($1/1048576)}}'; }}\ngd() {{ [ \"$(fr)\" -ge 20 ] && [ \"$(us)\" -le {gb} ]; }}\nwhile ! gd; do t=$(ls -1td */ 2>/dev/null | grep -F -v -x {exclusions} | while read d; do for x in target node_modules .venv build dist; do [ -d \"$d$x\" ] && echo \"$d$x\"; done; done | tail -1); [ -z \"$t\" ] && break; echo \"rm $t\"; rm -rf \"$t\"; done\nwhile ! gd; do o=$(ls -1td */ 2>/dev/null | grep -F -v -x {exclusions} | tail -1); [ -z \"$o\" ] && break; echo \"rm $o\"; rm -rf \"$o\"; done\nf=$(fr); if [ \"$f\" -lt 5 ]; then echo \"hard $f\"; fi\necho \"free $(fr) GB, office $(us) GB\"",
         b = hb(a, h),
         gb = h.gb,
         exclusions = exclusions,
     );
-    execute(a.clone(), h.id.clone(), script, 1200).await
+    let app = a.clone();
+    let host = h.id.clone();
+    // The executing task owns the reservation. Cancelling its caller must
+    // not unblock admission while the destructive executor is still running.
+    match tokio::spawn(async move {
+        let _reservation = reservation;
+        execute(app, host, script, 1200).await
+    })
+    .await
+    {
+        Ok(result) => result,
+        Err(error) => Out {
+            c: -1,
+            o: String::new(),
+            e: format!("disk guard executor failed: {error}"),
+        },
+    }
 }
 
 async fn disk(a: &Ax, h: &crate::sh::Ho) -> Out {

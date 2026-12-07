@@ -537,6 +537,7 @@ mod t {
     #[tokio::test]
     async fn disk_guard_rejects_unavailable_or_ambiguous_inventory_before_execution() {
         let db = crate::db::Db::mem();
+        db.run("insert into hs(id,ssh,ln,dk,on_) values('fixture','',1,0,1)", pa![]);
         let a = std::sync::Arc::new(crate::app::App::new(
             db,
             std::env::temp_dir(),
@@ -563,7 +564,7 @@ mod t {
         a.db.jnew(
             "o/approve", 3, "fix", "fixture", "", "approve", "", json!({"h":"fixture"}), None, 0.0,
         );
-        let calls = std::cell::Cell::new(0);
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         for raw in [
             r#"{"h":"fixture","h":"other"}"#,
             r#"{"h":42}"#,
@@ -574,8 +575,9 @@ mod t {
                 "update jobs set d=? where id=?",
                 pa![raw.to_string(), ready],
             );
-            let result = disk_with(&a, &host, |_, _, _, _| {
-                calls.set(calls.get() + 1);
+            let counter = calls.clone();
+            let result = disk_with(&a, &host, move |_, _, _, _| {
+                counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 async {
                     Out {
                         c: 0,
@@ -587,7 +589,7 @@ mod t {
             .await;
             assert_eq!(result.c, -1, "ambiguous inventory: {raw}");
             assert!(result.e.contains("disk guard protected inventory unavailable"));
-            assert_eq!(calls.get(), 0, "remote execution must not start: {raw}");
+            assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0, "remote execution must not start: {raw}");
         }
 
         a.db.0
@@ -595,8 +597,9 @@ mod t {
             .unwrap()
             .execute_batch("alter table jobs rename to unavailable_jobs")
             .unwrap();
-        let result = disk_with(&a, &host, |_, _, _, _| {
-            calls.set(calls.get() + 1);
+        let counter = calls.clone();
+        let result = disk_with(&a, &host, move |_, _, _, _| {
+            counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             async {
                 Out {
                     c: 0,
@@ -608,7 +611,8 @@ mod t {
         .await;
         assert_eq!(result.c, -1, "unavailable SQLite inventory must fail closed");
         assert!(result.e.contains("disk guard protected inventory unavailable"));
-        assert_eq!(calls.get(), 0, "SQLite failure must not invoke the worker");
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0, "SQLite failure must not invoke the worker");
+        assert!(a.cache_maintenance.lock().unwrap().is_empty());
         a.db.0
             .lock()
             .unwrap()
@@ -629,11 +633,15 @@ mod t {
         std::fs::create_dir_all(&work).unwrap();
 
         let db = crate::db::Db::mem();
+        db.run(
+            "insert into hs(id,ssh,ln,dk,on_) values('fixture','',1,0,1),('alias','',1,0,1),('other','other-host',1,0,1)",
+            pa![],
+        );
         db.jnew(
             "o/ready", 1, "fix", "fixture", "", "ready", "", json!({"h":"fixture"}), None, 0.0,
         );
         db.jnew(
-            "o/submit", 2, "fix", "fixture", "", "submit", "", json!({"h":"fixture"}), None, 0.0,
+            "o/submit", 2, "fix", "fixture", "", "submit", "", json!({"h":"alias"}), None, 0.0,
         );
         db.jnew(
             "o/approve", 3, "fix", "fixture", "", "approve", "", json!({"h":"fixture"}), None, 0.0,
@@ -650,7 +658,7 @@ mod t {
             1,
             "x".into(),
         ));
-        a.act.lock().unwrap().insert("o/active fixture".into());
+        a.act.lock().unwrap().insert("o/active alias".into());
         let host = crate::sh::Ho {
             id: "fixture".into(),
             ssh: String::new(),
@@ -696,6 +704,7 @@ mod t {
         .await;
 
         assert_eq!(result.c, 0, "{}", result.e);
+        assert!(a.cache_maintenance.lock().unwrap().is_empty());
         for repo in ["o__ready", "o__submit", "o__approve", "o__active"] {
             assert!(
                 work.join(repo).join("target/keep.txt").is_file(),
@@ -708,6 +717,125 @@ mod t {
             "positive control was not reclaimed: {}",
             result.o
         );
+    }
+
+    #[tokio::test]
+    async fn disk_guard_serializes_target_admission_until_executor_finishes() {
+        for mode in 0..3 {
+            let db = crate::db::Db::mem();
+            db.run(
+                "insert into hs(id,ssh,ln,dk,on_) values('local','',2,0,1),('alias','',2,0,1),('other','fixture-other',2,0,1)",
+                pa![],
+            );
+            db.run(
+                "insert into rp(full,ci,on_,maxo,maxd) values('o/first','true',1,0,0),('o/other','true',1,0,0)",
+                pa![],
+            );
+            let first = db.jnew(
+                "o/first", 1, "fix", "fixture", "", "ready", "", json!({}), None, 0.0,
+            );
+            let other = db.jnew(
+                "o/other", 2, "fix", "fixture", "", "ready", "", json!({}), None, 0.0,
+            );
+            let a = std::sync::Arc::new(crate::app::App::new(
+                db,
+                std::env::temp_dir(),
+                1,
+                "x".into(),
+            ));
+            let host = crate::sh::try_ho(&a, "local").unwrap().unwrap();
+            let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+            let (finish_tx, finish_rx) = tokio::sync::oneshot::channel();
+            let app = a.clone();
+            let expected_code = if mode == 1 { 7 } else { 0 };
+            let caller = tokio::spawn(async move {
+                disk_with(&app, &host, move |_, _, _, _| async move {
+                    started_tx.send(()).unwrap();
+                    finish_rx.await.unwrap();
+                    Out {
+                        c: expected_code,
+                        o: String::new(),
+                        e: String::new(),
+                    }
+                })
+                .await
+            });
+            tokio::time::timeout(std::time::Duration::from_secs(5), started_rx)
+                .await
+                .unwrap()
+                .unwrap();
+
+            // The real admission boundary must see the shared target lease,
+            // including aliases. The independent physical target can proceed.
+            assert!(!admit(&a, "o/first", "local", first));
+            assert!(!admit(&a, "o/first", "alias", first));
+            assert!(!a.lk.lock().unwrap().contains(&first));
+            assert_eq!(
+                a.db.try_n("select count(*) from job_schedule where job=?", pa![first]).unwrap(),
+                0
+            );
+            assert!(admit(&a, "o/other", "other", other));
+            let alias = crate::sh::try_ho(&a, "alias").unwrap().unwrap();
+            let duplicate = disk_with(&a, &alias, |_, _, _, _| async {
+                panic!("another cleanup must not start on the reserved target");
+            })
+            .await;
+            assert_eq!(duplicate.c, -1);
+
+            if mode == 2 {
+                caller.abort();
+                assert!(matches!(caller.await, Err(error) if error.is_cancelled()));
+                // Cancellation of the caller is not completion of the
+                // executor. Keep the claim until the latter actually stops.
+                assert!(!admit(&a, "o/first", "alias", first));
+                finish_tx.send(()).unwrap();
+                tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                    while !a.cache_maintenance.lock().unwrap().is_empty() {
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .unwrap();
+            } else {
+                finish_tx.send(()).unwrap();
+                assert_eq!(caller.await.unwrap().c, expected_code);
+            }
+            assert!(a.cache_maintenance.lock().unwrap().is_empty());
+            assert!(admit(&a, "o/first", "alias", first));
+            assert!(a.lk.lock().unwrap().contains(&other));
+            assert!(a.act.lock().unwrap().contains("o/other other"));
+        }
+    }
+
+    #[tokio::test]
+    async fn disk_guard_rejects_stale_configuration_and_failed_coordination() {
+        let db = crate::db::Db::mem();
+        db.run("insert into hs(id,ssh,ln,dk,on_) values('local','',1,0,1)", pa![]);
+        let a = std::sync::Arc::new(crate::app::App::new(
+            db,
+            std::env::temp_dir(),
+            1,
+            "x".into(),
+        ));
+        let stale = crate::sh::try_ho(&a, "local").unwrap().unwrap();
+        a.db.run("update hs set gb=51 where id='local'", pa![]);
+        let result = disk_with(&a, &stale, |_, _, _, _| async {
+            panic!("stale target configuration must not start cleanup");
+        })
+        .await;
+        assert_eq!(result.c, -1);
+        assert!(a.cache_maintenance.lock().unwrap().is_empty());
+        let current = crate::sh::try_ho(&a, "local").unwrap().unwrap();
+        let poisoned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _reservation = a.cache_maintenance.lock().unwrap();
+            panic!("fixture coordination failure");
+        }));
+        assert!(poisoned.is_err());
+        let result = disk_with(&a, &current, |_, _, _, _| async {
+            panic!("failed coordination must not start cleanup");
+        })
+        .await;
+        assert_eq!(result.c, -1);
     }
 
     #[tokio::test]
