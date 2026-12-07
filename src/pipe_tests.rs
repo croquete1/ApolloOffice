@@ -534,6 +534,32 @@ mod t {
         assert!(admit(&a,"o/r","other",second));
     }
 
+    #[test]
+    fn ci_gate_never_runs_an_empty_or_unreadable_command() {
+        let a = std::sync::Arc::new(crate::app::App::new(
+            crate::db::Db::mem(),
+            std::env::temp_dir(),
+            1,
+            "x".into(),
+        ));
+        let deferred = |result: R<String>, text: &str| {
+            matches!(result, Err(X::Defer(reason)) if reason.contains(text))
+        };
+        assert!(deferred(ci_command(&a, "o/r"), "configuration unavailable"));
+        a.db.run("insert into rp(full,ci) values('o/r','  ')", pa![]);
+        assert!(deferred(ci_command(&a, "o/r"), "no tests were run"));
+        a.db.run("update rp set ci=' cargo test ' where full='o/r'", pa![]);
+        assert_eq!(ci_command(&a, "o/r").unwrap(), "cargo test");
+        a.db.0
+            .lock()
+            .unwrap()
+            .execute_batch("alter table rp rename to unavailable_rp")
+            .unwrap();
+        assert!(deferred(ci_command(&a, "o/r"), "CI command unavailable"));
+        // The display helper still degrades to an empty object.
+        assert_eq!(rp(&a, "o/r"), json!({}));
+    }
+
     #[tokio::test]
     async fn disk_guard_rejects_unavailable_or_ambiguous_inventory_before_execution() {
         let db = crate::db::Db::mem();
