@@ -535,34 +535,233 @@ mod t {
     }
 
     #[tokio::test]
-    async fn disk_guard_requires_complete_protected_checkout_inventory() {
-        let db=crate::db::Db::mem();
-        let a=std::sync::Arc::new(crate::app::App::new(db,std::env::temp_dir(),1,"x".into()));
-        let host=crate::sh::Ho {
-            id:"fixture".into(),ssh:"".into(),dk:false,ln:1,ci:1,gb:50,
-            on:true,no:vec![],cpu:0,
+    async fn disk_guard_rejects_unavailable_or_ambiguous_inventory_before_execution() {
+        let db = crate::db::Db::mem();
+        let a = std::sync::Arc::new(crate::app::App::new(
+            db,
+            std::env::temp_dir(),
+            1,
+            "x".into(),
+        ));
+        let host = crate::sh::Ho {
+            id: "fixture".into(),
+            ssh: String::new(),
+            dk: false,
+            ln: 1,
+            ci: 1,
+            gb: 50,
+            on: true,
+            no: vec![],
+            cpu: 0,
         };
-        let ready=a.db.jnew("o/ready",1,"fix","fixture","","ready","",json!({"h":"fixture"}),None,0.0);
-        a.db.jnew("o/submit",2,"fix","fixture","","submit","",json!({"h":"fixture"}),None,0.0);
-        a.db.jnew("o/approve",3,"fix","fixture","","approve","",json!({"h":"fixture"}),None,0.0);
-        a.db.jnew("o/other",4,"fix","fixture","","ready","",json!({"h":"other"}),None,0.0);
-        a.db.jnew("o/unassigned",5,"fix","fixture","","ready","",json!({}),None,0.0);
-        let expected=vec!["o__ready".to_string(),"o__submit".to_string(),"o__approve".to_string()];
-        assert_eq!(pending_disk_checkouts(&a,&host.id).unwrap(),expected);
-        for raw in [r#"{"h":"fixture","h":"other"}"#,r#"{"h":42}"#,"[]","{"] {
-            a.db.run("update jobs set d=? where id=?",pa![raw.to_string(),ready]);
-            assert!(pending_disk_checkouts(&a,&host.id).is_err());
-            let result=disk(&a,&host).await;
-            assert_eq!(result.c,-1);
+        let ready = a.db.jnew(
+            "o/ready", 1, "fix", "fixture", "", "ready", "", json!({"h":"fixture"}), None, 0.0,
+        );
+        a.db.jnew(
+            "o/submit", 2, "fix", "fixture", "", "submit", "", json!({"h":"fixture"}), None, 0.0,
+        );
+        a.db.jnew(
+            "o/approve", 3, "fix", "fixture", "", "approve", "", json!({"h":"fixture"}), None, 0.0,
+        );
+        let calls = std::cell::Cell::new(0);
+        for raw in [
+            r#"{"h":"fixture","h":"other"}"#,
+            r#"{"h":42}"#,
+            "[]",
+            "{",
+        ] {
+            a.db.run(
+                "update jobs set d=? where id=?",
+                pa![raw.to_string(), ready],
+            );
+            let result = disk_with(&a, &host, |_, _, _, _| {
+                calls.set(calls.get() + 1);
+                async {
+                    Out {
+                        c: 0,
+                        o: String::new(),
+                        e: String::new(),
+                    }
+                }
+            })
+            .await;
+            assert_eq!(result.c, -1, "ambiguous inventory: {raw}");
             assert!(result.e.contains("disk guard protected inventory unavailable"));
+            assert_eq!(calls.get(), 0, "remote execution must not start: {raw}");
         }
-        a.db.run("update jobs set d=? where id=?",pa![r#"{"h":"fixture"}"#.to_string(),ready]);
-        a.db.run("alter table jobs rename to unavailable_jobs",pa![]);
-        let result=disk(&a,&host).await;
-        assert_eq!(result.c,-1);
+
+        a.db.0
+            .lock()
+            .unwrap()
+            .execute_batch("alter table jobs rename to unavailable_jobs")
+            .unwrap();
+        let result = disk_with(&a, &host, |_, _, _, _| {
+            calls.set(calls.get() + 1);
+            async {
+                Out {
+                    c: 0,
+                    o: String::new(),
+                    e: String::new(),
+                }
+            }
+        })
+        .await;
+        assert_eq!(result.c, -1, "unavailable SQLite inventory must fail closed");
         assert!(result.e.contains("disk guard protected inventory unavailable"));
-        a.db.run("alter table unavailable_jobs rename to jobs",pa![]);
-        assert_eq!(pending_disk_checkouts(&a,&host.id).unwrap(),expected);
+        assert_eq!(calls.get(), 0, "SQLite failure must not invoke the worker");
+        a.db.0
+            .lock()
+            .unwrap()
+            .execute_batch("alter table unavailable_jobs rename to jobs")
+            .unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn disk_guard_preserves_protected_checkouts_when_inventory_is_valid() {
+        let root = std::env::temp_dir().join(format!(
+            "apollo-disk-{}",
+            hex::encode(rand::random::<[u8; 8]>())
+        ));
+        let _cleanup = TempDirGuard::new(root.clone());
+        let app_dir = root.join("app");
+        let work = app_dir.join("work");
+        std::fs::create_dir_all(&work).unwrap();
+
+        let db = crate::db::Db::mem();
+        db.jnew(
+            "o/ready", 1, "fix", "fixture", "", "ready", "", json!({"h":"fixture"}), None, 0.0,
+        );
+        db.jnew(
+            "o/submit", 2, "fix", "fixture", "", "submit", "", json!({"h":"fixture"}), None, 0.0,
+        );
+        db.jnew(
+            "o/approve", 3, "fix", "fixture", "", "approve", "", json!({"h":"fixture"}), None, 0.0,
+        );
+        db.jnew(
+            "o/other-host", 4, "fix", "fixture", "", "ready", "", json!({"h":"other"}), None, 0.0,
+        );
+        db.jnew(
+            "o/unassigned", 5, "fix", "fixture", "", "ready", "", json!({}), None, 0.0,
+        );
+        let a = std::sync::Arc::new(crate::app::App::new(
+            db,
+            app_dir,
+            1,
+            "x".into(),
+        ));
+        a.act.lock().unwrap().insert("o/active fixture".into());
+        let host = crate::sh::Ho {
+            id: "fixture".into(),
+            ssh: String::new(),
+            dk: false,
+            ln: 1,
+            ci: 1,
+            gb: 50,
+            on: true,
+            no: vec![],
+            cpu: 0,
+        };
+
+        for repo in [
+            "o__ready",
+            "o__submit",
+            "o__approve",
+            "o__active",
+            "o__other_host",
+            "o__unassigned",
+            "o__unprotected",
+        ] {
+            let target = work.join(repo).join("target");
+            std::fs::create_dir_all(&target).unwrap();
+            std::fs::write(target.join("keep.txt"), "isolated fixture").unwrap();
+        }
+
+        let result = disk_with(&a, &host, |_, _, script, _| async move {
+            let shell = format!(
+                "df() {{ printf '%s\\n' 'Filesystem 1024-blocks Used Available Capacity Mounted on' 'fixture 100000000 99000000 1000 99% .'; }}\ndu() {{ printf '%s\\n' '100000000 .'; }}\n{script}"
+            );
+            let output = tokio::process::Command::new("bash")
+                .arg("-c")
+                .arg(shell)
+                .output()
+                .await
+                .unwrap();
+            Out {
+                c: output.status.code().unwrap_or(-1),
+                o: String::from_utf8_lossy(&output.stdout).into_owned(),
+                e: String::from_utf8_lossy(&output.stderr).into_owned(),
+            }
+        })
+        .await;
+
+        assert_eq!(result.c, 0, "{}", result.e);
+        for repo in ["o__ready", "o__submit", "o__approve", "o__active"] {
+            assert!(
+                work.join(repo).join("target/keep.txt").is_file(),
+                "protected checkout was modified: {repo}; output: {}",
+                result.o
+            );
+        }
+        assert!(
+            !work.join("o__unprotected").exists(),
+            "positive control was not reclaimed: {}",
+            result.o
+        );
+    }
+
+    #[tokio::test]
+    async fn lane_releases_original_reservation_when_sqlite_fails_after_admission() {
+        let db = crate::db::Db::mem();
+        db.run(
+            "insert into hs(id,ssh,ln,dk,on_) values('local','',1,0,1),('other','fixture-other',1,0,1)",
+            pa![],
+        );
+        db.run(
+            "insert into rp(full,ci,on_,maxo,maxd) values('o/first','true',1,0,0),('o/other','true',1,0,0)",
+            pa![],
+        );
+        let first = db.jnew(
+            "o/first", 1, "fix", "fixture", "", "ready", "", json!({}), None, 0.0,
+        );
+        let other = db.jnew(
+            "o/other", 2, "fix", "fixture", "", "ready", "", json!({}), None, 0.0,
+        );
+        let a = std::sync::Arc::new(crate::app::App::new(
+            db,
+            std::env::temp_dir(),
+            1,
+            "x".into(),
+        ));
+
+        assert!(admit(&a, "o/first", "local", first));
+        assert!(admit(&a, "o/other", "other", other));
+        assert!(a.lk.lock().unwrap().contains(&first));
+        assert!(a.lk.lock().unwrap().contains(&other));
+        assert!(a.act.lock().unwrap().contains("o/first local"));
+        assert!(a.act.lock().unwrap().contains("o/other other"));
+
+        let _other_lane =
+            LaneReservationGuard::new(a.clone(), other, "o/other", "other", "other#1");
+        a.db.0
+            .lock()
+            .unwrap()
+            .execute_batch("alter table jobs rename to unavailable_jobs")
+            .unwrap();
+        assert!(a.db.observe_retry(first).is_err());
+
+        run_lane_job(&a, first, "local", "o/first", "local#1").await;
+
+        assert!(!a.lk.lock().unwrap().contains(&first));
+        assert!(!a.act.lock().unwrap().contains("o/first local"));
+        assert!(!a.lv.lock().unwrap().ln.contains_key(&first));
+        assert!(a.lk.lock().unwrap().contains(&other));
+        assert!(a.act.lock().unwrap().contains("o/other other"));
+        assert_eq!(
+            a.lv.lock().unwrap().ln.get(&other).map(String::as_str),
+            Some("other#1"),
+            "releasing one lane must preserve the other lane's reservation"
+        );
     }
 
     #[test]

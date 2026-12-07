@@ -9249,6 +9249,39 @@ async fn wait_for_lane_event(
     }
 }
 
+struct LaneReservationGuard {
+    a: Ax,
+    id: i64,
+    claim: String,
+}
+
+impl LaneReservationGuard {
+    fn new(a: Ax, id: i64, repo: &str, host: &str, key: &str) -> Self {
+        a.lv.lock().unwrap().ln.insert(id, key.to_string());
+        Self {
+            a,
+            id,
+            claim: format!("{repo} {host}"),
+        }
+    }
+}
+
+impl Drop for LaneReservationGuard {
+    fn drop(&mut self) {
+        self.a.lv.lock().unwrap().ln.remove(&self.id);
+        self.a.act.lock().unwrap().remove(&self.claim);
+        self.a.lk.lock().unwrap().remove(&self.id);
+        crate::app::schedule_wake();
+    }
+}
+
+async fn run_lane_job(a: &Ax, id: i64, host: &str, repo: &str, key: &str) {
+    // The guard owns the exact reservation returned by pick(). Cleanup is
+    // independent of SQLite and also runs when the worker observation fails.
+    let _reservation = LaneReservationGuard::new(a.clone(), id, repo, host, key);
+    go(a, id, host).await;
+}
+
 async fn lane(a: Ax, h: String, k: i64) {
     let key = format!("{h}#{k}");
     while let Some(x) = ho(&a, &h) {
@@ -9288,12 +9321,7 @@ async fn lane(a: Ax, h: String, k: i64) {
             wait_for_lane_event(wake, lane_poll_delay(&a, scan_started, now())).await;
             continue;
         };
-        a.lv.lock().unwrap().ln.insert(id, key.clone());
-        go(&a, id, &h).await;
-        a.lv.lock().unwrap().ln.remove(&id);
-        a.act.lock().unwrap().remove(&format!("{r} {h}"));
-        a.lk.lock().unwrap().remove(&id);
-        crate::app::schedule_wake();
+        run_lane_job(&a, id, &h, &r, &key).await;
     }
     a.lanes.lock().unwrap().remove(&key);
 }
@@ -9585,7 +9613,11 @@ fn pending_disk_checkouts(a: &Ax, host: &str) -> rusqlite::Result<Vec<String>> {
     Ok(protected)
 }
 
-async fn disk(a: &Ax, h: &crate::sh::Ho) -> Out {
+async fn disk_with<F, Fut>(a: &Ax, h: &crate::sh::Ho, execute: F) -> Out
+where
+    F: FnOnce(Ax, String, String, u64) -> Fut,
+    Fut: std::future::Future<Output = Out>,
+{
     let ac: Vec<String> = a
         .act
         .lock()
@@ -9594,7 +9626,7 @@ async fn disk(a: &Ax, h: &crate::sh::Ho) -> Out {
         .filter(|k| k.ends_with(&format!(" {}", h.id)))
         .map(|k| slug(k.split(' ').next().unwrap_or("")))
         .collect();
-    let pn = match pending_disk_checkouts(a, &h.id) {
+    let pending = match pending_disk_checkouts(a, &h.id) {
         Ok(protected) => protected,
         Err(error) => {
             let message = format!("disk guard protected inventory unavailable for {}: {error}", h.id);
@@ -9606,22 +9638,32 @@ async fn disk(a: &Ax, h: &crate::sh::Ho) -> Out {
             };
         }
     };
-    let ex = |l: &[String]| {
-        std::iter::once("-e __none__/".to_string())
-            .chain(l.iter().map(|r| format!("-e {}", q(&format!("{r}/")))))
-            .collect::<Vec<_>>()
-            .join(" ")
-    };
-    let mut ap = ac.clone();
-    ap.extend(pn);
-    let s = format!(
-        "cd \"{b}\" 2>/dev/null || exit 0\nfr() {{ df -Pk . | awk 'NR==2{{print int($4/1048576)}}'; }}\nus() {{ du -sk . 2>/dev/null | awk '{{print int($1/1048576)}}'; }}\ngd() {{ [ \"$(fr)\" -ge 20 ] && [ \"$(us)\" -le {gb} ]; }}\nwhile ! gd; do t=$(ls -1td */ 2>/dev/null | grep -v -x {e1} | while read d; do for x in target node_modules .venv build dist; do [ -d \"$d$x\" ] && echo \"$d$x\"; done; done | tail -1); [ -z \"$t\" ] && break; echo \"rm $t\"; rm -rf \"$t\"; done\nwhile ! gd; do o=$(ls -1td */ 2>/dev/null | grep -v -x {e2} | tail -1); [ -z \"$o\" ] && break; echo \"rm $o\"; rm -rf \"$o\"; done\nf=$(fr); if [ \"$f\" -lt 5 ]; then echo \"hard $f\"; fi\necho \"free $(fr) GB, office $(us) GB\"",
+    let mut protected = ac;
+    protected.extend(pending);
+    // Both cleanup passes must exclude the complete inventory. Excluding only
+    // checkout roots in the second pass still lets the first remove their builds.
+    let exclusions = std::iter::once("-e __none__/".to_string())
+        .chain(
+            protected
+                .iter()
+                .map(|repo| format!("-e {}", q(&format!("{repo}/")))),
+        )
+        .collect::<Vec<_>>()
+        .join(" ");
+    let script = format!(
+        "cd \"{b}\" 2>/dev/null || exit 0\nfr() {{ df -Pk . | awk 'NR==2{{print int($4/1048576)}}'; }}\nus() {{ du -sk . 2>/dev/null | awk '{{print int($1/1048576)}}'; }}\ngd() {{ [ \"$(fr)\" -ge 20 ] && [ \"$(us)\" -le {gb} ]; }}\nwhile ! gd; do t=$(ls -1td */ 2>/dev/null | grep -v -x {exclusions} | while read d; do for x in target node_modules .venv build dist; do [ -d \"$d$x\" ] && echo \"$d$x\"; done; done | tail -1); [ -z \"$t\" ] && break; echo \"rm $t\"; rm -rf \"$t\"; done\nwhile ! gd; do o=$(ls -1td */ 2>/dev/null | grep -v -x {exclusions} | tail -1); [ -z \"$o\" ] && break; echo \"rm $o\"; rm -rf \"$o\"; done\nf=$(fr); if [ \"$f\" -lt 5 ]; then echo \"hard $f\"; fi\necho \"free $(fr) GB, office $(us) GB\"",
         b = hb(a, h),
         gb = h.gb,
-        e1 = ex(&ac),
-        e2 = ex(&ap)
+        exclusions = exclusions,
     );
-    hx(a, &h.id, &s, 1200).await
+    execute(a.clone(), h.id.clone(), script, 1200).await
+}
+
+async fn disk(a: &Ax, h: &crate::sh::Ho) -> Out {
+    disk_with(a, h, |a, id, script, timeout| async move {
+        hx(&a, &id, &script, timeout).await
+    })
+    .await
 }
 
 /// Identifies the Docker daemon used by a configured host. Different host IDs
