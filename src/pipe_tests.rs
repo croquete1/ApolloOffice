@@ -544,17 +544,7 @@ mod t {
             1,
             "x".into(),
         ));
-        let host = crate::sh::Ho {
-            id: "fixture".into(),
-            ssh: String::new(),
-            dk: false,
-            ln: 1,
-            ci: 1,
-            gb: 50,
-            on: true,
-            no: vec![],
-            cpu: 0,
-        };
+        let host = crate::sh::try_ho(&a, "fixture").unwrap().unwrap();
         let ready = a.db.jnew(
             "o/ready", 1, "fix", "fixture", "", "ready", "", json!({"h":"fixture"}), None, 0.0,
         );
@@ -568,6 +558,7 @@ mod t {
         for raw in [
             r#"{"h":"fixture","h":"other"}"#,
             r#"{"h":42}"#,
+            r#"{"h":"unknown-host"}"#,
             "[]",
             "{",
         ] {
@@ -589,7 +580,12 @@ mod t {
             .await;
             assert_eq!(result.c, -1, "ambiguous inventory: {raw}");
             assert!(result.e.contains("disk guard protected inventory unavailable"));
-            assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0, "remote execution must not start: {raw}");
+            assert_eq!(
+                calls.load(std::sync::atomic::Ordering::SeqCst),
+                0,
+                "remote execution must not start: {raw}"
+            );
+            assert!(a.cache_maintenance.lock().unwrap().is_empty());
         }
 
         a.db.0
@@ -611,13 +607,36 @@ mod t {
         .await;
         assert_eq!(result.c, -1, "unavailable SQLite inventory must fail closed");
         assert!(result.e.contains("disk guard protected inventory unavailable"));
-        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0, "SQLite failure must not invoke the worker");
+        assert_eq!(
+            calls.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "SQLite failure must not invoke the worker"
+        );
         assert!(a.cache_maintenance.lock().unwrap().is_empty());
         a.db.0
             .lock()
             .unwrap()
             .execute_batch("alter table unavailable_jobs rename to jobs")
             .unwrap();
+        a.db.run(
+            "update jobs set d=? where id=?",
+            pa![r#"{"h":"fixture"}"#, ready],
+        );
+        let counter = calls.clone();
+        let recovered = disk_with(&a, &host, move |_, _, _, _| {
+            counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            async {
+                Out {
+                    c: 0,
+                    o: String::new(),
+                    e: String::new(),
+                }
+            }
+        })
+        .await;
+        assert_eq!(recovered.c, 0);
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(a.cache_maintenance.lock().unwrap().is_empty());
     }
 
     #[cfg(unix)]
@@ -637,7 +656,8 @@ mod t {
             "insert into hs(id,ssh,ln,dk,on_) values('fixture','',1,0,1),('alias','',1,0,1),('other','other-host',1,0,1)",
             pa![],
         );
-        db.jnew(
+        db.run("insert into rp(full,ci,on_) values('o/ready','true',1)", pa![]);
+        let ready = db.jnew(
             "o/ready", 1, "fix", "fixture", "", "ready", "", json!({"h":"fixture"}), None, 0.0,
         );
         db.jnew(
@@ -659,17 +679,7 @@ mod t {
             "x".into(),
         ));
         a.act.lock().unwrap().insert("o/active alias".into());
-        let host = crate::sh::Ho {
-            id: "fixture".into(),
-            ssh: String::new(),
-            dk: false,
-            ln: 1,
-            ci: 1,
-            gb: 50,
-            on: true,
-            no: vec![],
-            cpu: 0,
-        };
+        let host = crate::sh::try_ho(&a, "fixture").unwrap().unwrap();
 
         for repo in [
             "o__ready",
@@ -685,7 +695,11 @@ mod t {
             std::fs::write(target.join("keep.txt"), "isolated fixture").unwrap();
         }
 
-        let result = disk_with(&a, &host, |_, _, script, _| async move {
+        let result = disk_with(&a, &host, move |app, _, script, _| async move {
+            // Attempt real scheduler admission after the protected inventory
+            // has been captured, before executing the actual cleanup script.
+            assert!(!admit(&app, "o/ready", "fixture", ready));
+            assert!(!app.lk.lock().unwrap().contains(&ready));
             let shell = format!(
                 "df() {{ printf '%s\\n' 'Filesystem 1024-blocks Used Available Capacity Mounted on' 'fixture 100000000 99000000 1000 99% .'; }}\ndu() {{ printf '%s\\n' '100000000 .'; }}\n{script}"
             );
@@ -717,6 +731,8 @@ mod t {
             "positive control was not reclaimed: {}",
             result.o
         );
+        assert!(admit(&a, "o/ready", "fixture", ready));
+        assert!(work.join("o__ready/target/keep.txt").is_file());
     }
 
     #[tokio::test]
@@ -771,16 +787,23 @@ mod t {
             assert!(!admit(&a, "o/first", "alias", first));
             assert!(!a.lk.lock().unwrap().contains(&first));
             assert_eq!(
-                a.db.try_n("select count(*) from job_schedule where job=?", pa![first]).unwrap(),
+                a.db
+                    .try_n("select count(*) from job_schedule where job=?", pa![first])
+                    .unwrap(),
                 0
             );
             assert!(admit(&a, "o/other", "other", other));
             let alias = crate::sh::try_ho(&a, "alias").unwrap().unwrap();
             let duplicate = disk_with(&a, &alias, |_, _, _, _| async {
-                panic!("another cleanup must not start on the reserved target");
+                Out {
+                    c: 0,
+                    o: "unexpected executor invocation".into(),
+                    e: String::new(),
+                }
             })
             .await;
             assert_eq!(duplicate.c, -1);
+            assert!(duplicate.e.contains("disk guard protected inventory unavailable"));
 
             if mode == 2 {
                 caller.abort();
@@ -820,10 +843,15 @@ mod t {
         let stale = crate::sh::try_ho(&a, "local").unwrap().unwrap();
         a.db.run("update hs set gb=51 where id='local'", pa![]);
         let result = disk_with(&a, &stale, |_, _, _, _| async {
-            panic!("stale target configuration must not start cleanup");
+            Out {
+                c: 0,
+                o: "unexpected executor invocation".into(),
+                e: String::new(),
+            }
         })
         .await;
         assert_eq!(result.c, -1);
+        assert!(result.e.contains("disk guard protected inventory unavailable"));
         assert!(a.cache_maintenance.lock().unwrap().is_empty());
         let current = crate::sh::try_ho(&a, "local").unwrap().unwrap();
         let poisoned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -832,10 +860,15 @@ mod t {
         }));
         assert!(poisoned.is_err());
         let result = disk_with(&a, &current, |_, _, _, _| async {
-            panic!("failed coordination must not start cleanup");
+            Out {
+                c: 0,
+                o: "unexpected executor invocation".into(),
+                e: String::new(),
+            }
         })
         .await;
         assert_eq!(result.c, -1);
+        assert!(result.e.contains("disk guard protected inventory unavailable"));
     }
 
     #[tokio::test]
