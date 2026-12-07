@@ -138,7 +138,7 @@
 | CI #484 | [47683310953](https://github.com/croquete1/ApolloOffice/actions/runs/47683310953) verde Ubuntu/Windows; [pós-merge 47684968616](https://github.com/croquete1/ApolloOffice/actions/runs/47684968616) em execução na observação; gate obrigatório |
 | Outras PRs | #483/#484 integradas |
 | Reviews | #484 sem threads/reviews externas; CodeRabbit skipped |
-| Estado oficial | 21/44 publicados na base; candidato 23/44, 7/17 fases após reconciliação; F04.1/2, F07.2, F08.1/2 continuam abertos |
+| Estado oficial | 25/44, 8/17 fases após fecho de F04 (07/12/2026); F07.2, F08.1/2 continuam abertos |
 | Worktree F07 | `codex/f07-observed-reservations-20261204`, HEAD `f6af598`, 34 commits atrás de main; alterações locais preservadas e ainda sem PR |
 | Toolchain e gates locais F07 | Rust 1.100.1; Rustfmt, Clippy, release, Rust 660/0/1 ignorado e E2E 2/2; Node 147/147. Python `quality` (99: 7 falhas, 23 erros, 8 ignorados) e adapters/OpenCode (9 erros) não passam no Windows; são Linux-only no workflow e falham aqui por `resource`, `UnixStreamServer` e diferenças CRLF/config |
 | Armazenamento | `dev-maintenance` reportou estado `ok`; os postflights limparam 0 bytes e preservaram caches/worktrees |
@@ -181,7 +181,7 @@ A tabela resume a checklist oficial; os identificadores Fxx.y usados neste docum
 | F01 — Integração seletiva upstream | P0 | 4/4 | Encerrada no âmbito definido |
 | F02 — Pedidos de revisão duráveis | P0 | 3/3 | Encerrada no âmbito definido |
 | F03 — Um PR Steward | P0 | 3/3 | Encerrada no âmbito definido |
-| F04 — SQLite | P0 | 1/3 | Prioridade imediata |
+| F04 — SQLite | P0 | 3/3 | Encerrada no âmbito definido |
 | F05 — Retoma diferida e lanes | P1 | 2/2 | Fecho proposto no âmbito definido |
 | F06 — Independência dos fornecedores | P1 | 1/2 | Parcial |
 | F07 — Quota Codex preventiva | P1 | 1/2 | Parcial |
@@ -195,7 +195,7 @@ A tabela resume a checklist oficial; os identificadores Fxx.y usados neste docum
 | F15 — Dashboard operacional | P2 | 1/3 | Parcial |
 | F16 — Métricas e validação | P2 | 0/3 | Pendente |
 | F17 — CodeRabbit OSS e revisão externa | P1 | 0/5 | Pendente; dependências externas |
-| **Total** | | **23/44** | **21 pendentes (47,7%)** |
+| **Total** | | **25/44** | **19 pendentes (43,2%)** |
 
 ## 4. Checklist integral dos 44 critérios e execução proposta
 
@@ -226,10 +226,10 @@ Evidência existente em daemon real com serviços simulados/rede isolada. Preser
 
 Não enfraquecer os gates internos; a autorização do proprietário para manutenção do fork não é autorização automática para jobs ou merges de terceiros.
 
-### F04 / P0 — SQLite (1/3) — Frente A imediata
+### F04 / P0 — SQLite (3/3) — Encerrada no âmbito definido
 
-- [ ] **F04.1** Resultado explícito em operações críticas; não confundir erro com ausência de registos; migrações versionadas e transacionais.
-- [ ] **F04.2** Atomicidade, idempotência e constraints de admissão, transições, quotas, aprovação e merge.
+- [x] **F04.1** Resultado explícito em operações críticas; não confundir erro com ausência de registos; migrações versionadas e transacionais.
+- [x] **F04.2** Atomicidade, idempotência e constraints de admissão, transições, quotas, aprovação e merge.
 - [x] **F04.3** SQLITE_BUSY, rollback, disco cheio, restart, diagnóstico e comportamento fail-closed.
 
 **Trabalho concreto:**
@@ -546,3 +546,9 @@ Achado crítico: `ci0` lia o comando com `rp(a,repo)["ci"]`, que converte falha 
 
 ### F04.1 — definições sem fallback silencioso (07/12/2026)
 #500 integrada em `a79bff9` (squash); CI PR [47899073032](https://github.com/croquete1/ApolloOffice/actions/runs/47899073032) verde Ubuntu/Windows. Este lote: `App::set()` lia `kg("set")`; perante falha SQLite devolvia os defaults (`dset`), o que apagava horário de trabalho (`wh`), modelos por papel (`md`) e fornecedores (`prov`) sem aviso. O orçamento já falhava fechado via `try_daily_budget_limits`. Agora `set()` usa `try_kg`, guarda as últimas definições lidas com sucesso e devolve-as em caso de falha; `tick` pausa o office com "settings unavailable; paused until the database recovers" enquanto a leitura falhar e retoma quando recupera. Sem leitura anterior, devolve defaults mas pausa. `routing::{adaptive_fixer, adaptive_support}` liam `kg("set")` em bruto; agora `try_kg` com `Defer`. Testes: `unreadable_settings_keep_last_known_values_and_pause_the_office`, `unreadable_settings_without_a_previous_read_still_pause`. Local Linux: `cargo test` 833+2+1 PASS; Clippy sem avisos. F04.1/F04.2 abertas; total 23/44.
+
+### F04 — reconciliação e fecho de F04.1/F04.2 (07/12/2026)
+#504 integrada em `0a6321b`, CI pós-merge verde. Matriz final, conforme a decisão registada em 06/12 de fechar os critérios demonstrados em vez de novas microauditorias:
+- **F04.1 (Result explícito, migrações):** migrações v15/v16 versionadas, transacionais e com rollback (#489/#490); consumidores críticos com `try_*`: admissão/quotas (#493/#494), disk guard e lanes (#495), contexto de custo e lições (#496), diagnósticos Steward (#497), fecho Steward (#498), reparação e CodeRabbit (#499), Scout (#500), definições (#501), comando do gate de CI (#502), estado de atualização (#503), lista de repositórios do Steward (#504). Inventário residual em produção fora de `web.rs` (apresentação): `ai` marcadores diários de notificação e decisão adaptativa informativa; `sh` cache de CPU e `ho/hosts` (gates usam defaults fail-closed: `dk`→true, host desconhecido = desligado); `star`, `goog`, `vault::has`, `hunt_health::blocked_repos`, `coderabbit::{previous,request_history,finding_status}` apenas painel; `coderabbit::{request_activation,request_is_current}` e comparações `== 1` falham fechado; `steward` marcador `ws:*` e `prev` (só evita anúncio repetido); `routing` registo de feedback de routing; `upd::{info,ready,apply,install}` — leitura falhada impede a instalação (checksum ausente).
+- **F04.2 (atomicidade, idempotência, constraints):** transições Vet/worker/checkpoints com IMMEDIATE, CAS e readback (#485–#488), preview/aprovação (#489), constraints do ledger e quotas de fornecedor (#420/#490), aprovação (#491), reservas de merge (#492), intenção de rewrite Git e publicação (#493), quotas do scheduler (#493/#494), coordenação de limpeza com admissão (#495).
+Limites: não prova atomicidade entre Git/GitHub e SQLite (efeitos externos ficam como intenção durável reconciliada), nem efeitos de hooks externos. Reabrir apenas perante regressão material. Total 25/44; F04 3/3, 8/17 fases.
