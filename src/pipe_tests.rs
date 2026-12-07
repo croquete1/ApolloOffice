@@ -75,8 +75,17 @@ mod t {
             crate::db::Db::mem(), path.clone(), 1, "x".into(),
         ));
         a.db.run("insert into hs(id,on_) values('local',1)", pa![]);
-        a.db.run("insert into rp(full,ci) values('o/r','true'),('o/other','true')", pa![]);
-        a.db.run("insert into jobs(id,repo,kind,st) values(1,'o/r','fix','ready'),(2,'o/other','fix','ready')", pa![]);
+        a.db.run("insert into rp(full,ci) values('o/r','true'),('o/other','true'),('o/legacy','true')", pa![]);
+        let timestamp = crate::db::now();
+        a.db.run(
+            "insert into jobs(id,repo,kind,st,t0,t1) values(1,'o/r','fix','ready',?,?),(2,'o/other','fix','ready',?,?)",
+            pa![timestamp, timestamp, timestamp, timestamp],
+        );
+        // A missing durable update timestamp is invalid, not a legacy success case.
+        a.db.run(
+            "insert into jobs(id,repo,kind,st,t0) values(3,'o/legacy','fix','ready',?)",
+            pa![timestamp],
+        );
         let marker = json!({"sha":"a".repeat(40),"t":1});
         a.db.0.lock().unwrap().execute_batch(
             "create trigger fail_ci_receipt before insert on kv
@@ -86,6 +95,9 @@ mod t {
         assert!(a.db.kg("cired:o/r").is_null());
         assert!(red_with(&a, "o/r", "local", || std::future::ready(Value::Null)).await);
         assert!(!admit(&a, "o/r", "local", 1));
+        assert!(a.db.observe_retry(3).is_err());
+        assert!(!admit(&a, "o/legacy", "local", 3));
+        assert_eq!(a.db.n("select count(*) from job_schedule where job=3", pa![]), 0);
         assert_eq!(a.db.n("select count(*) from job_schedule", pa![]), 0);
         assert!(a.lk.lock().unwrap().is_empty());
         assert!(clear_prepared_ci_markers_with(&a, "o/r", "local", &"b".repeat(40), || {
