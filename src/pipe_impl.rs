@@ -64,6 +64,27 @@ pub fn rp(a: &Ax, r: &str) -> Value {
         .unwrap_or(json!({}))
 }
 
+/// The repository's CI command for a gate. A failed read or an empty command
+/// must never reach `bash -c`, where an empty script exits 0 and would be
+/// recorded as a passing suite.
+fn ci_command(a: &Ax, repo: &str) -> R<String> {
+    let rows = a
+        .db
+        .try_all("select ci from rp where full=?", pa![repo.to_string()])
+        .map_err(|error| X::Defer(format!("CI command unavailable: {error}")))?;
+    match rows.as_slice() {
+        [row] => row["ci"]
+            .as_str()
+            .map(str::trim)
+            .filter(|command| !command.is_empty())
+            .map(String::from)
+            .ok_or_else(|| {
+                X::Defer("CI command not configured for this repository; no tests were run".into())
+            }),
+        _ => Err(X::Defer("CI repository configuration unavailable".into())),
+    }
+}
+
 fn oe(o: &Out, s: &str, h: &str) -> X {
     let m = format!(
         "{h}: {} → exit {}: {}",
@@ -2324,7 +2345,7 @@ async fn ci0(a: &Ax, j: &mut Job) -> R<String> {
     kill(a, j)?;
     a.st("ci", "work", Some(j.id), "");
     a.flow("fixer", "ci", &j.tag());
-    let c = rp(a, &j.repo)["ci"].as_str().unwrap_or("").to_string();
+    let c = ci_command(a, &j.repo)?;
     let mut previous_job_data = ci_job_data_raw(&a.db, j)
         .map_err(|error| X::Defer(format!("CI job observation unavailable: {error}")))?;
     let observed: Value = serde_json::from_str(&previous_job_data)

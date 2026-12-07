@@ -552,3 +552,5 @@ A libertação da lane deve ser independente de SQLite e usar a identidade imut�
 **Lição F03 — funcionalidade com definição mas sem chamador:** uma opção persistida e exposta na UI pode deixar de ter efeito num commit grande sem que nenhum teste falhe. Ao religar, testar a leitura da política no próprio scan e confirmar que os campos de que a ação depende (aqui `author`) existem na listagem que lhe é passada.
 
 **Lição F04.1 — pré-verificação de recibo antes de custo:** mesmo com a transação final a impedir duplicação, uma pré-verificação de recibo que confunde falha com ausência gasta chamadas pagas (Guard) e GitHub. Ler recibos de deduplicação com `try_kg` e parar em erro antes de qualquer efeito com custo.
+
+**Lição F04.1 — valor vazio num executor é aprovação:** um comando lido com fallback para vazio e passado a `bash -c` termina com 0 e transforma uma falha de leitura em prova de sucesso. Qualquer valor que alimente um gate tem de ser lido com `Result` e validado como não vazio antes da execução.
