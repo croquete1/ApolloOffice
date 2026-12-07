@@ -522,6 +522,37 @@ mod t {
         assert!(admit(&a,"o/r","other",second));
     }
 
+    #[tokio::test]
+    async fn disk_guard_requires_complete_protected_checkout_inventory() {
+        let db=crate::db::Db::mem();
+        let a=std::sync::Arc::new(crate::app::App::new(db,std::env::temp_dir(),1,"x".into()));
+        let host=crate::sh::Ho {
+            id:"fixture".into(),ssh:"".into(),dk:false,ln:1,ci:1,gb:50,
+            on:true,no:vec![],cpu:0,
+        };
+        let ready=a.db.jnew("o/ready",1,"fix","fixture","","ready","",json!({"h":"fixture"}),None,0.0);
+        a.db.jnew("o/submit",2,"fix","fixture","","submit","",json!({"h":"fixture"}),None,0.0);
+        a.db.jnew("o/approve",3,"fix","fixture","","approve","",json!({"h":"fixture"}),None,0.0);
+        a.db.jnew("o/other",4,"fix","fixture","","ready","",json!({"h":"other"}),None,0.0);
+        a.db.jnew("o/unassigned",5,"fix","fixture","","ready","",json!({}),None,0.0);
+        let expected=vec!["o__ready".to_string(),"o__submit".to_string(),"o__approve".to_string()];
+        assert_eq!(pending_disk_checkouts(&a,&host.id).unwrap(),expected);
+        for raw in [r#"{"h":"fixture","h":"other"}"#,r#"{"h":42}"#,"[]","{"] {
+            a.db.run("update jobs set d=? where id=?",pa![raw.to_string(),ready]);
+            assert!(pending_disk_checkouts(&a,&host.id).is_err());
+            let result=disk(&a,&host).await;
+            assert_eq!(result.c,-1);
+            assert!(result.e.contains("disk guard protected inventory unavailable"));
+        }
+        a.db.run("update jobs set d=? where id=?",pa![r#"{"h":"fixture"}"#.to_string(),ready]);
+        a.db.run("alter table jobs rename to unavailable_jobs",pa![]);
+        let result=disk(&a,&host).await;
+        assert_eq!(result.c,-1);
+        assert!(result.e.contains("disk guard protected inventory unavailable"));
+        a.db.run("alter table unavailable_jobs rename to jobs",pa![]);
+        assert_eq!(pending_disk_checkouts(&a,&host.id).unwrap(),expected);
+    }
+
     #[test]
     fn scheduler_quota_and_hunter_rank_distinguish_missing_inventory() {
         let db=crate::db::Db::mem();
@@ -579,7 +610,7 @@ mod t {
 
         // Even a manual P0 candidate on a saturated repo cannot monopolize
         // the picker. The independent repo may use the other lane.
-        assert_eq!(pick(&a,free_host,false).await,Some(healthy));
+        assert_eq!(pick(&a,free_host,false).await.map(|(id, _)| id),Some(healthy));
         assert!(!a.lk.lock().unwrap().contains(&loser));
         let release=|id:i64,repo:&str,host:&str| {
             assert!(a.lk.lock().unwrap().remove(&id));
@@ -600,7 +631,7 @@ mod t {
         // Owner explicitly removes the daily cap. The previously denied
         // P0 job is still eligible and has never been admitted twice.
         a.db.run("update rp set maxd=0 where full='o/a'",pa![]);
-        assert_eq!(pick(&a,free_host,false).await,Some(loser));
+        assert_eq!(pick(&a,free_host,false).await.map(|(id, _)| id),Some(loser));
         assert_eq!(a.db.n("select count(*) from job_schedule where admitted_at>0",pa![]),3);
         release(loser,"o/a",free_host);
         assert_eq!(pick(&a,free_host,false).await,None);
@@ -2404,7 +2435,7 @@ mod t {
         let deadline = now().saturating_add(3_600_000);
         let observed = a.db.observe_retry(first).unwrap();
         a.db.defer_host_retry(&observed,&observed.job,deadline,"fixture offline").unwrap();
-        assert_eq!(pick(&a,"local",false).await,Some(other));
+        assert_eq!(pick(&a,"local",false).await.map(|(id, _)| id),Some(other));
         assert!(!a.lk.lock().unwrap().contains(&first));
         assert_eq!(a.db.jg(first).unwrap().d,approved);
         assert_eq!(a.db.try_n("select retry_after from job_schedule where job=?",pa![first]).unwrap(),deadline);
@@ -2416,7 +2447,7 @@ mod t {
         // Explicit fixture clock advancement: do not sleep or change the
         // production backoff. The normal admission consumes the due receipt.
         a.db.run("update job_schedule set retry_after=0 where job=?",pa![first]);
-        assert_eq!(pick(&a,"local",false).await,Some(first));
+        assert_eq!(pick(&a,"local",false).await.map(|(id, _)| id),Some(first));
         assert_eq!(a.db.jg(first).unwrap().d,approved);
         assert_eq!(pick(&a,"local",false).await,None);
         assert_eq!(a.db.try_n("select count(*) from job_schedule where job=? and admitted_at>0 and retry_after=0 and retry_reason=''",pa![first]).unwrap(),1);
@@ -2466,7 +2497,7 @@ mod t {
             assert_eq!(waiting.d[key],checkpoint[key],"{key}");
         }
         assert_eq!(a.db.try_n("select retry_after from job_schedule where job=?",pa![first]).unwrap(),deadline);
-        assert_eq!(pick(&a,"local",false).await,Some(other));
+        assert_eq!(pick(&a,"local",false).await.map(|(id, _)| id),Some(other));
         assert!(a.lk.lock().unwrap().remove(&other));
         assert!(a.act.lock().unwrap().remove("o/b local"));
         a.db.jset(other,&[("st",json!("done"))]);
@@ -2474,7 +2505,7 @@ mod t {
         assert_eq!(pick(&a,"local",false).await,None);
         // Advance the persisted retry deadline in the fixture, not wall time.
         a.db.run("update job_schedule set retry_after=0 where job=?",pa![first]);
-        assert_eq!(pick(&a,"local",false).await,Some(first));
+        assert_eq!(pick(&a,"local",false).await.map(|(id, _)| id),Some(first));
         assert_eq!(a.db.jg(first).unwrap().d,waiting.d);
         assert_eq!(a.db.try_all("select * from cost",pa![]).unwrap(),ledger);
         assert_eq!(pick(&a,"local",false).await,None);
@@ -2916,23 +2947,23 @@ mod t {
         // A's other active checkout is on a distinct host: A remains
         // eligible but B should receive the next lane at equal priority.
         a.act.lock().unwrap().insert("o/a other".into());
-        assert_eq!(pick(&a,"local",false).await,Some(b1));
+        assert_eq!(pick(&a,"local",false).await.map(|(id, _)| id),Some(b1));
         release(b1,"o/b");
         a.act.lock().unwrap().remove("o/a other");
-        assert_eq!(pick(&a,"local",false).await,Some(a1));
+        assert_eq!(pick(&a,"local",false).await.map(|(id, _)| id),Some(a1));
         release(a1,"o/a");
 
         // Supply strictly ordered historical receipts instead of assuming
         // consecutive real admissions have distinct millisecond timestamps.
         a.db.run("update job_schedule set admitted_at=10 where job=?",pa![b1]);
         a.db.run("update job_schedule set admitted_at=20 where job=?",pa![a1]);
-        assert_eq!(pick(&a,"local",false).await,Some(b2));
+        assert_eq!(pick(&a,"local",false).await.map(|(id, _)| id),Some(b2));
         release(b2,"o/b");
 
         // A healthy repository cannot be starved by an ineligible candidate.
         a.db.run("update job_schedule set retry_after=? where job=?",pa![now().saturating_add(3_600_000),a2]);
         a.db.run("update job_schedule set retry_after=? where job=?",pa![now().saturating_add(3_600_000),a3]);
-        assert_eq!(pick(&a,"local",false).await,Some(b3));
+        assert_eq!(pick(&a,"local",false).await.map(|(id, _)| id),Some(b3));
         release(b3,"o/b");
         assert_eq!(pick(&a,"local",false).await,None);
         assert!(a.lk.lock().unwrap().is_empty());
@@ -2943,12 +2974,12 @@ mod t {
         a.db.run("update job_schedule set retry_after=0 where job in (?,?)",pa![a2,a3]);
         a.db.run("update job_schedule set admitted_at=1 where job in (?,?,?)",pa![b1,b2,b3]);
         a.db.set_job_schedule(a3,Some(0),&[]).unwrap();
-        assert_eq!(pick(&a,"local",false).await,Some(a3));
+        assert_eq!(pick(&a,"local",false).await.map(|(id, _)| id),Some(a3));
         assert!(!a.lk.lock().unwrap().contains(&b4));
         release(a3,"o/a");
-        assert_eq!(pick(&a,"local",false).await,Some(b4));
+        assert_eq!(pick(&a,"local",false).await.map(|(id, _)| id),Some(b4));
         release(b4,"o/b");
-        assert_eq!(pick(&a,"local",false).await,Some(a2));
+        assert_eq!(pick(&a,"local",false).await.map(|(id, _)| id),Some(a2));
         release(a2,"o/a");
         assert_eq!(pick(&a,"local",false).await,None);
     }

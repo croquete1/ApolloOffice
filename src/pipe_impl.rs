@@ -8742,7 +8742,13 @@ pub(crate) fn admit(a: &Ax, repo: &str, host: &str, id: i64) -> bool {
         || crate::ai::rbud(a,Some(id)).is_some() {
         return false;
     }
-    let Some(job)=a.db.jg(id) else{return false;};
+    let job = match a.db.observe_retry(id) {
+        Ok(observed) => observed.job,
+        Err(error) => {
+            eprintln!("scheduler job observation unavailable for {id}: {error}");
+            return false;
+        }
+    };
     let is_hunt=job.kind=="hunt";
     // Recheck the same lane holds at final admission, not only before pick.
     if ["repro", "fixer", "submit"].iter().any(|w| a.hold(w))
@@ -8878,7 +8884,7 @@ fn pick_rank(j: &Value, at: i64) -> (i32, i32, i32, f64, i64, i64) {
 }
 
 /// Selects eligible work, reserving the final admission under update_transition.
-async fn pick(a: &Ax, h: &str, allow_hunt: bool) -> Option<i64> {
+async fn pick(a: &Ax, h: &str, allow_hunt: bool) -> Option<(i64, String)> {
     if a.drain.load(std::sync::atomic::Ordering::Relaxed) {
         return None;
     }
@@ -8953,7 +8959,7 @@ async fn pick(a: &Ax, h: &str, allow_hunt: bool) -> Option<i64> {
             }
         }
         if admit(a, &r, h, id) {
-            return Some(id);
+            return Some((id, r));
         }
         if a.drain.load(std::sync::atomic::Ordering::SeqCst) {
             return None;
@@ -9276,13 +9282,12 @@ async fn lane(a: Ax, h: String, k: i64) {
             && mk_hunt(&a)
         {}
         let scan_started = now();
-        let Some(id) = pick(&a, &h, !reserve_for_fixes).await else {
+        let Some((id, r)) = pick(&a, &h, !reserve_for_fixes).await else {
             // A retry can become due during pick's remote reads. Keep that
             // deadline in the idle calculation instead of sleeping 20s.
             wait_for_lane_event(wake, lane_poll_delay(&a, scan_started, now())).await;
             continue;
         };
-        let r = a.db.jg(id).map(|j| j.repo).unwrap_or_default();
         a.lv.lock().unwrap().ln.insert(id, key.clone());
         go(&a, id, &h).await;
         a.lv.lock().unwrap().ln.remove(&id);
@@ -9553,6 +9558,33 @@ pub async fn lanes(a: Ax) {
     }
 }
 
+fn pending_disk_checkouts(a: &Ax, host: &str) -> rusqlite::Result<Vec<String>> {
+    let rows = a.db.try_all(
+        "select repo, d as raw_data from jobs where st in ('ready','submit','approve') order by id",
+        pa![],
+    )?;
+    let mut protected = Vec::new();
+    for row in rows {
+        let repo = row["repo"]
+            .as_str()
+            .filter(|repo| !repo.is_empty())
+            .ok_or(rusqlite::Error::InvalidQuery)?;
+        let raw = row["raw_data"]
+            .as_str()
+            .ok_or(rusqlite::Error::InvalidQuery)?;
+        let data = crate::codex_usage::unique_json(raw)
+            .map_err(|_| rusqlite::Error::InvalidQuery)?;
+        let object = data.as_object().ok_or(rusqlite::Error::InvalidQuery)?;
+        if let Some(value) = object.get("h") {
+            let assigned = value.as_str().ok_or(rusqlite::Error::InvalidQuery)?;
+            if assigned == host {
+                protected.push(slug(repo));
+            }
+        }
+    }
+    Ok(protected)
+}
+
 async fn disk(a: &Ax, h: &crate::sh::Ho) -> Out {
     let ac: Vec<String> = a
         .act
@@ -9562,15 +9594,18 @@ async fn disk(a: &Ax, h: &crate::sh::Ho) -> Out {
         .filter(|k| k.ends_with(&format!(" {}", h.id)))
         .map(|k| slug(k.split(' ').next().unwrap_or("")))
         .collect();
-    let pn: Vec<String> =
-        a.db.all(
-            "select repo, d from jobs where st in ('ready','submit','approve')",
-            pa![],
-        )
-        .iter()
-        .filter(|y| y["d"]["h"].as_str() == Some(h.id.as_str()))
-        .map(|y| slug(y["repo"].as_str().unwrap_or("")))
-        .collect();
+    let pn = match pending_disk_checkouts(a, &h.id) {
+        Ok(protected) => protected,
+        Err(error) => {
+            let message = format!("disk guard protected inventory unavailable for {}: {error}", h.id);
+            eprintln!("{message}");
+            return Out {
+                c: -1,
+                o: String::new(),
+                e: message,
+            };
+        }
+    };
     let ex = |l: &[String]| {
         std::iter::once("-e __none__/".to_string())
             .chain(l.iter().map(|r| format!("-e {}", q(&format!("{r}/")))))
