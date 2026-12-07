@@ -2163,18 +2163,36 @@ async fn wait_for_next_scan(a: &Ax) {
     }
 }
 
+/// Active repositories for the Steward loop. A read failure is reported,
+/// never mistaken for "no repositories to watch".
+fn active_repos(db: &crate::db::Db) -> rusqlite::Result<Vec<String>> {
+    Ok(db
+        .try_all("select full from rp where on_=1 order by full", pa![])?
+        .iter()
+        .filter_map(|row| row["full"].as_str().map(String::from))
+        .collect())
+}
+
 pub async fn run(a: Ax) {
     loop {
         if !a.hold("watcher") && !a.drain.load(std::sync::atomic::Ordering::Relaxed) {
-            let repos =
-                a.db.all("select full from rp where on_=1 order by full", pa![]);
-            for row in repos {
+            let repos = match active_repos(&a.db) {
+                Ok(repos) => repos,
+                Err(error) => {
+                    eprintln!("Steward repository list unavailable: {error}");
+                    a.say(
+                        "watcher",
+                        "Steward paused: repository list unavailable; waiting for database recovery",
+                        None,
+                    );
+                    Vec::new()
+                }
+            };
+            for repo in &repos {
+                let repo = repo.as_str();
                 if a.hold("watcher") {
                     break;
                 }
-                let Some(repo) = row["full"].as_str() else {
-                    continue;
-                };
                 if let Err(err) = scan(&a, repo).await {
                     if let Err(storage_error) = persist_scan_error(&a.db, repo, &err) {
                         // The database may be full or unavailable. Report the
@@ -3081,5 +3099,18 @@ mod tests {
     fn even_approved_prs_require_independent_final_review() {
         let rows = assess(&[sample(1, "src/a.ts", "1")]);
         assert_eq!(rows[0]["state"], "revisao_final_necessaria");
+    }
+
+    #[test]
+    fn active_repos_distinguishes_read_failure_from_empty() {
+        let db = crate::db::Db::mem();
+        assert!(active_repos(&db).unwrap().is_empty());
+        db.run("insert into rp(full,on_) values('o/r',1)", pa![]);
+        assert_eq!(active_repos(&db).unwrap(), vec!["o/r".to_string()]);
+        db.0.lock()
+            .unwrap()
+            .execute_batch("alter table rp rename to unavailable_rp")
+            .unwrap();
+        assert!(active_repos(&db).is_err());
     }
 }
