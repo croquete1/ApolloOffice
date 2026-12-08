@@ -26,6 +26,7 @@
     '  <div class="codex-quota-prediction" id="codexWeeklyForecast" role="status" aria-live="polite">A recolher histórico para estimar o risco semanal…</div>',
     '</div>',
     '<div class="codex-quota-prediction" id="codexBackgroundPolicy" role="status">A consultar política preventiva…</div>',
+    '<div class="codex-quota-prediction" id="providerBreakers" role="status" aria-label="Estado dos fornecedores">—</div>',
     '<div class="codex-quota-footer" id="codexQuotaUpdated">A aguardar leitura do Codex CLI</div>'
   ].join("");
   if (!modern) {
@@ -38,6 +39,19 @@
   const footer = panel.querySelector("#codexQuotaUpdated");
   const prediction = panel.querySelector("#codexWeeklyForecast");
   const policy = panel.querySelector("#codexBackgroundPolicy");
+  const breakers = panel.querySelector("#providerBreakers");
+  let providers = [];
+  const breakerLabel = {
+    cooldown: "em pausa", probe: "a testar recuperação", probe_due: "recuperação na próxima chamada",
+    storage_hold: "em pausa (registo pendente)", unavailable: "estado ilegível"
+  };
+  const renderBreakers = () => {
+    const blocked = (Array.isArray(providers) ? providers : []).filter(p => p && p.state && p.state !== "ready");
+    breakers.textContent = blocked.length === 0 ? "Fornecedores: todos disponíveis"
+      : "Fornecedores: " + blocked.map(p => String(p.id) + " " + (breakerLabel[p.state] || String(p.state))
+        + (p.kind ? " (" + String(p.kind) + ")" : "")
+        + (validTime(p.until) && p.until > nowMs() ? " até " + clock.format(new Date(p.until)) : "")).join(" · ");
+  };
   const nodes = {
     five_hour: panel.querySelector('[data-codex-window="five_hour"]'),
     weekly: panel.querySelector('[data-codex-window="weekly"]')
@@ -196,11 +210,13 @@
     renderWindow("weekly", live);
     renderForecast(live);
     renderPolicy(live);
+    renderBreakers();
   };
   const receiveState = (s) => {
     serverTime = s?.t;
     receivedAt = performance.now();
     usage = s?.codex_usage || null;
+    providers = s?.providers || [];
     refresh();
   };
   A.subscribeState(receiveState);

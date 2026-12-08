@@ -1516,6 +1516,7 @@ fn state(a: &Ax) -> Value {
     json!({
         "t": at, "v": crate::app::V,
         "codex_usage": codex_usage,
+        "providers": a.provider_status(at),
         "me": a.db.kg("name"),
         "o": o, "w": wv, "fl": fl, "ln": ln, "cil": cil, "hst": hst,
         "delivery": {

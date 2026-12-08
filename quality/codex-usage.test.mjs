@@ -41,6 +41,7 @@ function createHarness(initial) {
   const footer = element();
   const forecast = element();
   const policy = element();
+  const breakers = element();
   const windows = { five_hour: quotaWindow(), weekly: quotaWindow() };
   const panel = element();
   panel.querySelector = (selector) => ({
@@ -48,6 +49,7 @@ function createHarness(initial) {
     "#codexQuotaUpdated": footer,
     "#codexWeeklyForecast": forecast,
     "#codexBackgroundPolicy": policy,
+    "#providerBreakers": breakers,
     '[data-codex-window="five_hour"]': windows.five_hour,
     '[data-codex-window="weekly"]': windows.weekly
   })[selector] || null;
@@ -72,7 +74,7 @@ function createHarness(initial) {
     setInterval: (fn) => { tick = fn; return 1; }, clearInterval() {}
   };
   new Script(script, { filename: "codex-usage.js" }).runInNewContext(context);
-  return { status, forecast, policy, windows, send: (next) => listener(next), side,
+  return { status, forecast, policy, breakers, windows, send: (next) => listener(next), side,
     advance: (ms) => { monotonic += ms; tick(); } };
 }
 
@@ -245,4 +247,19 @@ test("malformed quota timestamps and forecasts cannot interrupt rendering", () =
   assert.equal(bar.attributes["aria-valuenow"], "59");
   h.send(snapshot("at_risk"));
   assert.equal(h.forecast.dataset.risk, "risk");
+});
+
+test("provider breakers show only non-ready providers with recovery time", () => {
+  const base = snapshot("ok");
+  const h = createHarness(null);
+  h.send({ ...base, providers: [{ id: "cc", state: "ready", until: null }] });
+  assert.equal(h.breakers.textContent, "Fornecedores: todos disponíveis");
+  h.send({ ...base, providers: [
+    { id: "cc", state: "ready", until: null },
+    { id: "codex", state: "cooldown", kind: "quota", until: base.t + 60000 },
+    { id: "api", state: "unavailable", until: null }
+  ] });
+  assert.match(h.breakers.textContent, /codex em pausa \(quota\) até /);
+  assert.match(h.breakers.textContent, /api estado ilegível/);
+  assert.doesNotMatch(h.breakers.textContent, /\bcc\b/);
 });
