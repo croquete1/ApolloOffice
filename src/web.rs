@@ -2818,6 +2818,11 @@ fn steward_report(a: &Ax, repo: &str) -> Value {
     report
 }
 
+#[cfg(test)]
+pub(crate) async fn api_for_test(a: &Ax, path: &str) -> StatusCode {
+    api(a, &Method::GET, path, "", Value::Null).await.status()
+}
+
 /// Routes authenticated application commands, including safe manual updates.
 async fn api(a: &Ax, m: &Method, p: &str, q: &str, b: Value) -> Response<Body> {
     let qv = |k: &str| {
@@ -2830,6 +2835,13 @@ async fn api(a: &Ax, m: &Method, p: &str, q: &str, b: Value) -> Response<Body> {
         ("GET", "/api/state") => js(state(a)),
         ("GET", "/api/cfg") => js(cfg(a)),
         ("GET", "/api/check") => js(checks(a).await),
+        ("GET", "/api/queue") => match crate::pipe::queue_explain(a, 50) {
+            Ok(value) => js(value),
+            Err(_) => er(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "queue could not be read; retry when the database recovers",
+            ),
+        },
         ("GET", "/api/failures") => js(json!({
             "jobs": a.db.all(
                 "select id,repo,kind,title,why,t1, json_extract(d,'$.failure.stage') stage, json_extract(d,'$.failure.exit_code') exit_code from jobs where st='drop' and coalesce(why,'') not in ('dropped by the owner','repository removed') order by t1 desc limit 80",
