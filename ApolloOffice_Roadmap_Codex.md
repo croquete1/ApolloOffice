@@ -138,7 +138,7 @@
 | CI #484 | [47683310953](https://github.com/croquete1/ApolloOffice/actions/runs/47683310953) verde Ubuntu/Windows; [pós-merge 47684968616](https://github.com/croquete1/ApolloOffice/actions/runs/47684968616) em execução na observação; gate obrigatório |
 | Outras PRs | #483/#484 integradas |
 | Reviews | #484 sem threads/reviews externas; CodeRabbit skipped |
-| Estado oficial | 26/44, 9/17 fases após fecho de F06 (08/12/2026); F07.2, F08.1/2 continuam abertos |
+| Estado oficial | 27/44, 10/17 fases após fecho de F07 (08/12/2026); F08.1/2 continuam abertos |
 | Worktree F07 | `codex/f07-observed-reservations-20261204`, HEAD `f6af598`, 34 commits atrás de main; alterações locais preservadas e ainda sem PR |
 | Toolchain e gates locais F07 | Rust 1.100.1; Rustfmt, Clippy, release, Rust 660/0/1 ignorado e E2E 2/2; Node 147/147. Python `quality` (99: 7 falhas, 23 erros, 8 ignorados) e adapters/OpenCode (9 erros) não passam no Windows; são Linux-only no workflow e falham aqui por `resource`, `UnixStreamServer` e diferenças CRLF/config |
 | Armazenamento | `dev-maintenance` reportou estado `ok`; os postflights limparam 0 bytes e preservaram caches/worktrees |
@@ -184,7 +184,7 @@ A tabela resume a checklist oficial; os identificadores Fxx.y usados neste docum
 | F04 — SQLite | P0 | 3/3 | Encerrada no âmbito definido |
 | F05 — Retoma diferida e lanes | P1 | 2/2 | Fecho proposto no âmbito definido |
 | F06 — Independência dos fornecedores | P1 | 2/2 | Encerrada no âmbito definido |
-| F07 — Quota Codex preventiva | P1 | 1/2 | Parcial |
+| F07 — Quota Codex preventiva | P1 | 2/2 | Encerrada no âmbito definido |
 | F08 — Routing adaptativo | P1 | 0/2 | Pendente |
 | F09 — Sincronização integral | P1 | 2/2 | Encerrada no âmbito definido |
 | F10 — Fila inteligente | P1 | 3/3 | Encerrada no âmbito definido |
@@ -195,7 +195,7 @@ A tabela resume a checklist oficial; os identificadores Fxx.y usados neste docum
 | F15 — Dashboard operacional | P2 | 1/3 | Parcial |
 | F16 — Métricas e validação | P2 | 0/3 | Pendente |
 | F17 — CodeRabbit OSS e revisão externa | P1 | 0/5 | Pendente; dependências externas |
-| **Total** | | **26/44** | **18 pendentes (40,9%)** |
+| **Total** | | **27/44** | **17 pendentes (38,6%)** |
 
 ## 4. Checklist integral dos 44 critérios e execução proposta
 
@@ -258,10 +258,10 @@ A4. Fechar a matriz de admissão, quota, aprovação e merge: identificar fronte
 
 **Trabalho:** auditar circuit breaker já existente, separar erro temporário de credenciais/quota, persistir diagnóstico e prazo monotónico por fornecedor; impedir fallback que ignore pausa/manual/limites. Cobrir reinício e fault SQLite, rotas elegíveis e bloqueadas, coexistência de providers e isolamento de cooldown. Não usar chamadas pagas para testar sem autorização.
 
-### F07 / P1 — Quota Codex preventiva (1/2) — Frente B independente
+### F07 / P1 — Quota Codex preventiva (2/2) — Encerrada no âmbito definido
 
 - [x] **F07.1** Telemetria 5h/semanal, previsão scheduler, reserva configurável para P0/P1/review, adiar hunts/otimizações, não apresentar stale como atual.
-- [ ] **F07.2** Reservas concorrentes sem extrapolação fictícia; razão de encaminhamento/retoma; reset, dados desconhecidos e limites manuais.
+- [x] **F07.2** Reservas concorrentes sem extrapolação fictícia; razão de encaminhamento/retoma; reset, dados desconhecidos e limites manuais.
 
 **Trabalho:** inspecionar política e ledgers existentes em scheduler/routing/providers; definir unidade de reserva observável e separá-la de utilização faturada. Garantir concorrência atómica por janela, expiração/reset, não repor dívida por retry/restart e revalidar limite manual. Telemetria ausente/stale nunca autoriza declarar capacidade medida. Testar duas ligações a disputar última capacidade, janela expirada, reset observado, política alterada, falha SQLite, cancelamento, isolamento repo/global e retoma. Mostrar razão e timestamps reais.
 
@@ -555,3 +555,6 @@ Limites: não prova atomicidade entre Git/GitHub e SQLite (efeitos externos fica
 
 ### F06 — fecho de F06.1 (08/12/2026)
 #506 integrada em `a561a0b`, CI PR e pós-merge verdes. Evidência: cooldown durável e isolado por fornecedor com tipo, contagem, prazo e probe com lease (`cooldown_is_persistent_isolated_and_expires_without_extending_on_read`, `corrupt_cooldown_is_not_treated_as_available`, `release_probe_preserves_cooldown_and_allows_a_new_probe`); falha de persistência bloqueia só esse fornecedor (`failed_provider_persistence_blocks_only_that_provider_until_repaired`); preflight não estende o prazo e probe não observado é libertado (`token_budget_race_releases_unobserved_probe_but_post_dispatch_defer_extends_cooldown`); pausa manual, horários, tokens e orçamento global/repo revalidados antes de cada chamada (#314/#315/#320); estado e hora de recuperação visíveis (`provider_status_reports_breaker_state_and_recovery_time`). Limite: falha retida só em memória perde-se num crash e é redetetada na primeira chamada seguinte; sem testes com fornecedores reais. Total 26/44, 9/17 fases.
+
+### F07 — fecho de F07.2 (08/12/2026)
+#507 integrada em `62c7bac`, pós-merge verde. Matriz F07.2 no main atual: reserva concorrente durável por índice único parcial `cost_codex_background_slot` — duas ligações SQLite a disputar a última vaga têm exatamente um vencedor, a vaga sobrevive à reabertura e liberta-se só após liquidação, prioridade (reviewer) e outros fornecedores não são afetados (`codex_background_slot_survives_reopen_and_preserves_foreground`, `concurrent_codex_background_reservation_preserves_priority_and_recovers`, `durable_codex_slot_is_visible_to_admission_and_releases_after_settlement`, `codex_classification_must_match_at_durable_reservation`, migração `codex_background_migration_preserves_unclassified_reservations`). A reserva é uma vaga observável, não uma estimativa de tokens: sem extrapolação. Razão visível em `/api/state` (`background_policy.reason`: slot ocupado/indisponível, reserva, previsão). Reset e dados desconhecidos: janela expirada ou telemetria stale não fabricam bloqueio nem capacidade medida, `resets_at` limitado à duração nominal (#428, `codex_reserve_and_exhaustion_distinguish_priority_and_staleness`). Limites manuais: política ilegível ou duplicada nunca liberta capacidade (`unreadable_codex_reserve_policy_cannot_release_background_capacity`, `duplicate_codex_reserve_settings_cannot_release_background_capacity`); alterar o limite permite retoma (`codex_quota_admission_blocks_before_dispatch_and_resumes_on_policy_change`, `opt_in_forecast_defers_only_codex_background_and_recovers`). Limite: sem validação contra quotas Codex reais. Total 27/44, 10/17 fases.
