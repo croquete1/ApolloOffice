@@ -1,5 +1,5 @@
 use crate::app::{Ax, Rn};
-use crate::sh::{hx, q};
+use crate::sh::q;
 use base64::Engine;
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -68,7 +68,7 @@ pub async fn call(a: &Ax, r: &Rn, n: &str, g: &Value) -> Result<String, String> 
         "read" => {
             let f = g["from"].as_u64().unwrap_or(1).max(1);
             let c = g["n"].as_u64().unwrap_or(400).clamp(1, 2000);
-            let o = hx(a, &r.h, &format!("cd \"{d}\" && awk -v a={f} -v b={} 'NR>=a && NR<=b {{printf \"%6d\\t%s\\n\", NR, $0}}' {}", f + c - 1, q(&pa(&s("path"))?)), 120).await;
+            let o = crate::sh::hx_repo(a, &r.h, &r.repo, &format!("cd \"{d}\" && awk -v a={f} -v b={} 'NR>=a && NR<=b {{printf \"%6d\\t%s\\n\", NR, $0}}' {}", f + c - 1, q(&pa(&s("path"))?)), 120).await;
             if o.c != 0 {
                 return Err(if o.e.trim().is_empty() {
                     "read failed".into()
@@ -87,7 +87,14 @@ pub async fn call(a: &Ax, r: &Rn, n: &str, g: &Value) -> Result<String, String> 
             .map(|_| "ok".into()),
         "edit" => {
             let p = pw(&s("path"))?;
-            let o = hx(a, &r.h, &format!("cd \"{d}\" && base64 < {}", q(&p)), 120).await;
+            let o = crate::sh::hx_repo(
+                a,
+                &r.h,
+                &r.repo,
+                &format!("cd \"{d}\" && base64 < {}", q(&p)),
+                120,
+            )
+            .await;
             if o.c != 0 {
                 return Err(if o.e.trim().is_empty() {
                     "read failed".into()
@@ -123,9 +130,10 @@ pub async fn call(a: &Ax, r: &Rn, n: &str, g: &Value) -> Result<String, String> 
         }
         "grep" => {
             let pt = g["path"].as_str().map(q).unwrap_or(".".into());
-            let o = hx(
+            let o = crate::sh::hx_repo(
                 a,
                 &r.h,
+                &r.repo,
                 &format!(
                     "cd \"{d}\" && git grep -n -I -E -e {} -- {pt} | head -300",
                     q(&s("pattern"))
@@ -139,9 +147,10 @@ pub async fn call(a: &Ax, r: &Rn, n: &str, g: &Value) -> Result<String, String> 
                 o.o
             })
         }
-        "ls" => Ok(hx(
+        "ls" => Ok(crate::sh::hx_repo(
             a,
             &r.h,
+            &r.repo,
             &format!(
                 "cd \"{d}\" && ls -la {}",
                 q(&pa(g["path"].as_str().unwrap_or("."))?)
@@ -168,9 +177,10 @@ pub async fn call(a: &Ax, r: &Rn, n: &str, g: &Value) -> Result<String, String> 
             // the default for model commands too, including commands that cd
             // into a subdirectory. Never source repository activation scripts.
             let env = "if [ -x .venv/bin/python ]; then export VIRTUAL_ENV=\"$PWD/.venv\"; export PATH=\"$PWD/.venv/bin:$PATH\"; fi";
-            let o = hx(
+            let o = crate::sh::hx_repo(
                 a,
                 &r.h,
+                &r.repo,
                 &format!(
                     "cd \"{d}\" && {{ {env}; to {} bash -c {}\n}} 2>&1; echo \"[exit $?]\"",
                     m * 60,
@@ -192,7 +202,7 @@ pub async fn call(a: &Ax, r: &Rn, n: &str, g: &Value) -> Result<String, String> 
 
 async fn wr(a: &Ax, r: &Rn, p: &str, t: &str) -> Result<(), String> {
     let b = base64::engine::general_purpose::STANDARD.encode(t.as_bytes());
-    let o = hx(a, &r.h, &format!("cd \"{}\" && c=; IFS=/ read -ra xs <<< {p}; for x in \"${{xs[@]}}\"; do c=\"${{c:+$c/}}$x\"; if [ -L \"$c\" ]; then echo 'path goes through a symlink' >&2; exit 9; fi; done; mkdir -p \"$(dirname {p})\" && base64 -d > {p} <<'B64'\n{b}\nB64", r.dir, p = q(p)), 120).await;
+    let o = crate::sh::hx_repo(a, &r.h, &r.repo, &format!("cd \"{}\" && c=; IFS=/ read -ra xs <<< {p}; for x in \"${{xs[@]}}\"; do c=\"${{c:+$c/}}$x\"; if [ -L \"$c\" ]; then echo 'path goes through a symlink' >&2; exit 9; fi; done; mkdir -p \"$(dirname {p})\" && base64 -d > {p} <<'B64'\n{b}\nB64", r.dir, p = q(p)), 120).await;
     if o.c != 0 {
         return Err(if o.e.trim().is_empty() {
             "write failed".into()
@@ -296,6 +306,7 @@ mod t {
         db.run("insert into hs(id,on_) values('local',1)", crate::pa![]);
         let a = std::sync::Arc::new(crate::app::App::new(db, root.clone(), 1, "x".into()));
         let r = Rn {
+            repo: String::new(),
             h: "local".into(),
             dir: root.display().to_string(),
             w: String::new(),
@@ -318,6 +329,7 @@ mod t {
         assert!(!out.contains("UNSAFE_ACTIVATION"));
         assert!(out.contains("[exit 0]"), "{out}");
         let missing = Rn {
+            repo: String::new(),
             h: "local".into(),
             dir: root.join("missing").display().to_string(),
             w: String::new(),
@@ -419,6 +431,7 @@ mod t {
         db.run("insert into hs(id,on_) values('local',1)", crate::pa![]);
         let a = std::sync::Arc::new(crate::app::App::new(db, root.clone(), 1, "x".into()));
         let r = Rn {
+            repo: String::new(),
             h: "local".into(),
             dir: root.display().to_string(),
             staged: true,
@@ -435,6 +448,7 @@ mod t {
         assert!(ok.contains("hello") && ok.contains("[exit 0]"), "{ok}");
         // without staged the same command is permitted (legacy behaviour unchanged)
         let legacy = Rn {
+            repo: String::new(),
             h: "local".into(),
             dir: root.display().to_string(),
             ..Default::default()

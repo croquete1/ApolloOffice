@@ -774,6 +774,29 @@ open(os.path.join(d, "finished"), "w").write("0")
     }
 
     #[test]
+    fn admission_matches_repository_trust_to_machines_that_accept_it() {
+        let db=crate::db::Db::mem();
+        db.run("insert into hs(id,ssh,ln,dk,on_,trust) values('raw','',2,0,1,'any'),('docker','fixture-d',2,1,1,'any'),('only-trusted','fixture-t',2,1,1,'trusted'),('only-untrusted','fixture-u',2,1,1,'untrusted')",pa![]);
+        db.run("insert into rp(full,ci,on_,maxo,maxd,trust) values('o/t','true',1,0,0,'trusted'),('o/u','true',1,0,0,'untrusted')",pa![]);
+        let trusted=db.jnew("o/t",1,"fix","t","","ready","",json!({}),None,0.0);
+        let untrusted=db.jnew("o/u",1,"fix","u","","ready","",json!({}),None,0.0);
+        let a=std::sync::Arc::new(crate::app::App::new(db,std::env::temp_dir(),1,"x".into()));
+        let release=|a:&Ax,repo:&str,host:&str,id:i64| { a.lk.lock().unwrap().remove(&id); a.act.lock().unwrap().remove(&format!("{repo} {host}")); };
+        assert!(!admit(&a,"o/u","raw",untrusted),"no Docker, no untrusted code");
+        assert!(!admit(&a,"o/u","only-trusted",untrusted));
+        assert!(!admit(&a,"o/t","only-untrusted",trusted));
+        assert!(admit(&a,"o/u","only-untrusted",untrusted));
+        release(&a,"o/u","only-untrusted",untrusted);
+        assert!(admit(&a,"o/u","docker",untrusted));
+        assert!(admit(&a,"o/t","raw",trusted));
+        release(&a,"o/u","docker",untrusted);
+        release(&a,"o/t","raw",trusted);
+        // An unreadable tier is never admitted.
+        a.db.0.lock().unwrap().execute_batch("alter table rp rename to unavailable_rp").unwrap();
+        assert!(!admit(&a,"o/t","raw",trusted));
+    }
+
+    #[test]
     fn ci_gate_never_runs_an_empty_or_unreadable_command() {
         let a = std::sync::Arc::new(crate::app::App::new(
             crate::db::Db::mem(),

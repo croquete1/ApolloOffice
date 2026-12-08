@@ -934,6 +934,7 @@ mod t {
                 on: true,
                 no: Vec::new(),
                 cpu: 0,
+                trust: "any".into(),
             },
         );
         assert!(!idle(&a));

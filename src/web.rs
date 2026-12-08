@@ -451,6 +451,7 @@ fn save_repo_settings(db: &crate::db::Db, repo: &str, b: &Value) -> rusqlite::Re
         ("mode", 2),
         ("lang", 2),
         ("skl", 2),
+        ("trust", 2),
     ] {
         let v = &b[k];
         if v.is_null() {
@@ -515,6 +516,11 @@ fn save_repo_settings(db: &crate::db::Db, repo: &str, b: &Value) -> rusqlite::Re
                 if k == "lang" {
                     s = pr_lang(&s).into();
                 }
+                // F12.1: the trust tier is never coerced; an invalid value
+                // rejects the whole change.
+                if k == "trust" && !matches!(s.as_str(), "trusted" | "untrusted") {
+                    return Err(rusqlite::Error::InvalidQuery);
+                }
                 s = crate::sh::head(&s, 4000);
                 tx.execute(
                     &format!("update rp set {k}=? where full=?"),
@@ -545,6 +551,7 @@ struct HostRecord {
     t0: i64,
     no: String,
     cpu: i64,
+    trust: String,
 }
 
 impl HostRecord {
@@ -561,6 +568,7 @@ impl HostRecord {
             "t0": self.t0,
             "no": self.no,
             "cpu": self.cpu,
+            "trust": self.trust,
         })
         .to_string()
     }
@@ -581,6 +589,7 @@ impl HostRecord {
                 .filter(|value| !value.is_empty())
                 .collect(),
             cpu: self.cpu.max(0),
+            trust: self.trust.clone(),
         }
     }
 }
@@ -593,7 +602,7 @@ fn host_record(
 
     connection
         .query_row(
-            "select id,ssh,dk,ln,ci,gb,raw,on_,t0,no,cpu from hs
+            "select id,ssh,dk,ln,ci,gb,raw,on_,t0,no,cpu,trust from hs
              where id=? and typeof(id)='text' and typeof(ssh)='text'
              and typeof(dk)='integer' and typeof(ln)='integer' and typeof(ci)='integer'
              and typeof(gb)='integer' and typeof(raw)='integer' and typeof(on_)='integer'
@@ -612,6 +621,7 @@ fn host_record(
                     t0: row.get(8)?,
                     no: row.get(9)?,
                     cpu: row.get(10)?,
+                    trust: row.get(11)?,
                 })
             },
         )
@@ -789,10 +799,10 @@ fn save_host_config(db: &crate::db::Db, requested: HostRecord) -> rusqlite::Resu
         ..requested.clone()
     };
     let changed = transaction.execute(
-        "insert into hs(id,ssh,dk,ln,ci,gb,raw,on_,t0,no,cpu) values(?,?,?,?,?,?,?,?,?,?,?)
+        "insert into hs(id,ssh,dk,ln,ci,gb,raw,on_,t0,no,cpu,trust) values(?,?,?,?,?,?,?,?,?,?,?,?)
          on conflict(id) do update set ssh=excluded.ssh, dk=excluded.dk, ln=excluded.ln,
          ci=excluded.ci, gb=excluded.gb, raw=excluded.raw, on_=excluded.on_,
-         no=excluded.no, cpu=excluded.cpu",
+         no=excluded.no, cpu=excluded.cpu, trust=excluded.trust",
         rusqlite::params![
             requested.id,
             requested.ssh,
@@ -804,7 +814,8 @@ fn save_host_config(db: &crate::db::Db, requested: HostRecord) -> rusqlite::Resu
             requested.on,
             requested.t0,
             requested.no,
-            requested.cpu
+            requested.cpu,
+            requested.trust
         ],
     )?;
     if changed != 1 || host_record(&transaction, &expected.id)? != Some(expected.clone()) {
@@ -2013,8 +2024,11 @@ const RPF: &[&str] = &[
     "mode",
     "lang",
     "skl",
+    "trust",
 ];
-const HSF: &[&str] = &["id", "ssh", "dk", "ln", "ci", "gb", "raw", "no", "cpu"];
+const HSF: &[&str] = &[
+    "id", "ssh", "dk", "ln", "ci", "gb", "raw", "no", "cpu", "trust",
+];
 
 fn export(a: &Ax) -> Value {
     let mut s = a.db.kg("set");
@@ -2121,6 +2135,14 @@ fn import_config(a: &Ax, b: &Value, x: &Value) -> rusqlite::Result<(usize, usize
                         &format!("update rp set {k}=? where full=?"),
                         rusqlite::params![n.as_f64().unwrap_or(0.0).clamp(0.0, 100_000.0), f],
                     )?;
+                }
+                Value::String(t) if *k == "trust" => {
+                    if matches!(t.as_str(), "trusted" | "untrusted") {
+                        tx.execute(
+                            "update rp set trust=? where full=?",
+                            rusqlite::params![t, f],
+                        )?;
+                    }
                 }
                 Value::String(t) if ["ci", "setup", "rules", "mode", "lang"].contains(k) => {
                     let t = if *k == "mode" && t != "auto" {
@@ -3166,6 +3188,23 @@ async fn api(a: &Ax, m: &Method, p: &str, q: &str, b: Value) -> Response<Body> {
                     js(json!({"full": r, "ci": c, "setup": s, "cfg": cfg(a)}))
                 }
                 "set" => {
+                    // Never move a repository between worker containers while
+                    // one of its jobs is running.
+                    let changes_trust = b["trust"].as_str().is_some_and(|t| {
+                        crate::sh::repo_trust(a, &r).map_or(true, |current| current != t)
+                    });
+                    if changes_trust
+                        && a.act
+                            .lock()
+                            .unwrap()
+                            .iter()
+                            .any(|e| e.split_once(' ').is_some_and(|(repo, _)| repo == r))
+                    {
+                        return er(
+                            StatusCode::CONFLICT,
+                            "trust cannot change while a job of this repository is running",
+                        );
+                    }
                     if with_update_transition(a, || save_repo_settings(&a.db, &r, &b)).is_err() {
                         return er(StatusCode::CONFLICT, "repository settings were not saved");
                     }
@@ -3233,6 +3272,15 @@ async fn api(a: &Ax, m: &Method, p: &str, q: &str, b: Value) -> Response<Body> {
                         t0: now(),
                         no,
                         cpu: b["cpu"].as_i64().unwrap_or(0).clamp(0, 256),
+                        trust: match b["trust"].as_str().unwrap_or("any") {
+                            t @ ("any" | "trusted" | "untrusted") => t.to_string(),
+                            _ => {
+                                return er(
+                                    StatusCode::BAD_REQUEST,
+                                    "trust: any, trusted or untrusted",
+                                )
+                            }
+                        },
                     };
                     let (host, mut setup_guard) = {
                         let _transition = a.update_transition.lock().unwrap();
@@ -3964,6 +4012,7 @@ mod t {
             t0: 1,
             no: String::new(),
             cpu: 0,
+            trust: "any".into(),
         };
         let saved = save_host_config(&db, expected.clone()).unwrap();
 
@@ -5500,6 +5549,45 @@ mod t {
             .execute_batch("alter table fix_attempts rename to unavailable_attempts")
             .unwrap();
         assert!(lesson_effect(&a, at).is_err());
+    }
+
+    #[tokio::test]
+    async fn repository_trust_is_validated_and_never_moved_under_a_running_job() {
+        let db = crate::db::Db::mem();
+        db.run("insert into rp(full) values('o/r')", pa![]);
+        let a = std::sync::Arc::new(crate::app::App::new(
+            db,
+            std::env::temp_dir(),
+            1,
+            "x".into(),
+        ));
+        let set = |trust: &str| {
+            let a = a.clone();
+            let trust = trust.to_string();
+            async move {
+                api(
+                    &a,
+                    &Method::POST,
+                    "/api/repo",
+                    "",
+                    json!({"op":"set","full":"o/r","trust":trust}),
+                )
+                .await
+                .status()
+            }
+        };
+        assert_eq!(set("bogus").await, StatusCode::CONFLICT);
+        assert_eq!(crate::sh::repo_trust(&a, "o/r").unwrap(), "trusted");
+        a.act.lock().unwrap().insert("o/r local".into());
+        assert_eq!(set("untrusted").await, StatusCode::CONFLICT);
+        assert_eq!(
+            set("trusted").await,
+            StatusCode::OK,
+            "saving the same tier is not a move"
+        );
+        a.act.lock().unwrap().clear();
+        assert_eq!(set("untrusted").await, StatusCode::OK);
+        assert_eq!(crate::sh::repo_trust(&a, "o/r").unwrap(), "untrusted");
     }
 
     #[tokio::test]

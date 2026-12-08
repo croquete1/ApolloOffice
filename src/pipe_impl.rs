@@ -2,7 +2,7 @@ use crate::ai::{ask, p as P, wrap, Ask};
 use crate::app::{drop, e, sl, Ax, Rn, R, X};
 use crate::db::{now, Job};
 use crate::pa;
-use crate::sh::{gh, ghj, hb, hbid, ho, hosts, hx, hxl, q, Out};
+use crate::sh::{gh, ghj, hb, hbid, ho, hosts, hx, q, Out};
 use regex::Regex;
 use serde_json::{json, Value};
 use std::collections::{BTreeSet, HashSet};
@@ -109,7 +109,7 @@ fn oe(o: &Out, s: &str, h: &str) -> X {
 }
 
 pub(crate) async fn x(a: &Ax, j: &Job, s: &str, t: u64) -> Out {
-    hx(a, &j.h(), &format!("cd \"{}\" && {s}", dir(a, j)), t).await
+    crate::sh::hx_repo(a, &j.h(), &j.repo, &format!("cd \"{}\" && {s}", dir(a, j)), t).await
 }
 
 async fn ok(a: &Ax, j: &Job, s: &str, t: u64) -> R<String> {
@@ -1032,7 +1032,7 @@ async fn prep(a: &Ax, j: &mut Job) -> R<()> {
         } else {
             format!("command -v {tool} >/dev/null || {{ echo 'Falta: {tool}' >&2; exit 127; }}")
         };
-        let preflight = hx(a, &j.h(), &cmd, 60).await;
+        let preflight = crate::sh::hx_repo(a, &j.h(), &j.repo, &cmd, 60).await;
         if preflight.c != 0 {
             let error = format!("{}\n{}", preflight.o, preflight.e);
             if preflight_host_error(&preflight) {
@@ -1065,18 +1065,14 @@ async fn prep(a: &Ax, j: &mut Job) -> R<()> {
     let base = hbid(a, &j.h());
     let url = format!("{}{}.git", gitb(), j.repo);
     let pb = public(a, j).await?;
-    hx(
-        a,
-        &j.h(),
+    crate::sh::hx_repo(a, &j.h(), &j.repo,
         &format!("pkill -f \"{d}/\" 2>/dev/null; true"),
         60,
     )
     .await;
-    let ex = hx(a, &j.h(), &format!("test -d \"{d}/.git\""), 60).await.c == 0;
+    let ex = crate::sh::hx_repo(a, &j.h(), &j.repo, &format!("test -d \"{d}/.git\""), 60).await.c == 0;
     let ex = ex && {
-        let l = hx(
-            a,
-            &j.h(),
+        let l = crate::sh::hx_repo(a, &j.h(), &j.repo,
             &format!("cd \"{d}\" && git config --local --list"),
             60,
         )
@@ -1084,14 +1080,14 @@ async fn prep(a: &Ax, j: &mut Job) -> R<()> {
         l.c == 0 && cfg_ok(&l.o, &format!("{}{}.git", gitb(), j.repo)).is_ok()
     };
     if ex {
-        let r = hx(a, &j.h(), &format!("cd \"{d}\" && {{ git rebase --abort; git merge --abort; git cherry-pick --abort; }} 2>/dev/null; git reset -q --hard && git clean -fdq"), 1200).await;
+        let r = crate::sh::hx_repo(a, &j.h(), &j.repo, &format!("cd \"{d}\" && {{ git rebase --abort; git merge --abort; git cherry-pick --abort; }} 2>/dev/null; git reset -q --hard && git clean -fdq"), 1200).await;
         if r.c != 0 {
-            hx(a, &j.h(), &format!("rm -rf \"{d}\""), 600).await;
+            crate::sh::hx_repo(a, &j.h(), &j.repo, &format!("rm -rf \"{d}\""), 600).await;
         }
     } else {
-        hx(a, &j.h(), &format!("rm -rf \"{d}\""), 600).await;
+        crate::sh::hx_repo(a, &j.h(), &j.repo, &format!("rm -rf \"{d}\""), 600).await;
     }
-    if hx(a, &j.h(), &format!("test -d \"{d}/.git\""), 60).await.c != 0 {
+    if crate::sh::hx_repo(a, &j.h(), &j.repo, &format!("test -d \"{d}/.git\""), 60).await.c != 0 {
         a.say(
             "repro",
             &format!("[{}] cloning {}", j.h(), j.repo),
@@ -1108,9 +1104,7 @@ async fn prep(a: &Ax, j: &mut Job) -> R<()> {
                 q(&url)
             )
         };
-        let r = hx(
-            a,
-            &j.h(),
+        let r = crate::sh::hx_repo(a, &j.h(), &j.repo,
             &format!("mkdir -p \"{base}\" && rm -rf \"{d}\" && {c}"),
             1800,
         )
@@ -1248,6 +1242,7 @@ async fn prep(a: &Ax, j: &mut Job) -> R<()> {
 
 fn rn(a: &Ax, j: &Job) -> Option<Rn> {
     Some(Rn {
+        repo: j.repo.clone(),
         h: j.h(),
         dir: dir(a, j),
         w: String::new(),
@@ -1875,7 +1870,7 @@ async fn cirun(a: &Ax, j: &Job, c: &str) -> (i32, String) {
     };
     let nonce = hex::encode(rand::random::<[u8; 16]>());
     let script = format!("cd {} || exit 1; {{ to {CIT} bash -c {}\n}} 2>&1; e=$?; git checkout -q -f -- . && git clean -fdq || exit 1; printf '\\n[ci-exit:{nonce}:%s]\\n' \"$e\"", q(&dir(a, j)), q(c));
-    let r = hxl(a, &j.h(), &script, CIT + 120, Some(&ln)).await;
+    let r = crate::sh::hxl_repo(a, &j.h(), &j.repo, &script, CIT + 120, Some(&ln)).await;
     a.lv.lock().unwrap().cil.remove(&id);
     ci_run_result(r.c, r.o, &nonce)
 }
@@ -2442,9 +2437,7 @@ async fn ci0(a: &Ax, j: &mut Job) -> R<String> {
                         &format!("[{}] {c} needs {k}, installing it", j.h()),
                         Some(j.id),
                     );
-                    let r = hx(
-                        a,
-                        &j.h(),
+                    let r = crate::sh::hx_repo(a, &j.h(), &j.repo,
                         &format!(
                             "cargo install {} --locked 2>&1 | tail -3",
                             q(&k)
@@ -6333,7 +6326,7 @@ async fn submit(a: &Ax, j: &mut Job) -> R<(String, i64)> {
     let mut got = false;
     for ex in [true, false] {
         let c = format!("cd \"{}\" && rm -f {tf} && git bundle create -q {tf} {} {} >/dev/null 2>&1 || exit 3; base64 < {tf} | tr -d '\\n\\r'; rm -f {tf}", dir(a, j), q(&format!("refs/heads/{br}")), if ex { format!("^{}", q(&j.s("base"))) } else { String::new() });
-        let o = crate::sh::hxk(a, &j.h(), &c, 1800).await;
+        let o = crate::sh::hxk_repo(a, &j.h(), &j.repo, &c, 1800).await;
         if o.c != 0 {
             continue;
         }
@@ -6460,7 +6453,7 @@ async fn submit(a: &Ax, j: &mut Job) -> R<(String, i64)> {
 }
 
 async fn clean(a: &Ax, j: &Job) {
-    hx(a, &j.h(), &format!("cd \"{}\" 2>/dev/null && {{ git rebase --abort; git merge --abort; }} 2>/dev/null; cd \"{}\" 2>/dev/null && git reset -q --hard && git clean -fdq && git checkout -q --detach origin/HEAD 2>/dev/null; true", dir(a, j), dir(a, j)), 600).await;
+    crate::sh::hx_repo(a, &j.h(), &j.repo, &format!("cd \"{}\" 2>/dev/null && {{ git rebase --abort; git merge --abort; }} 2>/dev/null; cd \"{}\" 2>/dev/null && git reset -q --hard && git clean -fdq && git checkout -q --detach origin/HEAD 2>/dev/null; true", dir(a, j), dir(a, j)), 600).await;
 }
 
 // Observe the worker's own job, not a replacement row with the same ID.
@@ -8822,6 +8815,16 @@ pub(crate) fn admit(a: &Ax, repo: &str, host: &str, id: i64) -> bool {
             return false;
         }
     };
+    // F12.1: a machine only runs repositories of the trust tiers it accepts;
+    // an unreadable or invalid tier is never admitted.
+    match crate::sh::repo_trust(a, repo) {
+        Ok(tier) if crate::sh::accepts(&host_config, &tier) => {}
+        Ok(_) => return false,
+        Err(error) => {
+            eprintln!("repository trust unavailable for {repo}: {error}");
+            return false;
+        }
+    }
     if !matches!(
         a.db.try_n(
             "select exists(select 1 from kv where k=?)",

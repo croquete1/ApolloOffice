@@ -399,6 +399,8 @@ pub struct Ho {
     pub on: bool,
     pub no: Vec<String>,
     pub cpu: i64,
+    /// F12.1: "any", "trusted" or "untrusted"; any other value accepts nothing.
+    pub trust: String,
 }
 
 impl Ho {
@@ -425,6 +427,7 @@ impl Ho {
                 .filter(|x| !x.is_empty())
                 .collect(),
             cpu: v["cpu"].as_i64().unwrap_or(0).max(0),
+            trust: v["trust"].as_str().unwrap_or("invalid").to_string(),
         }
     }
 
@@ -464,6 +467,12 @@ impl Ho {
             .filter(|cpu| *cpu >= 0)
             .ok_or_else(invalid)?;
 
+        let trust = v
+            .get("trust")
+            .and_then(Value::as_str)
+            .filter(|t| matches!(*t, "any" | "trusted" | "untrusted"))
+            .ok_or_else(invalid)?
+            .to_string();
         Ok(Ho {
             id,
             ssh,
@@ -474,6 +483,7 @@ impl Ho {
             on: flag("on_")?,
             no,
             cpu,
+            trust,
         })
     }
 }
@@ -705,13 +715,133 @@ pub async fn hxl(
     hxo(a, id, s, t, ln, false, true).await
 }
 
-pub async fn hxk(a: &App, id: &str, s: &str, t: u64) -> Out {
-    hxo(a, id, s, t, None, true, true).await
+/// F12.1: whether a machine may run a repository of the given trust tier.
+/// Untrusted code needs Docker, where it gets its own container.
+pub fn accepts(h: &Ho, tier: &str) -> bool {
+    match tier {
+        "trusted" => matches!(h.trust.as_str(), "any" | "trusted"),
+        "untrusted" => h.dk && matches!(h.trust.as_str(), "any" | "untrusted"),
+        _ => false,
+    }
+}
+
+/// Strict trust tier of a configured repository; anything else is an error.
+pub fn repo_trust(a: &App, repo: &str) -> Result<String, String> {
+    let rows =
+        a.db.try_all("select trust from rp where full=?", pa![repo.to_string()])
+            .map_err(|e| format!("repository trust unavailable: {e}"))?;
+    match rows.as_slice() {
+        [row] => match row["trust"].as_str() {
+            Some(t @ ("trusted" | "untrusted")) => Ok(t.to_string()),
+            _ => Err("repository trust is invalid".into()),
+        },
+        [] => Err("repository is not configured".into()),
+        _ => Err("repository identity is ambiguous".into()),
+    }
+}
+
+/// Container of an untrusted repository: its own name and volumes.
+pub fn untrusted_container(repo: &str) -> String {
+    use sha2::{Digest, Sha256};
+    format!(
+        "{}-u-{}",
+        ct(),
+        &hex::encode(Sha256::digest(repo.to_lowercase().as_bytes()))[..12]
+    )
+}
+
+/// Creates or starts an untrusted repository's container. It mounts only its
+/// own checkout and executable (Cargo) volumes; the content-addressed npm
+/// download cache is the only shared volume. No capabilities, no privilege
+/// escalation. The image is the machine's verified worker image.
+pub fn dkup_untrusted(name: &str, repo: &str, cpu: i64) -> String {
+    let npm = format!("{}-npm-downloads", ct());
+    format!(
+        r#"command -v docker >/dev/null || {{ echo 'docker is not installed'; exit 2; }}
+docker image inspect {im} >/dev/null 2>&1 || {{ echo 'worker image missing; set up the machine first' >&2; exit 4; }}
+paused=$(docker inspect -f '{{{{.State.Paused}}}}' {name} 2>/dev/null)
+if [ "$paused" = true ]; then echo 'repository container is paused; retry after it resumes' >&2; exit 6; fi
+r=$(docker inspect -f '{{{{.State.Running}}}}' {name} 2>/dev/null)
+m=$(( $(docker info --format '{{{{.MemTotal}}}}' 2>/dev/null || echo 0) / 1048576 - 3072 ))
+[ "$m" -lt 2048 ] && m=2048
+if [ -z "$r" ]; then docker run -d --init --name {name} --label apollo-office.trust=untrusted --label apollo-office.repo={repo} --restart unless-stopped --cap-drop ALL --security-opt no-new-privileges --cpus {cpu} --cpu-shares 128 --memory "$m"m --memory-swap "$m"m -v {name}-work:/work -v {name}-cargo:/usr/local/cargo/registry -v {npm}:/var/cache/apollo-npm {im} sleep infinity >/dev/null || exit 3; elif [ "$r" != true ]; then docker start {name} >/dev/null || exit 3; fi
+echo ok"#,
+        im = im(),
+        repo = q(repo),
+        cpu = cpu.max(1),
+    )
+}
+
+/// Where a repository's command runs: `None` for the machine's shared
+/// worker (or directly on a non-Docker machine), or a dedicated container.
+async fn exec_target(a: &App, h: &Ho, repo: Option<&str>) -> Result<Option<String>, String> {
+    let Some(repo) = repo else {
+        return Ok(None);
+    };
+    let tier = repo_trust(a, repo)?;
+    if !accepts(h, &tier) {
+        return Err(format!(
+            "machine {} does not accept {tier} repositories",
+            h.id
+        ));
+    }
+    if tier != "untrusted" {
+        return Ok(None);
+    }
+    let name = untrusted_container(repo);
+    let cpu = a.db.kg(&format!("cpu:{}", h.id)).as_i64().unwrap_or(1);
+    let r = hraw(h, &dkup_untrusted(&name, repo, cpu), 600).await;
+    if r.c != 0 {
+        return Err(format!(
+            "repository container unavailable: {}",
+            format!("{}{}", r.o, r.e)
+                .trim()
+                .chars()
+                .take(300)
+                .collect::<String>()
+        ));
+    }
+    Ok(Some(name))
+}
+
+/// Runs a command of a repository's job on the right isolated target.
+pub async fn hx_repo(a: &App, id: &str, repo: &str, s: &str, t: u64) -> Out {
+    let repo = Some(repo).filter(|r| !r.is_empty());
+    hxr(a, id, repo, s, t, None, false, true).await
+}
+
+pub async fn hxl_repo(
+    a: &App,
+    id: &str,
+    repo: &str,
+    s: &str,
+    t: u64,
+    ln: Option<&(dyn Fn(&str) + Send + Sync)>,
+) -> Out {
+    hxr(a, id, Some(repo), s, t, ln, false, true).await
+}
+
+pub async fn hxk_repo(a: &App, id: &str, repo: &str, s: &str, t: u64) -> Out {
+    hxr(a, id, Some(repo), s, t, None, true, true).await
 }
 
 async fn hxo(
     a: &App,
     id: &str,
+    s: &str,
+    t: u64,
+    ln: Option<&(dyn Fn(&str) + Send + Sync)>,
+    keep: bool,
+    isolate_npm: bool,
+) -> Out {
+    hxr(a, id, None, s, t, ln, keep, isolate_npm).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn hxr(
+    a: &App,
+    id: &str,
+    repo: Option<&str>,
     s: &str,
     t: u64,
     ln: Option<&(dyn Fn(&str) + Send + Sync)>,
@@ -724,6 +854,16 @@ async fn hxo(
             o: String::new(),
             e: format!("machine {id} is gone"),
         };
+    };
+    let container = match exec_target(a, &h, repo).await {
+        Ok(target) => target.unwrap_or_else(ct),
+        Err(e) => {
+            return Out {
+                c: -1,
+                o: String::new(),
+                e,
+            }
+        }
     };
     // Stream even large git bundles through stdin; never place a script in argv.
     // GNU timeout runs on compatible workers; the outer process watchdog remains
@@ -742,7 +882,7 @@ async fn hxo(
     };
     let i = format!("{PRE}{}{npm_env}{body}", jobs(a, &h));
     let mut command: Vec<String> = if h.dk {
-        vec!["docker".into(), "exec".into(), "-i".into(), ct()]
+        vec!["docker".into(), "exec".into(), "-i".into(), container]
     } else {
         vec![]
     };
@@ -1462,6 +1602,160 @@ mod t {
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    #[test]
+    fn trust_tiers_select_machines_and_dedicated_containers() {
+        let host = |dk: bool, trust: &str| Ho {
+            id: "h".into(),
+            ssh: String::new(),
+            dk,
+            ln: 1,
+            ci: 1,
+            gb: 50,
+            on: true,
+            no: Vec::new(),
+            cpu: 0,
+            trust: trust.into(),
+        };
+        assert!(accepts(&host(true, "any"), "trusted") && accepts(&host(true, "any"), "untrusted"));
+        assert!(accepts(&host(false, "any"), "trusted"));
+        assert!(
+            !accepts(&host(false, "any"), "untrusted"),
+            "untrusted code needs Docker isolation"
+        );
+        assert!(!accepts(&host(true, "trusted"), "untrusted"));
+        assert!(!accepts(&host(true, "untrusted"), "trusted"));
+        assert!(
+            !accepts(&host(true, "invalid"), "trusted") && !accepts(&host(true, "any"), "other")
+        );
+        let a_name = untrusted_container("o/a");
+        assert_eq!(a_name, untrusted_container("O/A"));
+        assert_ne!(a_name, untrusted_container("o/b"));
+        assert!(a_name.starts_with(&format!("{}-u-", ct())));
+        let script = dkup_untrusted(&a_name, "o/a", 4);
+        assert!(script.contains(&format!("-v {a_name}-work:/work ")));
+        assert!(script.contains(&format!("-v {a_name}-cargo:/usr/local/cargo/registry ")));
+        assert!(
+            script.contains(&format!("-v {}-npm-downloads:/var/cache/apollo-npm ", ct())),
+            "only the content-addressed download cache is shared"
+        );
+        assert!(
+            !script.contains(&format!("{}-work:", ct()))
+                && !script.contains(&format!("{}-cargo:", ct()))
+        );
+        assert!(
+            script.contains("--cap-drop ALL")
+                && script.contains("--security-opt no-new-privileges")
+        );
+        assert!(
+            !script.contains("docker build"),
+            "never builds an image from repository input"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn untrusted_repository_code_never_runs_on_a_machine_that_cannot_isolate_it() {
+        let db = crate::db::Db::mem();
+        db.run(
+            "insert into hs(id,ssh,dk,raw,on_) values('local','',0,1,1)",
+            pa![],
+        );
+        db.run(
+            "insert into rp(full,trust) values('o/trusted','trusted'),('o/untrusted','untrusted')",
+            pa![],
+        );
+        let dir = std::env::temp_dir().join(format!(
+            "apollo-trust-{}",
+            hex::encode(rand::random::<[u8; 6]>())
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let a = App::new(db, dir.clone(), 1, "apollo-office".into());
+        let marker = |name: &str| dir.join(name);
+        let run = |repo: &'static str, file: std::path::PathBuf| {
+            let a = &a;
+            async move { hx_repo(a, "local", repo, &format!("touch '{}'", file.display()), 30).await }
+        };
+        assert_eq!(run("o/trusted", marker("trusted")).await.c, 0);
+        assert!(marker("trusted").exists());
+        let refused = run("o/untrusted", marker("untrusted")).await;
+        assert_eq!(refused.c, -1);
+        assert!(
+            refused.e.contains("does not accept untrusted"),
+            "{}",
+            refused.e
+        );
+        assert!(!marker("untrusted").exists(), "the command never ran");
+        // Unknown repository or unreadable tier: refused, never the shared worker.
+        assert_eq!(run("o/missing", marker("missing")).await.c, -1);
+        a.db.0
+            .lock()
+            .unwrap()
+            .execute_batch("alter table rp rename to unavailable_rp")
+            .unwrap();
+        assert_eq!(run("o/trusted", marker("unreadable")).await.c, -1);
+        assert!(!marker("missing").exists() && !marker("unreadable").exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    // Run only on an isolated, disposable Docker daemon (the hosted CI runner).
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    #[ignore = "requires disposable real Docker daemon"]
+    async fn real_docker_untrusted_repositories_are_isolated() {
+        let name = ct();
+        assert!(name.starts_with("apollo-ci-"));
+        assert_eq!(
+            std::env::var("APOLLO_OFFICE_REAL_DOCKER").as_deref(),
+            Ok("1")
+        );
+        let db = crate::db::Db::mem();
+        db.run(
+            "insert into hs(id,dk,on_,ln,ci) values('local',1,1,1,1)",
+            pa![],
+        );
+        db.run("insert into rp(full,trust) values('o/trusted','trusted'),('o/a','untrusted'),('o/b','untrusted')", pa![]);
+        let a = std::sync::Arc::new(App::new(
+            db,
+            std::env::temp_dir(),
+            1,
+            "apollo-office".into(),
+        ));
+        let host = ho(&a, "local").unwrap();
+        ensure_configured(&a, &host).await.unwrap();
+        let run = |repo: &'static str, script: &'static str| {
+            let a = a.clone();
+            async move {
+                let out = hx_repo(&a, "local", repo, script, 300).await;
+                assert_eq!(out.c, 0, "{repo}: {}", out.all());
+                out.o.trim().to_string()
+            }
+        };
+        run("o/trusted", "set -e; mkdir -p /work/o__trusted; echo secret > /work/o__trusted/secret; echo shared > /usr/local/cargo/registry/trusted-probe").await;
+        // o/a: own checkout and registry; cannot see the trusted worker's.
+        let seen = run("o/a", "set -e; mkdir -p /work/o__a; echo mine > /work/o__a/mark; echo poison > /usr/local/cargo/registry/poison; \
+            ls /work; test ! -e /work/o__trusted/secret && echo no-trusted-checkout; test ! -e /usr/local/cargo/registry/trusted-probe && echo no-trusted-registry; \
+            grep CapEff /proc/self/status; git --version >/dev/null && cargo --version >/dev/null && echo tools-ok; echo shared-ok > /var/cache/apollo-npm/apollo-isolation-probe").await;
+        assert!(
+            seen.contains("no-trusted-checkout") && seen.contains("no-trusted-registry"),
+            "{seen}"
+        );
+        assert!(seen.contains("CapEff:\t0000000000000000"), "{seen}");
+        assert!(seen.contains("tools-ok"), "{seen}");
+        // o/b cannot see o/a's checkout nor its poisoned executable cache.
+        let seen = run("o/b", "test ! -e /work/o__a/mark && echo no-a-checkout; test ! -e /usr/local/cargo/registry/poison && echo no-a-registry; cat /var/cache/apollo-npm/apollo-isolation-probe").await;
+        assert!(
+            seen.contains("no-a-checkout") && seen.contains("no-a-registry"),
+            "{seen}"
+        );
+        assert!(
+            seen.contains("shared-ok"),
+            "the content-addressed download cache stays shared: {seen}"
+        );
+        // The shared trusted worker never sees untrusted state.
+        let seen = run("o/trusted", "test ! -e /work/o__a/mark && test ! -e /usr/local/cargo/registry/poison && echo trusted-clean").await;
+        assert_eq!(seen, "trusted-clean");
+    }
+
     // Run only on an isolated, disposable Docker daemon (the hosted CI runner).
     #[cfg(target_os = "linux")]
     #[tokio::test]
@@ -1662,6 +1956,7 @@ mod t {
             on: true,
             no: vec![],
             cpu: 0,
+            trust: "any".into(),
         };
         let script = dkup(&host, 1);
         let build = script.find("BUILDKIT_PROGRESS=plain docker build").unwrap();
@@ -1714,6 +2009,7 @@ mod t {
             on: true,
             no: vec![],
             cpu: 0,
+            trust: "any".into(),
         };
         let mut paths = vec![dir.clone()];
         paths.extend(std::env::split_paths(
@@ -1767,6 +2063,7 @@ mod t {
             on: true,
             no: vec![],
             cpu: 0,
+            trust: "any".into(),
         };
         let mut paths = vec![dir.clone()];
         paths.extend(std::env::split_paths(
@@ -1954,7 +2251,7 @@ to 3 printf 'failed-probe-fallback\n' || exit 16
         );
         let a = App::new(db, std::env::temp_dir(), 1, "apollo-office".into());
         let script = format!("#{}\nprintf BUNDLE_STREAM_OK\n", "x".repeat(200_000));
-        let r = hxk(&a, "local", &script, 10).await;
+        let r = hxo(&a, "local", &script, 10, None, true, true).await;
         assert_eq!(r.c, 0, "{}", r.e);
         assert!(r.o.ends_with("BUNDLE_STREAM_OK"));
         // The watchdog deliberately discards partial output on timeout. Keep

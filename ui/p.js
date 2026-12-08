@@ -127,6 +127,7 @@
         <label>Setup command</label><input type="text" name="setup" value="${esc(r.setup)}" placeholder="optional, e.g. npm ci">
         <div class="hint">Runs before every job, after checkout.</div>
         <label>PR language</label><select name="lang" aria-label="Idioma das Pull Requests"><option value="en" ${r.lang !== "pt-PT" ? "selected" : ""}>English</option><option value="pt-PT" ${r.lang === "pt-PT" ? "selected" : ""}>Português de Portugal (PT-PT)</option></select>
+        <label>Code trust</label><select name="trust"><option value="trusted" ${r.trust !== "untrusted" ? "selected" : ""}>trusted · shared worker</option><option value="untrusted" ${r.trust === "untrusted" ? "selected" : ""}>untrusted · own isolated container</option></select><div class="hint">Untrusted repositories run only on Docker machines that accept them, in a container with only their own checkout and build cache.</div>
         <label>Pull requests</label><select name="mode"><option value="ask" ${r.mode !== "auto" ? "selected" : ""}>wait for my approval</option><option value="auto" ${r.mode === "auto" ? "selected" : ""}>submit automatically</option></select>
         <label>Encaminhar revisões para correção</label>${tg("steward_repair", r.steward_repair, "Criar trabalhos de revisão apenas para PRs próprias com pedidos humanos validados")}
         <div class="hint">Desligado por defeito. Requer pedido CHANGES_REQUESTED no HEAD atual, autor com permissões, Guard aprovado, ausência de duplicações e de trabalho de revisão pendente. Encaminha para o Fixer e os gates habituais; não faz merge.</div>
@@ -246,6 +247,7 @@
     const form = (h, nw) => `<form class="box" data-h="${esc(h.id || "")}" data-new="${nw ? 1 : ""}"><div class="hd2"><b>${nw ? (h.id === "local" ? "This computer" : "SSH machine") : esc(h.id) + (h.ssh ? " · ssh " + esc(h.ssh) : " · this computer")}</b>${nw ? "" : tg("on", h.on_, "active")}</div>
       <div class="fm">
         ${nw && h.id !== "local" ? `<label>SSH host</label><input type="text" name="ssh" placeholder="alias from ~/.ssh/config or user@host"><div class="hint">Key login must work without a password prompt.</div>` : ""}
+        <label>Accepts</label><select name="trust"><option value="any" ${(h.trust || "any") === "any" ? "selected" : ""}>trusted and untrusted repositories</option><option value="trusted" ${h.trust === "trusted" ? "selected" : ""}>trusted repositories only</option><option value="untrusted" ${h.trust === "untrusted" ? "selected" : ""}>untrusted repositories only</option></select>
         <label>Isolation</label><select name="dk"><option value="1" ${h.dk !== 0 ? "selected" : ""}>Docker container (recommended)</option><option value="0" ${h.dk === 0 ? "selected" : ""}>directly on the machine</option></select>
         <div class="hint raw" ${h.dk === 0 ? "" : "hidden"}><span style="color:var(--bad)">Workers build and run code from the repositories you add, directly with your user account, which can reach your GitHub, Claude and SSH logins on this machine. Only do this for repositories you trust.</span><br>${tg("raw", h.dk === 0 && !nw, "I understand")}</div>
         <label>Parallel jobs</label><input type="number" name="ln" min="1" max="8" value="${h.ln || 1}">
@@ -274,7 +276,7 @@
           return hosts();
         }
         const ex = hs.find((x) => x.id === id);
-        const body = { op: "set", id, ssh: v.ssh ?? ex?.ssh ?? "", dk: v.dk === "1", raw: !!v.raw, ln: v.ln, ci: v.ci, gb: v.gb, cpu: v.cpu, no: v.no, on: v.on ?? true };
+        const body = { op: "set", id, ssh: v.ssh ?? ex?.ssh ?? "", dk: v.dk === "1", raw: !!v.raw, ln: v.ln, ci: v.ci, gb: v.gb, cpu: v.cpu, no: v.no, trust: v.trust ?? ex?.trust ?? "any", on: v.on ?? true };
         busy(b, true, body.dk ? "Setting up Docker (first time takes several minutes)…" : "Checking…");
         m.className = "msg"; m.textContent = "";
         const r = await post(body, "/api/host");

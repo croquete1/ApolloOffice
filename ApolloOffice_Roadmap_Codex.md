@@ -140,7 +140,7 @@
 | CI #484 | [47683310953](https://github.com/croquete1/ApolloOffice/actions/runs/47683310953) verde Ubuntu/Windows; [pós-merge 47684968616](https://github.com/croquete1/ApolloOffice/actions/runs/47684968616) em execução na observação; gate obrigatório |
 | Outras PRs | #483/#484 integradas |
 | Reviews | #484 sem threads/reviews externas; CodeRabbit skipped |
-| Estado oficial | 32/44, 12/17 fases (08/12/2026, nona auditoria): F11 e F15.2 fechadas; F13.2 em auditoria. Ver docs/operational-roadmap.md |
+| Estado oficial | 33/44, 13/17 fases (09/12/2026, décima auditoria): F13 fechada; F12.1 em auditoria. Ver docs/operational-roadmap.md |
 | Worktree F07 | `codex/f07-observed-reservations-20261204`, HEAD `f6af598`, 34 commits atrás de main; alterações locais preservadas e ainda sem PR |
 | Toolchain e gates locais F07 | Rust 1.100.1; Rustfmt, Clippy, release, Rust 660/0/1 ignorado e E2E 2/2; Node 147/147. Python `quality` (99: 7 falhas, 23 erros, 8 ignorados) e adapters/OpenCode (9 erros) não passam no Windows; são Linux-only no workflow e falham aqui por `resource`, `UnixStreamServer` e diferenças CRLF/config |
 | Armazenamento | `dev-maintenance` reportou estado `ok`; os postflights limparam 0 bytes e preservaram caches/worktrees |
@@ -192,12 +192,12 @@ A tabela resume a checklist oficial; os identificadores Fxx.y usados neste docum
 | F10 — Fila inteligente | P1 | 3/3 | Encerrada no âmbito definido |
 | F11 — Recursos adaptativos | P1 | 2/2 | Concluída |
 | F12 — Isolamento | P1 | 0/2 | Pendente |
-| F13 — Aprendizagem supervisionada | P2 | 1/2 | Parcial |
+| F13 — Aprendizagem supervisionada | P2 | 2/2 | Concluída |
 | F14 — Perfis operacionais | P2 | 1/1 | Encerrada no âmbito definido |
 | F15 — Dashboard operacional | P2 | 2/3 | F15.1 aberta |
 | F16 — Métricas e validação | P2 | 0/3 | Pendente |
 | F17 — CodeRabbit OSS e revisão externa | P1 | 0/5 | Pendente; dependências externas |
-| **Total** | | **32/44** | **12 pendentes (27,3%)** |
+| **Total** | | **33/44** | **11 pendentes (25,0%)** |
 
 ## 4. Checklist integral dos 44 critérios e execução proposta
 
@@ -303,10 +303,10 @@ A4. Fechar a matriz de admissão, quota, aprovação e merge: identificar fronte
 
 **Trabalho:** inventariar mounts, volumes, caches, credenciais, subprocessos e limites de host. Isolar por job/repo conforme confiança; não partilhar instalação executável nem tokens indevidos; cache content-addressed de downloads pode ser partilhada com proteção. Testar dois repos concorrentes, tentativa de acesso cruzado, limpeza apenas quando idle, falha de build/recriação, SSH isolado, restart e rollback de migração. Não testar credenciais reais em logs ou ambientes não autorizados.
 
-### F13 / P2 — Aprendizagem supervisionada (1/2)
+### F13 / P2 — Aprendizagem supervisionada (2/2)
 
 - [x] **F13.1** Lições pendentes com aprovação explícita, proveniência, SHA, evidência, escopo e expiração; sem promoção automática.
-- [ ] **F13.2** Medir efeito sobre regressões/rejeições sem enfraquecer gates.
+- [x] **F13.2** Medir efeito sobre regressões/rejeições sem enfraquecer gates.
 
 **Trabalho:** aproveitar #391–#395 (inventário resistente a dados corrompidos, escopo, expiração inteira, aprovação/retoma, exposição em prompts e métricas). Auditar exposição no caminho normal e staged; distinguir lição disponível de lição realmente incluída em tentativa. Definir coortes comparáveis, janelas, amostras mínimas, dados ausentes, efeitos de seleção e duplicação; medir regressões e rejeições observadas. Não alegar causalidade ou redução de custo sem desenho e dados adequados. Testar revogação/expiração e não atribuir métricas a lições não expostas.
 
