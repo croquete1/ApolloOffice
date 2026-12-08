@@ -2556,15 +2556,29 @@ impl Db {
     }
 
     pub fn provider_cooldown(&self, provider: &str, at: i64) -> rusqlite::Result<Option<Value>> {
+        Ok(self.provider_breaker(provider, at)?.0)
+    }
+
+    /// One read of the stored breaker record: (active cooldown, raw record).
+    pub fn provider_breaker(
+        &self,
+        provider: &str,
+        at: i64,
+    ) -> rusqlite::Result<(Option<Value>, Option<Value>)> {
         let rows = self.try_all(
             "select v from kv where k=?",
             crate::pa![format!("provider:cooldown:{provider}")],
         )?;
         let Some(row) = rows.first() else {
-            return Ok(None);
+            return Ok((None, None));
         };
         let raw = row["v"].as_str().ok_or(rusqlite::Error::InvalidQuery)?;
         let value: Value = serde_json::from_str(raw).map_err(|_| rusqlite::Error::InvalidQuery)?;
+        let record = value.clone();
+        Ok((Self::active_cooldown(value, at)?, Some(record)))
+    }
+
+    fn active_cooldown(value: Value, at: i64) -> rusqlite::Result<Option<Value>> {
         let until = value["until"]
             .as_i64()
             .ok_or(rusqlite::Error::InvalidQuery)?;
@@ -3053,7 +3067,24 @@ impl Db {
         let mut rows = self.try_all("select * from jobs where id=?", crate::pa![id])?;
         match rows.len() {
             0 => Ok(None),
-            1 => Ok(rows.pop().map(Job::of)),
+            1 => {
+                let row = rows.pop().unwrap_or(Value::Null);
+                // Reject structurally invalid rows instead of letting
+                // `Job::of` turn them into defaults.
+                let valid = row["id"].as_i64() == Some(id)
+                    && row["repo"].as_str().is_some_and(|r| !r.is_empty())
+                    && row["num"].is_i64()
+                    && row["kind"].is_string()
+                    && row["st"].is_string()
+                    && row["t0"].is_i64()
+                    && (row["pr"].is_null() || row["pr"].is_i64())
+                    && row["d"].is_object();
+                if valid {
+                    Ok(Some(Job::of(row)))
+                } else {
+                    Err(rusqlite::Error::InvalidQuery)
+                }
+            }
             _ => Err(rusqlite::Error::InvalidQuery),
         }
     }

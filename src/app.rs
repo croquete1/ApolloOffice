@@ -272,6 +272,7 @@ impl App {
     pub fn new(db: Db, dd: PathBuf, port: u16, me: PathBuf) -> App {
         let mut lv = Lv::default();
         let (ho, holds_valid) = load_agent_holds(&db);
+        let provider_holds = load_provider_holds(&dd);
         for w in WS {
             lv.w.insert(
                 w.to_string(),
@@ -310,7 +311,7 @@ impl App {
             runs: Mutex::new(HashMap::new()),
             cache: Mutex::new(HashMap::new()),
             head_observations: Mutex::new(HashMap::new()),
-            pending_provider_failures: Mutex::new(HashMap::new()),
+            pending_provider_failures: Mutex::new(provider_holds),
             codex_usage: Mutex::new(json!({"status":"loading"})),
             codex_background: tokio::sync::Semaphore::new(1),
             vtk: Mutex::new(HashSet::new()),
@@ -335,11 +336,18 @@ impl App {
     /// defaults (which would drop working hours, models and providers): the
     /// last settings read successfully are kept and `tick` pauses the office.
     pub fn set(&self) -> Value {
-        let s = match self.db.try_kg("set") {
+        // Absent settings are legitimate defaults; a stored non-object is
+        // corruption and must not silently replace the owner's settings.
+        let read = self.db.try_kg("set").and_then(|stored| match stored {
+            None => Ok(Value::Null),
+            Some(value) if value.is_object() => Ok(value),
+            Some(_) => Err(rusqlite::Error::InvalidQuery),
+        });
+        let s = match read {
             Ok(stored) => {
                 self.settings_unavailable
                     .store(false, std::sync::atomic::Ordering::SeqCst);
-                stored.unwrap_or(Value::Null)
+                stored
             }
             Err(error) => {
                 if !self
@@ -368,6 +376,49 @@ impl App {
         self.settings_unavailable
             .load(std::sync::atomic::Ordering::SeqCst)
     }
+}
+
+fn provider_hold_path(dd: &std::path::Path, provider: &str) -> PathBuf {
+    dd.join("provider-hold").join(format!("{provider}.json"))
+}
+
+fn write_provider_hold(
+    dd: &std::path::Path,
+    provider: &str,
+    kind: &str,
+    at: i64,
+) -> std::io::Result<()> {
+    let file = provider_hold_path(dd, provider);
+    if let Some(parent) = file.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let tmp = file.with_extension("part");
+    std::fs::write(&tmp, json!({"kind":kind,"at":at}).to_string())?;
+    std::fs::rename(&tmp, &file)
+}
+
+/// Reloads provider holds whose SQLite persistence failed before a restart.
+/// An unreadable hold file still blocks the provider (fail closed).
+fn load_provider_holds(dd: &std::path::Path) -> HashMap<String, (String, i64)> {
+    let mut holds = HashMap::new();
+    for p in crate::prov::PV {
+        let file = provider_hold_path(dd, p.id);
+        let Ok(raw) = std::fs::read_to_string(&file) else {
+            continue;
+        };
+        let parsed: Option<(String, i64)> =
+            serde_json::from_str::<Value>(&raw).ok().and_then(|v| {
+                let kind = v["kind"]
+                    .as_str()
+                    .filter(|k| matches!(*k, "quota" | "network"))?;
+                Some((kind.to_string(), v["at"].as_i64()?))
+            });
+        holds.insert(
+            p.id.to_string(),
+            parsed.unwrap_or_else(|| ("network".to_string(), now())),
+        );
+    }
+    holds
 }
 
 fn merge_settings(s: &Value) -> Value {
@@ -610,7 +661,14 @@ impl App {
             return Ok(());
         }
         pending.insert(provider.to_string(), (kind.to_string(), at));
-        self.db.provider_failure(provider, kind, at)?;
+        if let Err(error) = self.db.provider_failure(provider, kind, at) {
+            // Keep the hold across a restart: SQLite is unavailable, so
+            // record it in a small sidecar file that startup reloads.
+            if let Err(file_error) = write_provider_hold(&self.dd, provider, kind, at) {
+                eprintln!("provider hold could not be saved for {provider}: {file_error}");
+            }
+            return Err(error);
+        }
         pending.remove(provider);
         Ok(())
     }
@@ -624,6 +682,12 @@ impl App {
             // allowing a long storage outage to consume the entire delay.
             self.db.provider_failure(provider, kind, now().max(*at))?;
             pending.remove(provider);
+            let file = provider_hold_path(&self.dd, provider);
+            if let Err(error) = std::fs::remove_file(&file) {
+                if error.kind() != std::io::ErrorKind::NotFound {
+                    eprintln!("provider hold file not removed for {provider}: {error}");
+                }
+            }
         }
         Ok(())
     }
@@ -670,7 +734,9 @@ impl App {
     /// (with kind and recovery time), probe in flight, probe due, a
     /// process-local storage hold, or an unreadable ledger.
     pub fn provider_status(&self, at: i64) -> Value {
-        let pending = self.pending_provider_failures.lock().unwrap().clone();
+        // Hold the same lock as failure publication so each provider is one
+        // consistent observation. Display only: never an admission decision.
+        let pending = self.pending_provider_failures.lock().unwrap();
         let rows: Vec<Value> = crate::prov::PV
             .iter()
             .map(|p| {
@@ -678,18 +744,17 @@ impl App {
                 if let Some((kind, since)) = pending.get(id) {
                     return json!({"id":id,"state":"storage_hold","kind":kind,"since":since,"until":null});
                 }
-                let stored = self.db.try_kg(&format!("provider:cooldown:{id}"));
-                match (self.db.provider_cooldown(id, at), stored) {
-                    (Err(_), _) | (_, Err(_)) => json!({"id":id,"state":"unavailable","until":null}),
-                    (Ok(Some(v)), _) => {
+                match self.db.provider_breaker(id, at) {
+                    Err(_) => json!({"id":id,"state":"unavailable","until":null}),
+                    Ok((Some(v), _)) => {
                         let probing = v["probe_until"].as_i64().is_some_and(|t| t > at)
                             && v["probe_until"] == v["until"];
                         json!({"id":id,"state":if probing {"probe"} else {"cooldown"},
                             "kind":v["kind"],"count":v["count"],"until":v["until"]})
                     }
-                    (Ok(None), Ok(Some(v))) => json!({"id":id,"state":"probe_due",
+                    Ok((None, Some(v))) => json!({"id":id,"state":"probe_due",
                         "kind":v["kind"],"count":v["count"],"until":v["until"]}),
-                    (Ok(None), Ok(None)) => json!({"id":id,"state":"ready","until":null}),
+                    Ok((None, None)) => json!({"id":id,"state":"ready","until":null}),
                 }
             })
             .collect();
@@ -949,6 +1014,23 @@ mod provider_limit_tests {
     }
 
     #[test]
+    fn structurally_invalid_settings_are_unavailable_not_defaults() {
+        let a = App::new(Db::mem(), std::env::temp_dir(), 1, "x".into());
+        assert!(a.set().is_object());
+        assert!(!a.settings_unavailable());
+        a.db.ks("set", &json!({"md":{"fixer":"codex:"}}));
+        assert_eq!(a.set()["md"]["fixer"], "codex:");
+        for corrupt in [json!(["md"]), json!("text"), json!(7)] {
+            a.db.ks("set", &corrupt);
+            assert_eq!(a.set()["md"]["fixer"], "codex:");
+            assert!(a.settings_unavailable());
+        }
+        a.db.ks("set", &json!({"md":{"fixer":"cc:sonnet"}}));
+        assert_eq!(a.set()["md"]["fixer"], "cc:sonnet");
+        assert!(!a.settings_unavailable());
+    }
+
+    #[test]
     fn unreadable_settings_keep_last_known_values_and_pause_the_office() {
         let a = App::new(Db::mem(), std::env::temp_dir(), 1, "x".into());
         a.db.ks(
@@ -1105,13 +1187,30 @@ mod quota_reservation_tests {
     #[test]
     fn failed_provider_persistence_blocks_only_that_provider_until_repaired() {
         use crate::db::ProviderAdmission;
-        let a = App::new(Db::mem(), std::env::temp_dir(), 1, "x".into());
+        let dd = std::env::temp_dir().join(format!(
+            "apollo-provider-hold-{}",
+            hex::encode(rand::random::<[u8; 8]>())
+        ));
+        std::fs::create_dir_all(&dd).unwrap();
+        let a = App::new(Db::mem(), dd.clone(), 1, "x".into());
         let at = now();
         a.db.run(
             "create trigger cooldown_fault before insert on kv when new.k='provider:cooldown:codex' begin select raise(ignore); end;",
             vec![],
         );
         assert!(a.record_provider_failure("codex", "network", at).is_err());
+        // A restart before SQLite recovers keeps the hold for that provider
+        // only; the authorized alternative stays eligible.
+        let restarted = App::new(Db::mem(), dd.clone(), 1, "x".into());
+        assert!(matches!(
+            restarted.admit_provider("codex", at + 1, 1000).unwrap(),
+            ProviderAdmission::Blocked
+        ));
+        assert!(matches!(
+            restarted.admit_provider("cc", at + 1, 1000).unwrap(),
+            ProviderAdmission::Ready
+        ));
+        std::mem::drop(restarted);
         assert!(a.db.kg("provider:cooldown:codex").is_null());
         assert!(a
             .provider_limit("codex:")
@@ -1138,6 +1237,12 @@ mod quota_reservation_tests {
         assert_eq!(stored["kind"], "network");
         assert!(stored["until"].as_i64().unwrap() >= at + 30_000);
         assert!(a.pending_provider_failures.lock().unwrap().is_empty());
+        assert!(!provider_hold_path(&dd, "codex").exists());
+        assert!(App::new(Db::mem(), dd.clone(), 1, "x".into())
+            .pending_provider_failures
+            .lock()
+            .unwrap()
+            .is_empty());
         assert!(matches!(
             a.admit_provider("codex", at + 1, 1000).unwrap(),
             ProviderAdmission::Blocked
@@ -1152,6 +1257,14 @@ mod quota_reservation_tests {
             .finish_provider_probe("codex", &ticket, ready + 1, true)
             .unwrap());
         assert!(a.provider_limit("codex:").is_none());
+        // A corrupt hold file still blocks the provider (fail closed).
+        std::fs::write(provider_hold_path(&dd, "codex"), "not json").unwrap();
+        let corrupt = App::new(Db::mem(), dd.clone(), 1, "x".into());
+        assert!(matches!(
+            corrupt.admit_provider("codex", now(), 1000).unwrap(),
+            ProviderAdmission::Blocked
+        ));
+        std::fs::remove_dir_all(&dd).unwrap();
     }
 
     #[test]

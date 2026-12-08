@@ -1697,6 +1697,19 @@ mod t {
             Err(X::Defer(reason)) if reason == "provider repository context changed"
         ));
 
+        // Valid JSON with the wrong structure is corruption, not a default job.
+        a.db.0
+            .lock()
+            .unwrap()
+            .execute("update jobs set d='[]' where id=?", [id])
+            .unwrap();
+        assert!(a.db.try_jg(id).is_err());
+        a.db.0
+            .lock()
+            .unwrap()
+            .execute("update jobs set d='{}' where id=?", [id])
+            .unwrap();
+        assert!(a.db.try_jg(id).unwrap().is_some());
         a.db.0
             .lock()
             .unwrap()

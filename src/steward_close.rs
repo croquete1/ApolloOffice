@@ -55,6 +55,14 @@ fn valid_open_target(
         && issue_refs(pr).eq(issues)
 }
 
+/// A PR that resolves several issues is not superseded because one of them
+/// was closed elsewhere: only single-issue PRs with a known HEAD qualify.
+fn close_scope(candidate: &Value) -> Option<(BTreeSet<String>, String)> {
+    let issues = issue_refs(candidate);
+    let head = candidate["headRefOid"].as_str().filter(|h| !h.is_empty())?;
+    (issues.len() == 1).then(|| (issues, head.to_string()))
+}
+
 /// Lê a política sem confundir falha SQLite com política desligada.
 fn close_enabled(a: &Ax, repo: &str) -> Result<bool, String> {
     match a.db.try_n(
@@ -97,37 +105,6 @@ pub async fn run(a: &Ax, repo: &str, open: &[Value]) -> Result<(), String> {
         return Ok(());
     }
 
-    let merged = ghj(
-        &[
-            "pr",
-            "list",
-            "-R",
-            repo,
-            "--state",
-            "merged",
-            "--author",
-            &login,
-            "--base",
-            base,
-            "--limit",
-            "1000",
-            "--json",
-            "number,title,body,url,author,baseRefName,mergedAt",
-        ],
-        90,
-    )
-    .await?;
-    let Some(merged) = merged.as_array() else {
-        return Err(format!(
-            "{repo}: lista de PRs integradas inválida; nenhuma PR foi fechada"
-        ));
-    };
-    if merged.len() >= 1000 {
-        return Err(format!(
-            "{repo}: lista de PRs integradas atingiu 1000; análise incompleta, nenhuma PR foi fechada"
-        ));
-    }
-
     for candidate in candidates {
         if a.hold("watcher") {
             return Ok(());
@@ -135,11 +112,44 @@ pub async fn run(a: &Ax, repo: &str, open: &[Value]) -> Result<(), String> {
         let Some(number) = candidate["number"].as_i64().filter(|n| *n > 0) else {
             continue;
         };
-        let issue_set = issue_refs(candidate);
-        if issue_set.is_empty() {
+        let Some((issue_set, head)) = close_scope(candidate) else {
             continue;
-        }
+        };
+        let head = head.as_str();
         for issue in &issue_set {
+            // Targeted lookup per issue instead of a capped list of every
+            // merged PR; every hit is revalidated through REST below.
+            let merged = ghj(
+                &[
+                    "pr",
+                    "list",
+                    "-R",
+                    repo,
+                    "--state",
+                    "merged",
+                    "--author",
+                    &login,
+                    "--base",
+                    base,
+                    "--search",
+                    &format!("{issue} in:title,body"),
+                    "--limit",
+                    "100",
+                    "--json",
+                    "number,title,body,url,author,baseRefName,mergedAt",
+                ],
+                90,
+            )
+            .await?;
+            let Some(merged) = merged.as_array() else {
+                return Err(format!(
+                    "{repo}: lista de PRs integradas inválida; nenhuma PR foi fechada"
+                ));
+            };
+            if merged.len() >= 100 {
+                // Ambiguous search result: skip this candidate, keep the others.
+                continue;
+            }
             let replacement = merged.iter().find(|pr| {
                 pr["number"].as_i64() != Some(number)
                     && author(pr).eq_ignore_ascii_case(&login)
@@ -182,6 +192,7 @@ pub async fn run(a: &Ax, repo: &str, open: &[Value]) -> Result<(), String> {
             // Última leitura do alvo e da configuração antes da alteração remota.
             let target_now = ghj(&["api", &format!("repos/{repo}/pulls/{number}")], 40).await?;
             if !valid_open_target(&target_now, number, repo, &login, base, &issue_set)
+                || target_now["head"]["sha"].as_str() != Some(head)
                 || a.hold("watcher")
                 || !close_enabled(a, repo)?
             {
@@ -238,6 +249,13 @@ pub async fn run(a: &Ax, repo: &str, open: &[Value]) -> Result<(), String> {
                 "update prs set st='closed',upd=? where repo=? and num=?",
                 rusqlite::params![closed["updated_at"].as_str().unwrap_or(""), repo, number],
             );
+            let tracked = tracked.and_then(|rows| {
+                if rows == 1 {
+                    Ok(rows)
+                } else {
+                    Err(rusqlite::Error::StatementChangedRows(rows))
+                }
+            });
             match tracked {
                 Ok(_) => {
                     crate::steward::record_diagnostic(
@@ -336,5 +354,17 @@ mod tests {
             .unwrap();
         // No GitHub call can be reached: the policy read fails first.
         assert!(run(&a, "o/r", &[]).await.is_err());
+    }
+
+    #[test]
+    fn only_single_issue_prs_with_a_known_head_can_be_closed() {
+        let single = json!({"title":"fix: crash","body":"Fixes #12","headRefOid":"abc"});
+        let (issues, head) = close_scope(&single).unwrap();
+        assert_eq!(issues.len(), 1);
+        assert_eq!(head, "abc");
+        let multi = json!({"title":"fix","body":"Fixes #12\nFixes #13","headRefOid":"abc"});
+        assert!(close_scope(&multi).is_none());
+        let headless = json!({"title":"fix","body":"Fixes #12"});
+        assert!(close_scope(&headless).is_none());
     }
 }
