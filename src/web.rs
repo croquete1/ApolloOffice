@@ -1730,30 +1730,32 @@ pub(crate) fn lesson_effect(a: &Ax, at: i64) -> rusqlite::Result<Value> {
                 "acceptance_rate": if self.n > 0 { json!(self.accepted as f64 / self.n as f64) } else { Value::Null }})
         }
     }
-    let mut groups: std::collections::BTreeMap<(String, String), (Side, Side, Side, i64)> =
+    // Keyed by repository, model and process (staged vs non-staged): different
+    // development processes are never compared as equivalent.
+    type Group = (Side, Side, Side, i64);
+    let mut groups: std::collections::BTreeMap<(String, String, Option<bool>), Group> =
         Default::default();
     let mut per_lesson: std::collections::BTreeMap<String, Side> = Default::default();
     for row in &rows {
+        // Only structurally valid receipts are measurable; older boolean,
+        // missing or inconsistent receipts are counted as unknown exposure.
+        let exposure = row["exposure"]
+            .as_str()
+            .and_then(|raw| crate::codex_usage::unique_json(raw).ok())
+            .filter(valid_lesson_receipt);
+        let staged = exposure.as_ref().and_then(|e| e["staged"].as_bool());
         let key = (
             row["repo"].as_str().unwrap_or("").to_string(),
             row["model"].as_str().unwrap_or("").to_string(),
+            staged,
         );
         let g = groups.entry(key).or_default();
-        // Only receipts with the explicit `used` list are measurable; older
-        // boolean receipts or missing ones are counted as unknown.
-        let exposure = row["exposure"]
-            .as_str()
-            .and_then(|raw| crate::codex_usage::unique_json(raw).ok());
-        let used = exposure
-            .as_ref()
-            .and_then(|e| e["used"].as_array())
-            .filter(|u| u.iter().all(Value::is_string));
-        match used {
+        match exposure.as_ref().and_then(|e| e["used"].as_array()) {
             Some(used) if !used.is_empty() => {
                 g.0.add(row);
                 for k in used {
                     per_lesson
-                        .entry(k.as_str().unwrap().to_string())
+                        .entry(k.as_str().unwrap_or("").to_string())
                         .or_default()
                         .add(row);
                 }
@@ -1762,7 +1764,7 @@ pub(crate) fn lesson_effect(a: &Ax, at: i64) -> rusqlite::Result<Value> {
                 g.1.add(row);
                 if exposure
                     .as_ref()
-                    .and_then(|e| e["available"].as_i64())
+                    .and_then(|e| e["available"].as_u64())
                     .is_some_and(|n| n > 0)
                 {
                     g.3 += 1;
@@ -1771,9 +1773,11 @@ pub(crate) fn lesson_effect(a: &Ax, at: i64) -> rusqlite::Result<Value> {
             None => g.2.add(row),
         }
     }
-    let comparisons = groups.into_iter().map(|((repo, model), (with, without, unknown, available_unused))| {
-        let comparable = with.n >= LESSON_MIN_SAMPLES && without.n >= LESSON_MIN_SAMPLES;
-        json!({"repo":repo,"model":model,"with_lessons":with.json(),"without_lessons":without.json(),
+    let comparisons = groups.into_iter().map(|((repo, model, staged), (with, without, unknown, available_unused))| {
+        let comparable = staged.is_some() && with.n >= LESSON_MIN_SAMPLES && without.n >= LESSON_MIN_SAMPLES;
+        json!({"repo":repo,"model":model,
+            "process":match staged { Some(true) => "staged", Some(false) => "non_staged", None => "unknown" },
+            "with_lessons":with.json(),"without_lessons":without.json(),
             "unknown_exposure":unknown.n,"without_lessons_but_available":available_unused,
             "comparable":comparable,
             "acceptance_difference": if comparable {
@@ -1785,6 +1789,28 @@ pub(crate) fn lesson_effect(a: &Ax, at: i64) -> rusqlite::Result<Value> {
         "lessons": per_lesson.into_iter().map(|(k, s)| { let mut v = s.json(); v["key"] = json!(k); v }).collect::<Vec<_>>(),
         "interpretation":"observed_association_not_causal"}),
     )
+}
+
+fn valid_lesson_receipt(e: &Value) -> bool {
+    let Some(used) = e["used"].as_array() else {
+        return false;
+    };
+    let mut unique = std::collections::BTreeSet::new();
+    used.len() <= 5
+        && used.iter().all(|k| {
+            k.as_str()
+                .is_some_and(|k| k.starts_with("lesson:") && unique.insert(k))
+        })
+        && e["available"]
+            .as_u64()
+            .is_some_and(|n| n as usize >= used.len())
+        && e["included"].as_bool() == Some(!used.is_empty())
+        && e["staged"].is_boolean()
+        && e["phases"].as_array().is_some_and(|p| {
+            !p.is_empty()
+                && p.iter()
+                    .all(|x| matches!(x.as_str(), Some("fix" | "red" | "green")))
+        })
 }
 
 pub fn hints(rows: &[Value]) -> Vec<String> {
@@ -5347,8 +5373,9 @@ mod t {
                 db.ks(&format!("lesson_exposure:{id}:{job}:{}", at - 2000), &e);
             }
         };
-        let used = json!({"included":true,"available":2,"used":["lesson:a","lesson:b"]});
-        let none_available = json!({"included":false,"available":1,"used":[]});
+        let used = json!({"included":true,"available":2,"used":["lesson:a","lesson:b"],"staged":false,"phases":["fix"]});
+        let none_available =
+            json!({"included":false,"available":1,"used":[],"staged":false,"phases":["fix"]});
         for outcome in ["accepted", "accepted", "accepted", "accepted"] {
             add(&db, "codex:", outcome, "output", Some(used.clone()));
         }
@@ -5374,14 +5401,14 @@ mod t {
             "codex:",
             "failed",
             "verification",
-            Some(json!({"included":false,"available":0,"used":[]})),
+            Some(json!({"included":false,"available":0,"used":[],"staged":false,"phases":["fix"]})),
         );
         add(
             &db,
             "codex:",
             "rejected",
             "output",
-            Some(json!({"included":false,"available":0,"used":[]})),
+            Some(json!({"included":false,"available":0,"used":[],"staged":false,"phases":["fix"]})),
         );
         // Legacy boolean receipts and missing receipts are unknown, not "without".
         add(
@@ -5401,6 +5428,27 @@ mod t {
             "review",
             Some(none_available.clone()),
         );
+        // Structurally invalid receipts are unknown exposure.
+        for bad in [
+            json!({"included":false,"available":1,"used":["lesson:a"],"staged":false,"phases":["fix"]}),
+            json!({"included":true,"available":0,"used":["lesson:a"],"staged":false,"phases":["fix"]}),
+            json!({"included":true,"available":2,"used":["lesson:a","lesson:a"],"staged":false,"phases":["fix"]}),
+            json!({"included":true,"available":1,"used":[1],"staged":false,"phases":["fix"]}),
+            json!({"included":true,"available":1,"used":["lesson:a"],"phases":["fix"]}),
+            json!({"included":true,"available":1,"used":["lesson:a"],"staged":false,"phases":[]}),
+        ] {
+            add(&db, "codex:", "accepted", "output", Some(bad));
+        }
+        // Staged attempts form their own cohort, never pooled with non-staged.
+        add(
+            &db,
+            "codex:",
+            "accepted",
+            "output",
+            Some(
+                json!({"included":true,"available":1,"used":["lesson:a"],"staged":true,"phases":["red","green"]}),
+            ),
+        );
         let a = std::sync::Arc::new(crate::app::App::new(
             db,
             std::env::temp_dir(),
@@ -5409,23 +5457,27 @@ mod t {
         ));
         let v = lesson_effect(&a, at).unwrap();
         assert_eq!(v["interpretation"], "observed_association_not_causal");
-        let group = |m: &str| {
+        let cohort = |m: &str, p: &str| {
             v["comparisons"]
                 .as_array()
                 .unwrap()
                 .iter()
-                .find(|g| g["model"] == m)
+                .find(|g| g["model"] == m && g["process"] == p)
                 .unwrap()
                 .clone()
         };
+        let group = |m: &str| cohort(m, "non_staged");
         let codex = group("codex:");
+        assert_eq!(cohort("codex:", "unknown")["unknown_exposure"], 8);
+        assert_eq!(cohort("codex:", "staged")["with_lessons"]["samples"], 1);
+        assert_eq!(cohort("codex:", "staged")["comparable"], false);
         assert_eq!(codex["with_lessons"]["samples"], 5);
         assert_eq!(codex["with_lessons"]["accepted"], 4);
         assert_eq!(codex["with_lessons"]["verification_failures"], 1);
         assert_eq!(codex["without_lessons"]["samples"], 5);
         assert_eq!(codex["without_lessons"]["review_rejections"], 1);
         assert_eq!(codex["without_lessons_but_available"], 3);
-        assert_eq!(codex["unknown_exposure"], 2);
+        assert_eq!(codex["unknown_exposure"], 0);
         assert_eq!(codex["comparable"], true);
         assert!((codex["acceptance_difference"].as_f64().unwrap() - 0.4).abs() < 1e-9);
         let sonnet = group("cc:sonnet");
@@ -5439,7 +5491,7 @@ mod t {
             .unwrap();
         assert_eq!(
             (lesson["samples"].clone(), lesson["accepted"].clone()),
-            (json!(6), json!(5))
+            (json!(7), json!(6))
         );
         // Unreadable attempts are an error, not an empty comparison.
         a.db.0

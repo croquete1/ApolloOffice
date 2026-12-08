@@ -1352,17 +1352,48 @@ pub fn staged_ui_config(a: &Ax) -> Value {
     })
 }
 
-/// Strict exposure receipt keyed to the exact attempt row.
-fn record_lesson_exposure(a: &Ax, j: &Job, attempt_id: i64, started: i64) -> Result<crate::routing::ApprovedLessons, String> {
-    let lessons = crate::routing::approved_lessons(a, &j.repo).map_err(|e| e.to_string())?;
-    if attempt_id > 0 {
-        a.db.try_ks(
-            &format!("lesson_exposure:{attempt_id}:{}:{started}", j.id),
-            &json!({"included": !lessons.keys.is_empty(), "available": lessons.available,
-                    "used": lessons.keys, "staged": staged(a, j)}),
-        ).map_err(|e| e.to_string())?;
+/// F13.2: the lessons of one Fixer attempt are a snapshot taken at its start.
+/// Every dispatch of the attempt (non-staged, RED, GREEN) embeds exactly this
+/// snapshot and is preceded by a strict receipt, so receipt and prompts always
+/// match. No dispatch, no receipt (a resumed, already finished attempt has
+/// unknown exposure). A snapshot lesson revoked meanwhile defers the attempt
+/// rather than sending it; lessons approved meanwhile wait for the next one.
+#[derive(Debug, Default, Clone)]
+pub(crate) struct LessonGate {
+    pub(crate) attempt: i64,
+    pub(crate) started: i64,
+    pub(crate) lessons: crate::routing::ApprovedLessons,
+    pub(crate) phases: Vec<String>,
+}
+
+impl LessonGate {
+    pub(crate) fn snapshot(a: &Ax, j: &Job, attempt: i64, started: i64) -> Result<Self, String> {
+        let lessons = crate::routing::approved_lessons(a, &j.repo).map_err(|e| e.to_string())?;
+        Ok(Self { attempt, started, lessons, phases: Vec::new() })
     }
-    Ok(lessons)
+
+    /// Called immediately before a dispatch; returns the lesson text to embed.
+    pub(crate) fn dispatch(&mut self, a: &Ax, j: &Job, phase: &str) -> R<String> {
+        if !self.lessons.keys.is_empty() {
+            let current = crate::routing::approved_lessons(a, &j.repo)
+                .map_err(|e| X::Defer(format!("lesson snapshot could not be revalidated: {e}")))?;
+            if self.lessons.keys.iter().any(|k| !current.approved_keys.contains(k)) {
+                return Err(X::Defer("a lesson of this attempt was revoked; attempt deferred without dispatch".into()));
+            }
+        }
+        if self.attempt > 0 {
+            self.phases.push(phase.to_string());
+            a.db.try_ks(
+                &format!("lesson_exposure:{}:{}:{}", self.attempt, j.id, self.started),
+                &json!({"included": !self.lessons.keys.is_empty(), "available": self.lessons.available,
+                        "used": self.lessons.keys, "staged": staged(a, j), "phases": self.phases}),
+            ).map_err(|e| {
+                self.phases.pop();
+                X::Defer(format!("lesson exposure not recorded: {e}"))
+            })?;
+        }
+        Ok(self.lessons.notes.join("\n"))
+    }
 }
 
 fn rules(a: &Ax, j: &Job) -> String {
@@ -3546,11 +3577,16 @@ async fn green_commit(a: &Ax, j: &mut Job, red_files: &[String], test_commit: &s
     commit_scope(a, j, &post, &format!("fix: {}", one_line(title))).await
 }
 
+#[cfg(test)]
 fn staged_prompt(a: &Ax, j: &Job, fb: &str, red: bool, tc: &str) -> String {
+    staged_prompt_with(a, j, fb, red, tc, &crate::routing::approved_context(a, &j.repo))
+}
+
+fn staged_prompt_with(a: &Ax, j: &Job, fb: &str, red: bool, tc: &str, approved: &str) -> String {
     let h = format!("Repository: {}. Branch {} is checked out at the base commit {}.", j.repo, j.s("br"), j.s("base"));
     let ci = rp(a, &j.repo)["ci"].as_str().unwrap_or("").to_string();
     let h = if ci.is_empty() { h } else { format!("{h} The repository's full test command is `{ci}`; your focused test_cmd runs in a fresh shell from the repo root, so use the same environment (for example the same virtualenv or package manager).") };
-    let base_ctx = format!("{h}\n{}:\n{}\n\nRepro result (from a previous agent): {}{}{}", j.orig(), wrap("issue", &format!("{}\n\n{}", j.title, j.s("body"))), j.d["repro"], rules(a, j), crate::quality::context(j));
+    let base_ctx = format!("{h}\n{}:\n{}\n\nRepro result (from a previous agent): {}{}{}", j.orig(), wrap("issue", &format!("{}\n\n{}", j.title, j.s("body"))), j.d["repro"], rules_with_lessons(a, j, approved), crate::quality::context(j));
     if red {
         format!("{base_ctx}{}", if fb.is_empty() { String::new() } else { format!("\n\nThe previous attempt was rejected by the office:\n{fb}\nThe working tree was reset to the base commit; write the failing regression test again.") })
     } else {
@@ -3576,11 +3612,18 @@ async fn ask_phase(a: &Ax, j: &Job, md: &str, sys: &str, prompt: String) -> R<Va
                 let _ = std::fs::remove_file(std::path::Path::new(&dir).join(d.as_str().unwrap_or("")));
             }
         }
+        // Record the prompt actually sent (outside the checkout) and apply an
+        // owner action that happens while this phase runs.
+        let _ = std::fs::write(format!("{dir}.sim-{sys}.prompt"), &prompt);
+        if let Some(sql) = turn.get("_sql").and_then(|v| v.as_str()) {
+            a.db.0.lock().unwrap().execute_batch(sql).unwrap();
+        }
         if let Some(o) = turn.as_object_mut() {
             o.remove("_files");
             o.remove("_delete");
+            o.remove("_sql");
         }
-        let _ = (md, sys, prompt);
+        let _ = md;
         return Ok(turn);
     }
     let c = cx(a, j);
@@ -3763,7 +3806,13 @@ async fn staged_resume(a: &Ax, j: &mut Job, base: &str, br: &str) -> R<Resume> {
 /// two model phases, checks each one and creates the test-only then fix-only commit
 /// itself. A preserved RED checkpoint is resumed rather than rebuilt. On a
 /// controlled rejection it returns Ok(None) with `fb` set so the caller retries.
+#[cfg(test)]
 async fn staged_author(a: &Ax, j: &mut Job, fb: &mut String, md: &str) -> R<Option<Value>> {
+    let mut lessons = LessonGate::snapshot(a, j, 0, 0).map_err(X::Defer)?;
+    staged_author_with_lessons(a, j, fb, md, &mut lessons).await
+}
+
+async fn staged_author_with_lessons(a: &Ax, j: &mut Job, fb: &mut String, md: &str, lessons: &mut LessonGate) -> R<Option<Value>> {
     let base = j.s("base");
     let br = j.s("br");
     let resume = staged_resume(a, j, &base, &br).await?;
@@ -3782,7 +3831,8 @@ async fn staged_author(a: &Ax, j: &mut Job, fb: &mut String, md: &str) -> R<Opti
             ok(a, j, &format!("git reset -q --hard {} && git clean -fdq", q(&base)), 300).await?;
             a.st("fixer", "work", Some(j.id), "");
             a.say("fixer", &format!("RED: writing the failing test for {}", j.tag()), Some(j.id));
-            let red = match ask_phase(a, j, md, "sred", staged_prompt(a, j, fb, true, "")).await {
+            let approved = lessons.dispatch(a, j, "red")?;
+            let red = match ask_phase(a, j, md, "sred", staged_prompt_with(a, j, fb, true, "", &approved)).await {
                 Ok(v) => v,
                 Err(X::Back(e)) => return Err(X::Back(e)),
                 Err(X::Drop(e)) => return Err(X::Drop(e)),
@@ -3828,7 +3878,8 @@ async fn staged_author(a: &Ax, j: &mut Job, fb: &mut String, md: &str) -> R<Opti
         ok(a, j, &format!("git reset -q --hard {} && git clean -fdq", q(&test_commit)), 300).await?;
         a.st("fixer", "work", Some(j.id), "");
         a.say("fixer", &format!("GREEN{}: implementing the fix for {}", if attempt > 0 { format!(" (retry {attempt})") } else { String::new() }, j.tag()), Some(j.id));
-        let green = match ask_phase(a, j, md, "sgreen", staged_prompt(a, j, fb, false, &tc)).await {
+        let approved = lessons.dispatch(a, j, "green")?;
+        let green = match ask_phase(a, j, md, "sgreen", staged_prompt_with(a, j, fb, false, &tc, &approved)).await {
             Ok(v) => v,
             Err(X::Back(e)) => return Err(X::Back(e)),
             Err(X::Drop(e)) => return Err(X::Drop(e)),
@@ -4362,15 +4413,15 @@ async fn fix(a: &Ax, j: &mut Job, fb0: String, k0: u64) -> R<Value> {
         crate::routing::event(a, Some(j.id), "fixer", k as usize, &md, &fb);
         // F13.2: record which approved lessons this attempt receives before
         // any dispatch. A failed record defers instead of an unmeasured run.
-        let lessons = match record_lesson_exposure(a, j, attempt_id, attempt_started) {
-            Ok(lessons) => lessons,
+        let mut lessons = match LessonGate::snapshot(a, j, attempt_id, attempt_started) {
+            Ok(gate) => gate,
             Err(error) => {
                 fix_attempt_finish(a, j.id, attempt_id, attempt_started, "interrupted", "model")?;
-                return Err(X::Defer(format!("lesson exposure not recorded: {error}")));
+                return Err(X::Defer(format!("lesson snapshot unavailable: {error}")));
             }
         };
         let js = if st {
-            match staged_author(a, j, &mut fb, &md).await {
+            match staged_author_with_lessons(a, j, &mut fb, &md, &mut lessons).await {
                 Ok(Some(value)) => value,
                 Ok(None) => {
                     fix_attempt_finish(a, j.id, attempt_id, attempt_started, "rejected", "staged")?;
@@ -4400,7 +4451,13 @@ async fn fix(a: &Ax, j: &mut Job, fb0: String, k0: u64) -> R<Value> {
                 fix_attempt_finish(a, j.id, attempt_id, attempt_started, "interrupted", "model")?;
                 return Err(error);
             }
-            let approved = lessons.notes.join("\n");
+            let approved = match lessons.dispatch(a, j, "fix") {
+                Ok(text) => text,
+                Err(error) => {
+                    fix_attempt_finish(a, j.id, attempt_id, attempt_started, "interrupted", "model")?;
+                    return Err(error);
+                }
+            };
             let prompt = fixp(a, j, &fb, &approved);
             let mut o = Ask::new("fixer", md, P(if j.opt() { "optimizer" } else { "fixer" }), prompt);
             o.job = Some(j.id);
