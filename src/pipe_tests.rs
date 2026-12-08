@@ -626,6 +626,88 @@ mod t {
         running.wait().unwrap();
     }
 
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn job_running_in_its_lane_finishes_normally_through_thermal_pressure() {
+        // F11.2: the process belongs to the job run by run_lane_job (its real
+        // `gh` call). Pressure arrives while it runs; it must finish normally.
+        use std::os::unix::fs::PermissionsExt;
+        let _provider_env_lock = lock_provider_command_env().await;
+        let dir = std::env::temp_dir().join(format!("apollo-f11-lane-{}", hex::encode(rand::random::<[u8; 8]>())));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cleanup = TempDirGuard::new(dir.clone());
+        let (started, release, finished) = (dir.join("started"), dir.join("release"), dir.join("finished"));
+        let github = dir.join("gh");
+        std::fs::write(&github, r##"#!/usr/bin/python3
+import json, os, sys, time
+d = os.environ["APOLLO_F11_DIR"]
+open(os.path.join(d, "started"), "w").write(str(os.getpid()))
+while not os.path.exists(os.path.join(d, "release")):
+    time.sleep(0.02)
+print(json.dumps({"head":{"sha":"b"*40,"ref":"topic","repo":{"full_name":"o/r"}},
+                  "base":{"sha":"c"*40},"state":"open","draft":False}))
+open(os.path.join(d, "finished"), "w").write("0")
+"##).unwrap();
+        std::fs::set_permissions(&github, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let _gh = EnvVarGuard::set("APOLLO_OFFICE_GH", github.as_os_str());
+        let _dir_env = EnvVarGuard::set("APOLLO_F11_DIR", dir.as_os_str());
+
+        let db = crate::db::Db::mem();
+        db.run("insert into hs(id,ssh,ln,dk,on_) values('local','',2,0,1)", pa![]);
+        db.run("insert into rp(full,on_,auto_merge,local_merge,ci,maxo,maxd) values('o/r',1,1,1,'true',0,0),('o/s',1,0,0,'true',0,0)", pa![]);
+        db.ks("set", &json!({"resource_profile":"performance"}));
+        let activation = db.one("select merge_activation from rp where full='o/r'", pa![]).unwrap()["merge_activation"].clone();
+        let job = db.jnew("o/r", 1, "mergecheck", "recheck", "", "ready", "",
+            json!({"merge_activation":activation,"expected_head":"a".repeat(40),"expected_base":"c".repeat(40),
+                   "branch":"topic","author":"worker"}), Some(1), 0.0);
+        let other = db.jnew("o/s", 2, "fix", "other", "", "ready", "", json!({}), None, 0.0);
+        let a = std::sync::Arc::new(crate::app::App::new(db, dir.clone(), 1, "x".into()));
+        let telemetry = |temp: f64| {
+            a.lv.lock().unwrap().hst.insert("local".into(),
+                json!({"t":crate::db::now(),"mem":[16000.0,12000.0],"cpu":8.0,"load":1.0,"temp":temp}));
+        };
+        telemetry(50.0);
+        assert!(admit(&a, "o/r", "local", job));
+        let lane = {
+            let a = a.clone();
+            tokio::spawn(async move { run_lane_job(&a, job, "local", "o/r", "local#1").await })
+        };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while !started.exists() {
+            assert!(std::time::Instant::now() < deadline, "job process never started");
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let pid: i32 = std::fs::read_to_string(&started).unwrap().parse().unwrap();
+        // Critical pressure while the job's own process is running.
+        telemetry(96.0);
+        assert_eq!(crate::resources::host_capacity(&a, "local", 2).0, 0);
+        assert!(!admit(&a, "o/s", "local", other), "no new admission under pressure");
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert!(process_alive(pid), "job process was interrupted");
+        assert!(!lane.is_finished());
+        assert!(a.act.lock().unwrap().contains("o/r local"), "running job keeps its lane");
+        assert_eq!(a.db.jg(job).unwrap().h(), "local");
+        // Let the process complete on its own.
+        std::fs::write(&release, "").unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(20), lane).await.unwrap().unwrap();
+        assert_eq!(std::fs::read_to_string(&finished).unwrap(), "0", "process ran to completion");
+        let done = a.db.jg(job).unwrap();
+        // The job ends by its own logic on the process output (the fixture PR
+        // head differs), not by resource pressure.
+        assert_eq!(done.st, "drop");
+        assert!(done.why.contains("PR mudou antes de executar testes locais"), "{}", done.why);
+        assert!(!a.act.lock().unwrap().contains("o/r local"));
+        // Recovery: admissions resume.
+        telemetry(50.0);
+        assert!(admit(&a, "o/s", "local", other));
+        cleanup.cleanup().unwrap();
+    }
+
+    #[cfg(unix)]
+    fn process_alive(pid: i32) -> bool {
+        std::process::Command::new("kill").args(["-0", &pid.to_string()]).status().is_ok_and(|s| s.success())
+    }
+
     #[tokio::test]
     async fn queue_view_explains_each_job_in_the_real_scheduler_order() {
         let db=crate::db::Db::mem();
@@ -660,6 +742,26 @@ mod t {
         let view=queue_explain(&a,50).unwrap();
         assert_eq!(view["jobs"][0]["blocked"][0]["reason"],"assigned");
         assert_eq!(view["next"],low);
+        assert!(by(low)["phase_ms"]["repro"].is_null() && by(low)["phase_ms"]["fixer"]==3000);
+        // Truncated listing: eligibility is still decided over every row.
+        let one=queue_explain(&a,1).unwrap();
+        assert_eq!(one["jobs"].as_array().unwrap().len(),1);
+        assert_eq!(one["jobs"][0]["eligible"],false);
+        assert_eq!(one["next"],low);
+        assert_eq!(one["eligible_total"],1);
+        // A Hunter result already persisted is reconciliation, not new work.
+        a.db.run("insert into rp(full,ci,on_,hunt) values('o/h','true',1,1)",pa![]);
+        let settled=a.db.jnew("o/h",0,"hunt","settled","","ready","",json!({"hunter_result":{"count":1}}),None,0.0);
+        let v=queue_explain(&a,50).unwrap();
+        assert!(v["jobs"].as_array().unwrap().iter().all(|j|j["id"]!=settled));
+        assert_eq!(v["reconciling_hunter_results"],1);
+        // Manual pause is the real block: nothing is announced as next.
+        a.lv.lock().unwrap().o.man=true;
+        let v=queue_explain(&a,50).unwrap();
+        assert!(v["next"].is_null());
+        assert_eq!(v["eligible_total"],0);
+        assert_eq!(v["jobs"][1]["blocked"][0]["reason"],"paused");
+        a.lv.lock().unwrap().o.man=false;
         a.drain.store(true,std::sync::atomic::Ordering::SeqCst);
         assert!(queue_explain(&a,50).unwrap()["next"].is_null());
         a.drain.store(false,std::sync::atomic::Ordering::SeqCst);

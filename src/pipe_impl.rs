@@ -8940,15 +8940,24 @@ pub(crate) fn queue_explain(a: &Ax, limit: usize) -> rusqlite::Result<Value> {
     pick_order(a, &mut rows, at);
     let draining = a.drain.load(std::sync::atomic::Ordering::Relaxed);
     let assigned = a.lk.lock().unwrap().clone();
+    // Same holds the lanes wait on before pick (manual pause included).
+    let paused: Vec<&str> = ["repro", "fixer", "submit"].into_iter().filter(|w| a.hold(w)).collect();
+    // Durable Hunter results are reconciled locally, never new work (as pick).
+    let reconciling = rows.iter().filter(|j| j["kind"] == "hunt" && j["d"].get("hunter_result").is_some()).count();
+    rows.retain(|j| !(j["kind"] == "hunt" && j["d"].get("hunter_result").is_some()));
     let mut next = Value::Null;
     let mut jobs = Vec::new();
-    for j in rows.iter().take(limit) {
+    let mut eligible_total = 0usize;
+    // Every row is evaluated, so "no eligible job" is never claimed from a
+    // truncated page; only the listing is limited.
+    for (position, j) in rows.iter().enumerate() {
         let id = j["id"].as_i64().unwrap_or(0);
         let repo = j["repo"].as_str().unwrap_or("").to_string();
         let d = &j["d"];
         let pin = j["st"] == "submit" || d["rs"] == true || d["rp"] == true;
         let mut blocked = Vec::new();
         if draining { blocked.push(json!({"reason":"draining"})); }
+        if !paused.is_empty() { blocked.push(json!({"reason":"paused","lanes":paused})); }
         let retry_after = j["retry_after"].as_i64().unwrap_or(0);
         if retry_after > at {
             blocked.push(json!({"reason":"retry_cooldown","until":retry_after,"detail":j["retry_reason"]}));
@@ -8985,7 +8994,9 @@ pub(crate) fn queue_explain(a: &Ax, limit: usize) -> rusqlite::Result<Value> {
              from fix_attempts where job=?", pa![id, id])?;
         let attempts = attempts.first().cloned().unwrap_or(Value::Null);
         let eligible = blocked.is_empty();
+        if eligible { eligible_total += 1; }
         if eligible && next.is_null() { next = json!(id); }
+        if position >= limit { continue; }
         let t0 = j["t0"].as_i64().filter(|t| *t > 0 && *t <= at);
         jobs.push(json!({"id":id,"repo":repo,"kind":j["kind"],"st":j["st"],"title":j["title"],
             "priority":pick_rank(j, at).0,"manual_priority":j["manual_priority"],
@@ -8994,9 +9005,13 @@ pub(crate) fn queue_explain(a: &Ax, limit: usize) -> rusqlite::Result<Value> {
             "dependencies":dependencies,
             "age_ms": t0.map(|t| at - t),
             "attempts":attempts["n"],"last_outcome":attempts["last_outcome"],
-            "fixer_ms":attempts["fixer_ms"]}));
+            "fixer_ms":attempts["fixer_ms"],
+            // Only the Fixer phase has durable start/finish receipts; the
+            // other phases are not recorded and are reported as unknown.
+            "phase_ms":{"fixer":attempts["fixer_ms"],"repro":null,"review":null,"ci":null,"submit":null}}));
     }
-    Ok(json!({"generated_at":at,"draining":draining,"next":next,"total":rows.len(),
+    Ok(json!({"generated_at":at,"draining":draining,"paused":paused,"next":next,"total":rows.len(),
+        "eligible_total":eligible_total,"reconciling_hunter_results":reconciling,
         "jobs":jobs,"providers":a.provider_status(at)}))
 }
 

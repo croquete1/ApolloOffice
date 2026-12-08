@@ -966,7 +966,7 @@
   // F15.2: queue explanation, opened from the existing queue chip (no new
   // layout). Real data or explicit "desconhecido", never invented values.
   const queueReasons = {draining:"escritório em drenagem",retry_cooldown:"em espera",dependencies_pending:"aguarda dependências",
-    budget:"orçamento",assigned:"já atribuída",hunter_paused:"Hunter em pausa",hunt_blocked:"caça bloqueada",hunter_quota:"quota do Hunter",
+    paused:"em pausa",budget:"orçamento",assigned:"já atribuída",hunter_paused:"Hunter em pausa",hunt_blocked:"caça bloqueada",hunter_quota:"quota do Hunter",
     repository_disabled:"repositório inativo",repository_without_ci:"repositório sem CI",repository_unknown:"repositório desconhecido",repository_quota:"quota do repositório"};
   const queueDur = (ms) => Number.isFinite(ms) && ms >= 0 ? (ms < 60000 ? Math.round(ms / 1000) + " s" : ms < 3600000 ? Math.round(ms / 60000) + " min" : (ms / 3600000).toFixed(1) + " h") : "desconhecido";
   const queueClock = (t) => Number.isFinite(t) ? new Date(t).toLocaleTimeString("pt-PT") : "?";
@@ -977,16 +977,18 @@
       if (x.reason === "retry_cooldown") t += " até " + queueClock(x.until) + (x.detail ? " · " + x.detail : "");
       if (x.reason === "dependencies_pending" && Array.isArray(x.jobs)) t += " #" + x.jobs.join(", #");
       if (x.reason === "budget" && x.detail) t += " · " + x.detail;
+      if (x.reason === "paused" && Array.isArray(x.lanes)) t += " (" + x.lanes.join(", ") + ")";
       return esc(t);
     }).join("; ");
     const providers = (Array.isArray(v.providers) ? v.providers : []).filter((p) => p && p.state && p.state !== "ready");
-    const head = `<div class="box"><b>Próxima tarefa elegível:</b> ${v.next == null ? (v.draining ? "nenhuma (drenagem)" : "nenhuma") : "#" + esc(v.next)} · ${esc(v.total)} na fila${v.jobs.length < v.total ? " (primeiras " + v.jobs.length + ")" : ""}
+    const head = `<div class="box"><b>Próxima tarefa elegível:</b> ${v.next == null ? (v.draining ? "nenhuma (drenagem)" : Array.isArray(v.paused) && v.paused.length ? "nenhuma (em pausa)" : "nenhuma") : "#" + esc(v.next)} · ${esc(v.total)} na fila${Number.isFinite(v.eligible_total) ? " · " + v.eligible_total + " elegíveis" : ""}${v.jobs.length < v.total ? " (listadas as primeiras " + v.jobs.length + "; elegibilidade avaliada em todas)" : ""}${v.reconciling_hunter_results > 0 ? " · " + esc(v.reconciling_hunter_results) + " resultado(s) do Hunter em reconciliação" : ""}
       <div class="hint">Ordem do scheduler real. Capacidade do worker, estado de CI remoto e exclusões por máquina são verificados só na admissão.</div>
       <div class="hint">Fornecedores: ${providers.length ? providers.map((p) => esc((p.id || "?") + " " + (p.state || "") + (p.until ? " até " + queueClock(p.until) : ""))).join(", ") : "sem cooldown registado"}</div></div>`;
     const rows = v.jobs.map((j) => `<div class="box" data-qj="${esc(j.id)}"><b>#${esc(j.id)}</b> ${esc(j.repo)} · ${esc(j.kind)} · ${esc(j.st)} · prioridade ${esc(j.manual_priority ?? j.priority)}
       <div>${j.eligible ? (j.id === v.next ? "<b>próxima</b>" : "elegível") : "bloqueada: " + why(j.blocked)}</div>
       <div class="hint">${esc(j.title || "")}</div>
-      <div class="hint">Idade ${queueDur(j.age_ms)} · tentativas ${esc(j.attempts ?? 0)}${j.last_outcome ? " · última " + esc(j.last_outcome) : ""} · tempo no Fixer ${queueDur(j.fixer_ms)}</div></div>`).join("");
+      <div class="hint">Idade ${queueDur(j.age_ms)} · tentativas ${esc(j.attempts ?? 0)}${j.last_outcome ? " · última " + esc(j.last_outcome) : ""} </div>
+      <div class="hint">Tempo por fase: ${["repro", "fixer", "review", "ci", "submit"].map((k) => k + " " + queueDur(j.phase_ms && typeof j.phase_ms === "object" ? j.phase_ms[k] : (k === "fixer" ? j.fixer_ms : null))).join(" · ")}</div></div>`).join("");
     return head + (rows || `<div class="box">Fila vazia</div>`);
   };
   const queue = async () => {

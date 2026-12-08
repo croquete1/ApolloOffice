@@ -17,8 +17,9 @@ test("queue names the next eligible job and explains every block",()=>{
   assert.match(html,/<b>próxima<\/b>/);
   assert.match(html,/bloqueada: em espera até .* · provider cooldown/);
   assert.match(html,/aguarda dependências #1/);
-  assert.match(html,/tempo no Fixer desconhecido/);
-  assert.match(html,/tempo no Fixer 3 s/);
+  assert.match(html,/fixer desconhecido/);
+  assert.match(html,/fixer 3 s/);
+  assert.match(html,/repro desconhecido · fixer 3 s · review desconhecido/);
   assert.match(html,/cc cooldown/);
   assert.match(html,/verificados só na admissão/);
 });
@@ -30,4 +31,13 @@ test("missing or malformed data is unknown, escaped, and never throws",()=>{
   assert.match(html,/Idade desconhecido/);
   assert.match(html,/Próxima tarefa elegível:<\/b> nenhuma/);
   assert.match(render({next:null,draining:true,total:0,jobs:[]}),/nenhuma \(drenagem\)[\s\S]*Fila vazia/);
+});
+test("pause, truncation and reconciling Hunter results are stated, not hidden",()=>{
+  const html=render({next:null,total:60,eligible_total:0,paused:["fixer"],reconciling_hunter_results:2,jobs:[
+    {id:1,repo:"o/a",kind:"fix",st:"ready",eligible:false,blocked:[{reason:"paused",lanes:["fixer"]}],phase_ms:{fixer:null}}]});
+  assert.match(html,/nenhuma \(em pausa\)/);
+  assert.match(html,/0 elegíveis/);
+  assert.match(html,/listadas as primeiras 1; elegibilidade avaliada em todas/);
+  assert.match(html,/2 resultado\(s\) do Hunter em reconciliação/);
+  assert.match(html,/em pausa \(fixer\)/);
 });
