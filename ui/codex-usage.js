@@ -45,13 +45,22 @@
     cooldown: "em pausa", probe: "a testar recuperação", probe_due: "recuperação na próxima chamada",
     storage_hold: "em pausa (registo pendente)", unavailable: "estado ilegível"
   };
+  const breakerStates = new Set(["ready", "cooldown", "probe", "probe_due", "storage_hold", "unavailable"]);
   const renderBreakers = () => {
-    const blocked = (Array.isArray(providers) ? providers : []).filter(p => p && p.state && p.state !== "ready");
-    breakers.textContent = blocked.length === 0 ? "Fornecedores: todos disponíveis"
-      : "Fornecedores: " + blocked.map(p => String(p.id) + " " + (breakerLabel[p.state] || String(p.state))
-        + (p.kind ? " (" + String(p.kind) + ")" : "")
+    // Missing, malformed or old data is never shown as availability.
+    const valid = Array.isArray(providers) && providers.length > 0
+      && providers.every(p => p && typeof p.id === "string" && breakerStates.has(p.state));
+    const stale = !(performance.now() - receivedAt <= 60000);
+    if (!valid) { breakers.textContent = "Fornecedores: estado desconhecido"; return; }
+    if (stale) { breakers.textContent = "Fornecedores: estado desatualizado (sem ligação recente)"; return; }
+    const blocked = providers.filter(p => p.state !== "ready");
+    const text = blocked.length === 0 ? "todos disponíveis"
+      : blocked.map(p => p.id + " " + breakerLabel[p.state]
+        + (typeof p.kind === "string" ? " (" + p.kind + ")" : "")
         + (validTime(p.until) && p.until > nowMs() ? " até " + clock.format(new Date(p.until)) : "")).join(" · ");
+    breakers.textContent = "Fornecedores: " + text;
   };
+
   const nodes = {
     five_hour: panel.querySelector('[data-codex-window="five_hour"]'),
     weekly: panel.querySelector('[data-codex-window="weekly"]')
@@ -216,7 +225,7 @@
     serverTime = s?.t;
     receivedAt = performance.now();
     usage = s?.codex_usage || null;
-    providers = s?.providers || [];
+    providers = Array.isArray(s?.providers) ? s.providers : null;
     refresh();
   };
   A.subscribeState(receiveState);

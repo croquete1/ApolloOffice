@@ -263,3 +263,16 @@ test("provider breakers show only non-ready providers with recovery time", () =>
   assert.match(h.breakers.textContent, /api estado ilegível/);
   assert.doesNotMatch(h.breakers.textContent, /\bcc\b/);
 });
+
+test("missing, malformed or stale provider data is never shown as available", () => {
+  const base = snapshot("ok");
+  const h = createHarness(null);
+  for (const providers of [undefined, null, [], {}, [{ id: "cc" }], [{ id: 1, state: "ready" }], [{ id: "cc", state: "bogus" }]]) {
+    h.send({ ...base, providers });
+    assert.equal(h.breakers.textContent, "Fornecedores: estado desconhecido");
+  }
+  h.send({ ...base, providers: [{ id: "cc", state: "ready", until: null }] });
+  assert.equal(h.breakers.textContent, "Fornecedores: todos disponíveis");
+  h.advance(61000);
+  assert.equal(h.breakers.textContent, "Fornecedores: estado desatualizado (sem ligação recente)");
+});

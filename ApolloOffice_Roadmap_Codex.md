@@ -1,5 +1,7 @@
 # Apollo Office — Roadmap de continuidade e handoff para Codex
 
+> **Checklist oficial:** `docs/operational-roadmap.md`. Este ficheiro é histórico de continuidade; em caso de divergência prevalece o documento oficial.
+
 **Integração #427 / F08 — 04/12/2026:** merge `ae6518451acbffa5eac899f050ecec2699d96449` (head `911c5e1a470014c927e9ed9b249b5ea2c8aae39f`); CI PR [47316772781](https://github.com/croquete1/ApolloOffice/actions/runs/47316772781) e push pós-merge [47319124733](https://github.com/croquete1/ApolloOffice/actions/runs/47319124733) passaram em Ubuntu/Windows. O retry do Fixer compara a identidade de fornecedor/modelo devolvida por `prov::parse`; a regressão cobre aliases sintáticos e alternativa distinta. Revisão técnica local sem blockers; sem revisão externa independente, CodeRabbit `skipped`. A nota inicial sobre testes pendentes era anterior à CI e fica superada. F08.1/F08.2 continuam abertas; sem fecho de critério.
 
 **Integração #429 / F08 — 04/12/2026:** merge `8bfe8f3477258c55b1682e0a8930dd73e875b1dc` (head `06d2b372e21772088cf6fdc081c589cc4c4cf2c8`); CI PR [47324190678](https://github.com/croquete1/ApolloOffice/actions/runs/47324190678) e push pós-merge [47326890184](https://github.com/croquete1/ApolloOffice/actions/runs/47326890184) passaram em Ubuntu/Windows. Revisão técnica sem blockers; reforços não bloqueantes de cobertura registados no learning register. CodeRabbit `skipped`, sem review externa. F08.1/F08.2 continuam abertas; sem fecho de critério.
