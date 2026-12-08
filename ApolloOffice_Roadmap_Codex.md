@@ -138,7 +138,7 @@
 | CI #484 | [47683310953](https://github.com/croquete1/ApolloOffice/actions/runs/47683310953) verde Ubuntu/Windows; [pós-merge 47684968616](https://github.com/croquete1/ApolloOffice/actions/runs/47684968616) em execução na observação; gate obrigatório |
 | Outras PRs | #483/#484 integradas |
 | Reviews | #484 sem threads/reviews externas; CodeRabbit skipped |
-| Estado oficial | 25/44, 8/17 fases após fecho de F04 (07/12/2026); F07.2, F08.1/2 continuam abertos |
+| Estado oficial | 26/44, 9/17 fases após fecho de F06 (08/12/2026); F07.2, F08.1/2 continuam abertos |
 | Worktree F07 | `codex/f07-observed-reservations-20261204`, HEAD `f6af598`, 34 commits atrás de main; alterações locais preservadas e ainda sem PR |
 | Toolchain e gates locais F07 | Rust 1.100.1; Rustfmt, Clippy, release, Rust 660/0/1 ignorado e E2E 2/2; Node 147/147. Python `quality` (99: 7 falhas, 23 erros, 8 ignorados) e adapters/OpenCode (9 erros) não passam no Windows; são Linux-only no workflow e falham aqui por `resource`, `UnixStreamServer` e diferenças CRLF/config |
 | Armazenamento | `dev-maintenance` reportou estado `ok`; os postflights limparam 0 bytes e preservaram caches/worktrees |
@@ -183,7 +183,7 @@ A tabela resume a checklist oficial; os identificadores Fxx.y usados neste docum
 | F03 — Um PR Steward | P0 | 3/3 | Encerrada no âmbito definido |
 | F04 — SQLite | P0 | 3/3 | Encerrada no âmbito definido |
 | F05 — Retoma diferida e lanes | P1 | 2/2 | Fecho proposto no âmbito definido |
-| F06 — Independência dos fornecedores | P1 | 1/2 | Parcial |
+| F06 — Independência dos fornecedores | P1 | 2/2 | Encerrada no âmbito definido |
 | F07 — Quota Codex preventiva | P1 | 1/2 | Parcial |
 | F08 — Routing adaptativo | P1 | 0/2 | Pendente |
 | F09 — Sincronização integral | P1 | 2/2 | Encerrada no âmbito definido |
@@ -195,7 +195,7 @@ A tabela resume a checklist oficial; os identificadores Fxx.y usados neste docum
 | F15 — Dashboard operacional | P2 | 1/3 | Parcial |
 | F16 — Métricas e validação | P2 | 0/3 | Pendente |
 | F17 — CodeRabbit OSS e revisão externa | P1 | 0/5 | Pendente; dependências externas |
-| **Total** | | **25/44** | **19 pendentes (43,2%)** |
+| **Total** | | **26/44** | **18 pendentes (40,9%)** |
 
 ## 4. Checklist integral dos 44 critérios e execução proposta
 
@@ -251,9 +251,9 @@ A4. Fechar a matriz de admissão, quota, aprovação e merge: identificar fronte
 
 **Aceitação:** ver reconciliação F05 acima e CI #483/#484. Preservar regressões de uma lane, deadlines, wake/fallback, cancelamento, recuperação de fork/push/PR e resultado ambíguo de comando. Não reabrir sem regressão material; validação de fornecedores/produção e estabilidade permanece nas fases próprias.
 
-### F06 / P1 — Independência dos fornecedores (1/2)
+### F06 / P1 — Independência dos fornecedores (2/2)
 
-- [ ] **F06.1** Estado, circuit breaker e tempo de recuperação por fornecedor em normal/free-first; preservar pausas manuais, horários, tokens e orçamento global/repo.
+- [x] **F06.1** Estado, circuit breaker e tempo de recuperação por fornecedor em normal/free-first; preservar pausas manuais, horários, tokens e orçamento global/repo.
 - [x] **F06.2** Continuidade com outro fornecedor autorizado, sem fallback pago/Qwen; testes Claude↔Codex, ausência de rotas e legado no âmbito Guard/Watcher com CLIs simuladas.
 
 **Trabalho:** auditar circuit breaker já existente, separar erro temporário de credenciais/quota, persistir diagnóstico e prazo monotónico por fornecedor; impedir fallback que ignore pausa/manual/limites. Cobrir reinício e fault SQLite, rotas elegíveis e bloqueadas, coexistência de providers e isolamento de cooldown. Não usar chamadas pagas para testar sem autorização.
@@ -552,3 +552,6 @@ Achado crítico: `ci0` lia o comando com `rp(a,repo)["ci"]`, que converte falha 
 - **F04.1 (Result explícito, migrações):** migrações v15/v16 versionadas, transacionais e com rollback (#489/#490); consumidores críticos com `try_*`: admissão/quotas (#493/#494), disk guard e lanes (#495), contexto de custo e lições (#496), diagnósticos Steward (#497), fecho Steward (#498), reparação e CodeRabbit (#499), Scout (#500), definições (#501), comando do gate de CI (#502), estado de atualização (#503), lista de repositórios do Steward (#504). Inventário residual em produção fora de `web.rs` (apresentação): `ai` marcadores diários de notificação e decisão adaptativa informativa; `sh` cache de CPU e `ho/hosts` (gates usam defaults fail-closed: `dk`→true, host desconhecido = desligado); `star`, `goog`, `vault::has`, `hunt_health::blocked_repos`, `coderabbit::{previous,request_history,finding_status}` apenas painel; `coderabbit::{request_activation,request_is_current}` e comparações `== 1` falham fechado; `steward` marcador `ws:*` e `prev` (só evita anúncio repetido); `routing` registo de feedback de routing; `upd::{info,ready,apply,install}` — leitura falhada impede a instalação (checksum ausente).
 - **F04.2 (atomicidade, idempotência, constraints):** transições Vet/worker/checkpoints com IMMEDIATE, CAS e readback (#485–#488), preview/aprovação (#489), constraints do ledger e quotas de fornecedor (#420/#490), aprovação (#491), reservas de merge (#492), intenção de rewrite Git e publicação (#493), quotas do scheduler (#493/#494), coordenação de limpeza com admissão (#495).
 Limites: não prova atomicidade entre Git/GitHub e SQLite (efeitos externos ficam como intenção durável reconciliada), nem efeitos de hooks externos. Reabrir apenas perante regressão material. Total 25/44; F04 3/3, 8/17 fases.
+
+### F06 — fecho de F06.1 (08/12/2026)
+#506 integrada em `a561a0b`, CI PR e pós-merge verdes. Evidência: cooldown durável e isolado por fornecedor com tipo, contagem, prazo e probe com lease (`cooldown_is_persistent_isolated_and_expires_without_extending_on_read`, `corrupt_cooldown_is_not_treated_as_available`, `release_probe_preserves_cooldown_and_allows_a_new_probe`); falha de persistência bloqueia só esse fornecedor (`failed_provider_persistence_blocks_only_that_provider_until_repaired`); preflight não estende o prazo e probe não observado é libertado (`token_budget_race_releases_unobserved_probe_but_post_dispatch_defer_extends_cooldown`); pausa manual, horários, tokens e orçamento global/repo revalidados antes de cada chamada (#314/#315/#320); estado e hora de recuperação visíveis (`provider_status_reports_breaker_state_and_recovery_time`). Limite: falha retida só em memória perde-se num crash e é redetetada na primeira chamada seguinte; sem testes com fornecedores reais. Total 26/44, 9/17 fases.
