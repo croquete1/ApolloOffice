@@ -45,11 +45,16 @@
     cooldown: "em pausa", probe: "a testar recuperação", probe_due: "recuperação na próxima chamada",
     storage_hold: "em pausa (registo pendente)", unavailable: "estado ilegível"
   };
+  // Kept in sync with src/prov.rs PV (checked by a Rust test).
+  const KNOWN_PROVIDERS = ["opencode", "nvidia", "mistral", "groq", "cc", "codex", "anthropic", "openai", "gemini", "ollama"];
   const breakerStates = new Set(["ready", "cooldown", "probe", "probe_due", "storage_hold", "unavailable"]);
   const renderBreakers = () => {
     // Missing, malformed or old data is never shown as availability.
-    const valid = Array.isArray(providers) && providers.length > 0
-      && providers.every(p => p && typeof p.id === "string" && breakerStates.has(p.state));
+    // Exactly one entry per known provider; anything else is unknown.
+    const ids = Array.isArray(providers)
+      ? providers.map(p => p && typeof p === "object" && breakerStates.has(p.state) ? p.id : null) : [];
+    const valid = ids.length === KNOWN_PROVIDERS.length
+      && KNOWN_PROVIDERS.every(id => ids.filter(x => x === id).length === 1);
     const stale = !(performance.now() - receivedAt <= 60000);
     if (!valid) { breakers.textContent = "Fornecedores: estado desconhecido"; return; }
     if (stale) { breakers.textContent = "Fornecedores: estado desatualizado (sem ligação recente)"; return; }

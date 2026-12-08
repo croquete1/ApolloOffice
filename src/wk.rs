@@ -519,12 +519,13 @@ async fn scout1(a: &Ax) -> R<()> {
         // A failed cadence read pauses this repository instead of removing
         // its cooldown and spending a paid scan.
         let cooling_down = match (try_ivl(a, &r), a.db.try_kg(&format!("sc:{r}"))) {
-            (Ok(iv), Ok(last)) => {
-                iv > 0
-                    && last
-                        .and_then(|value| value.as_i64())
-                        .is_some_and(|t| now() - t < iv)
-            }
+            (Ok(iv), Ok(last)) => match scout_cooling(iv, last.as_ref(), now()) {
+                Ok(cooling) => cooling,
+                Err(reason) => {
+                    eprintln!("Scout cadence marker for {r} is invalid: {reason}");
+                    true
+                }
+            },
             (Err(error), _) | (_, Err(error)) => {
                 eprintln!("Scout cadence read failed for {r}: {error}");
                 true
@@ -920,6 +921,19 @@ pub fn ivl(a: &Ax, r: &str) -> i64 {
 }
 
 /// Scout cadence for a repository, from the last 14 days of fix jobs.
+/// Absent marker means no cooldown; a present marker that is not a past
+/// integer timestamp is corruption and keeps the repository paused.
+fn scout_cooling(interval: i64, last: Option<&Value>, at: i64) -> Result<bool, String> {
+    let Some(last) = last else {
+        return Ok(false);
+    };
+    let t = last
+        .as_i64()
+        .filter(|t| *t > 0 && *t <= at)
+        .ok_or_else(|| format!("unexpected value {last}"))?;
+    Ok(interval > 0 && at - t < interval)
+}
+
 pub fn try_ivl(a: &Ax, r: &str) -> rusqlite::Result<i64> {
     let t = now() - 14 * 86_400_000;
     let n = a.db.try_n(
@@ -5396,5 +5410,30 @@ mod twin_verdict_tests {
         ));
         assert!(!valid_twin_verdict(&verdict(true, 0, 0), &prs, &[], &finds));
         assert!(!valid_twin_verdict(&json!({}), &prs, &[], &finds));
+    }
+
+    #[test]
+    fn invalid_scout_cadence_marker_keeps_the_repository_paused() {
+        let at = 10_000_000;
+        assert_eq!(super::scout_cooling(3_600_000, None, at), Ok(false));
+        assert_eq!(
+            super::scout_cooling(3_600_000, Some(&json!(at - 1000)), at),
+            Ok(true)
+        );
+        assert_eq!(
+            super::scout_cooling(1000, Some(&json!(at - 5000)), at),
+            Ok(false)
+        );
+        assert_eq!(super::scout_cooling(0, Some(&json!(at - 1)), at), Ok(false));
+        for bad in [
+            json!("x"),
+            json!(1.5),
+            json!(-1),
+            json!(0),
+            json!(at + 1),
+            json!({}),
+        ] {
+            assert!(super::scout_cooling(3_600_000, Some(&bad), at).is_err());
+        }
     }
 }

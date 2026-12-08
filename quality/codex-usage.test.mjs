@@ -252,26 +252,30 @@ test("malformed quota timestamps and forecasts cannot interrupt rendering", () =
 test("provider breakers show only non-ready providers with recovery time", () => {
   const base = snapshot("ok");
   const h = createHarness(null);
-  h.send({ ...base, providers: [{ id: "cc", state: "ready", until: null }] });
+  const ready = [{ id: "opencode", state: "ready" }, { id: "nvidia", state: "ready" }, { id: "mistral", state: "ready" }, { id: "groq", state: "ready" }, { id: "cc", state: "ready", until: null }, { id: "codex", state: "ready" }, { id: "anthropic", state: "ready" }, { id: "openai", state: "ready" }, { id: "gemini", state: "ready" }, { id: "ollama", state: "ready" }];
+  h.send({ ...base, providers: ready });
   assert.equal(h.breakers.textContent, "Fornecedores: todos disponíveis");
   h.send({ ...base, providers: [
-    { id: "cc", state: "ready", until: null },
+    ...ready.filter(p => p.id !== "codex" && p.id !== "groq"),
     { id: "codex", state: "cooldown", kind: "quota", until: base.t + 60000 },
-    { id: "api", state: "unavailable", until: null }
+    { id: "groq", state: "unavailable", until: null }
   ] });
   assert.match(h.breakers.textContent, /codex em pausa \(quota\) até /);
-  assert.match(h.breakers.textContent, /api estado ilegível/);
+  assert.match(h.breakers.textContent, /groq estado ilegível/);
   assert.doesNotMatch(h.breakers.textContent, /\bcc\b/);
 });
 
 test("missing, malformed or stale provider data is never shown as available", () => {
   const base = snapshot("ok");
   const h = createHarness(null);
-  for (const providers of [undefined, null, [], {}, [{ id: "cc" }], [{ id: 1, state: "ready" }], [{ id: "cc", state: "bogus" }]]) {
+  const ready = [{ id: "opencode", state: "ready" }, { id: "nvidia", state: "ready" }, { id: "mistral", state: "ready" }, { id: "groq", state: "ready" }, { id: "cc", state: "ready", until: null }, { id: "codex", state: "ready" }, { id: "anthropic", state: "ready" }, { id: "openai", state: "ready" }, { id: "gemini", state: "ready" }, { id: "ollama", state: "ready" }];
+  for (const providers of [undefined, null, [], {}, [{ id: "cc" }], [{ id: 1, state: "ready" }], [{ id: "cc", state: "bogus" }],
+    [{ id: "cc", state: "ready" }], [...ready, { id: "cc", state: "ready" }], [...ready.slice(1), { id: "other", state: "ready" }],
+    [...ready.slice(1), { id: "", state: "ready" }], [...ready.slice(1), null]]) {
     h.send({ ...base, providers });
     assert.equal(h.breakers.textContent, "Fornecedores: estado desconhecido");
   }
-  h.send({ ...base, providers: [{ id: "cc", state: "ready", until: null }] });
+  h.send({ ...base, providers: ready });
   assert.equal(h.breakers.textContent, "Fornecedores: todos disponíveis");
   h.advance(61000);
   assert.equal(h.breakers.textContent, "Fornecedores: estado desatualizado (sem ligação recente)");

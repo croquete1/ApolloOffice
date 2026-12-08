@@ -398,3 +398,18 @@ mod t {
         assert_eq!(m("gpt-5"), Some("gpt-5"));
     }
 }
+
+#[cfg(test)]
+mod ui_sync_tests {
+    #[test]
+    fn dashboard_provider_list_matches_pv() {
+        let ui = include_str!("../ui/codex-usage.js");
+        let line = ui
+            .lines()
+            .find(|l| l.contains("const KNOWN_PROVIDERS"))
+            .expect("KNOWN_PROVIDERS in ui/codex-usage.js");
+        let ids: Vec<&str> = line.split('"').skip(1).step_by(2).collect();
+        let pv: Vec<&str> = super::PV.iter().map(|p| p.id).collect();
+        assert_eq!(ids, pv);
+    }
+}

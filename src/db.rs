@@ -2594,6 +2594,25 @@ impl Db {
         Ok((until > at).then_some(value))
     }
 
+    /// Strict key read for owner/internal state: duplicate JSON keys are
+    /// corruption, not "last value wins".
+    pub fn try_kg_strict(&self, k: &str) -> rusqlite::Result<Option<Value>> {
+        let c = self.0.lock().unwrap();
+        let raw: Option<String> = c
+            .query_row("select v from kv where k=?", [k], |row| row.get(0))
+            .optional()?;
+        raw.map(|raw| {
+            crate::codex_usage::unique_json(&raw).map_err(|error| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    0,
+                    rusqlite::types::Type::Text,
+                    Box::new(error),
+                )
+            })
+        })
+        .transpose()
+    }
+
     pub fn try_kg(&self, k: &str) -> rusqlite::Result<Option<Value>> {
         let c = self.0.lock().unwrap();
         let raw: Option<String> = c
@@ -3079,7 +3098,18 @@ impl Db {
                     && row["t0"].is_i64()
                     && (row["pr"].is_null() || row["pr"].is_i64())
                     && row["d"].is_object();
-                if valid {
+                // The decoded `d` hides duplicate keys; check the raw text.
+                let unique = valid
+                    && self
+                        .0
+                        .lock()
+                        .unwrap()
+                        .query_row("select d from jobs where id=?", [id], |r| {
+                            r.get::<_, String>(0)
+                        })
+                        .ok()
+                        .is_some_and(|raw| crate::codex_usage::unique_json(&raw).is_ok());
+                if unique {
                     Ok(Some(Job::of(row)))
                 } else {
                     Err(rusqlite::Error::InvalidQuery)

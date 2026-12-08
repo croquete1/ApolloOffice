@@ -71,21 +71,14 @@ pub fn check_sig(pk: &str, body: &[u8], sig: &str) -> Result<Value, String> {
     serde_json::from_slice(body).map_err(|_| "unreadable update manifest".into())
 }
 
-/// Read-modify-write of the update state. A failed read must not be mistaken
-/// for an empty state, or the write would erase the signed staging receipt.
-fn st(a: &Ax, f: impl FnOnce(&mut Value)) -> Result<(), String> {
-    let current =
-        a.db.try_kg("upd")
-            .map_err(|e| format!("update state unavailable: {e}"))?;
-    let mut v = current
-        .filter(Value::is_object)
-        .unwrap_or_else(|| json!({}));
-    f(&mut v);
-    a.db.try_ks("upd", &v)
-        .map_err(|e| format!("update state write failed: {e}"))
-}
-
-fn persist_staged_receipt(db: &crate::db::Db, receipt: &Value) -> rusqlite::Result<()> {
+/// Transactional read-modify-write of the update state. A failed read, a
+/// non-object or duplicate-key state, an ignored write or a readback that
+/// differs all abort without committing, so the signed staging receipt is
+/// never erased and never reported as stored when it was not.
+fn update_state_rmw(
+    db: &crate::db::Db,
+    f: impl FnOnce(&mut serde_json::Map<String, Value>),
+) -> rusqlite::Result<()> {
     use rusqlite::OptionalExtension;
     let mut connection = db.0.lock().unwrap();
     let tx = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -94,18 +87,42 @@ fn persist_staged_receipt(db: &crate::db::Db, receipt: &Value) -> rusqlite::Resu
         .optional()?;
     let mut state = match raw {
         Some(raw) => {
-            serde_json::from_str::<Value>(&raw).map_err(|_| rusqlite::Error::InvalidQuery)?
+            crate::codex_usage::unique_json(&raw).map_err(|_| rusqlite::Error::InvalidQuery)?
         }
         None => json!({}),
     };
-    let fields = state.as_object_mut().ok_or(rusqlite::Error::InvalidQuery)?;
-    let proof = receipt.as_object().ok_or(rusqlite::Error::InvalidQuery)?;
-    fields.extend(proof.clone());
-    tx.execute(
+    f(state.as_object_mut().ok_or(rusqlite::Error::InvalidQuery)?);
+    let encoded = state.to_string();
+    let changed = tx.execute(
         "insert into kv(k,v) values('upd',?) on conflict(k) do update set v=excluded.v",
-        [state.to_string()],
+        [&encoded],
     )?;
+    let stored: Option<String> = tx
+        .query_row("select v from kv where k='upd'", [], |row| row.get(0))
+        .optional()?;
+    if changed != 1 || stored.as_deref() != Some(encoded.as_str()) {
+        return Err(rusqlite::Error::StatementChangedRows(changed));
+    }
     tx.commit()
+}
+
+fn st(a: &Ax, f: impl FnOnce(&mut Value)) -> Result<(), String> {
+    update_state_rmw(&a.db, |fields| {
+        let mut v = Value::Object(std::mem::take(fields));
+        f(&mut v);
+        if let Value::Object(map) = v {
+            *fields = map;
+        }
+    })
+    .map_err(|e| format!("update state write failed: {e}"))
+}
+
+fn persist_staged_receipt(db: &crate::db::Db, receipt: &Value) -> rusqlite::Result<()> {
+    let proof = receipt
+        .as_object()
+        .ok_or(rusqlite::Error::InvalidQuery)?
+        .clone();
+    update_state_rmw(db, |fields| fields.extend(proof))
 }
 
 /// Rejects update channels without an explicit HTTPS origin and Ed25519 key.
@@ -683,6 +700,35 @@ mod t {
         assert!(!temporary.exists());
         assert!(write_synced_update(&dir, b"invalid destination").is_err());
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn ignored_or_invalid_update_state_is_never_reported_as_stored() {
+        let db = crate::db::Db::mem();
+        db.ks("upd", &json!({"latest":"1.0.0","ready":"0.9.0"}));
+        db.0.lock().unwrap().execute_batch(
+            "create trigger ignore_update_receipt before update on kv when new.k='upd' begin select raise(ignore); end;"
+        ).unwrap();
+        let receipt = json!({"ready":"1.0.0","sha":"fixture"});
+        assert!(persist_staged_receipt(&db, &receipt).is_err());
+        assert_eq!(db.kg("upd")["ready"], "0.9.0");
+        db.0.lock()
+            .unwrap()
+            .execute_batch("drop trigger ignore_update_receipt")
+            .unwrap();
+        for corrupt in ["[]", "\"text\"", r#"{"ready":"0.9.0","ready":"2.0.0"}"#] {
+            db.0.lock()
+                .unwrap()
+                .execute("update kv set v=? where k='upd'", [corrupt])
+                .unwrap();
+            assert!(persist_staged_receipt(&db, &receipt).is_err());
+            let raw: String =
+                db.0.lock()
+                    .unwrap()
+                    .query_row("select v from kv where k='upd'", [], |r| r.get(0))
+                    .unwrap();
+            assert_eq!(raw, corrupt);
+        }
     }
 
     #[test]
