@@ -55,6 +55,20 @@ fn valid_open_target(
         && issue_refs(pr).eq(issues)
 }
 
+const CLOSED_BY_QUERY: &str = "query=query($o:String!,$n:String!,$i:Int!){repository(owner:$o,name:$n){issue(number:$i){timelineItems(last:20,itemTypes:[CLOSED_EVENT]){nodes{... on ClosedEvent{closer{__typename ... on PullRequest{number}}}}}}}}";
+
+/// True only when the latest close event of the issue was performed by the
+/// given pull request.
+fn closed_by_pr(response: &Value, number: i64) -> bool {
+    response["data"]["repository"]["issue"]["timelineItems"]["nodes"]
+        .as_array()
+        .and_then(|nodes| nodes.last())
+        .is_some_and(|event| {
+            event["closer"]["__typename"] == "PullRequest"
+                && event["closer"]["number"].as_i64() == Some(number)
+        })
+}
+
 /// A PR that resolves several issues is not superseded because one of them
 /// was closed elsewhere: only single-issue PRs with a known HEAD qualify.
 fn close_scope(candidate: &Value) -> Option<(BTreeSet<String>, String)> {
@@ -186,6 +200,29 @@ pub async fn run(a: &Ax, repo: &str, open: &[Value]) -> Result<(), String> {
             }
             let issue_now = ghj(&["api", &format!("repos/{repo}/issues/{issue}")], 40).await?;
             if issue_now["state"] != "closed" || !issue_now["pull_request"].is_null() {
+                continue;
+            }
+
+            // The issue must have been closed by this merged PR itself (GitHub
+            // closing reference), not merely mention the same number.
+            let (owner, name) = repo.split_once('/').unwrap_or(("", ""));
+            let closers = ghj(
+                &[
+                    "api",
+                    "graphql",
+                    "-f",
+                    CLOSED_BY_QUERY,
+                    "-F",
+                    &format!("o={owner}"),
+                    "-F",
+                    &format!("n={name}"),
+                    "-F",
+                    &format!("i={issue}"),
+                ],
+                40,
+            )
+            .await?;
+            if !closed_by_pr(&closers, replacement_number) {
                 continue;
             }
 
@@ -366,5 +403,21 @@ mod tests {
         assert!(close_scope(&multi).is_none());
         let headless = json!({"title":"fix","body":"Fixes #12"});
         assert!(close_scope(&headless).is_none());
+    }
+
+    #[test]
+    fn issue_must_be_closed_by_the_replacement_pull_request() {
+        let wrap = |nodes: Value| json!({"data":{"repository":{"issue":{"timelineItems":{"nodes":nodes}}}}});
+        let by = |n: i64| json!({"closer":{"__typename":"PullRequest","number":n}});
+        assert!(closed_by_pr(&wrap(json!([by(7)])), 7));
+        assert!(!closed_by_pr(&wrap(json!([by(8)])), 7));
+        assert!(!closed_by_pr(&wrap(json!([by(7), by(8)])), 7));
+        assert!(!closed_by_pr(
+            &wrap(json!([{"closer":{"__typename":"Commit"}}])),
+            7
+        ));
+        assert!(!closed_by_pr(&wrap(json!([{"closer":null}])), 7));
+        assert!(!closed_by_pr(&wrap(json!([])), 7));
+        assert!(!closed_by_pr(&json!({}), 7));
     }
 }

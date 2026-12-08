@@ -277,7 +277,7 @@ pub fn adaptive_fixer(
     }
     // Unreadable settings cannot prove which models the owner configured.
     let raw =
-        a.db.try_kg("set")
+        a.db.try_kg_strict("set")
             .map_err(|_| X::Defer("Adaptive Fixer settings unavailable".into()))?
             .unwrap_or(Value::Null);
     let reviewer = a.md("reviewer");
@@ -438,7 +438,7 @@ pub fn adaptive_support(a: &Ax, role: &str, preferred: &str) -> R<Option<Value>>
         return Ok(None);
     }
     let raw =
-        a.db.try_kg("set")
+        a.db.try_kg_strict("set")
             .map_err(|_| X::Defer("Adaptive support settings unavailable".into()))?
             .unwrap_or(Value::Null);
     let mut roles = SUPPORT_ROLES.to_vec();

@@ -338,11 +338,14 @@ impl App {
     pub fn set(&self) -> Value {
         // Absent settings are legitimate defaults; a stored non-object is
         // corruption and must not silently replace the owner's settings.
-        let read = self.db.try_kg("set").and_then(|stored| match stored {
-            None => Ok(Value::Null),
-            Some(value) if value.is_object() => Ok(value),
-            Some(_) => Err(rusqlite::Error::InvalidQuery),
-        });
+        let read = self
+            .db
+            .try_kg_strict("set")
+            .and_then(|stored| match stored {
+                None => Ok(Value::Null),
+                Some(value) if value.is_object() => Ok(value),
+                Some(_) => Err(rusqlite::Error::InvalidQuery),
+            });
         let s = match read {
             Ok(stored) => {
                 self.settings_unavailable
@@ -397,14 +400,26 @@ fn write_provider_hold(
     std::fs::rename(&tmp, &file)
 }
 
+/// Single place that retires a hold file once SQLite holds the cooldown.
+fn clear_provider_hold(dd: &std::path::Path, provider: &str) {
+    if let Err(error) = std::fs::remove_file(provider_hold_path(dd, provider)) {
+        if error.kind() != std::io::ErrorKind::NotFound {
+            eprintln!("provider hold file not removed for {provider}: {error}");
+        }
+    }
+}
+
 /// Reloads provider holds whose SQLite persistence failed before a restart.
 /// An unreadable hold file still blocks the provider (fail closed).
 fn load_provider_holds(dd: &std::path::Path) -> HashMap<String, (String, i64)> {
     let mut holds = HashMap::new();
     for p in crate::prov::PV {
         let file = provider_hold_path(dd, p.id);
-        let Ok(raw) = std::fs::read_to_string(&file) else {
-            continue;
+        let raw = match std::fs::read_to_string(&file) {
+            Ok(raw) => raw,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            // Present but unreadable (permissions, I/O): still a hold.
+            Err(_) => String::new(),
         };
         let parsed: Option<(String, i64)> =
             serde_json::from_str::<Value>(&raw).ok().and_then(|v| {
@@ -661,15 +676,14 @@ impl App {
             return Ok(());
         }
         pending.insert(provider.to_string(), (kind.to_string(), at));
-        if let Err(error) = self.db.provider_failure(provider, kind, at) {
-            // Keep the hold across a restart: SQLite is unavailable, so
-            // record it in a small sidecar file that startup reloads.
-            if let Err(file_error) = write_provider_hold(&self.dd, provider, kind, at) {
-                eprintln!("provider hold could not be saved for {provider}: {file_error}");
-            }
-            return Err(error);
+        // Write the restart-safe hold before touching SQLite, so a crash at
+        // any point leaves either the hold file or the durable cooldown.
+        if let Err(file_error) = write_provider_hold(&self.dd, provider, kind, at) {
+            eprintln!("provider hold could not be saved for {provider}: {file_error}");
         }
+        self.db.provider_failure(provider, kind, at)?;
         pending.remove(provider);
+        clear_provider_hold(&self.dd, provider);
         Ok(())
     }
 
@@ -682,12 +696,7 @@ impl App {
             // allowing a long storage outage to consume the entire delay.
             self.db.provider_failure(provider, kind, now().max(*at))?;
             pending.remove(provider);
-            let file = provider_hold_path(&self.dd, provider);
-            if let Err(error) = std::fs::remove_file(&file) {
-                if error.kind() != std::io::ErrorKind::NotFound {
-                    eprintln!("provider hold file not removed for {provider}: {error}");
-                }
-            }
+            clear_provider_hold(&self.dd, provider);
         }
         Ok(())
     }
@@ -1025,6 +1034,12 @@ mod provider_limit_tests {
             assert_eq!(a.set()["md"]["fixer"], "codex:");
             assert!(a.settings_unavailable());
         }
+        a.db.run(
+            "update kv set v='{\"md\":{\"fixer\":\"x:\"},\"md\":{}}' where k='set'",
+            vec![],
+        );
+        assert_eq!(a.set()["md"]["fixer"], "codex:");
+        assert!(a.settings_unavailable());
         a.db.ks("set", &json!({"md":{"fixer":"cc:sonnet"}}));
         assert_eq!(a.set()["md"]["fixer"], "cc:sonnet");
         assert!(!a.settings_unavailable());
@@ -1263,6 +1278,47 @@ mod quota_reservation_tests {
         assert!(matches!(
             corrupt.admit_provider("codex", now(), 1000).unwrap(),
             ProviderAdmission::Blocked
+        ));
+        std::fs::remove_dir_all(&dd).unwrap();
+    }
+
+    #[test]
+    fn hold_file_is_reconciled_with_sqlite_and_unreadable_holds_block() {
+        use crate::db::ProviderAdmission;
+        let dd = std::env::temp_dir().join(format!(
+            "apollo-provider-hold-{}",
+            hex::encode(rand::random::<[u8; 8]>())
+        ));
+        std::fs::create_dir_all(&dd).unwrap();
+        let a = App::new(Db::mem(), dd.clone(), 1, "x".into());
+        let at = now();
+        a.db.run(
+            "create trigger cooldown_fault before insert on kv when new.k='provider:cooldown:codex' begin select raise(ignore); end;",
+            vec![],
+        );
+        assert!(a.record_provider_failure("codex", "network", at).is_err());
+        assert!(provider_hold_path(&dd, "codex").exists());
+        // A later in-flight call persists successfully: memory, SQLite and
+        // disk must agree, so no stale hold returns after a restart.
+        a.db.run("drop trigger cooldown_fault", vec![]);
+        a.record_provider_failure("codex", "quota", at + 1).unwrap();
+        assert!(!provider_hold_path(&dd, "codex").exists());
+        assert!(a.pending_provider_failures.lock().unwrap().is_empty());
+        assert!(App::new(Db::mem(), dd.clone(), 1, "x".into())
+            .pending_provider_failures
+            .lock()
+            .unwrap()
+            .is_empty());
+        // A hold that exists but cannot be read still blocks that provider.
+        std::fs::create_dir_all(provider_hold_path(&dd, "codex")).unwrap();
+        let unreadable = App::new(Db::mem(), dd.clone(), 1, "x".into());
+        assert!(matches!(
+            unreadable.admit_provider("codex", now(), 1000).unwrap(),
+            ProviderAdmission::Blocked
+        ));
+        assert!(matches!(
+            unreadable.admit_provider("cc", now(), 1000).unwrap(),
+            ProviderAdmission::Ready
         ));
         std::fs::remove_dir_all(&dd).unwrap();
     }
