@@ -120,7 +120,9 @@ pub async fn ask(a: &Ax, o: Ask) -> R<(String, Value)> {
             let model = decision["model"]
                 .as_str()
                 .ok_or_else(|| X::E("support route missing model".into()))?;
-            a.db.ks(&format!("adaptive:support:{}", o.w), &decision);
+            // F08.2: never dispatch a route whose explanation was not stored.
+            a.db.try_ks(&format!("adaptive:support:{}", o.w), &decision)
+                .map_err(|e| X::Defer(format!("adaptive support decision not recorded: {e}")))?;
             a.say(
                 o.w,
                 &format!("adaptive support: {} -> {model}", o.md),
@@ -1802,6 +1804,152 @@ mod t {
         a.db.run("alter table unavailable_jobs rename to jobs", crate::pa![]);
         assert!(!codex_low_priority(&a, &request).unwrap());
         assert_eq!(a.db.try_n("select count(*) from cost", vec![]).unwrap(), 0);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn every_role_dispatches_its_configured_model_or_an_explicit_recorded_route() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let _cli_lock = CLI_TEST_LOCK.lock().await;
+        let _provider_env_lock = crate::test_support::lock_provider_command_env().await;
+        let directory = std::env::temp_dir().join(format!(
+            "apollo-role-dispatch-{}-{:016x}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        std::fs::create_dir_all(&directory).unwrap();
+        let _temp_dir = crate::test_support::TempDirGuard::new(directory.clone());
+        let executable = directory.join("codex");
+        let marker = directory.join("dispatched-models");
+        std::fs::write(
+            &executable,
+            r##"#!/bin/sh
+set -eu
+model=""
+while [ $# -gt 0 ]; do
+  if [ "$1" = "-m" ]; then model="$2"; fi
+  shift
+done
+printf '%s\n' "$model" >> "$APOLLO_ROLE_DISPATCH_MARKER"
+printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"{\"ok\":true}"}}'
+printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":10,"output_tokens":5}}'
+"##,
+        )
+        .unwrap();
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let _codex_env =
+            crate::test_support::EnvVarGuard::set("APOLLO_OFFICE_CODEX", executable.as_os_str());
+        let _marker_env = crate::test_support::EnvVarGuard::set(
+            "APOLLO_ROLE_DISPATCH_MARKER",
+            marker.as_os_str(),
+        );
+        let app = std::sync::Arc::new(crate::app::App::new(
+            crate::db::Db::mem(),
+            directory.clone(),
+            1,
+            "apollo-office".into(),
+        ));
+        let dispatched = || -> Vec<String> {
+            std::fs::read_to_string(&marker)
+                .unwrap_or_default()
+                .lines()
+                .map(String::from)
+                .collect()
+        };
+        const ROLES: [&str; 10] = [
+            "scout", "guard", "vet", "watcher", "hunter", "repro", "repro2", "fixer", "reviewer",
+            "big",
+        ];
+
+        // 1. Fixed policy: every role dispatches exactly its configured model.
+        let mut md = serde_json::Map::new();
+        for role in ROLES {
+            md.insert(role.into(), json!(format!("codex:m-{role}")));
+        }
+        app.db.ks("set", &json!({"md": md}));
+        for role in ROLES {
+            let before = dispatched().len();
+            ask(&app, Ask::new(role, app.md(role), "s".into(), "p".into()))
+                .await
+                .unwrap_or_else(|e| panic!("{role}: {e:?}"));
+            assert_eq!(dispatched()[before..], [format!("m-{role}")], "{role}");
+        }
+        assert_eq!(
+            app.db
+                .try_n(
+                    "select count(*) from kv where k like 'adaptive:support:%'",
+                    vec![]
+                )
+                .unwrap(),
+            0
+        );
+
+        // 2. Explicit opt-in: a support role whose provider is in cooldown
+        //    dispatches another explicitly configured subscription model and
+        //    records why; author/reviewer roles never change.
+        app.db.ks(
+            "set",
+            &json!({"adaptive_support_routing": true, "md": {
+                "guard":"cc:haiku","reviewer":"cc:haiku","repro":"cc:haiku",
+                "fixer":"codex:m-fixer"}}),
+        );
+        app.db
+            .provider_failure("cc", "network", crate::db::now())
+            .unwrap();
+        let before = dispatched().len();
+        ask(
+            &app,
+            Ask::new("guard", "cc:haiku".into(), "s".into(), "p".into()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(dispatched()[before..], ["m-fixer".to_string()]);
+        let route = app.db.kg("adaptive:support:guard");
+        assert_eq!(route["preferred"], "cc:haiku");
+        assert_eq!(route["model"], "codex:m-fixer");
+        for role in ["reviewer", "repro"] {
+            let before = dispatched().len();
+            assert!(ask(
+                &app,
+                Ask::new(role, "cc:haiku".into(), "s".into(), "p".into())
+            )
+            .await
+            .is_err());
+            assert_eq!(dispatched().len(), before, "{role} must not be rerouted");
+        }
+
+        // 3. Unauthorized or paid configured models are never a fallback.
+        app.db.ks(
+            "set",
+            &json!({"adaptive_support_routing": true, "md": {
+                "guard":"cc:haiku","fixer":"ollama:qwen3:8b","big":"openai:gpt-6"}}),
+        );
+        let before = dispatched().len();
+        assert!(ask(
+            &app,
+            Ask::new("guard", "cc:haiku".into(), "s".into(), "p".into())
+        )
+        .await
+        .is_err());
+        assert_eq!(dispatched().len(), before);
+
+        // 4. A route whose explanation cannot be stored is not dispatched.
+        app.db.ks(
+            "set",
+            &json!({"adaptive_support_routing": true, "md": {
+                "guard":"cc:haiku","fixer":"codex:m-fixer"}}),
+        );
+        app.db.run(
+            "create trigger route_fault before update on kv when new.k='adaptive:support:guard' begin select raise(ignore); end;",
+            vec![],
+        );
+        let before = dispatched().len();
+        assert!(matches!(
+            ask(&app, Ask::new("guard", "cc:haiku".into(), "s".into(), "p".into())).await,
+            Err(X::Defer(reason)) if reason.contains("decision not recorded")
+        ));
+        assert_eq!(dispatched().len(), before);
     }
 
     #[cfg(unix)]
