@@ -10,7 +10,7 @@ const esc=s=>String(s??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&
 const render=e=>runInNewContext(source.slice(start,end)+"\nlessonEffectHtml(e);",{e,esc,Number,Math,Array});
 test("comparable groups show the difference; small ones say insufficient",()=>{
   const html=render({min_samples:5,comparisons:[
-    {repo:"o/r",model:"codex:",comparable:true,acceptance_difference:0.4,unknown_exposure:2,
+    {repo:"o/r",model:"codex:",process:"non_staged",comparable:true,acceptance_difference:0.4,unknown_exposure:2,
      with_lessons:{samples:5,acceptance_rate:0.8,verification_failures:1,review_rejections:0},
      without_lessons:{samples:5,acceptance_rate:0.4,verification_failures:1,review_rejections:1}},
     {repo:"o/r",model:"cc:sonnet",comparable:false,acceptance_difference:null,with_lessons:{samples:1,acceptance_rate:1},without_lessons:{samples:1,acceptance_rate:0}}]});
@@ -19,6 +19,8 @@ test("comparable groups show the difference; small ones say insufficient",()=>{
   assert.match(html,/5 · 80% aprovadas · 1 falhas de verificação/);
   assert.match(html,/Associação observada, não efeito causal/);
   assert.match(html,/pelo menos 5 amostras/);
+  assert.match(html,/não staged/);
+  assert.match(html,/<td>desconhecido<\/td>/);
 });
 test("unavailable or malformed data never throws or claims an effect",()=>{
   assert.match(render(null),/Medição indisponível/);

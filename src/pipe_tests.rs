@@ -7513,6 +7513,57 @@ print(json.dumps({"type": "turn.completed", "usage": {"input_tokens": 10, "outpu
         data_dir_cleanup.cleanup().unwrap();
     }
 
+    /// F13.2: through the real `fix()`, an exposure receipt that cannot be
+    /// written stops the attempt before the provider is called.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn fix_does_not_dispatch_when_the_lesson_receipt_cannot_be_written() {
+        use std::os::unix::fs::PermissionsExt;
+        let _cli_lock = crate::ai::CLI_TEST_LOCK.lock().await;
+        let (app, id, data_dir, _) = staged_fixture();
+        let cleanup = TempDirGuard::new(data_dir.clone());
+        app.db.ks("set", &json!({"staged_tdd":false,"free_first":false,"supervised_lessons":true,
+            "md":{"fixer":"codex:gpt-5.6","reviewer":"cc:haiku"}}));
+        app.db.0.lock().unwrap().execute_batch(&approve_lesson_sql(1, "dispatch sentinel 58")).unwrap();
+        app.db.jset(id, &[("st", json!("repro"))]);
+        let cli = data_dir.join("lesson-codex-cli");
+        let marker = data_dir.join("lesson-dispatch");
+        std::fs::write(&cli, r##"#!/usr/bin/python3
+import json, os, sys
+with open(os.environ["APOLLO_FIXTURE_LESSON_MARKER"], "a", encoding="utf-8") as m:
+    m.write(sys.stdin.read() + "\n---\n")
+print(json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": json.dumps({"give_up": "stop"})}}))
+print(json.dumps({"type": "turn.completed", "usage": {"input_tokens": 1, "output_tokens": 1}}))
+"##).unwrap();
+        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let _provider_env_lock = lock_provider_command_env().await;
+        let _codex_env = EnvVarGuard::set("APOLLO_OFFICE_CODEX", cli.as_os_str());
+        let _marker_env = EnvVarGuard::set("APOLLO_FIXTURE_LESSON_MARKER", marker.as_os_str());
+        let _free_first_env = EnvVarGuard::set("APOLLO_OFFICE_FREE_FIRST", std::ffi::OsStr::new("0"));
+        app.db.0.lock().unwrap().execute_batch(
+            "create trigger ignore_exposure before insert on kv when new.k glob 'lesson_exposure:*' begin select raise(ignore); end;").unwrap();
+        let mut job = app.db.jg(id).unwrap();
+        let blocked = fix(&app, &mut job, String::new(), 0).await;
+        assert!(matches!(&blocked, Err(X::Defer(m)) if m.contains("lesson exposure not recorded")), "{blocked:?}");
+        assert!(!marker.exists(), "no provider dispatch without the receipt");
+        let attempts = fix_attempt_rows(&app.db.0.lock().unwrap(), id).unwrap();
+        assert_eq!(attempts.len(), 1);
+        assert_eq!(attempts[0].outcome, "interrupted");
+        app.db.run("drop trigger ignore_exposure", pa![]);
+        let mut job = app.db.jg(id).unwrap();
+        let _ = fix(&app, &mut job, String::new(), 0).await;
+        let sent = std::fs::read_to_string(&marker).unwrap();
+        assert!(sent.contains("dispatch sentinel 58"));
+        let attempts = fix_attempt_rows(&app.db.0.lock().unwrap(), id).unwrap();
+        let last = attempts.last().unwrap();
+        let started = app.db.n("select started from fix_attempts where id=?", pa![last.id]);
+        let receipt = app.db.kg(&format!("lesson_exposure:{}:{id}:{started}", last.id));
+        assert_eq!(receipt["phases"], json!(["fix"]));
+        assert_eq!(receipt["staged"], false);
+        assert_eq!(receipt["used"], json!([format!("lesson:1:{:064x}", 1)]));
+        cleanup.cleanup().unwrap();
+    }
+
     fn fix_attempt_fixture() -> (Ax, i64) {
         let db = crate::db::Db::mem();
         db.run("insert into rp(full,ci) values('o/r','')", pa![]);
@@ -7525,37 +7576,6 @@ print(json.dumps({"type": "turn.completed", "usage": {"input_tokens": 10, "outpu
             "apollo-office".into(),
         ));
         (app, id)
-    }
-
-    #[test]
-    fn lesson_exposure_receipt_is_strict_and_lists_the_lessons_used() {
-        let (app, id) = fix_attempt_fixture();
-        app.db.ks("set", &json!({"supervised_lessons":true}));
-        let at = crate::db::now();
-        for index in 0..7 {
-            app.db.ks(&format!("lesson:1:{index:064x}"), &json!({"status":"approved","repo":"o/r","reviewed_by":"owner",
-                "source_sha":"a".repeat(40),"diff_sha256":"b".repeat(64),"reviewed_at":at+index,
-                "expires_at":at+86_400_000,"owner_rule":format!("rule {index}")}));
-        }
-        let mut job = app.db.jg(id).unwrap();
-        let (attempt, started) = fix_attempt_start(&app, &mut job, 1, "codex:").unwrap();
-        let key = format!("lesson_exposure:{attempt}:{id}:{started}");
-        app.db.0.lock().unwrap().execute_batch(
-            "create trigger ignore_exposure before insert on kv when new.k glob 'lesson_exposure:*' begin select raise(ignore); end;").unwrap();
-        assert!(record_lesson_exposure(&app, &job, attempt, started).is_err(), "an ignored write is not a receipt");
-        app.db.run("drop trigger ignore_exposure", pa![]);
-        let lessons = record_lesson_exposure(&app, &job, attempt, started).unwrap();
-        let receipt = app.db.kg(&key);
-        assert_eq!(receipt["available"], 7);
-        assert_eq!(receipt["used"].as_array().unwrap().len(), 5);
-        assert_eq!(receipt["used"], json!(lessons.keys));
-        assert_eq!(receipt["included"], true);
-        // The prompt receives exactly the recorded lessons.
-        let prompt = fixp(&app, &job, "", &lessons.notes.join("\n"));
-        for note in &lessons.notes {
-            assert!(prompt.contains(note.as_str()));
-        }
-        assert!(!prompt.contains("rule 0") && !prompt.contains("rule 1"), "lessons beyond the five used are not sent");
     }
 
     #[test]
@@ -8737,6 +8757,106 @@ print(json.dumps({"type":"turn.completed","usage":{"input_tokens":10,"output_tok
         let out = staged_author(&a, &mut job, &mut fb, "ollama:qwen3:8b").await.unwrap();
         assert!(out.is_none(), "no-JSON RED must not complete");
         assert!(fb.contains("no JSON"), "fb={fb}");
+        std::fs::remove_dir_all(dd).unwrap();
+    }
+
+    fn approve_lesson_sql(index: u32, note: &str) -> String {
+        let at = crate::db::now();
+        format!("insert or replace into kv(k,v) values('lesson:1:{index:064x}', json('{}'));",
+            json!({"status":"approved","repo":"o/r","reviewed_by":"owner","source_sha":"a".repeat(40),
+                "diff_sha256":"b".repeat(64),"reviewed_at":at + index as i64,"expires_at":at + 86_400_000,
+                "owner_rule":note}))
+    }
+
+    /// F13.2: RED and GREEN embed the attempt's snapshot; an approval made
+    /// during RED waits for the next attempt, and the receipt matches both.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn staged_red_and_green_use_the_recorded_lesson_snapshot() {
+        let (a, id, dd, _repo) = staged_fixture();
+        a.db.ks("set", &json!({"staged_tdd":true,"staged_repos":["o/r"],"supervised_lessons":true}));
+        a.db.0.lock().unwrap().execute_batch(&approve_lesson_sql(1, "snapshot sentinel 71")).unwrap();
+        a.db.jset(id, &[("st", json!("repro"))]);
+        let mut job = a.db.jg(id).unwrap();
+        let (attempt, started) = fix_attempt_start(&a, &mut job, 1, "codex:").unwrap();
+        {
+            let mut q = a.sim.lock().unwrap();
+            q.push_back(json!({"_files":{"t/sum_test.sh": RED_FAIL}, "test_cmd":"bash t/run.sh", "tests":["sum"], "title":"cover sum",
+                "_sql": approve_lesson_sql(2, "late sentinel 93")}));
+            q.push_back(json!({"_files":{"add.sh":"add() { echo $(( $1 + $2 )); }\n"}, "title":"add not subtract"}));
+        }
+        let mut gate = LessonGate::snapshot(&a, &job, attempt, started).unwrap();
+        let mut fb = String::new();
+        let out = staged_author_with_lessons(&a, &mut job, &mut fb, "codex:", &mut gate).await.unwrap();
+        assert!(out.is_some(), "fb={fb}");
+        let dir = dir(&a, &job);
+        let red = std::fs::read_to_string(format!("{dir}.sim-sred.prompt")).unwrap();
+        let green = std::fs::read_to_string(format!("{dir}.sim-sgreen.prompt")).unwrap();
+        for prompt in [&red, &green] {
+            assert!(prompt.contains("snapshot sentinel 71"));
+            assert!(!prompt.contains("late sentinel 93"), "approved mid-attempt: next attempt only");
+        }
+        let receipt = a.db.kg(&format!("lesson_exposure:{attempt}:{id}:{started}"));
+        assert_eq!(receipt["used"], json!([format!("lesson:1:{:064x}", 1)]));
+        assert_eq!(receipt["phases"], json!(["red", "green"]));
+        assert_eq!(receipt["staged"], true);
+        // The next attempt sees both lessons.
+        assert_eq!(crate::routing::approved_lessons(&a, "o/r").unwrap().keys.len(), 2);
+        std::fs::remove_dir_all(dd).unwrap();
+    }
+
+    /// Revocation stays effective: a snapshot lesson revoked during RED stops
+    /// GREEN from being dispatched, and the receipt lists only RED.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn lesson_revoked_during_red_prevents_the_green_dispatch() {
+        let (a, id, dd, _repo) = staged_fixture();
+        a.db.ks("set", &json!({"staged_tdd":true,"staged_repos":["o/r"],"supervised_lessons":true}));
+        a.db.0.lock().unwrap().execute_batch(&approve_lesson_sql(1, "revoked sentinel 44")).unwrap();
+        a.db.jset(id, &[("st", json!("repro"))]);
+        let mut job = a.db.jg(id).unwrap();
+        let (attempt, started) = fix_attempt_start(&a, &mut job, 1, "codex:").unwrap();
+        let revoke = format!("update kv set v=json_set(v,'$.status','revoked') where k='lesson:1:{:064x}';", 1);
+        {
+            let mut q = a.sim.lock().unwrap();
+            q.push_back(json!({"_files":{"t/sum_test.sh": RED_FAIL}, "test_cmd":"bash t/run.sh", "tests":["sum"], "title":"cover sum","_sql":revoke}));
+            q.push_back(json!({"_files":{"add.sh":"add() { echo $(( $1 + $2 )); }\n"}, "title":"never sent"}));
+        }
+        let mut gate = LessonGate::snapshot(&a, &job, attempt, started).unwrap();
+        let mut fb = String::new();
+        let out = staged_author_with_lessons(&a, &mut job, &mut fb, "codex:", &mut gate).await;
+        assert!(matches!(&out, Err(X::Defer(m)) if m.contains("revoked")), "{out:?}");
+        assert_eq!(a.sim.lock().unwrap().len(), 1, "GREEN was not dispatched");
+        let dir = dir(&a, &job);
+        assert!(!std::path::Path::new(&format!("{dir}.sim-sgreen.prompt")).exists());
+        let receipt = a.db.kg(&format!("lesson_exposure:{attempt}:{id}:{started}"));
+        assert_eq!(receipt["phases"], json!(["red"]));
+        std::fs::remove_dir_all(dd).unwrap();
+    }
+
+    /// A resumed attempt whose RED+GREEN were already finished dispatches
+    /// nothing and therefore gets no exposure receipt (unknown, not "used").
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn resumed_finished_attempt_records_no_new_exposure() {
+        let (a, id, dd, repo) = staged_fixture();
+        a.db.ks("set", &json!({"staged_tdd":true,"staged_repos":["o/r"],"supervised_lessons":true}));
+        a.db.0.lock().unwrap().execute_batch(&approve_lesson_sql(1, "resume sentinel")).unwrap();
+        let mut job = a.db.jg(id).unwrap();
+        let (test_commit, red_files) = red_ok(&a, &mut job, &repo).await;
+        std::fs::write(repo.join("add.sh"), "add() { echo $(( $1 + $2 )); }\n").unwrap();
+        assert!(green_commit(&a, &mut job, &red_files, &test_commit, "bash t/run.sh", &["sum".to_string()], "fix").await.unwrap().is_none());
+        let green = String::from_utf8_lossy(&std::process::Command::new("git").args(["rev-parse", "HEAD"]).current_dir(&repo).output().unwrap().stdout).trim().to_string();
+        job.d["staged_red"] = json!({"test_commit":test_commit,"test_cmd":"bash t/run.sh","tests":["sum"],"red_files":red_files,"title":"fix"});
+        job.d["staged_green"] = json!({"commit":green,"js":{"title":"fix","test_cmd":"bash t/run.sh","tests":["sum"],"cause":"c","fix":"f"}});
+        a.db.jd(&job);
+        a.db.jset(id, &[("st", json!("repro"))]);
+        let mut job = a.db.jg(id).unwrap();
+        let (attempt, started) = fix_attempt_start(&a, &mut job, 2, "codex:").unwrap();
+        let mut gate = LessonGate::snapshot(&a, &job, attempt, started).unwrap();
+        let mut fb = String::new();
+        assert!(staged_author_with_lessons(&a, &mut job, &mut fb, "codex:", &mut gate).await.unwrap().is_some());
+        assert!(a.db.kg(&format!("lesson_exposure:{attempt}:{id}:{started}")).is_null());
         std::fs::remove_dir_all(dd).unwrap();
     }
 

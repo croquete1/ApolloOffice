@@ -636,6 +636,8 @@ pub fn approved_context(a: &Ax, repo: &str) -> String {
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct ApprovedLessons {
     pub available: usize,
+    /// Every valid approved key (available), not only the five used.
+    pub approved_keys: Vec<String>,
     pub keys: Vec<String>,
     pub notes: Vec<String>,
 }
@@ -677,6 +679,7 @@ pub fn approved_lessons(a: &Ax, repo: &str) -> rusqlite::Result<ApprovedLessons>
                 continue;
             }
             out.available += 1;
+            out.approved_keys.push(key.clone());
             if out.notes.len() < 5 {
                 out.keys.push(key);
                 out.notes.push(note.to_string());
