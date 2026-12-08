@@ -7528,6 +7528,37 @@ print(json.dumps({"type": "turn.completed", "usage": {"input_tokens": 10, "outpu
     }
 
     #[test]
+    fn lesson_exposure_receipt_is_strict_and_lists_the_lessons_used() {
+        let (app, id) = fix_attempt_fixture();
+        app.db.ks("set", &json!({"supervised_lessons":true}));
+        let at = crate::db::now();
+        for index in 0..7 {
+            app.db.ks(&format!("lesson:1:{index:064x}"), &json!({"status":"approved","repo":"o/r","reviewed_by":"owner",
+                "source_sha":"a".repeat(40),"diff_sha256":"b".repeat(64),"reviewed_at":at+index,
+                "expires_at":at+86_400_000,"owner_rule":format!("rule {index}")}));
+        }
+        let mut job = app.db.jg(id).unwrap();
+        let (attempt, started) = fix_attempt_start(&app, &mut job, 1, "codex:").unwrap();
+        let key = format!("lesson_exposure:{attempt}:{id}:{started}");
+        app.db.0.lock().unwrap().execute_batch(
+            "create trigger ignore_exposure before insert on kv when new.k glob 'lesson_exposure:*' begin select raise(ignore); end;").unwrap();
+        assert!(record_lesson_exposure(&app, &job, attempt, started).is_err(), "an ignored write is not a receipt");
+        app.db.run("drop trigger ignore_exposure", pa![]);
+        let lessons = record_lesson_exposure(&app, &job, attempt, started).unwrap();
+        let receipt = app.db.kg(&key);
+        assert_eq!(receipt["available"], 7);
+        assert_eq!(receipt["used"].as_array().unwrap().len(), 5);
+        assert_eq!(receipt["used"], json!(lessons.keys));
+        assert_eq!(receipt["included"], true);
+        // The prompt receives exactly the recorded lessons.
+        let prompt = fixp(&app, &job, "", &lessons.notes.join("\n"));
+        for note in &lessons.notes {
+            assert!(prompt.contains(note.as_str()));
+        }
+        assert!(!prompt.contains("rule 0") && !prompt.contains("rule 1"), "lessons beyond the five used are not sent");
+    }
+
+    #[test]
     fn fix_attempt_finish_fails_closed_when_update_is_ignored_and_recovers() {
         let (app, id) = fix_attempt_fixture();
         let mut job = app.db.jg(id).unwrap();

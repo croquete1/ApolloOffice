@@ -1352,6 +1352,19 @@ pub fn staged_ui_config(a: &Ax) -> Value {
     })
 }
 
+/// Strict exposure receipt keyed to the exact attempt row.
+fn record_lesson_exposure(a: &Ax, j: &Job, attempt_id: i64, started: i64) -> Result<crate::routing::ApprovedLessons, String> {
+    let lessons = crate::routing::approved_lessons(a, &j.repo).map_err(|e| e.to_string())?;
+    if attempt_id > 0 {
+        a.db.try_ks(
+            &format!("lesson_exposure:{attempt_id}:{}:{started}", j.id),
+            &json!({"included": !lessons.keys.is_empty(), "available": lessons.available,
+                    "used": lessons.keys, "staged": staged(a, j)}),
+        ).map_err(|e| e.to_string())?;
+    }
+    Ok(lessons)
+}
+
 fn rules(a: &Ax, j: &Job) -> String {
     let approved = crate::routing::approved_context(a, &j.repo);
     rules_with_lessons(a, j, &approved)
@@ -4347,6 +4360,15 @@ async fn fix(a: &Ax, j: &mut Job, fb0: String, k0: u64) -> R<Value> {
             Some(j.id),
         );
         crate::routing::event(a, Some(j.id), "fixer", k as usize, &md, &fb);
+        // F13.2: record which approved lessons this attempt receives before
+        // any dispatch. A failed record defers instead of an unmeasured run.
+        let lessons = match record_lesson_exposure(a, j, attempt_id, attempt_started) {
+            Ok(lessons) => lessons,
+            Err(error) => {
+                fix_attempt_finish(a, j.id, attempt_id, attempt_started, "interrupted", "model")?;
+                return Err(X::Defer(format!("lesson exposure not recorded: {error}")));
+            }
+        };
         let js = if st {
             match staged_author(a, j, &mut fb, &md).await {
                 Ok(Some(value)) => value,
@@ -4378,11 +4400,8 @@ async fn fix(a: &Ax, j: &mut Job, fb0: String, k0: u64) -> R<Value> {
                 fix_attempt_finish(a, j.id, attempt_id, attempt_started, "interrupted", "model")?;
                 return Err(error);
             }
-            let approved = crate::routing::approved_context(a, &j.repo);
+            let approved = lessons.notes.join("\n");
             let prompt = fixp(a, j, &fb, &approved);
-            if attempt_id > 0 {
-                a.db.ks(&format!("lesson_exposure:{attempt_id}:{}:{attempt_started}", j.id), &json!({"included":!approved.is_empty()}));
-            }
             let mut o = Ask::new("fixer", md, P(if j.opt() { "optimizer" } else { "fixer" }), prompt);
             o.job = Some(j.id);
             o.rn = rn(a, j);

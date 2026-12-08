@@ -140,7 +140,7 @@
 | CI #484 | [47683310953](https://github.com/croquete1/ApolloOffice/actions/runs/47683310953) verde Ubuntu/Windows; [pós-merge 47684968616](https://github.com/croquete1/ApolloOffice/actions/runs/47684968616) em execução na observação; gate obrigatório |
 | Outras PRs | #483/#484 integradas |
 | Reviews | #484 sem threads/reviews externas; CodeRabbit skipped |
-| Estado oficial | 30/44, 11/17 fases (08/12/2026, oitava auditoria): F11.1 fechada; F11.2 e F15.2 em auditoria. Ver docs/operational-roadmap.md |
+| Estado oficial | 32/44, 12/17 fases (08/12/2026, nona auditoria): F11 e F15.2 fechadas; F13.2 em auditoria. Ver docs/operational-roadmap.md |
 | Worktree F07 | `codex/f07-observed-reservations-20261204`, HEAD `f6af598`, 34 commits atrás de main; alterações locais preservadas e ainda sem PR |
 | Toolchain e gates locais F07 | Rust 1.100.1; Rustfmt, Clippy, release, Rust 660/0/1 ignorado e E2E 2/2; Node 147/147. Python `quality` (99: 7 falhas, 23 erros, 8 ignorados) e adapters/OpenCode (9 erros) não passam no Windows; são Linux-only no workflow e falham aqui por `resource`, `UnixStreamServer` e diferenças CRLF/config |
 | Armazenamento | `dev-maintenance` reportou estado `ok`; os postflights limparam 0 bytes e preservaram caches/worktrees |
@@ -190,14 +190,14 @@ A tabela resume a checklist oficial; os identificadores Fxx.y usados neste docum
 | F08 — Routing adaptativo | P1 | 2/2 | Concluída |
 | F09 — Sincronização integral | P1 | 2/2 | Encerrada no âmbito definido |
 | F10 — Fila inteligente | P1 | 3/3 | Encerrada no âmbito definido |
-| F11 — Recursos adaptativos | P1 | 1/2 | F11.2 aberta |
+| F11 — Recursos adaptativos | P1 | 2/2 | Concluída |
 | F12 — Isolamento | P1 | 0/2 | Pendente |
 | F13 — Aprendizagem supervisionada | P2 | 1/2 | Parcial |
 | F14 — Perfis operacionais | P2 | 1/1 | Encerrada no âmbito definido |
-| F15 — Dashboard operacional | P2 | 1/3 | Parcial |
+| F15 — Dashboard operacional | P2 | 2/3 | F15.1 aberta |
 | F16 — Métricas e validação | P2 | 0/3 | Pendente |
 | F17 — CodeRabbit OSS e revisão externa | P1 | 0/5 | Pendente; dependências externas |
-| **Total** | | **30/44** | **14 pendentes (31,8%)** |
+| **Total** | | **32/44** | **12 pendentes (27,3%)** |
 
 ## 4. Checklist integral dos 44 critérios e execução proposta
 
@@ -289,10 +289,10 @@ A4. Fechar a matriz de admissão, quota, aprovação e merge: identificar fronte
 
 **Trabalho:** propor agrupamentos com evidência (ficheiros, sintomas, causa e testes), sem colapsar identidades ou eliminar issues. Evitar duas branches com alterações conflitantes aos mesmos módulos/migrações. Revalidar base após integração e dependências. Testar falso positivo de agrupamento, conflitos, ciclo, alteração de prioridade e isolamento entre repos. Medir redução de trabalho redundante sem sacrificar fairness.
 
-### F11 / P1 — Recursos adaptativos (1/2)
+### F11 / P1 — Recursos adaptativos (2/2)
 
 - [x] **F11.1** CPU, memória, lanes/CI, prioridade de processos e temperatura com tetos definidos; GPU/VRAM apenas se disponível, sem dependência de Ollama.
-- [ ] **F11.2** Ajustar novas admissões sem terminar trabalho existente; testes de pressão e telemetria ausente.
+- [x] **F11.2** Ajustar novas admissões sem terminar trabalho existente; testes de pressão e telemetria ausente.
 
 **Trabalho:** recolher capacidades reais e distinguir ausência de zero; respeitar limites do host, daemon Docker e proprietário. Controlar admissão com histerese e reserva concorrente. Não matar jobs em curso para reduzir carga automaticamente. Testar pressão crescente/decrescente, métricas inválidas, hosts distintos, alteração manual e recuperação de capacidade. Preservar evidência F01 de manutenção sem recriação ativa.
 
@@ -316,10 +316,10 @@ A4. Fechar a matriz de admissão, quota, aprovação e merge: identificar fronte
 
 Preservar política e regressões. F11/F06/F07 mantêm os seus próprios limites e não são substituídos por perfis.
 
-### F15 / P2 — Dashboard operacional (1/3)
+### F15 / P2 — Dashboard operacional (2/3)
 
 - [ ] **F15.1** Preservar a interface atual visual e funcional; regressão desktop/mobile, canvas, disposição, personagens, animações, navegação e ações; não integrar #47.
-- [ ] **F15.2** Mostrar próxima tarefa elegível, dependências, bloqueios, quota, cooldown, razões de seleção, histórico e tempos por fase; dados reais ou desconhecidos.
+- [x] **F15.2** Mostrar próxima tarefa elegível, dependências, bloqueios, quota, cooldown, razões de seleção, histórico e tempos por fase; dados reais ou desconhecidos.
 - [x] **F15.3** Não redesenhar, remover, ocultar ou substituir a interface existente dos agentes; não adicionar personagens/cenários/animações sem autorização expressa.
 
 **Trabalho:** auditar UI atual antes de alterar; acrescentar informação operacional apenas em superfícies compatíveis, sem redesenho. Consumir dados persistidos com estados de ausência, stale e erro distintos. Testes JS de renderização e interação, Chromium em viewports desktop/mobile, regressão visual e acessibilidade, sessão expirada/rede falhada e atualização dinâmica sem perder filtros. Não inferir autorização de estado visual.

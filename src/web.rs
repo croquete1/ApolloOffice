@@ -1684,10 +1684,107 @@ fn costs(a: &Ax) -> Value {
         and not exists(select 1 from fix_attempts other
           where other.job=f.job and other.attempt=1 and other.id<>f.id)
         group by j.repo,f.model,exposure order by j.repo,f.model,exposure",pa![at-90*86_400_000,at]).ok(),
+        "lesson_effect": lesson_effect(a, at).ok(),
         "hints": hints(&rows),
         "budday": a.set()["budday"],
         "px": a.set()["px"],
     })
+}
+
+/// Minimum first attempts per side before a difference is reported.
+pub(crate) const LESSON_MIN_SAMPLES: i64 = 5;
+
+/// F13.2: association between lessons actually placed in the Fixer prompt and
+/// first-attempt outcomes. Samples are comparable only within the same
+/// repository, model, job kind, attempt ordinal and 90-day window; a
+/// difference is shown only with enough samples on both sides. It is an
+/// observed association, never a causal effect.
+pub(crate) fn lesson_effect(a: &Ax, at: i64) -> rusqlite::Result<Value> {
+    let rows = a.db.try_all(
+        "select j.repo,f.model,f.outcome,f.gate,k.v exposure from fix_attempts f join jobs j on j.id=f.job
+         left join kv k on k.k=printf('lesson_exposure:%lld:%lld:%lld',f.id,f.job,f.started)
+         where j.kind='fix' and f.attempt=1 and f.started>=?1 and f.finished>=f.started and f.finished<=?2
+         and f.outcome in ('accepted','failed','rejected')
+         and not exists(select 1 from fix_attempts other where other.job=f.job and other.attempt=1 and other.id<>f.id)",
+        pa![at - 90 * 86_400_000, at],
+    )?;
+    #[derive(Default, Clone, Copy)]
+    struct Side {
+        n: i64,
+        accepted: i64,
+        verification_failures: i64,
+        review_rejections: i64,
+    }
+    impl Side {
+        fn add(&mut self, row: &Value) {
+            self.n += 1;
+            self.accepted += (row["outcome"] == "accepted") as i64;
+            self.verification_failures +=
+                (row["gate"] == "verification" && row["outcome"] != "accepted") as i64;
+            self.review_rejections +=
+                (row["gate"] == "review" && row["outcome"] == "rejected") as i64;
+        }
+        fn json(&self) -> Value {
+            json!({"samples":self.n,"accepted":self.accepted,"verification_failures":self.verification_failures,
+                "review_rejections":self.review_rejections,
+                "acceptance_rate": if self.n > 0 { json!(self.accepted as f64 / self.n as f64) } else { Value::Null }})
+        }
+    }
+    let mut groups: std::collections::BTreeMap<(String, String), (Side, Side, Side, i64)> =
+        Default::default();
+    let mut per_lesson: std::collections::BTreeMap<String, Side> = Default::default();
+    for row in &rows {
+        let key = (
+            row["repo"].as_str().unwrap_or("").to_string(),
+            row["model"].as_str().unwrap_or("").to_string(),
+        );
+        let g = groups.entry(key).or_default();
+        // Only receipts with the explicit `used` list are measurable; older
+        // boolean receipts or missing ones are counted as unknown.
+        let exposure = row["exposure"]
+            .as_str()
+            .and_then(|raw| crate::codex_usage::unique_json(raw).ok());
+        let used = exposure
+            .as_ref()
+            .and_then(|e| e["used"].as_array())
+            .filter(|u| u.iter().all(Value::is_string));
+        match used {
+            Some(used) if !used.is_empty() => {
+                g.0.add(row);
+                for k in used {
+                    per_lesson
+                        .entry(k.as_str().unwrap().to_string())
+                        .or_default()
+                        .add(row);
+                }
+            }
+            Some(_) => {
+                g.1.add(row);
+                if exposure
+                    .as_ref()
+                    .and_then(|e| e["available"].as_i64())
+                    .is_some_and(|n| n > 0)
+                {
+                    g.3 += 1;
+                }
+            }
+            None => g.2.add(row),
+        }
+    }
+    let comparisons = groups.into_iter().map(|((repo, model), (with, without, unknown, available_unused))| {
+        let comparable = with.n >= LESSON_MIN_SAMPLES && without.n >= LESSON_MIN_SAMPLES;
+        json!({"repo":repo,"model":model,"with_lessons":with.json(),"without_lessons":without.json(),
+            "unknown_exposure":unknown.n,"without_lessons_but_available":available_unused,
+            "comparable":comparable,
+            "acceptance_difference": if comparable {
+                json!(with.accepted as f64 / with.n as f64 - without.accepted as f64 / without.n as f64)
+            } else { Value::Null }})
+    }).collect::<Vec<_>>();
+    Ok(
+        json!({"min_samples":LESSON_MIN_SAMPLES,"comparisons":comparisons,
+        "lessons": per_lesson.into_iter().map(|(k, s)| { let mut v = s.json(); v["key"] = json!(k); v }).collect::<Vec<_>>(),
+        "interpretation":"observed_association_not_causal"}),
+    )
 }
 
 pub fn hints(rows: &[Value]) -> Vec<String> {
@@ -5231,6 +5328,126 @@ mod t {
         assert_eq!(request(json!(true)).await.status(), StatusCode::OK);
         assert!(a.lv.lock().unwrap().o.man);
         assert_eq!(a.db.kg("man"), json!(true));
+    }
+
+    #[test]
+    fn lesson_effect_compares_only_equivalent_sufficient_samples() {
+        let db = crate::db::Db::mem();
+        let at = now();
+        let add = |db: &crate::db::Db,
+                   model: &str,
+                   outcome: &str,
+                   gate: &str,
+                   exposure: Option<Value>| {
+            let job = db.jnew("o/r", 1, "fix", "f", "", "done", "", json!({}), None, 0.0);
+            db.run("insert into fix_attempts(job,attempt,model,started,finished,outcome,gate) values(?,1,?,?,?,?,?)",
+                pa![job, model.to_string(), at - 2000, at - 1000, outcome.to_string(), gate.to_string()]);
+            let id = db.n("select max(id) from fix_attempts", pa![]);
+            if let Some(e) = exposure {
+                db.ks(&format!("lesson_exposure:{id}:{job}:{}", at - 2000), &e);
+            }
+        };
+        let used = json!({"included":true,"available":2,"used":["lesson:a","lesson:b"]});
+        let none_available = json!({"included":false,"available":1,"used":[]});
+        for outcome in ["accepted", "accepted", "accepted", "accepted"] {
+            add(&db, "codex:", outcome, "output", Some(used.clone()));
+        }
+        add(&db, "codex:", "failed", "verification", Some(used.clone()));
+        for outcome in ["accepted", "accepted"] {
+            add(
+                &db,
+                "codex:",
+                outcome,
+                "output",
+                Some(none_available.clone()),
+            );
+        }
+        add(
+            &db,
+            "codex:",
+            "rejected",
+            "review",
+            Some(none_available.clone()),
+        );
+        add(
+            &db,
+            "codex:",
+            "failed",
+            "verification",
+            Some(json!({"included":false,"available":0,"used":[]})),
+        );
+        add(
+            &db,
+            "codex:",
+            "rejected",
+            "output",
+            Some(json!({"included":false,"available":0,"used":[]})),
+        );
+        // Legacy boolean receipts and missing receipts are unknown, not "without".
+        add(
+            &db,
+            "codex:",
+            "accepted",
+            "output",
+            Some(json!({"included":true})),
+        );
+        add(&db, "codex:", "accepted", "output", None);
+        // A different model is never pooled with codex:, and is too small.
+        add(&db, "cc:sonnet", "accepted", "output", Some(used.clone()));
+        add(
+            &db,
+            "cc:sonnet",
+            "rejected",
+            "review",
+            Some(none_available.clone()),
+        );
+        let a = std::sync::Arc::new(crate::app::App::new(
+            db,
+            std::env::temp_dir(),
+            1,
+            "x".into(),
+        ));
+        let v = lesson_effect(&a, at).unwrap();
+        assert_eq!(v["interpretation"], "observed_association_not_causal");
+        let group = |m: &str| {
+            v["comparisons"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|g| g["model"] == m)
+                .unwrap()
+                .clone()
+        };
+        let codex = group("codex:");
+        assert_eq!(codex["with_lessons"]["samples"], 5);
+        assert_eq!(codex["with_lessons"]["accepted"], 4);
+        assert_eq!(codex["with_lessons"]["verification_failures"], 1);
+        assert_eq!(codex["without_lessons"]["samples"], 5);
+        assert_eq!(codex["without_lessons"]["review_rejections"], 1);
+        assert_eq!(codex["without_lessons_but_available"], 3);
+        assert_eq!(codex["unknown_exposure"], 2);
+        assert_eq!(codex["comparable"], true);
+        assert!((codex["acceptance_difference"].as_f64().unwrap() - 0.4).abs() < 1e-9);
+        let sonnet = group("cc:sonnet");
+        assert_eq!(sonnet["comparable"], false);
+        assert!(sonnet["acceptance_difference"].is_null());
+        let lesson = v["lessons"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|l| l["key"] == "lesson:a")
+            .unwrap();
+        assert_eq!(
+            (lesson["samples"].clone(), lesson["accepted"].clone()),
+            (json!(6), json!(5))
+        );
+        // Unreadable attempts are an error, not an empty comparison.
+        a.db.0
+            .lock()
+            .unwrap()
+            .execute_batch("alter table fix_attempts rename to unavailable_attempts")
+            .unwrap();
+        assert!(lesson_effect(&a, at).is_err());
     }
 
     #[tokio::test]
