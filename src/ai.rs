@@ -1897,17 +1897,38 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":10,"output_token
         app.db
             .provider_failure("cc", "network", crate::db::now())
             .unwrap();
+        for role in ["guard", "scout", "vet", "watcher", "hunter"] {
+            let before = dispatched().len();
+            ask(
+                &app,
+                Ask::new(role, "cc:haiku".into(), "s".into(), "p".into()),
+            )
+            .await
+            .unwrap_or_else(|e| panic!("{role}: {e:?}"));
+            assert_eq!(dispatched()[before..], ["m-fixer".to_string()], "{role}");
+            let route = app.db.kg(&format!("adaptive:support:{role}"));
+            assert_eq!(route["role"], role);
+            assert_eq!(route["preferred"], "cc:haiku", "{role}");
+            assert_eq!(route["model"], "codex:m-fixer", "{role}");
+            assert_eq!(
+                route["reason"],
+                "configured_provider_unavailable_or_reserved"
+            );
+        }
+        // Limits still apply: a reserved Codex window blocks the Hunter's
+        // low-priority fallback without dispatching anything.
+        let at = crate::db::now();
+        *app.codex_usage.lock().unwrap() = json!({"status":"ok","updated_at":at,
+            "five_hour":{"remaining":1,"resets_at":at/1000+3600}});
         let before = dispatched().len();
-        ask(
+        assert!(ask(
             &app,
-            Ask::new("guard", "cc:haiku".into(), "s".into(), "p".into()),
+            Ask::new("hunter", "cc:haiku".into(), "s".into(), "p".into())
         )
         .await
-        .unwrap();
-        assert_eq!(dispatched()[before..], ["m-fixer".to_string()]);
-        let route = app.db.kg("adaptive:support:guard");
-        assert_eq!(route["preferred"], "cc:haiku");
-        assert_eq!(route["model"], "codex:m-fixer");
+        .is_err());
+        assert_eq!(dispatched().len(), before);
+        *app.codex_usage.lock().unwrap() = json!({});
         for role in ["reviewer", "repro"] {
             let before = dispatched().len();
             assert!(ask(
