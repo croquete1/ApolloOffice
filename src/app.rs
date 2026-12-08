@@ -227,6 +227,62 @@ pub fn dset() -> Value {
     })
 }
 
+/// Field-level validation of persisted owner settings, matching what the
+/// settings endpoint writes. Anything else is corruption: the office keeps the
+/// last good settings and pauses instead of silently dropping, for example,
+/// the owner's working hours. Daily token/budget limits keep their own strict
+/// reader (`try_daily_budget_limits`) and are not duplicated here.
+pub(crate) fn valid_settings(value: &Value) -> bool {
+    let Some(settings) = value.as_object() else {
+        return false;
+    };
+    let time = |v: Option<&Value>| {
+        v.and_then(Value::as_str).is_some_and(|t| {
+            t.split_once(':').is_some_and(|(h, m)| {
+                h.len() == 2
+                    && m.len() == 2
+                    && h.parse::<u32>().is_ok_and(|h| h < 24)
+                    && m.parse::<u32>().is_ok_and(|m| m < 60)
+            })
+        })
+    };
+    let booleans = [
+        "big",
+        "codex_forecast_deferral",
+        "adaptive_routing",
+        "adaptive_support_routing",
+        "supervised_lessons",
+        "updates",
+    ];
+    let wh_valid = settings.get("wh").is_none_or(|wh| {
+        wh.as_object().is_some_and(|w| {
+            w.get("on").is_none_or(Value::is_boolean)
+                && (w.get("on") != Some(&json!(true)) || (time(w.get("from")) && time(w.get("to"))))
+        })
+    });
+    let md_valid = settings.get("md").is_none_or(|md| {
+        md.as_object()
+            .is_some_and(|m| m.values().all(Value::is_string))
+    });
+    let non_negative_int = |k: &str| {
+        settings
+            .get(k)
+            .is_none_or(|v| v.as_i64().is_some_and(|n| n >= 0))
+    };
+    let percent = settings.get("codex_hunt_reserve_percent").is_none_or(|v| {
+        v.as_f64()
+            .is_some_and(|p| p.is_finite() && (0.0..=100.0).contains(&p))
+    });
+    wh_valid
+        && md_valid
+        && booleans
+            .iter()
+            .all(|k| settings.get(*k).is_none_or(Value::is_boolean))
+        && non_negative_int("hunters")
+        && percent
+        && settings.get("prov").is_none_or(Value::is_object)
+}
+
 pub(crate) fn valid_agent_hold_settings(value: &Value) -> bool {
     value.as_object().is_some_and(|settings| {
         WS.iter()
@@ -343,7 +399,7 @@ impl App {
             .try_kg_strict("set")
             .and_then(|stored| match stored {
                 None => Ok(Value::Null),
-                Some(value) if value.is_object() => Ok(value),
+                Some(value) if valid_settings(&value) => Ok(value),
                 Some(_) => Err(rusqlite::Error::InvalidQuery),
             });
         let s = match read {
@@ -391,20 +447,29 @@ fn write_provider_hold(
     kind: &str,
     at: i64,
 ) -> std::io::Result<()> {
+    use std::io::Write;
     let file = provider_hold_path(dd, provider);
-    if let Some(parent) = file.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
+    let parent = file.parent().unwrap_or(dd).to_path_buf();
+    std::fs::create_dir_all(&parent)?;
     let tmp = file.with_extension("part");
-    std::fs::write(&tmp, json!({"kind":kind,"at":at}).to_string())?;
-    std::fs::rename(&tmp, &file)
+    let mut handle = std::fs::File::create(&tmp)?;
+    handle.write_all(json!({"kind":kind,"at":at}).to_string().as_bytes())?;
+    handle.sync_all()?;
+    std::mem::drop(handle);
+    std::fs::rename(&tmp, &file)?;
+    #[cfg(unix)]
+    std::fs::File::open(&parent)?.sync_all()?;
+    Ok(())
 }
 
 /// Single place that retires a hold file once SQLite holds the cooldown.
 fn clear_provider_hold(dd: &std::path::Path, provider: &str) {
-    if let Err(error) = std::fs::remove_file(provider_hold_path(dd, provider)) {
-        if error.kind() != std::io::ErrorKind::NotFound {
-            eprintln!("provider hold file not removed for {provider}: {error}");
+    let file = provider_hold_path(dd, provider);
+    for path in [file.with_extension("part"), file] {
+        if let Err(error) = std::fs::remove_file(&path) {
+            if error.kind() != std::io::ErrorKind::NotFound {
+                eprintln!("provider hold file not removed for {provider}: {error}");
+            }
         }
     }
 }
@@ -415,11 +480,15 @@ fn load_provider_holds(dd: &std::path::Path) -> HashMap<String, (String, i64)> {
     let mut holds = HashMap::new();
     for p in crate::prov::PV {
         let file = provider_hold_path(dd, p.id);
-        let raw = match std::fs::read_to_string(&file) {
-            Ok(raw) => raw,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+        // An interrupted write leaves only `.part`: it is still a hold.
+        let read = |path: &std::path::Path| match std::fs::read_to_string(path) {
+            Ok(raw) => Some(raw),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
             // Present but unreadable (permissions, I/O): still a hold.
-            Err(_) => String::new(),
+            Err(_) => Some(String::new()),
+        };
+        let Some(raw) = read(&file).or_else(|| read(&file.with_extension("part"))) else {
+            continue;
         };
         let parsed: Option<(String, i64)> =
             serde_json::from_str::<Value>(&raw).ok().and_then(|v| {
@@ -1040,6 +1109,27 @@ mod provider_limit_tests {
         );
         assert_eq!(a.set()["md"]["fixer"], "codex:");
         assert!(a.settings_unavailable());
+        // Invalid inner fields keep the last good settings (working hours
+        // included) and pause, instead of silently dropping them.
+        a.db.ks(
+            "set",
+            &json!({"md":{"fixer":"codex:"},"wh":{"on":true,"from":"08:00","to":"18:00"}}),
+        );
+        assert_eq!(a.set()["wh"]["on"], true);
+        for corrupt in [
+            json!({"wh":{"on":"true","from":"08:00","to":"18:00"}}),
+            json!({"wh":{"on":true,"from":"25:00","to":"18:00"}}),
+            json!({"wh":{"on":true,"from":"8:00","to":"18:60"}}),
+            json!({"wh":[]}),
+            json!({"updates":"yes"}),
+            json!({"md":{"fixer":7}}),
+            json!({"hunters":-1}),
+            json!({"codex_hunt_reserve_percent":101}),
+        ] {
+            a.db.ks("set", &corrupt);
+            assert_eq!(a.set()["wh"]["on"], true, "{corrupt}");
+            assert!(a.settings_unavailable(), "{corrupt}");
+        }
         a.db.ks("set", &json!({"md":{"fixer":"cc:sonnet"}}));
         assert_eq!(a.set()["md"]["fixer"], "cc:sonnet");
         assert!(!a.settings_unavailable());
@@ -1309,6 +1399,21 @@ mod quota_reservation_tests {
             .lock()
             .unwrap()
             .is_empty());
+        // A write interrupted before the rename leaves only `.part`.
+        std::fs::write(
+            provider_hold_path(&dd, "codex").with_extension("part"),
+            r#"{"kind":"quota","at":1}"#,
+        )
+        .unwrap();
+        let interrupted = App::new(Db::mem(), dd.clone(), 1, "x".into());
+        assert_eq!(
+            interrupted.pending_provider_failures.lock().unwrap()["codex"].0,
+            "quota"
+        );
+        clear_provider_hold(&dd, "codex");
+        assert!(!provider_hold_path(&dd, "codex")
+            .with_extension("part")
+            .exists());
         // A hold that exists but cannot be read still blocks that provider.
         std::fs::create_dir_all(provider_hold_path(&dd, "codex")).unwrap();
         let unreadable = App::new(Db::mem(), dd.clone(), 1, "x".into());

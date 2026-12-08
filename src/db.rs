@@ -2347,8 +2347,9 @@ impl Db {
             let mut stmt = tx.prepare("select v from kv where k=?")?;
             let mut rows = stmt.query([&key])?;
             match rows.next()? {
-                Some(row) => serde_json::from_str::<Value>(&row.get::<_, String>(0)?)
-                    .map_err(|_| rusqlite::Error::InvalidQuery)?,
+                // A corrupt record is replaced by a fresh cooldown: recording
+                // a failure must never be blocked by the record it replaces.
+                Some(row) => parse_breaker(&row.get::<_, String>(0)?).unwrap_or(Value::Null),
                 None => Value::Null,
             }
         };
@@ -2415,14 +2416,8 @@ impl Db {
         let Some(raw) = raw else {
             return Ok(ProviderAdmission::Ready);
         };
-        let mut value: Value =
-            serde_json::from_str(&raw).map_err(|_| rusqlite::Error::InvalidQuery)?;
-        let until = value["until"]
-            .as_i64()
-            .ok_or(rusqlite::Error::InvalidQuery)?;
-        if !matches!(value["kind"].as_str(), Some("quota" | "network")) {
-            return Err(rusqlite::Error::InvalidQuery);
-        }
+        let mut value = parse_breaker(&raw)?;
+        let until = value["until"].as_i64().unwrap_or(i64::MAX);
         if until > at || value["probe_until"].as_i64().unwrap_or(0) > at {
             return Ok(ProviderAdmission::Blocked);
         }
@@ -2497,8 +2492,7 @@ impl Db {
         let Some(raw) = raw else {
             return Ok(false);
         };
-        let mut value: Value =
-            serde_json::from_str(&raw).map_err(|_| rusqlite::Error::InvalidQuery)?;
+        let mut value = parse_breaker(&raw)?;
         if value["probe_ticket"].as_str() != Some(ticket)
             || value["probe_until"].as_i64().unwrap_or(0) <= at
         {
@@ -2573,7 +2567,7 @@ impl Db {
             return Ok((None, None));
         };
         let raw = row["v"].as_str().ok_or(rusqlite::Error::InvalidQuery)?;
-        let value: Value = serde_json::from_str(raw).map_err(|_| rusqlite::Error::InvalidQuery)?;
+        let value = parse_breaker(raw)?;
         let record = value.clone();
         Ok((Self::active_cooldown(value, at)?, Some(record)))
     }
@@ -3083,40 +3077,52 @@ impl Db {
 
     /// Distinguishes a missing job (`Ok(None)`) from an unavailable read.
     pub fn try_jg(&self, id: i64) -> rusqlite::Result<Option<Job>> {
-        let mut rows = self.try_all("select * from jobs where id=?", crate::pa![id])?;
-        match rows.len() {
-            0 => Ok(None),
-            1 => {
-                let row = rows.pop().unwrap_or(Value::Null);
-                // Reject structurally invalid rows instead of letting
-                // `Job::of` turn them into defaults.
-                let valid = row["id"].as_i64() == Some(id)
-                    && row["repo"].as_str().is_some_and(|r| !r.is_empty())
-                    && row["num"].is_i64()
-                    && row["kind"].is_string()
-                    && row["st"].is_string()
-                    && row["t0"].is_i64()
-                    && (row["pr"].is_null() || row["pr"].is_i64())
-                    && row["d"].is_object();
-                // The decoded `d` hides duplicate keys; check the raw text.
-                let unique = valid
-                    && self
-                        .0
-                        .lock()
-                        .unwrap()
-                        .query_row("select d from jobs where id=?", [id], |r| {
-                            r.get::<_, String>(0)
-                        })
-                        .ok()
-                        .is_some_and(|raw| crate::codex_usage::unique_json(&raw).is_ok());
-                if unique {
-                    Ok(Some(Job::of(row)))
-                } else {
-                    Err(rusqlite::Error::InvalidQuery)
-                }
+        use rusqlite::types::ValueRef;
+        // One SQLite read: the job is built from exactly the row validated.
+        let c = self.0.lock().unwrap();
+        let mut statement =
+            c.prepare("select id,repo,num,kind,title,url,st,why,d,pr,t0 from jobs where id=?")?;
+        let mut rows = statement.query([id])?;
+        let Some(row) = rows.next()? else {
+            return Ok(None);
+        };
+        let text = |index: usize| -> rusqlite::Result<String> {
+            match row.get_ref(index)? {
+                ValueRef::Text(raw) => std::str::from_utf8(raw)
+                    .map(str::to_string)
+                    .map_err(|_| rusqlite::Error::InvalidQuery),
+                ValueRef::Null if matches!(index, 4 | 5 | 7) => Ok(String::new()),
+                _ => Err(rusqlite::Error::InvalidQuery),
             }
-            _ => Err(rusqlite::Error::InvalidQuery),
+        };
+        let integer = |index: usize| -> rusqlite::Result<Option<i64>> {
+            match row.get_ref(index)? {
+                ValueRef::Integer(value) => Ok(Some(value)),
+                ValueRef::Null => Ok(None),
+                _ => Err(rusqlite::Error::InvalidQuery),
+            }
+        };
+        let d = crate::codex_usage::unique_json(&text(8)?)
+            .ok()
+            .filter(Value::is_object)
+            .ok_or(rusqlite::Error::InvalidQuery)?;
+        let repo = text(1)?;
+        let kind = text(3)?;
+        let st = text(6)?;
+        let (Some(row_id), Some(num), Some(t0)) = (integer(0)?, integer(2)?, integer(10)?) else {
+            return Err(rusqlite::Error::InvalidQuery);
+        };
+        if row_id != id || repo.is_empty() {
+            return Err(rusqlite::Error::InvalidQuery);
         }
+        let job = Job::of(json!({
+            "id": row_id, "repo": repo, "num": num, "kind": kind, "title": text(4)?,
+            "url": text(5)?, "st": st, "why": text(7)?, "d": d, "pr": integer(9)?, "t0": t0,
+        }));
+        if rows.next()?.is_some() {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
+        Ok(Some(job))
     }
 
     pub fn jg(&self, id: i64) -> Option<Job> {
@@ -4562,6 +4568,32 @@ impl Db {
             crate::app::schedule_wake();
         }
         id
+    }
+}
+
+/// The single strict validator for a stored provider circuit-breaker record,
+/// shared by admission, probe resolution, failure recording and display.
+pub(crate) fn parse_breaker(raw: &str) -> rusqlite::Result<Value> {
+    let value = crate::codex_usage::unique_json(raw).map_err(|_| rusqlite::Error::InvalidQuery)?;
+    let valid = value.is_object()
+        && matches!(value["kind"].as_str(), Some("quota" | "network"))
+        && value["until"].is_i64()
+        && (value.get("at").is_none() || value["at"].is_i64())
+        && (value.get("count").is_none()
+            || value["count"]
+                .as_i64()
+                .is_some_and(|c| (1..=6).contains(&c)))
+        && match (value.get("probe_ticket"), value.get("probe_until")) {
+            (None, None) => true,
+            (Some(ticket), Some(until)) => {
+                ticket.as_str().is_some_and(|t| !t.is_empty()) && until.is_i64()
+            }
+            _ => false,
+        };
+    if valid {
+        Ok(value)
+    } else {
+        Err(rusqlite::Error::InvalidQuery)
     }
 }
 
@@ -7850,6 +7882,27 @@ mod provider_cooldown_tests {
         let db = Db::mem();
         db.ks("provider:cooldown:cc", &json!({"kind":"quota"}));
         assert!(db.provider_cooldown("cc", 1000).is_err());
+        // Ambiguous or malformed records fail closed at every entry point.
+        for raw in [
+            r#"{"kind":"quota","at":1,"count":1,"until":999999,"until":1}"#,
+            r#"{"kind":"quota","at":1,"count":1,"until":1,"probe_until":"soon","probe_ticket":"t"}"#,
+            r#"{"kind":"quota","at":1,"count":1,"until":1,"probe_ticket":"t"}"#,
+            r#"{"kind":"quota","at":1,"count":9,"until":1}"#,
+        ] {
+            db.run(
+                "insert into kv(k,v) values('provider:cooldown:codex',?) on conflict(k) do update set v=excluded.v",
+                crate::pa![raw.to_string()],
+            );
+            assert!(db.provider_cooldown("codex", 1000).is_err(), "{raw}");
+            assert!(db.provider_admission("codex", 1000, 1000).is_err(), "{raw}");
+            assert!(
+                db.finish_provider_probe("codex", "t", 1000, true).is_err(),
+                "{raw}"
+            );
+        }
+        // Recording a new failure replaces a corrupt record with a cooldown.
+        db.provider_failure("codex", "network", 2000).unwrap();
+        assert!(db.provider_cooldown("codex", 2001).unwrap().is_some());
     }
 }
 

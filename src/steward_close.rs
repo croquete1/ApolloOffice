@@ -55,18 +55,30 @@ fn valid_open_target(
         && issue_refs(pr).eq(issues)
 }
 
-const CLOSED_BY_QUERY: &str = "query=query($o:String!,$n:String!,$i:Int!){repository(owner:$o,name:$n){issue(number:$i){timelineItems(last:20,itemTypes:[CLOSED_EVENT]){nodes{... on ClosedEvent{closer{__typename ... on PullRequest{number}}}}}}}}";
+const CLOSED_BY_QUERY: &str = "query=query($o:String!,$n:String!,$i:Int!){repository(owner:$o,name:$n){nameWithOwner issue(number:$i){number timelineItems(last:20,itemTypes:[CLOSED_EVENT]){nodes{... on ClosedEvent{closer{__typename ... on PullRequest{number merged repository{nameWithOwner}}}}}}}}}";
 
-/// True only when the latest close event of the issue was performed by the
-/// given pull request.
-fn closed_by_pr(response: &Value, number: i64) -> bool {
-    response["data"]["repository"]["issue"]["timelineItems"]["nodes"]
-        .as_array()
-        .and_then(|nodes| nodes.last())
-        .is_some_and(|event| {
-            event["closer"]["__typename"] == "PullRequest"
-                && event["closer"]["number"].as_i64() == Some(number)
-        })
+/// True only when the queried repository and issue are exactly the expected
+/// ones and the latest close event was performed by the given merged pull
+/// request of that same repository (PR numbers are not globally unique).
+fn closed_by_pr(response: &Value, repo: &str, issue: &str, number: i64) -> bool {
+    let repository = &response["data"]["repository"];
+    let same_repo = |name: &Value| name.as_str().is_some_and(|n| n.eq_ignore_ascii_case(repo));
+    same_repo(&repository["nameWithOwner"])
+        && repository["issue"]["number"]
+            .as_i64()
+            .map(|n| n.to_string())
+            .as_deref()
+            == Some(issue)
+        && repository["issue"]["timelineItems"]["nodes"]
+            .as_array()
+            .and_then(|nodes| nodes.last())
+            .is_some_and(|event| {
+                let closer = &event["closer"];
+                closer["__typename"] == "PullRequest"
+                    && closer["number"].as_i64() == Some(number)
+                    && closer["merged"] == true
+                    && same_repo(&closer["repository"]["nameWithOwner"])
+            })
 }
 
 /// A PR that resolves several issues is not superseded because one of them
@@ -222,7 +234,7 @@ pub async fn run(a: &Ax, repo: &str, open: &[Value]) -> Result<(), String> {
                 40,
             )
             .await?;
-            if !closed_by_pr(&closers, replacement_number) {
+            if !closed_by_pr(&closers, repo, issue, replacement_number) {
                 continue;
             }
 
@@ -407,17 +419,59 @@ mod tests {
 
     #[test]
     fn issue_must_be_closed_by_the_replacement_pull_request() {
-        let wrap = |nodes: Value| json!({"data":{"repository":{"issue":{"timelineItems":{"nodes":nodes}}}}});
-        let by = |n: i64| json!({"closer":{"__typename":"PullRequest","number":n}});
-        assert!(closed_by_pr(&wrap(json!([by(7)])), 7));
-        assert!(!closed_by_pr(&wrap(json!([by(8)])), 7));
-        assert!(!closed_by_pr(&wrap(json!([by(7), by(8)])), 7));
-        assert!(!closed_by_pr(
-            &wrap(json!([{"closer":{"__typename":"Commit"}}])),
+        let wrap = |repo: &str, issue: i64, nodes: Value| json!({"data":{"repository":{"nameWithOwner":repo,"issue":{"number":issue,"timelineItems":{"nodes":nodes}}}}});
+        let by = |n: i64, repo: &str, merged: bool| json!({"closer":{"__typename":"PullRequest","number":n,"merged":merged,"repository":{"nameWithOwner":repo}}});
+        let ok = by(7, "o/r", true);
+        assert!(closed_by_pr(
+            &wrap("o/r", 12, json!([ok.clone()])),
+            "o/r",
+            "12",
             7
         ));
-        assert!(!closed_by_pr(&wrap(json!([{"closer":null}])), 7));
-        assert!(!closed_by_pr(&wrap(json!([])), 7));
-        assert!(!closed_by_pr(&json!({}), 7));
+        // Same number in another repository (e.g. a fork) is not the replacement.
+        assert!(!closed_by_pr(
+            &wrap("o/r", 12, json!([by(7, "fork/r", true)])),
+            "o/r",
+            "12",
+            7
+        ));
+        assert!(!closed_by_pr(
+            &wrap("o/r", 12, json!([by(7, "o/r", false)])),
+            "o/r",
+            "12",
+            7
+        ));
+        assert!(!closed_by_pr(
+            &wrap("other/r", 12, json!([ok.clone()])),
+            "o/r",
+            "12",
+            7
+        ));
+        assert!(!closed_by_pr(
+            &wrap("o/r", 13, json!([ok.clone()])),
+            "o/r",
+            "12",
+            7
+        ));
+        assert!(!closed_by_pr(
+            &wrap("o/r", 12, json!([by(8, "o/r", true)])),
+            "o/r",
+            "12",
+            7
+        ));
+        assert!(!closed_by_pr(
+            &wrap("o/r", 12, json!([ok, by(8, "o/r", true)])),
+            "o/r",
+            "12",
+            7
+        ));
+        assert!(!closed_by_pr(
+            &wrap("o/r", 12, json!([{"closer":{"__typename":"Commit"}}])),
+            "o/r",
+            "12",
+            7
+        ));
+        assert!(!closed_by_pr(&wrap("o/r", 12, json!([])), "o/r", "12", 7));
+        assert!(!closed_by_pr(&json!({}), "o/r", "12", 7));
     }
 }

@@ -270,6 +270,30 @@ def crash_reservation_acceptance(binary, root, env, primary, alternate, model):
     print(f"F07 receipt crash: {primary} reserved receipt survives SIGKILL; no duplicate dispatch", flush=True)
 
 
+def hold_restart_acceptance(binary, root, env, primary, alternate, models):
+    """F06.1: a provider failure whose SQLite write was lost to a crash
+    survives the restart through the hold file left before the rename."""
+    hold_root, hold_env = isolated_failure_fixture(root, env, "hold-restart")
+    with closing(db_connection(hold_root)) as db, db:
+        db.execute("delete from kv where k in (?,?)",
+                   (f"provider:cooldown:{primary}", f"provider:cooldown:{alternate}"))
+    holds = hold_root / "data" / "provider-hold"
+    holds.mkdir(parents=True, exist_ok=True)
+    at = int(time.time() * 1000)
+    # Interrupted write: only the temporary file exists.
+    (holds / f"{primary}.part").write_text(json.dumps({"kind": "quota", "at": at}))
+    run_stage(binary, hold_root, hold_env, "hold-restart",
+              lambda: query(hold_root, "select state from watcher_inbox") == [("done",)])
+    assert not list(hold_root.glob(f"hold-restart-call-{primary}-*"))
+    assert len(list(hold_root.glob(f"hold-restart-call-{alternate}-*"))) == 2
+    stored = query(hold_root, "select v from kv where k=?", (f"provider:cooldown:{primary}",))
+    assert stored and json.loads(stored[0][0])["kind"] == "quota", stored
+    assert not list(holds.iterdir()), list(holds.iterdir())
+    assert query(hold_root, "select count(*) from cost where sub=0") == [(0,)]
+    print(f"F06.1 provider hold: interrupted {primary} hold survived restart, "
+          f"reconciled into SQLite; {alternate} served the work", flush=True)
+
+
 def scenario(source_binary, primary, alternate, free_first=False):
     with acceptance_directory(prefix="apollo-provider-") as directory:
         root = Path(directory)
@@ -333,6 +357,7 @@ def scenario(source_binary, primary, alternate, free_first=False):
         if not free_first:
             crash_reservation_acceptance(binary, root, env, primary, alternate, models[primary])
             token_budget_acceptance(binary, root, env, primary, alternate)
+            hold_restart_acceptance(binary, root, env, primary, alternate, models)
         if free_first:
             assert event(root, "free-first attempts exhausted")
             assert query(root, "select count(*) from kv where k like 'adaptive:support:%'") == [(0,)]
