@@ -8906,19 +8906,17 @@ fn pick_rank(j: &Value, at: i64) -> (i32, i32, i32, f64, i64, i64) {
     )
 }
 
-/// Selects eligible work, reserving the final admission under update_transition.
-async fn pick(a: &Ax, h: &str, allow_hunt: bool) -> Option<(i64, String)> {
-    if a.drain.load(std::sync::atomic::Ordering::Relaxed) {
-        return None;
-    }
-    let mut c = match a.db.try_all("select j.*,s.manual_priority,coalesce(s.retry_after,0) retry_after,
+const PICK_INVENTORY: &str = "select j.*,s.manual_priority,coalesce(s.retry_after,0) retry_after,coalesce(s.retry_reason,'') retry_reason,
         coalesce((select max(hist.admitted_at) from job_schedule hist join jobs previous on previous.id=hist.job where previous.repo=j.repo),0) repo_last_admitted
-        from jobs j left join job_schedule s on s.job=j.id where j.st in ('ready','submit') order by j.id", pa![]) {
-        Ok(rows)=>rows,
-        Err(error)=>{ eprintln!("scheduler inventory unavailable: {error}"); return None; }
-    };
+        from jobs j left join job_schedule s on s.job=j.id where j.st in ('ready','submit') order by j.id";
+
+fn pick_inventory(a: &Ax) -> rusqlite::Result<Vec<Value>> {
+    a.db.try_all(PICK_INVENTORY, pa![])
+}
+
+/// The scheduler's order, shared by `pick` and the read-only queue view.
+fn pick_order(a: &Ax, c: &mut [Value], at: i64) {
     let active_repos = a.act.lock().unwrap().iter().filter_map(|entry| entry.split_once(' ').map(|(repo,_)|repo.to_string())).collect::<Vec<_>>();
-    let at=now();
     c.sort_by(|x,y| {
         let left=pick_rank(x,at); let right=pick_rank(y,at);
         (left.0,left.1,left.2).cmp(&(right.0,right.1,right.2))
@@ -8931,6 +8929,87 @@ async fn pick(a: &Ax, h: &str, allow_hunt: bool) -> Option<(i64, String)> {
             })
             .then_with(||left.partial_cmp(&right).unwrap_or(std::cmp::Ordering::Equal))
     });
+}
+
+/// F15.2: read-only explanation of the queue in the scheduler's own order.
+/// Remote checks (worker CI state, host skips) are decided at admission and
+/// are reported as such, never guessed.
+pub(crate) fn queue_explain(a: &Ax, limit: usize) -> rusqlite::Result<Value> {
+    let at = now();
+    let mut rows = pick_inventory(a)?;
+    pick_order(a, &mut rows, at);
+    let draining = a.drain.load(std::sync::atomic::Ordering::Relaxed);
+    let assigned = a.lk.lock().unwrap().clone();
+    let mut next = Value::Null;
+    let mut jobs = Vec::new();
+    for j in rows.iter().take(limit) {
+        let id = j["id"].as_i64().unwrap_or(0);
+        let repo = j["repo"].as_str().unwrap_or("").to_string();
+        let d = &j["d"];
+        let pin = j["st"] == "submit" || d["rs"] == true || d["rp"] == true;
+        let mut blocked = Vec::new();
+        if draining { blocked.push(json!({"reason":"draining"})); }
+        let retry_after = j["retry_after"].as_i64().unwrap_or(0);
+        if retry_after > at {
+            blocked.push(json!({"reason":"retry_cooldown","until":retry_after,"detail":j["retry_reason"]}));
+        }
+        let dependencies = a.db.try_all(
+            "select d.prerequisite,coalesce(p.st='merged' and prior.st='done',0) satisfied from job_dependencies d
+             left join jobs prior on prior.id=d.prerequisite left join prs p on p.repo=prior.repo and p.num=prior.pr
+             where d.job=? order by d.prerequisite", pa![id])?;
+        let pending: Vec<Value> = dependencies.iter().filter(|x| x["satisfied"] != 1).map(|x| x["prerequisite"].clone()).collect();
+        if !pending.is_empty() { blocked.push(json!({"reason":"dependencies_pending","jobs":pending})); }
+        if let Some(reason) = crate::ai::rbud(a, Some(id)) { blocked.push(json!({"reason":"budget","detail":reason})); }
+        if assigned.contains(&id) { blocked.push(json!({"reason":"assigned"})); }
+        if j["kind"] == "hunt" {
+            if a.hold("hunter") { blocked.push(json!({"reason":"hunter_paused"})); }
+            if crate::hunt_health::blocked(a, &repo) { blocked.push(json!({"reason":"hunt_blocked"})); }
+            if a.hunter_quota_blocked() { blocked.push(json!({"reason":"hunter_quota"})); }
+        }
+        if !pin {
+            let rr = a.db.try_all("select on_,ci from rp where full=?", pa![repo.clone()])?;
+            match rr.as_slice() {
+                [r] => {
+                    if r["on_"] != 1 { blocked.push(json!({"reason":"repository_disabled"})); }
+                    if r["ci"].as_str().unwrap_or("").trim().is_empty() { blocked.push(json!({"reason":"repository_without_ci"})); }
+                }
+                _ => blocked.push(json!({"reason":"repository_unknown"})),
+            }
+            if j["kind"] == "fix" && !matches!(pick_quota_available(a, &repo), Ok(true)) {
+                blocked.push(json!({"reason":"repository_quota"}));
+            }
+        }
+        let attempts = a.db.try_all(
+            "select count(*) n, sum(case when finished>=started then finished-started end) fixer_ms,
+             (select outcome from fix_attempts where job=? order by id desc limit 1) last_outcome
+             from fix_attempts where job=?", pa![id, id])?;
+        let attempts = attempts.first().cloned().unwrap_or(Value::Null);
+        let eligible = blocked.is_empty();
+        if eligible && next.is_null() { next = json!(id); }
+        let t0 = j["t0"].as_i64().filter(|t| *t > 0 && *t <= at);
+        jobs.push(json!({"id":id,"repo":repo,"kind":j["kind"],"st":j["st"],"title":j["title"],
+            "priority":pick_rank(j, at).0,"manual_priority":j["manual_priority"],
+            "eligible":eligible,"blocked":blocked,
+            "pending_admission_checks": if eligible {json!(["worker_capacity","worker_ci_state","host_repository_skip"])} else {json!([])},
+            "dependencies":dependencies,
+            "age_ms": t0.map(|t| at - t),
+            "attempts":attempts["n"],"last_outcome":attempts["last_outcome"],
+            "fixer_ms":attempts["fixer_ms"]}));
+    }
+    Ok(json!({"generated_at":at,"draining":draining,"next":next,"total":rows.len(),
+        "jobs":jobs,"providers":a.provider_status(at)}))
+}
+
+/// Selects eligible work, reserving the final admission under update_transition.
+async fn pick(a: &Ax, h: &str, allow_hunt: bool) -> Option<(i64, String)> {
+    if a.drain.load(std::sync::atomic::Ordering::Relaxed) {
+        return None;
+    }
+    let mut c = match pick_inventory(a) {
+        Ok(rows)=>rows,
+        Err(error)=>{ eprintln!("scheduler inventory unavailable: {error}"); return None; }
+    };
+    pick_order(a,&mut c,now());
     for j in c {
         let id = j["id"].as_i64().unwrap_or(0);
         let r = j["repo"].as_str().unwrap_or("").to_string();

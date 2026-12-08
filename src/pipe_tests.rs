@@ -626,6 +626,51 @@ mod t {
         running.wait().unwrap();
     }
 
+    #[tokio::test]
+    async fn queue_view_explains_each_job_in_the_real_scheduler_order() {
+        let db=crate::db::Db::mem();
+        db.run("insert into hs(id,ssh,ln,dk,on_) values('local','',4,0,1)",pa![]);
+        db.run("insert into rp(full,ci,on_,maxo,maxd) values('o/a','true',1,0,0),('o/b','true',1,0,0),('o/off','true',0,0,0),('o/c','true',1,0,0)",pa![]);
+        let low=db.jnew("o/a",1,"fix","low","","ready","",json!({}),None,0.0);
+        let urgent=db.jnew("o/b",1,"fix","urgent","","ready","",json!({}),None,0.0);
+        let cooling=db.jnew("o/c",1,"fix","cooling","","ready","",json!({}),None,0.0);
+        let disabled=db.jnew("o/off",1,"fix","off","","ready","",json!({}),None,0.0);
+        let waiting=db.jnew("o/c",2,"fix","waiting","","ready","",json!({}),None,0.0);
+        db.run("insert into fix_attempts(job,attempt,model,started,finished,outcome) values(?,1,'codex:',1000,4000,'rejected')",pa![low]);
+        let a=std::sync::Arc::new(crate::app::App::new(db,std::env::temp_dir(),1,"x".into()));
+        a.db.set_job_schedule(urgent,Some(0),&[]).unwrap();
+        a.db.set_job_schedule(waiting,None,&[low]).unwrap();
+        a.db.run("insert into job_schedule(job,retry_after,retry_reason) values(?,?,'provider cooldown') on conflict(job) do update set retry_after=excluded.retry_after,retry_reason=excluded.retry_reason",pa![cooling,now()+600_000]);
+        let view=queue_explain(&a,50).unwrap();
+        let by=|id:i64| view["jobs"].as_array().unwrap().iter().find(|j|j["id"]==id).unwrap().clone();
+        assert_eq!(view["total"],5);
+        assert_eq!(view["jobs"][0]["id"],urgent,"manual P0 first, as in pick");
+        assert_eq!(view["next"],urgent);
+        assert_eq!(by(cooling)["blocked"][0]["reason"],"retry_cooldown");
+        assert_eq!(by(cooling)["blocked"][0]["detail"],"provider cooldown");
+        assert_eq!(by(waiting)["blocked"][0]["reason"],"dependencies_pending");
+        assert_eq!(by(waiting)["blocked"][0]["jobs"],json!([low]));
+        assert_eq!(by(disabled)["blocked"][0]["reason"],"repository_disabled");
+        let l=by(low);
+        assert_eq!((l["eligible"].clone(),l["attempts"].clone(),l["fixer_ms"].clone(),l["last_outcome"].clone()),(json!(true),json!(1),json!(3000),json!("rejected")));
+        assert!(by(urgent)["fixer_ms"].is_null(),"no history is unknown, not zero");
+        assert_eq!(view["providers"].as_array().unwrap().len(),crate::prov::PV.len());
+        // The real scheduler admits exactly the job the view names next.
+        assert_eq!(pick(&a,"local",false).await.map(|(id,_)|id),Some(urgent));
+        let view=queue_explain(&a,50).unwrap();
+        assert_eq!(view["jobs"][0]["blocked"][0]["reason"],"assigned");
+        assert_eq!(view["next"],low);
+        a.drain.store(true,std::sync::atomic::Ordering::SeqCst);
+        assert!(queue_explain(&a,50).unwrap()["next"].is_null());
+        a.drain.store(false,std::sync::atomic::Ordering::SeqCst);
+        // Unreadable inventory is an error (HTTP 503), never an empty queue.
+        a.db.0.lock().unwrap().execute_batch("alter table job_dependencies rename to unavailable_dependencies").unwrap();
+        assert!(queue_explain(&a,50).is_err());
+        assert_eq!(crate::web::api_for_test(&a,"/api/queue").await,axum::http::StatusCode::SERVICE_UNAVAILABLE);
+        a.db.0.lock().unwrap().execute_batch("alter table unavailable_dependencies rename to job_dependencies").unwrap();
+        assert_eq!(crate::web::api_for_test(&a,"/api/queue").await,axum::http::StatusCode::OK);
+    }
+
     #[test]
     fn ci_gate_never_runs_an_empty_or_unreadable_command() {
         let a = std::sync::Arc::new(crate::app::App::new(
