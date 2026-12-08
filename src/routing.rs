@@ -1020,6 +1020,60 @@ mod tests {
     }
 
     #[test]
+    fn lesson_is_not_staged_for_a_structurally_invalid_job() {
+        let a = app();
+        let id = a.db.jnew(
+            "o/r",
+            0,
+            "fix",
+            "fixture",
+            "",
+            "review",
+            "",
+            json!({"proof":{"fix_commit":"abc"}}),
+            None,
+            0.0,
+        );
+        let staged = |a: &Ax| {
+            a.db.try_n(
+                "select count(*) from kv where k like 'lesson:%'",
+                crate::pa![],
+            )
+            .unwrap()
+        };
+        let set = |sql: &str| {
+            a.db.0.lock().unwrap().execute(sql, [id]).unwrap();
+        };
+        // Valid JSON with the wrong shape, ambiguous keys, or corrupt
+        // identity columns must never yield a lesson without provenance.
+        for corrupt in [
+            "update jobs set d='[]' where id=?",
+            "update jobs set d='\"text\"' where id=?",
+            r#"update jobs set d='{"proof":{"fix_commit":"abc"},"proof":{}}' where id=?"#,
+            "update jobs set d='not json' where id=?",
+            "update jobs set repo='' where id=?",
+            "update jobs set num='x' where id=?",
+        ] {
+            set(
+                r#"update jobs set repo='o/r',num=0,d='{"proof":{"fix_commit":"abc"}}' where id=?"#,
+            );
+            set(corrupt);
+            lesson(&a, id, "codex:", &json!({"ok":false}), "exit 1", "diff");
+            assert_eq!(staged(&a), 0, "{corrupt}");
+        }
+        // Positive control: the restored job stages exactly one attributed lesson.
+        set(r#"update jobs set repo='o/r',num=0,d='{"proof":{"fix_commit":"abc"}}' where id=?"#);
+        lesson(&a, id, "codex:", &json!({"ok":false}), "exit 1", "diff");
+        assert_eq!(staged(&a), 1);
+        let row =
+            a.db.try_all("select v from kv where k like 'lesson:%'", crate::pa![])
+                .unwrap();
+        let v: Value = serde_json::from_str(row[0]["v"].as_str().unwrap()).unwrap();
+        assert_eq!(v["repo"], "o/r");
+        assert_eq!(v["source_sha"], "abc");
+    }
+
+    #[test]
     fn rejection_stages_attributed_lesson_only() {
         let a = app();
         lesson(&a, 12, "codex:", &json!({"ok":true}), "tests pass", "diff");
