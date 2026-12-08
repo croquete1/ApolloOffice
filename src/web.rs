@@ -2843,9 +2843,11 @@ async fn api(a: &Ax, m: &Method, p: &str, q: &str, b: Value) -> Response<Body> {
         },
         ("GET", "/api/job") => {
             let id: i64 = qv("id").parse().unwrap_or(0);
-            // F08.2: a read failure is 503, never "no such job" or "no decision".
-            let rows = match a.db.try_all("select * from jobs where id=?", pa![id]) {
-                Ok(rows) => rows,
+            // F08.2: one strict read (`try_jg`: single row, typed columns,
+            // object `d` without duplicate keys). A read failure is 503,
+            // never "no such job" or "no decision".
+            let job = match a.db.try_jg(id) {
+                Ok(job) => job,
                 Err(_) => {
                     return er(
                         StatusCode::SERVICE_UNAVAILABLE,
@@ -2853,6 +2855,14 @@ async fn api(a: &Ax, m: &Method, p: &str, q: &str, b: Value) -> Response<Body> {
                     )
                 }
             };
+            let rows: Vec<Value> = job
+                .into_iter()
+                .map(|job| {
+                    json!({"id": job.id, "repo": job.repo, "num": job.num, "kind": job.kind,
+                        "title": job.title, "url": job.url, "st": job.st, "why": job.why,
+                        "d": job.d, "pr": job.pr, "t0": job.t0})
+                })
+                .collect();
             match rows.as_slice() {
                 [j] => {
                     let (route, route_status) = match j["d"].get("adaptive_route") {
@@ -2871,8 +2881,7 @@ async fn api(a: &Ax, m: &Method, p: &str, q: &str, b: Value) -> Response<Body> {
                         json!({"id": j["id"], "repo": j["repo"], "num": j["num"], "kind": j["kind"], "work_class": work_class(j), "title": j["title"], "url": j["url"], "st": j["st"], "why": j["why"], "schedule": a.db.one("select manual_priority,retry_after,retry_reason from job_schedule where job=?",pa![id]), "adaptive_route": route, "adaptive_route_status": route_status, "schedule_editable": j["st"]=="ready" && j["kind"]=="fix" && j["d"]["rs"]!=true && j["d"]["rp"]!=true && !a.lk.lock().unwrap().contains(&id), "dependencies": a.db.all("select d.prerequisite,j.st,p.st pr_state from job_dependencies d left join jobs j on j.id=d.prerequisite left join prs p on p.repo=j.repo and p.num=j.pr where d.job=? order by d.prerequisite",pa![id]), "failure": j["d"]["failure"], "pt": j["d"]["pt"], "pb": j["d"]["pb"], "df": j["d"]["df"], "proof": j["d"]["proof"], "known": j["d"]["known"], "h": j["d"]["h"], "ext": external_job_source(j), "cost": a.db.one("select sum(case when sub=0 then usd end) usd, sum(case when sub=1 then usd end) val, sum(tin+tcw+tcr) ti, sum(tout) tou, count(*) n from cost where job=?", pa![id]), "ev": a.db.all("select t,w,m from ev where j=? order by id desc limit 80", pa![id])}),
                     )
                 }
-                [] => er(StatusCode::NOT_FOUND, "no such job"),
-                _ => er(StatusCode::SERVICE_UNAVAILABLE, "job identity is ambiguous"),
+                _ => er(StatusCode::NOT_FOUND, "no such job"),
             }
         }
         ("POST", "/api/act") => {
@@ -5299,8 +5308,23 @@ mod t {
             pa![plain],
         );
         assert_eq!(get(plain).await.0, StatusCode::SERVICE_UNAVAILABLE);
-        a.db.run("update jobs set d='{' where id=?", pa![plain]);
-        assert_eq!(get(plain).await.0, StatusCode::SERVICE_UNAVAILABLE);
+        // Valid JSON that is not an object, or has duplicate keys, is not
+        // "no decision": it is an unreadable job (strict `try_jg`).
+        for corrupt in [
+            "{",
+            "[]",
+            r#"{"adaptive_route":null,"adaptive_route":{"model":"x"}}"#,
+        ] {
+            a.db.run(
+                "update jobs set d=? where id=?",
+                pa![corrupt.to_string(), plain],
+            );
+            assert_eq!(
+                get(plain).await.0,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "{corrupt}"
+            );
+        }
         a.db.0
             .lock()
             .unwrap()
