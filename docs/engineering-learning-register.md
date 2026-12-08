@@ -556,3 +556,10 @@ A libertação da lane deve ser independente de SQLite e usar a identidade imut�
 **Lição F04.1 — valor vazio num executor é aprovação:** um comando lido com fallback para vazio e passado a `bash -c` termina com 0 e transforma uma falha de leitura em prova de sucesso. Qualquer valor que alimente um gate tem de ser lido com `Result` e validado como não vazio antes da execução.
 
 **Lição F04.1 — defaults não são fallback de leitura:** devolver valores por omissão quando a leitura da configuração falha muda silenciosamente a política (horário, modelos, fornecedores). Manter o último valor lido com sucesso para os consumidores e pausar a admissão até a leitura recuperar.
+
+### Exceções históricas ao CI pós-merge (registadas em 08/12/2026)
+Um CI verde posterior não torna aprovado um CI pós-merge que falhou ou não existiu. Exceções confirmadas na auditoria de 4–8/12:
+- **#436** (`4b6d2cf`): CI de push [47474239112](https://github.com/croquete1/ApolloOffice/actions/runs/47474239112) falhou (teste Rust de concorrência/cooldown em Ubuntu).
+- **#460** (`d03d8cc`): CI de push [47562754732](https://github.com/croquete1/ApolloOffice/actions/runs/47562754732) falhou (aceitação Steward em Ubuntu).
+- **#500** (`a79bff9`): sem CI de push, porque o GitHub Actions não criou execuções durante a indisponibilidade de 07/12; #501–#503 foram integradas sem essa evidência.
+Lição: depois de cada merge, confirmar o run de push no SHA exato (`gh run list --commit <sha>`), não apenas o run mais recente do `main`, e não avançar sem ele. Se o Actions não disparar, parar e reportar.
