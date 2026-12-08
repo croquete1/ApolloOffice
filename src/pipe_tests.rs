@@ -534,6 +534,98 @@ mod t {
         assert!(admit(&a,"o/r","other",second));
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn real_admission_follows_synthetic_thermal_pressure_per_worker_without_stopping_work() {
+        // F11 acceptance: the real `admit` with synthetic telemetry; no heat.
+        let db = crate::db::Db::mem();
+        db.run("insert into hs(id,ssh,ln,dk,on_) values('hot','',3,0,1),('cool','fixture-cool',3,0,1)", pa![]);
+        let mut jobs = Vec::new();
+        for n in 0..12 {
+            let repo = format!("o/r{n}");
+            db.run("insert into rp(full,ci,on_,maxo,maxd) values(?,'true',1,0,0)", pa![repo.clone()]);
+            jobs.push((repo.clone(), db.jnew(&repo, 1, "fix", "fixture", "", "ready", "", json!({}), None, 0.0)));
+        }
+        db.ks("set", &json!({"resource_profile":"performance"}));
+        let a = std::sync::Arc::new(crate::app::App::new(db, std::env::temp_dir(), 1, "x".into()));
+        let telemetry = |host: &str, temp: Option<f64>| {
+            let value = match temp {
+                Some(temp) => json!({"t":crate::db::now(),"mem":[16000.0,12000.0],"cpu":8.0,"load":1.0,"temp":temp}),
+                None => Value::Null,
+            };
+            a.lv.lock().unwrap().hst.insert(host.to_string(), value);
+        };
+        let mut next = jobs.into_iter();
+        let mut admit_until_full = |host: &str| {
+            let mut admitted = Vec::new();
+            for (repo, id) in next.by_ref() {
+                if admit(&a, &repo, host, id) {
+                    admitted.push((repo, id));
+                } else {
+                    // Not consumed: retry later on recovery.
+                    return (admitted, Some((repo, id)));
+                }
+            }
+            (admitted, None)
+        };
+        let release = |a: &Ax, host: &str, (repo, id): &(String, i64)| {
+            a.lk.lock().unwrap().remove(id);
+            a.act.lock().unwrap().remove(&format!("{repo} {host}"));
+        };
+        // A real isolated process stands for the work already running.
+        let mut running = std::process::Command::new("sleep").arg("30").spawn().unwrap();
+
+        // Normal temperature: configured capacity.
+        telemetry("hot", Some(50.0));
+        telemetry("cool", Some(50.0));
+        let (first, pending) = admit_until_full("hot");
+        assert_eq!(first.len(), 3);
+        let mut pending = pending.unwrap();
+
+        // >= 85 C: limited to one lane; the three active jobs keep running.
+        telemetry("hot", Some(88.0));
+        assert_eq!(crate::resources::host_capacity(&a, "hot", 3), (1, "memory_or_temperature"));
+        assert!(!admit(&a, &pending.0, "hot", pending.1));
+        for job in &first[1..] {
+            release(&a, "hot", job);
+        }
+        assert!(!admit(&a, &pending.0, "hot", pending.1), "one active job fills the single lane");
+        // >= 95 C: zero new admissions even with every lane free.
+        telemetry("hot", Some(96.0));
+        release(&a, "hot", &first[0]);
+        assert_eq!(crate::resources::host_capacity(&a, "hot", 3).0, 0);
+        assert!(!admit(&a, &pending.0, "hot", pending.1));
+        // Existing work was never interrupted.
+        assert!(running.try_wait().unwrap().is_none());
+        for (_, id) in &first {
+            assert_eq!(a.db.jg(*id).unwrap().st, "ready");
+        }
+        // A second healthy worker stays operational meanwhile.
+        assert!(admit(&a, &pending.0, "cool", pending.1));
+        let (cool, rest) = admit_until_full("cool");
+        assert_eq!(cool.len(), 2, "cool keeps its full configured capacity");
+        pending = rest.unwrap();
+        // Missing telemetry: conservative single lane.
+        telemetry("hot", None);
+        assert_eq!(crate::resources::host_capacity(&a, "hot", 3), (1, "telemetry_unavailable"));
+        assert!(admit(&a, &pending.0, "hot", pending.1));
+        let (extra, rest) = admit_until_full("hot");
+        assert!(extra.is_empty());
+        pending = rest.unwrap();
+        // Thermal recovery: admissions resume up to the configured capacity.
+        telemetry("hot", Some(50.0));
+        assert!(admit(&a, &pending.0, "hot", pending.1));
+        let (resumed, _) = admit_until_full("hot");
+        assert_eq!(resumed.len(), 1, "three lanes in total after recovery");
+        // Manual profile keeps the previous behaviour: no thermal ceiling.
+        a.db.ks("set", &json!({"resource_profile":"manual"}));
+        telemetry("hot", Some(99.0));
+        assert_eq!(crate::resources::host_capacity(&a, "hot", 3), (3, "manual"));
+        assert!(running.try_wait().unwrap().is_none());
+        running.kill().unwrap();
+        running.wait().unwrap();
+    }
+
     #[test]
     fn ci_gate_never_runs_an_empty_or_unreadable_command() {
         let a = std::sync::Arc::new(crate::app::App::new(
