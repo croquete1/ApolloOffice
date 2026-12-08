@@ -437,8 +437,25 @@ impl App {
     }
 }
 
+fn provider_hold_dir(dd: &std::path::Path) -> PathBuf {
+    // Many unit tests share the system temp dir as data dir and run in
+    // parallel; a hold written there by one test must not leak into another.
+    // Tests that exercise restarts pass their own unique directory.
+    #[cfg(test)]
+    if dd == std::env::temp_dir() {
+        return dd
+            .join(format!("ao-test-holds-{}", std::process::id()))
+            .join(
+                format!("{:?}", std::thread::current().id())
+                    .replace(|c: char| !c.is_ascii_alphanumeric(), ""),
+            )
+            .join("provider-hold");
+    }
+    dd.join("provider-hold")
+}
+
 fn provider_hold_path(dd: &std::path::Path, provider: &str) -> PathBuf {
-    dd.join("provider-hold").join(format!("{provider}.json"))
+    provider_hold_dir(dd).join(format!("{provider}.json"))
 }
 
 /// Test-only fault injection: abort the whole process at a named point of the
