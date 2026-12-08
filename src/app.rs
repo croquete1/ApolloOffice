@@ -666,6 +666,36 @@ impl App {
 
     /// Final provider admission serializes with failure publication, without
     /// retaining a mutex across the asynchronous provider request itself.
+    /// Circuit-breaker state per provider for the dashboard: ready, cooldown
+    /// (with kind and recovery time), probe in flight, probe due, a
+    /// process-local storage hold, or an unreadable ledger.
+    pub fn provider_status(&self, at: i64) -> Value {
+        let pending = self.pending_provider_failures.lock().unwrap().clone();
+        let rows: Vec<Value> = crate::prov::PV
+            .iter()
+            .map(|p| {
+                let id = p.id;
+                if let Some((kind, since)) = pending.get(id) {
+                    return json!({"id":id,"state":"storage_hold","kind":kind,"since":since,"until":null});
+                }
+                let stored = self.db.try_kg(&format!("provider:cooldown:{id}"));
+                match (self.db.provider_cooldown(id, at), stored) {
+                    (Err(_), _) | (_, Err(_)) => json!({"id":id,"state":"unavailable","until":null}),
+                    (Ok(Some(v)), _) => {
+                        let probing = v["probe_until"].as_i64().is_some_and(|t| t > at)
+                            && v["probe_until"] == v["until"];
+                        json!({"id":id,"state":if probing {"probe"} else {"cooldown"},
+                            "kind":v["kind"],"count":v["count"],"until":v["until"]})
+                    }
+                    (Ok(None), Ok(Some(v))) => json!({"id":id,"state":"probe_due",
+                        "kind":v["kind"],"count":v["count"],"until":v["until"]}),
+                    (Ok(None), Ok(None)) => json!({"id":id,"state":"ready","until":null}),
+                }
+            })
+            .collect();
+        json!(rows)
+    }
+
     pub(crate) fn admit_provider(
         &self,
         provider: &str,
@@ -1036,6 +1066,42 @@ mod provider_limit_tests {
 #[cfg(test)]
 mod quota_reservation_tests {
     use super::*;
+    fn state(a: &App, at: i64, id: &str) -> Value {
+        a.provider_status(at)
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["id"] == id)
+            .unwrap()
+            .clone()
+    }
+
+    #[test]
+    fn provider_status_reports_breaker_state_and_recovery_time() {
+        use crate::db::ProviderAdmission;
+        let a = App::new(Db::mem(), std::env::temp_dir(), 1, "x".into());
+        let at = now();
+        assert_eq!(state(&a, at, "codex")["state"], "ready");
+        a.record_provider_failure("codex", "quota", at).unwrap();
+        let cooling = state(&a, at + 1, "codex");
+        assert_eq!(cooling["state"], "cooldown");
+        assert_eq!(cooling["kind"], "quota");
+        let until = cooling["until"].as_i64().unwrap();
+        assert!(until > at);
+        assert_eq!(state(&a, at + 1, "cc")["state"], "ready");
+        assert_eq!(state(&a, until + 1, "codex")["state"], "probe_due");
+        let Ok(ProviderAdmission::Probe(ticket)) = a.admit_provider("codex", until + 1, 60_000)
+        else {
+            panic!("expected a recovery probe");
+        };
+        assert_eq!(state(&a, until + 2, "codex")["state"], "probe");
+        a.db.finish_provider_probe("codex", &ticket, until + 3, true)
+            .unwrap();
+        assert_eq!(state(&a, until + 4, "codex")["state"], "ready");
+        a.db.ks("provider:cooldown:codex", &json!({"kind":"bogus"}));
+        assert_eq!(state(&a, until + 5, "codex")["state"], "unavailable");
+    }
+
     #[test]
     fn failed_provider_persistence_blocks_only_that_provider_until_repaired() {
         use crate::db::ProviderAdmission;
