@@ -441,6 +441,17 @@ fn provider_hold_path(dd: &std::path::Path, provider: &str) -> PathBuf {
     dd.join("provider-hold").join(format!("{provider}.json"))
 }
 
+/// Test-only fault injection: abort the whole process at a named point of the
+/// real writer, to prove a hold survives an abrupt interruption.
+#[cfg(test)]
+fn hold_abort_point(point: &str) {
+    if std::env::var("APOLLO_TEST_HOLD_ABORT").as_deref() == Ok(point) {
+        std::process::abort();
+    }
+}
+#[cfg(not(test))]
+fn hold_abort_point(_: &str) {}
+
 fn write_provider_hold(
     dd: &std::path::Path,
     provider: &str,
@@ -453,10 +464,14 @@ fn write_provider_hold(
     std::fs::create_dir_all(&parent)?;
     let tmp = file.with_extension("part");
     let mut handle = std::fs::File::create(&tmp)?;
+    hold_abort_point("created");
     handle.write_all(json!({"kind":kind,"at":at}).to_string().as_bytes())?;
+    hold_abort_point("written");
     handle.sync_all()?;
     std::mem::drop(handle);
+    hold_abort_point("synced");
     std::fs::rename(&tmp, &file)?;
+    hold_abort_point("renamed");
     #[cfg(unix)]
     std::fs::File::open(&parent)?.sync_all()?;
     Ok(())
@@ -1426,6 +1441,74 @@ mod quota_reservation_tests {
             ProviderAdmission::Ready
         ));
         std::fs::remove_dir_all(&dd).unwrap();
+    }
+
+    #[test]
+    fn hold_survives_abrupt_interruption_of_the_real_writer() {
+        use crate::db::ProviderAdmission;
+        // Child mode: run the production failure path against a failing
+        // SQLite write; the injected abort kills this process mid-write.
+        if let Ok(dir) = std::env::var("APOLLO_TEST_HOLD_DIR") {
+            let a = App::new(Db::mem(), PathBuf::from(dir), 1, "x".into());
+            a.db.run(
+                "create trigger cooldown_fault before insert on kv when new.k='provider:cooldown:codex' begin select raise(ignore); end;",
+                vec![],
+            );
+            let _ = a.record_provider_failure("codex", "quota", now());
+            return;
+        }
+        let exe = std::env::current_exe().unwrap();
+        for point in ["created", "written", "synced", "renamed"] {
+            let dd = std::env::temp_dir().join(format!(
+                "apollo-hold-abort-{point}-{}",
+                hex::encode(rand::random::<[u8; 8]>())
+            ));
+            std::fs::create_dir_all(&dd).unwrap();
+            let status = std::process::Command::new(&exe)
+                .args([
+                    "app::quota_reservation_tests::hold_survives_abrupt_interruption_of_the_real_writer",
+                    "--exact",
+                    "--nocapture",
+                    "--test-threads=1",
+                ])
+                .env("APOLLO_TEST_HOLD_DIR", &dd)
+                .env("APOLLO_TEST_HOLD_ABORT", point)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .unwrap();
+            assert!(!status.success(), "{point}: child must have aborted");
+            // Restart: whatever the interruption point, codex stays held and
+            // the authorized alternative stays eligible.
+            let restarted = App::new(Db::mem(), dd.clone(), 1, "x".into());
+            assert!(
+                matches!(
+                    restarted.admit_provider("codex", now(), 1000).unwrap(),
+                    ProviderAdmission::Blocked
+                ),
+                "{point}"
+            );
+            assert!(matches!(
+                restarted.admit_provider("cc", now(), 1000).unwrap(),
+                ProviderAdmission::Ready
+            ));
+            // Once SQLite works, the hold reconciles into a durable cooldown
+            // and both hold files are retired.
+            assert!(restarted.provider_limit("codex:").is_some());
+            assert!(restarted
+                .db
+                .provider_cooldown("codex", now())
+                .unwrap()
+                .is_some());
+            assert!(!provider_hold_path(&dd, "codex").exists(), "{point}");
+            assert!(
+                !provider_hold_path(&dd, "codex")
+                    .with_extension("part")
+                    .exists(),
+                "{point}"
+            );
+            std::fs::remove_dir_all(&dd).unwrap();
+        }
     }
 
     #[test]
