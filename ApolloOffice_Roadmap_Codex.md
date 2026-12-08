@@ -140,7 +140,7 @@
 | CI #484 | [47683310953](https://github.com/croquete1/ApolloOffice/actions/runs/47683310953) verde Ubuntu/Windows; [pós-merge 47684968616](https://github.com/croquete1/ApolloOffice/actions/runs/47684968616) em execução na observação; gate obrigatório |
 | Outras PRs | #483/#484 integradas |
 | Reviews | #484 sem threads/reviews externas; CodeRabbit skipped |
-| Estado oficial | 25/44, 8/17 fases (08/12/2026, segunda auditoria): F04.1 e F06.1 reabertas; F08 aberta. Ver docs/operational-roadmap.md |
+| Estado oficial | 26/44, 9/17 fases (08/12/2026, quarta auditoria): F04 fechada; F06.1 e F08 abertas. Ver docs/operational-roadmap.md |
 | Worktree F07 | `codex/f07-observed-reservations-20261204`, HEAD `f6af598`, 34 commits atrás de main; alterações locais preservadas e ainda sem PR |
 | Toolchain e gates locais F07 | Rust 1.100.1; Rustfmt, Clippy, release, Rust 660/0/1 ignorado e E2E 2/2; Node 147/147. Python `quality` (99: 7 falhas, 23 erros, 8 ignorados) e adapters/OpenCode (9 erros) não passam no Windows; são Linux-only no workflow e falham aqui por `resource`, `UnixStreamServer` e diferenças CRLF/config |
 | Armazenamento | `dev-maintenance` reportou estado `ok`; os postflights limparam 0 bytes e preservaram caches/worktrees |
@@ -183,7 +183,7 @@ A tabela resume a checklist oficial; os identificadores Fxx.y usados neste docum
 | F01 — Integração seletiva upstream | P0 | 4/4 | Encerrada no âmbito definido |
 | F02 — Pedidos de revisão duráveis | P0 | 3/3 | Encerrada no âmbito definido |
 | F03 — Um PR Steward | P0 | 3/3 | Encerrada no âmbito definido |
-| F04 — SQLite | P0 | 2/3 | F04.1 reaberta |
+| F04 — SQLite | P0 | 3/3 | Encerrada no âmbito definido |
 | F05 — Retoma diferida e lanes | P1 | 2/2 | Fecho proposto no âmbito definido |
 | F06 — Independência dos fornecedores | P1 | 1/2 | F06.1 reaberta |
 | F07 — Quota Codex preventiva | P1 | 2/2 | Encerrada no âmbito definido |
@@ -197,7 +197,7 @@ A tabela resume a checklist oficial; os identificadores Fxx.y usados neste docum
 | F15 — Dashboard operacional | P2 | 1/3 | Parcial |
 | F16 — Métricas e validação | P2 | 0/3 | Pendente |
 | F17 — CodeRabbit OSS e revisão externa | P1 | 0/5 | Pendente; dependências externas |
-| **Total** | | **25/44** | **19 pendentes (43,2%)** |
+| **Total** | | **26/44** | **18 pendentes (40,9%)** |
 
 ## 4. Checklist integral dos 44 critérios e execução proposta
 
@@ -228,9 +228,9 @@ Evidência existente em daemon real com serviços simulados/rede isolada. Preser
 
 Não enfraquecer os gates internos; a autorização do proprietário para manutenção do fork não é autorização automática para jobs ou merges de terceiros.
 
-### F04 / P0 — SQLite (2/3) — F04.1 reaberta (auditoria 08/12)
+### F04 / P0 — SQLite (3/3) — Encerrada (F04.1 fechada após auditoria de 08/12)
 
-- [ ] **F04.1** Resultado explícito em operações críticas; não confundir erro com ausência de registos; migrações versionadas e transacionais.
+- [x] **F04.1** Resultado explícito em operações críticas; não confundir erro com ausência de registos; migrações versionadas e transacionais.
 - [x] **F04.2** Atomicidade, idempotência e constraints de admissão, transições, quotas, aprovação e merge.
 - [x] **F04.3** SQLITE_BUSY, rollback, disco cheio, restart, diagnóstico e comportamento fail-closed.
 
