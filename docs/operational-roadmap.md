@@ -688,3 +688,6 @@ Pendente da auditoria: semântica dos limites de consumo (#431, P2), compatibili
 - **Identidade no Steward (P1):** a consulta GraphQL confirma o repositório consultado, o número da issue e que o autor do fecho é uma PR integrada do mesmo repositório com esse número. Limite mantido: não prova que todo o trabalho adicional da PR candidata foi integrado.
 - **CI pós-merge:** #436 e #460 falharam no push e #500 não teve push CI; registado no learning register.
 F04.1 e F06.1 continuam abertas até nova auditoria independente; total oficial 25/44.
+
+### F04.1 — regressão de job inválido em `routing::lesson` (08/12/2026)
+Lacuna apontada pela auditoria após a #512: faltava provar que um job estruturalmente inválido não gera lição. Novo teste `lesson_is_not_staged_for_a_structurally_invalid_job`: `d` como array, texto, JSON inválido ou com chaves duplicadas, `repo` vazio e `num` não inteiro não gravam nenhuma lição; o controlo positivo, com o job restaurado, grava exatamente uma lição com `repo` e `source_sha`. O leitor (`try_jg`) não foi alterado. Restam para F04.1/F06.1 a nova auditoria independente e, em F06.1, a interrupção abrupta do escritor real; total oficial 25/44.
