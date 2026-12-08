@@ -1807,7 +1807,6 @@ mod t {
     }
 
     #[cfg(unix)]
-    #[cfg(unix)]
     #[tokio::test]
     async fn every_role_dispatches_its_configured_model_or_an_explicit_recorded_route() {
         use std::os::unix::fs::PermissionsExt;
@@ -1953,6 +1952,7 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":10,"output_token
         assert_eq!(dispatched().len(), before);
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn codex_quota_admission_blocks_before_dispatch_and_resumes_on_policy_change() {
         use std::os::unix::fs::PermissionsExt;
