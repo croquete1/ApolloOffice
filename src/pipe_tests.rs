@@ -7242,6 +7242,35 @@ print(json.dumps({"type": "turn.completed", "usage": {"input_tokens": 10, "outpu
         assert_eq!(attempts[0].model, "codex:gpt-6");
         assert_eq!(attempts[0].outcome, "rejected");
         assert_eq!(attempts[0].gate, "output");
+
+        // F08.2: the route the Fixer really produced reaches the dashboard
+        // unchanged through the authenticated HTTP handler.
+        app.db.run(
+            "insert into ses(id,exp) values('route-fixture',?)",
+            pa![crate::db::now() + 60_000],
+        );
+        let request = |cookie: Option<&str>| {
+            let mut builder = axum::http::Request::builder()
+                .uri(format!("/api/job?id={id}"))
+                .header("host", format!("localhost:{}", app.port));
+            if let Some(cookie) = cookie {
+                builder = builder.header("cookie", cookie);
+            }
+            crate::web::h(
+                axum::extract::State(app.clone()),
+                builder.body(axum::body::Body::empty()).unwrap(),
+            )
+        };
+        assert_eq!(request(None).await.status(), axum::http::StatusCode::UNAUTHORIZED);
+        let response = request(Some("ao=route-fixture")).await;
+        assert_eq!(response.status(), axum::http::StatusCode::OK);
+        let body: Value = serde_json::from_slice(
+            &axum::body::to_bytes(response.into_body(), 1 << 20).await.unwrap(),
+        )
+        .unwrap();
+        assert_eq!(body["adaptive_route_status"], "recorded");
+        assert_eq!(body["adaptive_route"], app.db.try_jg(id).unwrap().unwrap().d["adaptive_route"]);
+        assert_eq!(body["adaptive_route"]["model"], "codex:gpt-6");
         data_dir_cleanup.cleanup().unwrap();
     }
 
