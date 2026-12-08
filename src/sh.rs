@@ -1594,6 +1594,23 @@ mod t {
                 .unwrap();
             let nice: i64 = String::from_utf8_lossy(&out.stdout).trim().parse().unwrap();
             assert_eq!(nice, 19, "cpu={cpu}");
+            // Best effort: IO priority is verified only where ionice exists
+            // (Linux); elsewhere the command is skipped and CPU niceness holds.
+            let io = std::process::Command::new("bash")
+                .arg("-c")
+                .arg(format!(
+                    "{}command -v ionice >/dev/null && ionice -p $$",
+                    jobs_env(cpu, 2)
+                ))
+                .output()
+                .unwrap();
+            if io.status.success() {
+                assert_eq!(
+                    String::from_utf8_lossy(&io.stdout).trim(),
+                    "idle",
+                    "cpu={cpu}"
+                );
+            }
         }
     }
 
