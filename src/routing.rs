@@ -626,23 +626,39 @@ pub fn review_lesson(a: &Ax, key: &str, action: &str, note: &str, days: i64) -> 
 }
 
 pub fn approved_context(a: &Ax, repo: &str) -> String {
+    approved_lessons(a, repo)
+        .map(|l| l.notes.join("\n"))
+        .unwrap_or_default()
+}
+
+/// F13.2: lessons available to a repository versus those actually placed in
+/// the prompt (at most five). `available` counts every valid approved rule.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct ApprovedLessons {
+    pub available: usize,
+    pub keys: Vec<String>,
+    pub notes: Vec<String>,
+}
+
+pub fn approved_lessons(a: &Ax, repo: &str) -> rusqlite::Result<ApprovedLessons> {
     if a.set()["supervised_lessons"] != true {
-        return String::new();
+        return Ok(ApprovedLessons::default());
     }
     let at = crate::db::now();
-    let read = || -> rusqlite::Result<Vec<String>> {
+    let read = || -> rusqlite::Result<ApprovedLessons> {
         let connection = a.db.0.lock().unwrap();
         let mut stmt = connection.prepare(
-            "select v from kv where k like 'lesson:%' and case when json_valid(v) then
+            "select v,k from kv where k like 'lesson:%' and case when json_valid(v) then
              json_extract(v,'$.status')='approved' and json_extract(v,'$.repo')=?
              and json_type(v,'$.expires_at')='integer' and json_extract(v,'$.expires_at')>?
              and json_extract(v,'$.reviewed_by')='owner' else 0 end
              order by case when json_valid(v) then json_extract(v,'$.reviewed_at') end desc,k",
         )?;
         let mut rows = stmt.query(rusqlite::params![repo, at])?;
-        let mut notes = Vec::new();
+        let mut out = ApprovedLessons::default();
         // Limit accepted rules, not unvalidated database rows.
         while let Some(row) = rows.next()? {
+            let key: String = row.get(1)?;
             let raw: String = row.get(0)?;
             let Ok(v) = serde_json::from_str::<Value>(&raw) else {
                 continue;
@@ -660,14 +676,15 @@ pub fn approved_context(a: &Ax, repo: &str) -> String {
             if note.trim().is_empty() || note.chars().count() > 2000 {
                 continue;
             }
-            notes.push(note.to_string());
-            if notes.len() == 5 {
-                break;
+            out.available += 1;
+            if out.notes.len() < 5 {
+                out.keys.push(key);
+                out.notes.push(note.to_string());
             }
         }
-        Ok(notes)
+        Ok(out)
     };
-    read().unwrap_or_default().join("\n")
+    read()
 }
 
 /// Normalize provenance before a chat model summarizes it. A route's feedback
@@ -881,6 +898,15 @@ mod tests {
             "rule 5\nrule 4\nrule 3\nrule 2\nrule 1"
         );
         assert!(approved_context(&a, "other/r").is_empty());
+        // Available (6 valid) is distinct from used (the 5 in the prompt).
+        let l = approved_lessons(&a, "o/r").unwrap();
+        assert_eq!((l.available, l.keys.len()), (6, 5));
+        assert_eq!(l.keys[0], format!("lesson:1:{:064x}", 5));
+        a.db.ks("set", &json!({"supervised_lessons":false}));
+        assert_eq!(
+            approved_lessons(&a, "o/r").unwrap(),
+            ApprovedLessons::default()
+        );
     }
 
     #[test]
