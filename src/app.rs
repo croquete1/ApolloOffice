@@ -759,13 +759,20 @@ impl App {
         {
             return Ok(());
         }
+        // Recovery guarantee: the failure is protected across a restart only
+        // once `<provider>.part` exists. An interruption before that point is
+        // equivalent to never having observed the failure; the first call
+        // after the restart detects it again. Every later point keeps either
+        // the hold file or the durable SQLite cooldown.
+        hold_abort_point("observed");
         pending.insert(provider.to_string(), (kind.to_string(), at));
-        // Write the restart-safe hold before touching SQLite, so a crash at
-        // any point leaves either the hold file or the durable cooldown.
         if let Err(file_error) = write_provider_hold(&self.dd, provider, kind, at) {
             eprintln!("provider hold could not be saved for {provider}: {file_error}");
         }
-        self.db.provider_failure(provider, kind, at)?;
+        if let Err(error) = self.db.provider_failure(provider, kind, at) {
+            hold_abort_point("sqlite_failed");
+            return Err(error);
+        }
         pending.remove(provider);
         clear_provider_hold(&self.dd, provider);
         Ok(())
@@ -1458,7 +1465,14 @@ mod quota_reservation_tests {
             return;
         }
         let exe = std::env::current_exe().unwrap();
-        for point in ["created", "written", "synced", "renamed"] {
+        for point in [
+            "observed",
+            "created",
+            "written",
+            "synced",
+            "renamed",
+            "sqlite_failed",
+        ] {
             let dd = std::env::temp_dir().join(format!(
                 "apollo-hold-abort-{point}-{}",
                 hex::encode(rand::random::<[u8; 8]>())
@@ -1478,9 +1492,23 @@ mod quota_reservation_tests {
                 .status()
                 .unwrap();
             assert!(!status.success(), "{point}: child must have aborted");
-            // Restart: whatever the interruption point, codex stays held and
-            // the authorized alternative stays eligible.
             let restarted = App::new(Db::mem(), dd.clone(), 1, "x".into());
+            if point == "observed" {
+                // Delimited guarantee: before `.part` exists nothing durable
+                // records the failure, so the provider is admissible again.
+                assert!(matches!(
+                    restarted.admit_provider("codex", now(), 1000).unwrap(),
+                    ProviderAdmission::Ready
+                ));
+                assert!(!provider_hold_path(&dd, "codex")
+                    .with_extension("part")
+                    .exists());
+                std::fs::remove_dir_all(&dd).unwrap();
+                continue;
+            }
+            // Restart: from `.part` creation on, codex stays held and the
+            // authorized alternative stays eligible. `sqlite_failed` aborts
+            // after the SQLite write was really attempted and rejected.
             assert!(
                 matches!(
                     restarted.admit_provider("codex", now(), 1000).unwrap(),
