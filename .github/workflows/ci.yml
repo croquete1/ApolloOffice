@@ -161,9 +161,13 @@ jobs:
             docker unpause "$name" >/dev/null 2>&1 || true
             docker rm -f "$name" >/dev/null 2>&1 || true
             docker volume rm "$name-work" "$name-cargo" "$name-npm-downloads" >/dev/null 2>&1 || true
+            # F12.1: per-repository untrusted containers and their volumes.
+            docker ps -aq --filter "name=^$name-u-" | xargs -r docker rm -f >/dev/null 2>&1 || true
+            docker volume ls -q --filter "name=^$name-u-" | xargs -r docker volume rm >/dev/null 2>&1 || true
           }
           trap cleanup EXIT
           cargo test --locked real_docker_worker_lifecycle -- --ignored --nocapture
+          cargo test --locked real_docker_untrusted_repositories_are_isolated -- --ignored --nocapture
           python3 quality/worker_node_acceptance.py
           python3 quality/worker_build_failure_acceptance.py
 

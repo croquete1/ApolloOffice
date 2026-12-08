@@ -55,6 +55,9 @@ pub struct Lv {
 
 #[derive(Clone, Default)]
 pub struct Rn {
+    /// Repository whose code runs here; selects its trust-tier container.
+    /// Empty only in fixtures without a configured repository.
+    pub repo: String,
     pub h: String,
     pub dir: String,
     pub w: String,

@@ -191,6 +191,19 @@ pub(crate) fn valid_git_sha(sha: &str) -> bool {
 // Inspect the schema rather than swallowing every ALTER TABLE error.
 const LEGACY_COLUMNS: &[(&str, &str, &str)] = &[
     ("rp", "on_", "alter table rp add column on_ int default 0"),
+    // F12.1: trust tier of a repository and the tiers a machine accepts.
+    // Existing repositories keep today's shared worker ('trusted'); the owner
+    // marks untrusted ones explicitly.
+    (
+        "rp",
+        "trust",
+        "alter table rp add column trust text not null default 'trusted' check(trust in ('trusted','untrusted'))",
+    ),
+    (
+        "hs",
+        "trust",
+        "alter table hs add column trust text not null default 'any' check(trust in ('any','trusted','untrusted'))",
+    ),
     ("rp", "nm", "alter table rp add column nm int default 1"),
     ("hs", "no", "alter table hs add column no text default ''"),
     ("hs", "cpu", "alter table hs add column cpu int default 0"),
@@ -10407,5 +10420,46 @@ mod watcher_storage_failure_tests {
             .unwrap());
         assert_eq!(db.n("select count(*) from watcher_outbox", vec![]), 1);
         assert_eq!(db.n("select count(*) from jobs", vec![]), 1);
+    }
+}
+
+#[cfg(test)]
+mod trust_migration_tests {
+    use super::*;
+
+    #[test]
+    fn existing_repositories_keep_the_shared_worker_and_invalid_tiers_are_rejected() {
+        let mut c = Connection::open_in_memory().unwrap();
+        c.execute_batch(
+            "create table rp(id integer primary key, full text unique, iss int default 1);
+             insert into rp(full) values('o/legacy');
+             create table hs(id text primary key, ssh text default '', dk int default 0, ln int default 1);
+             insert into hs(id) values('local');",
+        )
+        .unwrap();
+        init(&mut c).unwrap();
+        let tier: String = c
+            .query_row("select trust from rp where full='o/legacy'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(tier, "trusted");
+        let host: String = c
+            .query_row("select trust from hs where id='local'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(host, "any");
+        assert!(c
+            .execute("update rp set trust='x' where full='o/legacy'", [])
+            .is_err());
+        assert!(c
+            .execute("update hs set trust='x' where id='local'", [])
+            .is_err());
+        c.execute("insert into rp(full,trust) values('o/new','untrusted')", [])
+            .unwrap();
+        init(&mut c).unwrap();
+        let tier: String = c
+            .query_row("select trust from rp where full='o/new'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(tier, "untrusted", "re-opening never reclassifies");
     }
 }
