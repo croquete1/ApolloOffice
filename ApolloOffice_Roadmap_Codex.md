@@ -140,7 +140,7 @@
 | CI #484 | [47683310953](https://github.com/croquete1/ApolloOffice/actions/runs/47683310953) verde Ubuntu/Windows; [pós-merge 47684968616](https://github.com/croquete1/ApolloOffice/actions/runs/47684968616) em execução na observação; gate obrigatório |
 | Outras PRs | #483/#484 integradas |
 | Reviews | #484 sem threads/reviews externas; CodeRabbit skipped |
-| Estado oficial | 28/44, 10/17 fases (08/12/2026, sexta auditoria): F08.1 fechada; F08.2 aberta. Ver docs/operational-roadmap.md |
+| Estado oficial | 29/44, 11/17 fases (08/12/2026, sétima auditoria): F08 fechada; F11 em curso. Ver docs/operational-roadmap.md |
 | Worktree F07 | `codex/f07-observed-reservations-20261204`, HEAD `f6af598`, 34 commits atrás de main; alterações locais preservadas e ainda sem PR |
 | Toolchain e gates locais F07 | Rust 1.100.1; Rustfmt, Clippy, release, Rust 660/0/1 ignorado e E2E 2/2; Node 147/147. Python `quality` (99: 7 falhas, 23 erros, 8 ignorados) e adapters/OpenCode (9 erros) não passam no Windows; são Linux-only no workflow e falham aqui por `resource`, `UnixStreamServer` e diferenças CRLF/config |
 | Armazenamento | `dev-maintenance` reportou estado `ok`; os postflights limparam 0 bytes e preservaram caches/worktrees |
@@ -187,7 +187,7 @@ A tabela resume a checklist oficial; os identificadores Fxx.y usados neste docum
 | F05 — Retoma diferida e lanes | P1 | 2/2 | Fecho proposto no âmbito definido |
 | F06 — Independência dos fornecedores | P1 | 2/2 | Encerrada no âmbito definido |
 | F07 — Quota Codex preventiva | P1 | 2/2 | Encerrada no âmbito definido |
-| F08 — Routing adaptativo | P1 | 1/2 | F08.2 aberta |
+| F08 — Routing adaptativo | P1 | 2/2 | Concluída |
 | F09 — Sincronização integral | P1 | 2/2 | Encerrada no âmbito definido |
 | F10 — Fila inteligente | P1 | 3/3 | Encerrada no âmbito definido |
 | F11 — Recursos adaptativos | P1 | 0/2 | Pendente |
@@ -197,7 +197,7 @@ A tabela resume a checklist oficial; os identificadores Fxx.y usados neste docum
 | F15 — Dashboard operacional | P2 | 1/3 | Parcial |
 | F16 — Métricas e validação | P2 | 0/3 | Pendente |
 | F17 — CodeRabbit OSS e revisão externa | P1 | 0/5 | Pendente; dependências externas |
-| **Total** | | **28/44** | **16 pendentes (36,4%)** |
+| **Total** | | **29/44** | **15 pendentes (34,1%)** |
 
 ## 4. Checklist integral dos 44 critérios e execução proposta
 
@@ -267,10 +267,10 @@ A4. Fechar a matriz de admissão, quota, aprovação e merge: identificar fronte
 
 **Trabalho:** inspecionar política e ledgers existentes em scheduler/routing/providers; definir unidade de reserva observável e separá-la de utilização faturada. Garantir concorrência atómica por janela, expiração/reset, não repor dívida por retry/restart e revalidar limite manual. Telemetria ausente/stale nunca autoriza declarar capacidade medida. Testar duas ligações a disputar última capacidade, janela expirada, reset observado, política alterada, falha SQLite, cancelamento, isolamento repo/global e retoma. Mostrar razão e timestamps reais.
 
-### F08 / P1 — Routing adaptativo (1/2)
+### F08 / P1 — Routing adaptativo (2/2)
 
 - [x] **F08.1** Escolher modelos configurados por papel, complexidade, eficácia medida, custo e disponibilidade; sem Qwen ou fallback implícito.
-- [ ] **F08.2** Revisão independente, limites, explicabilidade, política fixa; testar falhas, modelos não autorizados, falta de histórico e revisão.
+- [x] **F08.2** Revisão independente, limites, explicabilidade, política fixa; testar falhas, modelos não autorizados, falta de histórico e revisão.
 
 **Trabalho:** aproveitar as entregas #388–#390, que já restringem amostras e comparam primeira passagem em contextos equivalentes. Auditar cobertura completa por papel e modo normal/free-first. Política fixa tem precedência, excluir modelos não autorizados, dados desconhecidos e autores coincidentes com Reviewer; manter limites. Expor razão de decisão e quantidade/idade das amostras. Não confundir aceitação de uma tentativa do autor com merge ou custo poupado. Testar seleção, ausência de histórico, amostras duplicadas, complexidade, fallback, quotas e retorno a política fixa.
 

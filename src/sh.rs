@@ -647,11 +647,20 @@ fn jobs(a: &App, h: &Ho) -> String {
             .as_i64()
             .filter(|_| h.dk)
             .unwrap_or(0);
-    if c <= 0 {
-        return String::new();
+    jobs_env(c, h.ln)
+}
+
+/// Every job command runs at the lowest CPU/IO priority on every worker
+/// (Docker, local and SSH), so interactive work keeps precedence. A CPU
+/// ceiling additionally bounds build parallelism per lane.
+const LOW_PRIORITY: &str = "renice -n 19 $$ >/dev/null 2>&1; ionice -c 3 -p $$ >/dev/null 2>&1\n";
+
+fn jobs_env(cpu: i64, lanes: i64) -> String {
+    if cpu <= 0 {
+        return LOW_PRIORITY.to_string();
     }
-    let j = (c / h.ln.max(1)).max(1);
-    format!("export CARGO_BUILD_JOBS={j} RUST_TEST_THREADS={j} MAKEFLAGS=-j{j} CMAKE_BUILD_PARALLEL_LEVEL={j}\nrenice -n 19 $$ >/dev/null 2>&1; ionice -c 3 -p $$ >/dev/null 2>&1\n")
+    let j = (cpu / lanes.max(1)).max(1);
+    format!("export CARGO_BUILD_JOBS={j} RUST_TEST_THREADS={j} MAKEFLAGS=-j{j} CMAKE_BUILD_PARALLEL_LEVEL={j}\n{LOW_PRIORITY}")
 }
 
 pub async fn hraw(h: &Ho, s: &str, t: u64) -> Out {
@@ -1568,6 +1577,24 @@ mod t {
         let failed = hx(&a, "ssh-ci", "printf '%s' fixture-error >&2; exit 23", 30).await;
         assert_eq!(failed.c, 23, "{}", failed.all());
         assert!(failed.e.contains("fixture-error"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn job_commands_run_at_low_priority_with_or_without_a_cpu_ceiling() {
+        assert!(!jobs_env(0, 2).contains("CARGO_BUILD_JOBS"));
+        assert!(jobs_env(8, 2).starts_with("export CARGO_BUILD_JOBS=4 "));
+        assert!(jobs_env(1, 4).contains("CARGO_BUILD_JOBS=1 "));
+        for cpu in [0, 8] {
+            let script = format!("{}ps -o ni= -p $$", jobs_env(cpu, 2));
+            let out = std::process::Command::new("bash")
+                .arg("-c")
+                .arg(&script)
+                .output()
+                .unwrap();
+            let nice: i64 = String::from_utf8_lossy(&out.stdout).trim().parse().unwrap();
+            assert_eq!(nice, 19, "cpu={cpu}");
+        }
     }
 
     #[test]

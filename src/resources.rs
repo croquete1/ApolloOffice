@@ -39,9 +39,21 @@ fn capacity(profile: &str, configured: i64, telemetry: &Value, at: i64) -> (i64,
         (total.is_finite() && free.is_finite() && total > 0.0 && free >= 0.0 && free <= total)
             .then_some((total, free))
     });
-    let temp = telemetry["temp"]
+    let cpu_temp = telemetry["temp"]
         .as_f64()
         .filter(|v| (0.0..=130.0).contains(v));
+    // GPU sensors are optional (net.rs reports them only when nvidia-smi
+    // answers). When present, the hottest valid device shares the ceilings.
+    let gpu_temp = telemetry["gpu"].as_array().and_then(|gpus| {
+        gpus.iter()
+            .filter_map(|g| g["temperature_c"].as_f64())
+            .filter(|v| (0.0..=130.0).contains(v))
+            .reduce(f64::max)
+    });
+    let temp = match (cpu_temp, gpu_temp) {
+        (Some(c), Some(g)) => Some(c.max(g)),
+        (c, g) => c.or(g),
+    };
     // Worker probes report filesystem capacity in whole GiB. A zero free
     // sample means less than 1 GiB remains, not necessarily exactly zero.
     let disk = telemetry["disk"].as_array().and_then(|values| {
@@ -80,7 +92,7 @@ fn capacity(profile: &str, configured: i64, telemetry: &Value, at: i64) -> (i64,
     // Optional sensors may be absent on supported hosts. An explicitly
     // malformed observation is different: do not infer full headroom from it.
     if (!telemetry["disk"].is_null() && disk.is_none())
-        || (!telemetry["temp"].is_null() && temp.is_none())
+        || (!telemetry["temp"].is_null() && cpu_temp.is_none())
     {
         return (nominal.min(1), "telemetry_invalid");
     }
@@ -289,6 +301,48 @@ mod tests {
         assert_eq!(recovered["hosts"][0]["effective_lanes"], 4);
         assert_eq!(recovered["hosts"][0]["active"], 3);
         assert_eq!(recovered["hosts"][0]["telemetry_fresh"], true);
+    }
+
+    #[test]
+    fn optional_gpu_temperature_shares_the_ceilings_only_when_reported() {
+        let at = 1_000_000;
+        let base = json!({"t":at,"mem":[16000.0,12000.0],"cpu":8.0,"load":1.0,"temp":50.0});
+        assert_eq!(capacity("performance", 4, &base, at), (4, "profile"));
+        let with = |gpu: Value| {
+            let mut t = base.clone();
+            t["gpu"] = gpu;
+            capacity("performance", 4, &t, at)
+        };
+        assert_eq!(
+            with(json!([{"index":0,"temperature_c":60.0}])),
+            (4, "profile")
+        );
+        assert_eq!(
+            with(json!([{"index":0,"temperature_c":60.0},{"index":1,"temperature_c":88.0}])),
+            (1, "memory_or_temperature")
+        );
+        assert_eq!(
+            with(json!([{"index":0,"temperature_c":96.0}])),
+            (0, "critical_pressure")
+        );
+        // Absent or unreadable GPU sensors never block nor relax limits.
+        assert_eq!(
+            with(json!([{"index":0,"temperature_c":null}])),
+            (4, "profile")
+        );
+        assert_eq!(
+            with(json!([{"index":0,"temperature_c":500.0}])),
+            (4, "profile")
+        );
+        assert_eq!(with(json!("x")), (4, "profile"));
+        // CPU pressure is never masked by a cool GPU.
+        let mut hot = base.clone();
+        hot["temp"] = json!(96.0);
+        hot["gpu"] = json!([{"index":0,"temperature_c":40.0}]);
+        assert_eq!(
+            capacity("performance", 4, &hot, at),
+            (0, "critical_pressure")
+        );
     }
 
     #[test]
