@@ -2843,11 +2843,36 @@ async fn api(a: &Ax, m: &Method, p: &str, q: &str, b: Value) -> Response<Body> {
         },
         ("GET", "/api/job") => {
             let id: i64 = qv("id").parse().unwrap_or(0);
-            match a.db.one("select * from jobs where id=?", pa![id]) {
-                Some(j) => js(
-                    json!({"id": j["id"], "repo": j["repo"], "num": j["num"], "kind": j["kind"], "work_class": work_class(&j), "title": j["title"], "url": j["url"], "st": j["st"], "why": j["why"], "schedule": a.db.one("select manual_priority,retry_after,retry_reason from job_schedule where job=?",pa![id]), "adaptive_route": j["d"]["adaptive_route"], "schedule_editable": j["st"]=="ready" && j["kind"]=="fix" && j["d"]["rs"]!=true && j["d"]["rp"]!=true && !a.lk.lock().unwrap().contains(&id), "dependencies": a.db.all("select d.prerequisite,j.st,p.st pr_state from job_dependencies d left join jobs j on j.id=d.prerequisite left join prs p on p.repo=j.repo and p.num=j.pr where d.job=? order by d.prerequisite",pa![id]), "failure": j["d"]["failure"], "pt": j["d"]["pt"], "pb": j["d"]["pb"], "df": j["d"]["df"], "proof": j["d"]["proof"], "known": j["d"]["known"], "h": j["d"]["h"], "ext": external_job_source(&j), "cost": a.db.one("select sum(case when sub=0 then usd end) usd, sum(case when sub=1 then usd end) val, sum(tin+tcw+tcr) ti, sum(tout) tou, count(*) n from cost where job=?", pa![id]), "ev": a.db.all("select t,w,m from ev where j=? order by id desc limit 80", pa![id])}),
-                ),
-                None => er(StatusCode::NOT_FOUND, "no such job"),
+            // F08.2: a read failure is 503, never "no such job" or "no decision".
+            let rows = match a.db.try_all("select * from jobs where id=?", pa![id]) {
+                Ok(rows) => rows,
+                Err(_) => {
+                    return er(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "job could not be read; retry when the database recovers",
+                    )
+                }
+            };
+            match rows.as_slice() {
+                [j] => {
+                    let (route, route_status) = match j["d"].get("adaptive_route") {
+                        None | Some(Value::Null) => (Value::Null, "none"),
+                        Some(r) if r.is_object() && r["model"].is_string() => {
+                            (r.clone(), "recorded")
+                        }
+                        Some(_) => {
+                            return er(
+                                StatusCode::SERVICE_UNAVAILABLE,
+                                "adaptive route record is unreadable",
+                            )
+                        }
+                    };
+                    js(
+                        json!({"id": j["id"], "repo": j["repo"], "num": j["num"], "kind": j["kind"], "work_class": work_class(j), "title": j["title"], "url": j["url"], "st": j["st"], "why": j["why"], "schedule": a.db.one("select manual_priority,retry_after,retry_reason from job_schedule where job=?",pa![id]), "adaptive_route": route, "adaptive_route_status": route_status, "schedule_editable": j["st"]=="ready" && j["kind"]=="fix" && j["d"]["rs"]!=true && j["d"]["rp"]!=true && !a.lk.lock().unwrap().contains(&id), "dependencies": a.db.all("select d.prerequisite,j.st,p.st pr_state from job_dependencies d left join jobs j on j.id=d.prerequisite left join prs p on p.repo=j.repo and p.num=j.pr where d.job=? order by d.prerequisite",pa![id]), "failure": j["d"]["failure"], "pt": j["d"]["pt"], "pb": j["d"]["pb"], "df": j["d"]["df"], "proof": j["d"]["proof"], "known": j["d"]["known"], "h": j["d"]["h"], "ext": external_job_source(j), "cost": a.db.one("select sum(case when sub=0 then usd end) usd, sum(case when sub=1 then usd end) val, sum(tin+tcw+tcr) ti, sum(tout) tou, count(*) n from cost where job=?", pa![id]), "ev": a.db.all("select t,w,m from ev where j=? order by id desc limit 80", pa![id])}),
+                    )
+                }
+                [] => er(StatusCode::NOT_FOUND, "no such job"),
+                _ => er(StatusCode::SERVICE_UNAVAILABLE, "job identity is ambiguous"),
             }
         }
         ("POST", "/api/act") => {
@@ -5185,6 +5210,109 @@ mod t {
         assert_eq!(request(json!(true)).await.status(), StatusCode::OK);
         assert!(a.lv.lock().unwrap().o.man);
         assert_eq!(a.db.kg("man"), json!(true));
+    }
+
+    #[tokio::test]
+    async fn job_detail_http_matches_the_persisted_route_and_separates_absence_from_failure() {
+        let db = crate::db::Db::mem();
+        let decision = json!({"model":"codex:","preferred":"cc:sonnet","reason":"historical_first_pass",
+            "samples":[{"model":"codex:","accepted":4,"attempts":5}],"excluded":[],
+            "cost_policy":"explicit_subscription_routes_only","history_evaluated":true});
+        let routed = db.jnew(
+            "o/r",
+            1,
+            "fix",
+            "routed",
+            "",
+            "ready",
+            "",
+            json!({"adaptive_route": decision.clone()}),
+            None,
+            0.0,
+        );
+        let plain = db.jnew(
+            "o/r",
+            2,
+            "fix",
+            "plain",
+            "",
+            "ready",
+            "",
+            json!({}),
+            None,
+            0.0,
+        );
+        let a = std::sync::Arc::new(crate::app::App::new(
+            db,
+            std::env::temp_dir(),
+            1,
+            "x".into(),
+        ));
+        let get = |id: i64| {
+            let a = a.clone();
+            async move {
+                let response = api(
+                    &a,
+                    &Method::GET,
+                    "/api/job",
+                    &format!("id={id}"),
+                    Value::Null,
+                )
+                .await;
+                let status = response.status();
+                let bytes = to_bytes(response.into_body(), 1 << 20).await.unwrap();
+                (
+                    status,
+                    serde_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null),
+                )
+            }
+        };
+        // 200 with the exact persisted decision.
+        let (status, body) = get(routed).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["adaptive_route"], decision);
+        assert_eq!(body["adaptive_route_status"], "recorded");
+        let stored: Value = serde_json::from_str(
+            &a.db
+                .0
+                .lock()
+                .unwrap()
+                .query_row(
+                    "select json_extract(d,'$.adaptive_route') from jobs where id=?",
+                    [routed],
+                    |r| r.get::<_, String>(0),
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(body["adaptive_route"], stored);
+        // 200 without a decision is legitimate absence, not an error.
+        let (status, body) = get(plain).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body["adaptive_route"].is_null());
+        assert_eq!(body["adaptive_route_status"], "none");
+        // 404 only for a job that does not exist.
+        assert_eq!(get(plain + 100).await.0, StatusCode::NOT_FOUND);
+        // 503 for an unreadable decision record or job row.
+        a.db.run(
+            r#"update jobs set d='{"adaptive_route":"x"}' where id=?"#,
+            pa![plain],
+        );
+        assert_eq!(get(plain).await.0, StatusCode::SERVICE_UNAVAILABLE);
+        a.db.run("update jobs set d='{' where id=?", pa![plain]);
+        assert_eq!(get(plain).await.0, StatusCode::SERVICE_UNAVAILABLE);
+        a.db.0
+            .lock()
+            .unwrap()
+            .execute_batch("alter table jobs rename to unavailable_jobs")
+            .unwrap();
+        assert_eq!(get(routed).await.0, StatusCode::SERVICE_UNAVAILABLE);
+        a.db.0
+            .lock()
+            .unwrap()
+            .execute_batch("alter table unavailable_jobs rename to jobs")
+            .unwrap();
+        assert_eq!(get(routed).await.0, StatusCode::OK);
     }
 
     #[tokio::test]
