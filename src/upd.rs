@@ -787,6 +787,22 @@ pub fn export_recovery(source: &Path, destination: &Path) -> std::io::Result<()>
     Ok(())
 }
 
+// A second SQLite connection reserves the writer slot without preventing the
+// existing read connection from producing a logical VACUUM INTO snapshot.
+// Keep the reservation until binary replacement is complete.
+fn reserve_database_writer(path: &Path) -> std::io::Result<rusqlite::Connection> {
+    let c = rusqlite::Connection::open_with_flags(
+        path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
+    )
+    .map_err(std::io::Error::other)?;
+    c.busy_timeout(Duration::ZERO)
+        .map_err(std::io::Error::other)?;
+    c.execute_batch("begin immediate")
+        .map_err(std::io::Error::other)?;
+    Ok(c)
+}
+
 /// Installs the hash-verified staged binary, preserving the previous executable.
 pub fn install(a: &Ax) -> std::io::Result<()> {
     let (url, key) = channel().map_err(std::io::Error::other)?;
@@ -799,6 +815,7 @@ pub fn install(a: &Ax) -> std::io::Result<()> {
             "staged update does not match the signed checksum",
         ));
     }
+    let _writer = reserve_database_writer(&a.dd.join("office.db"))?;
     replace_verified_update(a, &bin, &f0)
 }
 
@@ -937,6 +954,33 @@ pub fn cleanup(_me: &Path) {}
 mod t {
     use super::*;
     use ed25519_dalek::{Signer, SigningKey};
+
+    #[test]
+    fn update_writer_reservation_allows_snapshot_but_rejects_other_writers() {
+        let root = std::env::temp_dir().join(format!(
+            "apollo-update-writer-{}",
+            hex::encode(rand::random::<[u8; 16]>())
+        ));
+        let _cleanup = crate::test_support::TempDirGuard::new(root.clone());
+        std::fs::create_dir(&root).unwrap();
+        let path = root.join("office.db");
+        let c = rusqlite::Connection::open(&path).unwrap();
+        c.busy_timeout(Duration::ZERO).unwrap();
+        c.execute_batch("pragma journal_mode=wal; create table fixture(value integer); insert into fixture values(1);").unwrap();
+        let reservation = reserve_database_writer(&path).unwrap();
+        assert!(reserve_database_writer(&path).is_err());
+        assert!(c.execute("insert into fixture values(2)", []).is_err());
+        let snapshot = root.join("snapshot.db");
+        c.execute("vacuum into ?1", [snapshot.to_str().unwrap()])
+            .unwrap();
+        let copy = rusqlite::Connection::open(&snapshot).unwrap();
+        let value: i64 = copy
+            .query_row("select value from fixture", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(value, 1);
+        drop(reservation);
+        assert_eq!(c.execute("insert into fixture values(2)", []).unwrap(), 1);
+    }
 
     #[test]
     fn rollback_restores_previous_binary_without_consuming_the_backup() {
