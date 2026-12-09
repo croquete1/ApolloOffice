@@ -63,6 +63,13 @@ enum C {
     Autostart { on: String },
     #[command(about = "Short status")]
     Status,
+    #[command(about = "Export a verified update recovery pair to a new directory")]
+    RecoverUpdate {
+        #[arg(long)]
+        backup: PathBuf,
+        #[arg(long)]
+        destination: PathBuf,
+    },
     #[command(hide = true)]
     Mcp { port: u16, token: String },
 }
@@ -140,6 +147,14 @@ async fn main() -> anyhow::Result<()> {
                 "{}",
                 sys::autostart(on == "on", &me, &dd, a.port).map_err(anyhow::Error::msg)?
             );
+            return Ok(());
+        }
+        Some(C::RecoverUpdate {
+            backup,
+            destination,
+        }) => {
+            upd::export_recovery(&backup, &destination)?;
+            println!("Recovery pair exported to {}", destination.display());
             return Ok(());
         }
         Some(C::Status) => {
