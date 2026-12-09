@@ -113,10 +113,53 @@ class Handler(SimpleHTTPRequestHandler):
     }
     return false;
   }
-  function verify() {
+  // Controllable clock: the probe can advance performance.now() to prove
+  // that, with motion off, elapsed time no longer moves the scene.
+  var realNow = performance.now.bind(performance), clockOffset = 0;
+  performance.now = function () { return realNow() + clockOffset; };
+  // Count redraws of the visible canvas (one drawImage per rendered frame).
+  window.__aoDraws = 0;
+  var drawImage = CanvasRenderingContext2D.prototype.drawImage;
+  CanvasRenderingContext2D.prototype.drawImage = function () {
+    if (this.canvas && this.canvas.id === "cv") window.__aoDraws++;
+    return drawImage.apply(this, arguments);
+  };
+  // Fingerprint of the live raster, to tell a moving scene from a still one.
+  function rasterHash(canvas) {
+    var pixels = canvas.getContext("2d").getImageData(0, 0, canvas.width, canvas.height).data;
+    var h = 0;
+    for (var i = 0; i < pixels.length; i += 4 * 7) {
+      h = (h * 31 + pixels[i] * 3 + pixels[i + 1] * 5 + pixels[i + 2]) >>> 0;
+    }
+    return h;
+  }
+  function verify(motion) {
     var errors = [];
     function assert(value, message) { if (!value) errors.push(message); }
     try {
+      // F15.1: active movements. With motion on the scene animates; the
+      // motion toggle stops the per-frame redraw.
+      assert(motion && motion.moving[0] !== motion.moving[1],
+             "O canvas não animou com o movimento ligado " + JSON.stringify(motion));
+      // With motion off, advancing the clock 10 s between two slow redraws
+      // leaves the scene identical (handoff flights and moods, which follow
+      // real time by design, have expired by then).
+      assert(motion && motion.still && motion.still.length >= 2 &&
+             motion.still.some(function (p) { return p[0] === p[1]; }),
+             "O canvas continuou a animar com o movimento desligado " + JSON.stringify(motion));
+      var modes = {};
+      document.querySelectorAll(".ao-station[data-role]").forEach(function (el) {
+        modes[el.dataset.role] = el.dataset.mode;
+      });
+      if (window.__AO_SMOKE_ACTIVE__) {
+        assert(modes.fixer === "work", "O posto do Fixer não está em trabalho (" + modes.fixer + ")");
+        assert(Object.keys(modes).every(function (r) { return r === "fixer" || modes[r] !== "work"; }),
+               "Um agente parado aparece em trabalho");
+      } else {
+        assert(Object.keys(modes).length === 10 &&
+               Object.keys(modes).every(function (r) { return modes[r] !== "work"; }),
+               "Em repouso, um posto aparece em trabalho");
+      }
       var app = document.getElementById("aoControlRoom");
       var canvas = document.getElementById("cv");
       var office = document.querySelector(".ao-office");
@@ -275,6 +318,43 @@ class Handler(SimpleHTTPRequestHandler):
     report.open("GET", "/__ao_smoke_result?value=" + encodeURIComponent(result), false);
     report.send(null);
   }
+  // Frames arrive irregularly under virtual time: poll for a change instead
+  // of trusting fixed delays.
+  function sampleMotion() {
+    var cv = document.getElementById("cv");
+    if (!cv || !cv.width) { verify(null); return; }
+    var first = rasterHash(cv), motion = {moving: [first]}, t0 = Date.now();
+    (function waitMove() {
+      var h = rasterHash(cv);
+      if (h !== first || Date.now() - t0 >= 3000) {
+        motion.moving.push(h);
+        window.AO.pixelMotion = false;
+        // Pairs of consecutive slow redraws, 10 s of clock apart. Two pairs:
+        // the wall-clock minute shown on the board may tick during one.
+        motion.still = [];
+        clockOffset += 20000;
+        function nextDraw(done) {
+          var n = window.__aoDraws, started = Date.now();
+          (function wait() {
+            if (window.__aoDraws > n || Date.now() - started > 4000) done(window.__aoDraws > n);
+            else setTimeout(wait, 50);
+          })();
+        }
+        function pair(left) {
+          nextDraw(function () {
+            var a = rasterHash(cv);
+            clockOffset += 10000;
+            nextDraw(function (drew) {
+              motion.still.push([a, drew ? rasterHash(cv) : "no-redraw"]);
+              if (left > 1) pair(left - 1);
+              else { window.AO.pixelMotion = true; verify(motion); }
+            });
+          });
+        }
+        pair(2);
+      } else setTimeout(waitMove, 100);
+    })();
+  }
   var started = Date.now();
   (function waitForDashboard() {
     var ready = document.getElementById("aoControlRoom") &&
@@ -282,7 +362,7 @@ class Handler(SimpleHTTPRequestHandler):
       document.querySelector(".ao-office > #cv") &&
       canvasPainted(document.getElementById("cv")) &&
       document.getElementById("aoMetricWorkers").textContent.trim() !== "—";
-    if (ready || Date.now() - started >= 3500) verify();
+    if (ready || Date.now() - started >= 3500) sampleMotion();
     else setTimeout(waitForDashboard, 50);
   })();
 })();
@@ -365,7 +445,9 @@ def run_case(browser: str, active: bool, screenshot: Path | None = None,
             command = [browser, "--headless=new", "--no-sandbox", "--disable-gpu",
                        "--disable-dev-shm-usage", "--disable-background-networking",
                        "--no-first-run", "--no-default-browser-check", "--enable-logging=stderr",
-                       f"--user-data-dir={profile}", "--virtual-time-budget=4500",
+                       "--disable-renderer-backgrounding", "--disable-background-timer-throttling",
+                       "--disable-backgrounding-occluded-windows",
+                       f"--user-data-dir={profile}", "--virtual-time-budget=20000",
                        f"--window-size={viewport}", "--dump-dom", url]
             result = subprocess.run(command, capture_output=True, text=True, timeout=45)
             if result.returncode != 0:
