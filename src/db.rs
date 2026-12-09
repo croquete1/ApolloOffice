@@ -1166,11 +1166,7 @@ impl Db {
     pub fn try_all(&self, s: &str, p: P) -> rusqlite::Result<Vec<Value>> {
         let c = self.0.lock().unwrap();
         let mut st = c.prepare_cached(s)?;
-        let names = st
-            .column_names()
-            .iter()
-            .map(|v| v.to_string())
-            .collect::<Vec<_>>();
+        let names = st.column_names().map(|v| v.to_string()).collect::<Vec<_>>();
         let rows = st.query_map(params_from_iter(p.iter().map(|x| x.as_ref())), |r| {
             let mut row = Map::new();
             for (i, key) in names.iter().enumerate() {
@@ -1567,7 +1563,7 @@ impl Db {
                 return vec![];
             }
         };
-        let n: Vec<String> = st.column_names().iter().map(|x| x.to_string()).collect();
+        let n: Vec<String> = st.column_names().map(|x| x.to_string()).collect();
         let r = st.query_map(params_from_iter(p.iter().map(|x| x.as_ref())), |r| {
             let mut m = Map::new();
             for (i, k) in n.iter().enumerate() {
