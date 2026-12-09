@@ -1133,7 +1133,10 @@ async fn hxr(
     } else {
         String::new()
     };
-    let diagnostic = format!("APOLLO_PRIORITY_{}:", hex::encode(rand::random::<[u8; 16]>()));
+    let diagnostic = format!(
+        "APOLLO_PRIORITY_{}:",
+        hex::encode(rand::random::<[u8; 16]>())
+    );
     let priority = jobs(a, &h).replace("Apollo Office: worker ", &format!("{diagnostic} "));
     let i = format!("{PRE}{priority}{npm_env}{body}");
     let mut command: Vec<String> = if h.dk {
@@ -2038,9 +2041,11 @@ mod t {
         );
         assert!(
             !calls.contains("State.Running")
-                && !calls.lines().any(|l| ["start", "run", "create", "rm", "exec", "info"]
-                    .iter()
-                    .any(|op| l.starts_with(&format!("{op} ")))),
+                && !calls
+                    .lines()
+                    .any(|l| ["start", "run", "create", "rm", "exec", "info"]
+                        .iter()
+                        .any(|op| l.starts_with(&format!("{op} ")))),
             "refused at the identity inspection, before any reuse: {calls}"
         );
     }
