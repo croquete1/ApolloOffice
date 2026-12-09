@@ -9,7 +9,6 @@ from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
-import shutil
 import signal
 import sqlite3
 import subprocess
@@ -20,6 +19,17 @@ import uuid
 
 HEAD = "a" * 40
 BODY = "Fixture reply\n\n<!-- apollo-office-reply:fixture -->"
+
+
+def stage_binary(source, target):
+    """Copy the daemon binary in a child process.
+
+    A write descriptor held by this multi-threaded process can be inherited by
+    a concurrent fork in another scenario; exec of the copy then fails with
+    ETXTBSY ("Text file busy"). cp owns the only write descriptor and has
+    exited before the copy runs.
+    """
+    subprocess.run(["cp", "-p", "--", str(source), str(target)], check=True)
 
 
 def fake_gh():
@@ -301,7 +311,7 @@ def scenario(source_binary, accepted, cursor_restart=False):
     with acceptance_directory(prefix="apollo-watcher-") as directory:
         root = Path(directory)
         binary = root / "apollo-office"
-        shutil.copy2(source_binary, binary)
+        stage_binary(source_binary, binary)
         home = root / "home"
         home.mkdir()
         gh = root / "gh"
@@ -525,7 +535,7 @@ def pagination_scenario(source_binary):
     with acceptance_directory(prefix="apollo-watcher-pagination-") as directory:
         root = Path(directory)
         binary = root / "apollo-office"
-        shutil.copy2(source_binary, binary)
+        stage_binary(source_binary, binary)
         home = root / "home"
         home.mkdir()
         gh = root / "gh"
@@ -601,7 +611,7 @@ def scout_pagination_scenario(source_binary):
     with acceptance_directory(prefix="apollo-scout-pagination-") as directory:
         root = Path(directory)
         binary = root / "apollo-office"
-        shutil.copy2(source_binary, binary)
+        stage_binary(source_binary, binary)
         (root / "home").mkdir()
         gh = root / "gh"
         gh.write_text(f"#!{sys.executable}\nimport runpy,sys\nsys.argv.insert(1, '--fake-gh')\nrunpy.run_path({str(Path(__file__).resolve())!r}, run_name='__main__')\n")

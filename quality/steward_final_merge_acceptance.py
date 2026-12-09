@@ -5,7 +5,6 @@ from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
-import shutil
 import subprocess
 import sys
 import uuid
@@ -22,6 +21,17 @@ TRACKED_REBASE_VIEW_FIELDS = (
     "number,state,mergeable,title,url,isDraft,headRefOid,baseRefOid,baseRefName,"
     "updatedAt,headRepositoryOwner,headRepository,headRefName"
 )
+
+
+def stage_binary(source, target):
+    """Copy the daemon binary in a child process.
+
+    A write descriptor held by this multi-threaded process can be inherited by
+    a concurrent fork in another scenario; exec of the copy then fails with
+    ETXTBSY ("Text file busy"). cp owns the only write descriptor and has
+    exited before the copy runs.
+    """
+    subprocess.run(["cp", "-p", "--", str(source), str(target)], check=True)
 
 
 def revoke_fixture_merge_policy(root, record):
@@ -438,7 +448,7 @@ def scenario(source_binary, lost=False, revoke=False, failure=None, negative_gro
     with acceptance_directory(prefix="apollo-final-merge-") as directory:
         root = Path(directory)
         binary = root / "apollo-office"
-        shutil.copy2(source_binary, binary)
+        stage_binary(source_binary, binary)
         (root / "home").mkdir()
         gh = root / "gh"
         gh.write_text(f"#!{sys.executable}\nimport runpy,sys\nsys.path.insert(0, {str(Path(__file__).resolve().parent)!r})\nsys.argv.insert(1, '--fake-gh')\nrunpy.run_path({str(Path(__file__).resolve())!r}, run_name='__main__')\n")
