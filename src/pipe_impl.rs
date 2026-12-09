@@ -10147,7 +10147,7 @@ impl IdleCacheGuard {
                 return None;
             }
         }
-        drop(setup);
+        std::mem::drop(setup);
         Self::claim_target(a, target)
     }
 

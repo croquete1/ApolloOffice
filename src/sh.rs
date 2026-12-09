@@ -876,12 +876,7 @@ async fn maintain_isolated_npm_caches_with_limit(a: &App, h: &Ho, limit_kib: u64
     }
     let mut result = Out::default();
     for repo in repos {
-        let out = hraw(
-            h,
-            &isolated_cache_maintenance_script(&repo, limit_kib),
-            180,
-        )
-        .await;
+        let out = hraw(h, &isolated_cache_maintenance_script(&repo, limit_kib), 180).await;
         if out.c != 0 {
             result.c = out.c;
             result.e = "isolated npm cache maintenance refused or failed".into();
