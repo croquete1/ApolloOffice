@@ -618,21 +618,18 @@ fn backup_update_database(a: &Ax) -> std::io::Result<PathBuf> {
     let name = path
         .to_str()
         .ok_or_else(|| std::io::Error::other("backup path is not UTF-8"))?;
-    let c = a
-        .db
-        .0
-        .lock()
-        .map_err(|_| std::io::Error::other("database lock unavailable"))?;
+    let c =
+        a.db.0
+            .lock()
+            .map_err(|_| std::io::Error::other("database lock unavailable"))?;
     let version: i64 = c
         .pragma_query_value(None, "user_version", |r| r.get(0))
         .map_err(std::io::Error::other)?;
     c.execute("VACUUM INTO ?1", [name])
         .map_err(std::io::Error::other)?;
-    let check = rusqlite::Connection::open_with_flags(
-        &path,
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-    )
-    .map_err(std::io::Error::other)?;
+    let check =
+        rusqlite::Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .map_err(std::io::Error::other)?;
     let integrity: String = check
         .query_row("pragma quick_check", [], |r| r.get(0))
         .map_err(std::io::Error::other)?;
@@ -765,14 +762,21 @@ mod t {
         let _cleanup = crate::test_support::TempDirGuard::new(root.clone());
         std::fs::create_dir(&root).unwrap();
         let data = root.join("data");
-        let me = root.join(if cfg!(windows) { "office.exe" } else { "office" });
+        let me = root.join(if cfg!(windows) {
+            "office.exe"
+        } else {
+            "office"
+        });
         let staged = root.join("staged.bin");
         std::fs::write(&me, b"old executable").unwrap();
         std::fs::write(&staged, b"new executable").unwrap();
         // Force backup-directory creation to fail before binary replacement.
         std::fs::write(&data, b"not a directory").unwrap();
         let a = std::sync::Arc::new(crate::app::App::new(
-            crate::db::Db::mem(), data.clone(), 1, me.clone(),
+            crate::db::Db::mem(),
+            data.clone(),
+            1,
+            me.clone(),
         ));
         assert!(replace_verified_update(&a, b"new executable", &staged).is_err());
         assert_eq!(std::fs::read(&me).unwrap(), b"old executable");
@@ -783,30 +787,41 @@ mod t {
         let db = crate::db::Db::open(&data.join("office.db")).unwrap();
         {
             let c = db.0.lock().unwrap();
-            c.execute("insert into rp(full,trust) values('o/r','untrusted')", []).unwrap();
+            c.execute("insert into rp(full,trust) values('o/r','untrusted')", [])
+                .unwrap();
             c.pragma_update(None, "user_version", 17).unwrap();
         }
-        let a = std::sync::Arc::new(crate::app::App::new(
-            db, data.clone(), 1, me.clone(),
-        ));
+        let a = std::sync::Arc::new(crate::app::App::new(db, data.clone(), 1, me.clone()));
         replace_verified_update(&a, b"new executable", &staged).unwrap();
         assert_eq!(std::fs::read(&me).unwrap(), b"new executable");
         assert_eq!(
-            std::fs::read(me.with_extension(if cfg!(windows) { "old.exe" } else { "old" })).unwrap(),
+            std::fs::read(me.with_extension(if cfg!(windows) { "old.exe" } else { "old" }))
+                .unwrap(),
             b"old executable"
         );
         assert!(!staged.exists());
         let backups: Vec<_> = std::fs::read_dir(&data)
             .unwrap()
             .map(|entry| entry.unwrap().path())
-            .filter(|path| path.file_name().unwrap().to_string_lossy().starts_with("update-backup-"))
+            .filter(|path| {
+                path.file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with("update-backup-")
+            })
             .collect();
         assert_eq!(backups.len(), 1);
         let c = rusqlite::Connection::open_with_flags(
-            backups[0].join("office.db"), rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-        ).unwrap();
-        let tier: String = c.query_row("select trust from rp where full='o/r'", [], |r| r.get(0)).unwrap();
-        let version: i64 = c.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
+            backups[0].join("office.db"),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        let tier: String = c
+            .query_row("select trust from rp where full='o/r'", [], |r| r.get(0))
+            .unwrap();
+        let version: i64 = c
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap();
         assert_eq!(tier, "untrusted");
         assert_eq!(version, 17);
     }
