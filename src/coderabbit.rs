@@ -173,7 +173,7 @@ async fn bounded_body(mut response: reqwest::Response, limit: usize) -> Result<S
 
 async fn public_json(client: &reqwest::Client, endpoint: &str) -> Result<Value, String> {
     let raw = read_public(client, endpoint, METADATA_BYTES).await?;
-    serde_json::from_str(&raw).map_err(|_| "invalid public GitHub metadata".into())
+    crate::codex_usage::unique_json(&raw).map_err(|_| "invalid public GitHub metadata".into())
 }
 
 fn count_matches(before: &Value, after: &Value, collected: usize) -> bool {
@@ -209,7 +209,8 @@ fn accept_page(
     if *bytes > MAX_BYTES {
         return Err("CodeRabbit comment byte budget exceeded".into());
     }
-    let page: Vec<Value> = serde_json::from_str(raw).map_err(|_| "invalid comment page")?;
+    let parsed = crate::codex_usage::unique_json(raw).map_err(|_| "invalid comment page")?;
+    let page = parsed.as_array().ok_or("invalid comment page")?;
     if page.len() > PAGE_SIZE {
         return Err("invalid comment page size".into());
     }
@@ -222,7 +223,7 @@ fn accept_page(
         if !ids.insert(id) {
             return Err("comment inventory changed during pagination".into());
         }
-        rows.push(row);
+        rows.push(row.clone());
     }
     Ok(complete)
 }
@@ -326,7 +327,7 @@ fn classify(rows: &[Value], reviews: &[Value], head: &str) -> Value {
                 if markers.len() == 1 {
                     if let Some((raw, _)) = body[markers[0].0 + COVERAGE.len()..].split_once("-->")
                     {
-                        if let Ok(coverage) = serde_json::from_str::<Value>(raw.trim()) {
+                        if let Ok(coverage) = crate::codex_usage::unique_json(raw.trim()) {
                             let source = coverage["sourceCommitId"].as_str().unwrap_or("");
                             let covered = coverage["coveredCommitId"].as_str().unwrap_or("");
                             if coverage["kind"] == "reviewed"
@@ -358,10 +359,10 @@ fn classify(rows: &[Value], reviews: &[Value], head: &str) -> Value {
             .as_str()
             .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
         else {
-            continue;
+            return json!({"state":"unknown","head":head});
         };
         let Some(id) = review["id"].as_u64().filter(|n| *n > 0) else {
-            continue;
+            return json!({"state":"unknown","head":head});
         };
         let tied_summary = latest
             .as_mut()
@@ -1524,7 +1525,7 @@ pub(crate) async fn request_reviews(a: &crate::app::Ax, repo: &str, listed: &[Va
         let form = format!("body={body}");
         let posted = gh(&["api", "--method", "POST", &endpoint, "-f", &form], 60).await;
         let comment = match posted {
-            Ok(output) => serde_json::from_str::<Value>(&output).ok(),
+            Ok(output) => crate::codex_usage::unique_json(&output).ok(),
             Err(_) => None,
         };
         let confirmed = comment.as_ref().filter(|value| {
@@ -2557,6 +2558,27 @@ mod tests {
         ));
         assert_eq!(classify(&[malformed], &[], HEAD)["state"], "unknown");
     }
+    #[test]
+    fn ambiguous_external_evidence_cannot_establish_review_or_absence() {
+        let mut summary = row(HEAD);
+        summary["body"] = json!(format!(
+            "<!-- coderabbit-ai-generated:v1 -->\n<!-- This is an auto-generated comment: summarize by coderabbit.ai -->\n{COVERAGE}{{\"sourceCommitId\":\"{OLD}\",\"sourceCommitId\":\"{HEAD}\",\"coveredCommitId\":\"{HEAD}\",\"kind\":\"reviewed\"}} -->"
+        ));
+        assert_eq!(classify(&[summary], &[], HEAD)["state"], "unknown");
+        let mut malformed = review(44, HEAD, "2026-11-24T12:24:00Z");
+        malformed["submitted_at"] = Value::Null;
+        assert_eq!(
+            classify(&[row(HEAD)], &[malformed.clone()], HEAD)["state"],
+            "unknown"
+        );
+        assert_eq!(classify(&[], &[malformed], HEAD)["state"], "unknown");
+        let (mut rows, mut ids, mut bytes) = (Vec::new(), BTreeSet::new(), 0);
+        let raw = r#"[{"id":7,"user":{"id":1,"id":136622811}}]"#;
+        assert!(accept_page(&mut rows, &mut ids, &mut bytes, raw).is_err());
+        assert!(rows.is_empty());
+        assert!(ids.is_empty());
+    }
+
     #[test]
     fn newer_skipped_summary_supersedes_old_coverage() {
         let mut skipped = row(HEAD);
