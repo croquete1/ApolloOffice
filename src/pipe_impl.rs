@@ -2,7 +2,7 @@ use crate::ai::{ask, p as P, wrap, Ask};
 use crate::app::{drop, e, sl, Ax, Rn, R, X};
 use crate::db::{now, Job};
 use crate::pa;
-use crate::sh::{gh, ghj, hb, hbid, ho, hosts, hx, q, Out};
+use crate::sh::{gh, ghj, hb, hbid, ho, hosts, q, Out};
 use regex::Regex;
 use serde_json::{json, Value};
 use std::collections::{BTreeSet, HashSet};
