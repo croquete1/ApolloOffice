@@ -52,6 +52,12 @@ jobs:
         if: runner.os == 'Linux'
         run: cargo fmt --all -- --check
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+      - name: Dependency advisories (RustSec)
+        if: runner.os == 'Linux'
+        timeout-minutes: 10
+        run: |
+          cargo install cargo-audit --version 0.23.0 --locked
+          cargo audit --deny warnings --ignore RUSTSEC-2026-0543
       - name: Clippy
         if: runner.os == 'Linux'
         run: cargo clippy --locked --all-targets -- -D warnings
