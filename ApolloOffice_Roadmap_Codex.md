@@ -140,7 +140,7 @@
 | CI #484 | [47683310953](https://github.com/croquete1/ApolloOffice/actions/runs/47683310953) verde Ubuntu/Windows; [pós-merge 47684968616](https://github.com/croquete1/ApolloOffice/actions/runs/47684968616) em execução na observação; gate obrigatório |
 | Outras PRs | #483/#484 integradas |
 | Reviews | #484 sem threads/reviews externas; CodeRabbit skipped |
-| Estado oficial | 34/44, 13/17 fases (09/12/2026, auditoria da #528): F12.1 fechada (main `7094c79`, pós-merge 48275649383); F16.1 candidata. Ver docs/operational-roadmap.md |
+| Estado oficial | 36/44, 14/17 fases (09/12/2026, auditorias da #528–#530; condicionado ao CI pós-merge da #529): F12.1 (`7094c79`), F15.1 (`73ddc6b`) e F16.1 (#529) fechadas; F16.1 observacional. Ver docs/operational-roadmap.md |
 | Worktree F07 | `codex/f07-observed-reservations-20261204`, HEAD `f6af598`, 34 commits atrás de main; alterações locais preservadas e ainda sem PR |
 | Toolchain e gates locais F07 | Rust 1.100.1; Rustfmt, Clippy, release, Rust 660/0/1 ignorado e E2E 2/2; Node 147/147. Python `quality` (99: 7 falhas, 23 erros, 8 ignorados) e adapters/OpenCode (9 erros) não passam no Windows; são Linux-only no workflow e falham aqui por `resource`, `UnixStreamServer` e diferenças CRLF/config |
 | Armazenamento | `dev-maintenance` reportou estado `ok`; os postflights limparam 0 bytes e preservaram caches/worktrees |
@@ -318,7 +318,7 @@ Preservar política e regressões. F11/F06/F07 mantêm os seus próprios limites
 
 ### F15 / P2 — Dashboard operacional (2/3)
 
-- [ ] **F15.1** Preservar a interface atual visual e funcional; regressão desktop/mobile, canvas, disposição, personagens, animações, navegação e ações; não integrar #47.
+- [x] **F15.1** Preservar a interface atual visual e funcional; regressão desktop/mobile, canvas, disposição, personagens, animações, navegação e ações; não integrar #47.
 - [x] **F15.2** Mostrar próxima tarefa elegível, dependências, bloqueios, quota, cooldown, razões de seleção, histórico e tempos por fase; dados reais ou desconhecidos.
 - [x] **F15.3** Não redesenhar, remover, ocultar ou substituir a interface existente dos agentes; não adicionar personagens/cenários/animações sem autorização expressa.
 
@@ -326,7 +326,7 @@ Preservar política e regressões. F11/F06/F07 mantêm os seus próprios limites
 
 ### F16 / P2 — Métricas e validação (0/3)
 
-- [ ] **F16.1** Produtividade por repo/modelo, primeira passagem, tempo por fase, taxa de merge e custo por correção validada; distinguir contagens/amostras; comparar baseline e medições.
+- [x] **F16.1** Produtividade por repo/modelo, primeira passagem, tempo por fase, taxa de merge e custo por correção validada; distinguir contagens/amostras; comparar baseline e medições.
 - [ ] **F16.2** Gates Rustfmt, Clippy, Rust, Node, Python quality/adapters, Chromium desktop/mobile, Docker real e fornecedores autorizados.
 - [ ] **F16.3** Sem versão assinada sem gates, backup, drain, validação de instalação e rollback; não concluir sem resultados.
 
