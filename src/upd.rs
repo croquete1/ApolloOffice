@@ -1084,8 +1084,10 @@ pub fn rollback_in_place(dd: &Path, me: &Path) -> std::io::Result<PathBuf> {
         "office.db-journal",
     ] {
         let path = dd.join(name);
-        if std::fs::symlink_metadata(&path).is_ok() {
-            std::fs::rename(&path, failed.join(name))?;
+        match std::fs::symlink_metadata(&path) {
+            Ok(_) => std::fs::rename(&path, failed.join(name))?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
         }
     }
     sync_dir(&failed)?;
