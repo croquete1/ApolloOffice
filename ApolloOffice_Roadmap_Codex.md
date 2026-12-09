@@ -8,7 +8,12 @@
 
 ## Continuidade operacional — atualizar a cada lote
 
-**Checkpoint de auditoria #545 (09/12/2026):** base `f4e5fade`, 39/44 critérios e 15/17 fases na main (#543). PR em draft, correções candidatas AUD-01/03 (marcador, identidade, sidecars e lock CLI), AUD-02 (Docker por ID, imagem/namespaces/volumes), AUD-04/05 (PRs únicas e custos), AUD-06 (prioridade e diagnósticos), AUD-07 (limpeza npm isolada), AUD-08 (reconciliação documental). F11.1/F12.1/F16.1/F16.3 sob revalidação. F12.2 permanece aberta, particularmente migração de volumes/Cargo/checkouts e perda SSH. Não publicar release enquanto F16.3 não for validada; #544 alertada. #540 independente. CI, Rustfmt, Clippy, testes integrais e pós-merge por confirmar; sem ferramenta Rust/Docker local e sem merge.
+**Auditoria #545 — checkpoint reconciliado com #546/#547 (09/12/2026).** Main de base `47cfcfc`: 40/44, 16/17 fases, F12.2 fechada no âmbito de migração, credenciais e perda de transporte comprovado pela #546 (push [48375482788](https://github.com/croquete1/ApolloOffice/actions/runs/48375482788)). O CI pós-merge de #547 [48380728180](https://github.com/croquete1/ApolloOffice/actions/runs/48380728180) estava em execução na observação. Não revogar o fecho documentado sem prova. #545 continua draft: [48366891555](https://github.com/croquete1/ApolloOffice/actions/runs/48366891555), HEAD `e67c3b6`, Windows aprovado; Ubuntu 897/2/7, falhas de prioridade e classificação de erro silencioso. Causa: PID da shell incorreto e diagnósticos da infraestrutura misturados com stderr do job. Corrigidos na candidata com PID correto e separação por marcador aleatório específico de chamada. Preservada supervisão de transporte, credenciais e testes da #546. Novo contentor criado sem arranque, validado por identidade/isolamento e só então iniciado; regressão de namespace deve ativar init para não mascarar a causa. Mantêm-se sob revalidação F11.1, F12.1, F16.1 e F16.3, sem alterar caixas oficiais. Migração Cargo/checkout e npm isolado têm âmbito delimitado; não confundir migração de imagem com eliminação de caches/volumes arbitrários. #544 não deve publicar release enquanto F16.3 da #545 não estiver comprovada. Testes do novo SHA pendentes; sem Rust/Docker local.
+
+
+**Checkpoint F12.2 fechada (09/12/2026):** #546 integrada em `47017de`, CI do HEAD 48372859283 verde (cinco provas reais Docker/SSH), pós-merge [48375482788](https://github.com/croquete1/ApolloOffice/actions/runs/48375482788) verde. 40/44 critérios, 16/17 fases; abertas F17.1–F17.4 (F17.1/F17.2 dependem de prova no painel CodeRabbit/app GitHub pelo proprietário).
+
+**Checkpoint F12.2 transporte/migração (09/12/2026):** candidata sobre `f4e5fad` (39/44, 15/17): watchdog de transporte nos comandos de jobs (stdin retido; EOF termina o job), cliente `ssh` sem segredos de worker, provas reais SSH (perda de ligação e cancelamento), Docker (migração de imagem sem perda, credenciais sintéticas, cancelamento de `docker exec`). Fecho de F12.2 depende do CI do HEAD e do pós-merge. F17.1–F17.4 continuam abertas.
 
 **Checkpoint de 09/12/2026 — #534/#535 integradas:** main `9be287c`; CI pós-merge 48311746125 e 48317140983 verdes. Checklist reconciliada nesta candidata #533: 37/44, 14/17; F12.2, F16.3 e F17.1–F17.5 abertas. F16.3: backup pré-instalação emparelhado com cópia do executável e recuperação sem ocultar falha de arranque; CI e aceitação de instalação/rollback pendentes. #532 integrada em `2f27edf` (CI PR 48321025328 verde, push 48331765550 aprovado); sem consumo CodeRabbit ou merge por histórico consultivo.
 
@@ -145,7 +150,7 @@
 | CI #484 | [47683310953](https://github.com/croquete1/ApolloOffice/actions/runs/47683310953) verde Ubuntu/Windows; [pós-merge 47684968616](https://github.com/croquete1/ApolloOffice/actions/runs/47684968616) em execução na observação; gate obrigatório |
 | Outras PRs | #483/#484 integradas |
 | Reviews | #484 sem threads/reviews externas; CodeRabbit skipped |
-| Estado oficial | 39/44, 15/17 fases (09/12/2026), main de base #543; F12.2 e F17.1–F17.4 abertas. #545 candidata: F11.1/F12.1/F16.1/F16.3 sob revalidação, sem novo fecho. |
+| Estado oficial | 38/44, 15/17 fases (09/12/2026): F16.3 fechada com aprovação do proprietário (#539 `a974c9a`, #541). Antes: F12.1, F15.1 e F16.1 fechadas (#529 em `423616b`, pós-merge 48290370617); F16.2 fechada (gates obrigatórios, main protegida com `enforce_admins`; fornecedores reais fora do âmbito), confirmada no pós-merge 48294675748. Ver docs/operational-roadmap.md |
 | Worktree F07 | `codex/f07-observed-reservations-20261204`, HEAD `f6af598`, 34 commits atrás de main; alterações locais preservadas e ainda sem PR |
 | Toolchain e gates locais F07 | Rust 1.100.1; Rustfmt, Clippy, release, Rust 660/0/1 ignorado e E2E 2/2; Node 147/147. Python `quality` (99: 7 falhas, 23 erros, 8 ignorados) e adapters/OpenCode (9 erros) não passam no Windows; são Linux-only no workflow e falham aqui por `resource`, `UnixStreamServer` e diferenças CRLF/config |
 | Armazenamento | `dev-maintenance` reportou estado `ok`; os postflights limparam 0 bytes e preservaram caches/worktrees |
@@ -196,17 +201,17 @@ A tabela resume a checklist oficial; os identificadores Fxx.y usados neste docum
 | F09 — Sincronização integral | P1 | 2/2 | Encerrada no âmbito definido |
 | F10 — Fila inteligente | P1 | 3/3 | Encerrada no âmbito definido |
 | F11 — Recursos adaptativos | P1 | 2/2 | F11.1 sob revalidação na #545 |
-| F12 — Isolamento | P1 | 1/2 | F12.1 sob revalidação na #545; F12.2 aberta |
+| F12 — Isolamento | P1 | 2/2 | Encerrada na #547; F12.1 sob revalidação na #545 |
 | F13 — Aprendizagem supervisionada | P2 | 2/2 | Concluída |
 | F14 — Perfis operacionais | P2 | 1/1 | Encerrada no âmbito definido |
 | F15 — Dashboard operacional | P2 | 3/3 | Encerrada no âmbito definido |
 | F16 — Métricas e validação | P2 | 3/3 | F16.1 e F16.3 sob revalidação na #545 |
-| F17 — CodeRabbit OSS e revisão externa | P1 | 1/5 | F17.5 fechada (#542); F17.1–F17.4 pendentes, dependências externas |
-| **Total oficial na main de base** | | **39/44** | **5 pendentes (11,4%); quatro sob revalidação** |
+| F17 — CodeRabbit OSS e revisão externa | P1 | 1/5 | F17.1–F17.4 abertas |
+| **Total oficial na main de base** | | **40/44** | **4 pendentes (9,1%); quatro sob revalidação** |
 
 ## 4. Checklist integral dos 44 critérios e execução proposta
 
-Os 39 itens marcados refletem a checklist oficial da main de base, com o âmbito de testes declarado. Os cinco restantes são objetivos a comprovar, não funcionalidades declaradas ausentes. Quatro critérios anteriormente fechados estão sob revalidação na #545; não confundir checklist publicada com aceitação desta candidata. As provas sugeridas abaixo são propostas de execução para Codex.
+Os 40 itens marcados refletem a checklist oficial da main de base, com o âmbito de testes declarado. Os quatro restantes são objetivos a comprovar. Quatro critérios anteriormente fechados estão sob revalidação na #545; não confundir checklist publicada com aceitação desta candidata.
 
 ### F01 / P0 — Integração seletiva upstream (4/4)
 
@@ -301,7 +306,7 @@ A4. Fechar a matriz de admissão, quota, aprovação e merge: identificar fronte
 
 **Trabalho:** recolher capacidades reais e distinguir ausência de zero; respeitar limites do host, daemon Docker e proprietário. Controlar admissão com histerese e reserva concorrente. Não matar jobs em curso para reduzir carga automaticamente. Testar pressão crescente/decrescente, métricas inválidas, hosts distintos, alteração manual e recuperação de capacidade. Preservar evidência F01 de manutenção sem recriação ativa.
 
-### F12 / P1 — Isolamento (1/2)
+### F12 / P1 — Isolamento (2/2)
 
 - [x] **F12.1** Separar workers por confiança; bloquear acesso cruzado a checkouts, segredos e caches executáveis; preservar caches de downloads seguras.
 - [ ] **F12.2** Docker real, SSH, credenciais, manutenção e migração sem perda de dados.
