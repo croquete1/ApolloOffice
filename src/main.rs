@@ -9,6 +9,7 @@ mod gh;
 mod goog;
 mod hunt_health;
 mod mcp;
+mod metrics;
 mod net;
 mod ntf;
 mod pipe;

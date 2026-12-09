@@ -1,0 +1,484 @@
+//! F16.1 operational metrics: productivity per repository and model, first
+//! pass, time per phase, merge rate and cost per validated fix, for a baseline
+//! window and the current one. Counts and samples are always reported apart
+//! from rates; unknown values (open phases, incomplete costs, jobs without a
+//! timeline) are counted separately and never read as zero.
+
+use rusqlite::params;
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
+
+const DAY: i64 = 86_400_000;
+/// Current window: the last 30 days. Baseline: from 90 to 30 days ago.
+pub const CURRENT_DAYS: i64 = 30;
+pub const BASELINE_DAYS: i64 = 60;
+/// A rate is compared between windows only with this many samples in each.
+pub const MIN_SAMPLES: i64 = 5;
+
+#[derive(Default, Clone)]
+struct Group {
+    jobs: i64,
+    first_samples: i64,
+    first_accepted: i64,
+    prs: i64,
+    merged: i64,
+    closed: i64,
+    open: i64,
+    pr_unknown: i64,
+    cost_known: i64,
+    cost_unknown: i64,
+    paid: f64,
+    sub: f64,
+}
+
+fn ratio(n: i64, d: i64) -> Value {
+    if d > 0 {
+        json!(n as f64 / d as f64)
+    } else {
+        Value::Null
+    }
+}
+
+impl Group {
+    fn json(&self, days: i64) -> Value {
+        json!({
+            "jobs": self.jobs,
+            "first_pass": {"samples": self.first_samples, "accepted": self.first_accepted,
+                           "rate": ratio(self.first_accepted, self.first_samples)},
+            "prs": {"opened": self.prs, "merged": self.merged, "closed": self.closed, "open": self.open,
+                    "unknown_state": self.pr_unknown,
+                    "decided": self.merged + self.closed,
+                    "merge_rate": ratio(self.merged, self.merged + self.closed)},
+            "validated_fixes": self.merged,
+            "validated_per_30d": json!(self.merged as f64 * 30.0 / days as f64),
+            "cost": {"validated_with_complete_cost": self.cost_known,
+                     "validated_with_unknown_cost": self.cost_unknown,
+                     "paid_usd_per_validated_fix":
+                         if self.cost_known > 0 { json!(self.paid / self.cost_known as f64) } else { Value::Null },
+                     "subscription_value_usd_per_validated_fix":
+                         if self.cost_known > 0 { json!(self.sub / self.cost_known as f64) } else { Value::Null }},
+        })
+    }
+}
+
+fn median(v: &mut [i64]) -> Option<i64> {
+    if v.is_empty() {
+        return None;
+    }
+    v.sort_unstable();
+    let m = v.len() / 2;
+    Some(if v.len() % 2 == 1 {
+        v[m]
+    } else {
+        (v[m - 1] + v[m]) / 2
+    })
+}
+
+/// Metrics of fix jobs created in `[from, to)`.
+fn window(c: &rusqlite::Connection, from: i64, to: i64) -> rusqlite::Result<Value> {
+    let days = (to - from) / DAY;
+    let mut groups: BTreeMap<(String, String), Group> = BTreeMap::new();
+    let mut st = c.prepare(
+        "select j.id, coalesce(j.repo,''),
+           (select f.model from fix_attempts f where f.job=j.id
+              order by (f.outcome='accepted') desc, f.id desc limit 1),
+           (select f.model from fix_attempts f where f.job=j.id and f.attempt=1
+              and f.finished is not null and f.outcome in ('accepted','rejected','failed')
+              order by f.id limit 1),
+           (select f.outcome from fix_attempts f where f.job=j.id and f.attempt=1
+              and f.finished is not null and f.outcome in ('accepted','rejected','failed')
+              order by f.id limit 1),
+           coalesce(j.pr,0), p.st,
+           (select count(*) from cost x where x.job=j.id),
+           (select count(*) from cost x where x.job=j.id and (x.usd is null
+              or x.state<>'settled' or x.usage_complete<>1)),
+           (select coalesce(sum(x.usd),0) from cost x where x.job=j.id and x.sub=0),
+           (select coalesce(sum(x.usd),0) from cost x where x.job=j.id and x.sub=1)
+         from jobs j left join prs p on p.repo=j.repo and p.num=j.pr
+         where j.kind='fix' and j.t0>=? and j.t0<?",
+    )?;
+    let mut ids = vec![];
+    let rows = st.query_map(params![from, to], |r| {
+        Ok((
+            r.get::<_, i64>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, Option<String>>(2)?,
+            r.get::<_, Option<String>>(3)?,
+            r.get::<_, Option<String>>(4)?,
+            r.get::<_, i64>(5)?,
+            r.get::<_, Option<String>>(6)?,
+            r.get::<_, i64>(7)?,
+            r.get::<_, i64>(8)?,
+            r.get::<_, f64>(9)?,
+            r.get::<_, f64>(10)?,
+        ))
+    })?;
+    for row in rows {
+        let (id, repo, model, first_model, first, pr, pr_st, cost_rows, cost_bad, paid, sub) = row?;
+        ids.push((id, repo.clone()));
+        // First pass belongs to the model of the first attempt: if model A
+        // fails and B fixes it, A's failure is never charged to B.
+        if let (Some(fm), Some(o)) = (first_model, first) {
+            let g = groups.entry((repo.clone(), fm)).or_default();
+            g.first_samples += 1;
+            g.first_accepted += i64::from(o == "accepted");
+        }
+        // Jobs, PRs and costs belong to the model whose candidate was accepted
+        // (else the last one tried).
+        let g = groups
+            .entry((repo, model.unwrap_or_else(|| "unknown".into())))
+            .or_default();
+        g.jobs += 1;
+        if pr > 0 {
+            g.prs += 1;
+            match pr_st.as_deref() {
+                Some("merged") => {
+                    g.merged += 1;
+                    // A job without cost rows has an unknown cost, not zero.
+                    if cost_rows > 0 && cost_bad == 0 {
+                        g.cost_known += 1;
+                        g.paid += paid;
+                        g.sub += sub;
+                    } else {
+                        g.cost_unknown += 1;
+                    }
+                }
+                Some("closed") => g.closed += 1,
+                Some("open") => g.open += 1,
+                // Not tracked or an unexpected state: unknown, not open.
+                _ => g.pr_unknown += 1,
+            }
+        }
+    }
+    // Time per phase: duration of each logged state until the next one.
+    let mut phases: BTreeMap<(String, String), Vec<i64>> = BTreeMap::new();
+    let mut open: BTreeMap<String, i64> = BTreeMap::new();
+    let mut history: BTreeMap<String, Value> = BTreeMap::new();
+    let mut log = c.prepare("select st, t, origin from job_phase_log where job=? order by id")?;
+    for (id, repo) in &ids {
+        let entries: Vec<(Option<String>, i64, String)> = log
+            .query_map([id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        // Complete: starts at creation. Partial: the job predates the log, so
+        // its first phase has no known start. None: no entry at all.
+        let kind = match entries.first() {
+            None => "none",
+            Some(e) if e.2 == "insert" => "complete",
+            Some(_) => "partial",
+        };
+        let h = history
+            .entry(repo.clone())
+            .or_insert_with(|| json!({"complete": 0, "partial": 0, "none": 0}));
+        h[kind] = json!(h[kind].as_i64().unwrap_or(0) + 1);
+        if entries.is_empty() {
+            continue;
+        }
+        for w in entries.windows(2) {
+            let phase = w[0].0.clone().unwrap_or_default();
+            if w[1].1 >= w[0].1 {
+                phases
+                    .entry((repo.clone(), phase))
+                    .or_default()
+                    .push(w[1].1 - w[0].1);
+            }
+        }
+        let last = entries.last().and_then(|e| e.0.clone()).unwrap_or_default();
+        if !matches!(last.as_str(), "done" | "drop" | "x") {
+            *open.entry(repo.clone()).or_default() += 1;
+        }
+    }
+    let by_model: Vec<Value> = groups
+        .iter()
+        .map(|((repo, model), g)| {
+            let mut v = g.json(days);
+            v["repo"] = json!(repo);
+            v["model"] = json!(model);
+            v
+        })
+        .collect();
+    let mut total = Group::default();
+    for g in groups.values() {
+        total.jobs += g.jobs;
+        total.first_samples += g.first_samples;
+        total.first_accepted += g.first_accepted;
+        total.prs += g.prs;
+        total.merged += g.merged;
+        total.closed += g.closed;
+        total.open += g.open;
+        total.pr_unknown += g.pr_unknown;
+        total.cost_known += g.cost_known;
+        total.cost_unknown += g.cost_unknown;
+        total.paid += g.paid;
+        total.sub += g.sub;
+    }
+    let phase_rows: Vec<Value> = phases
+        .into_iter()
+        .map(|((repo, phase), mut d)| {
+            let n = d.len() as i64;
+            let avg = d.iter().sum::<i64>() / n.max(1);
+            json!({"repo": repo, "phase": phase, "samples": n,
+                   "median_ms": median(&mut d), "avg_ms": avg})
+        })
+        .collect();
+    Ok(json!({
+        "from": from, "to": to, "days": days,
+        "total": total.json(days),
+        "by_repo_model": by_model,
+        "phases": phase_rows,
+        "jobs_in_open_phase": open,
+        "phase_history": history,
+    }))
+}
+
+/// Delta of a rate between windows, only when both have enough samples.
+fn delta(base: &Value, cur: &Value, rate: &str, samples: &str) -> Value {
+    let (bn, cn) = (
+        base[samples].as_i64().unwrap_or(0),
+        cur[samples].as_i64().unwrap_or(0),
+    );
+    match (base[rate].as_f64(), cur[rate].as_f64()) {
+        (Some(b), Some(c)) if bn >= MIN_SAMPLES && cn >= MIN_SAMPLES => json!(c - b),
+        _ => Value::Null,
+    }
+}
+
+pub fn ops_metrics(c: &rusqlite::Connection, at: i64) -> rusqlite::Result<Value> {
+    let split = at - CURRENT_DAYS * DAY;
+    let base = window(c, split - BASELINE_DAYS * DAY, split)?;
+    let cur = window(c, split, at + 1)?;
+    let comparison = json!({
+        "min_samples": MIN_SAMPLES,
+        "first_pass_rate": delta(&base["total"]["first_pass"], &cur["total"]["first_pass"], "rate", "samples"),
+        "merge_rate": delta(&base["total"]["prs"], &cur["total"]["prs"], "merge_rate", "decided"),
+    });
+    Ok(json!({"generated_at": at, "baseline": base, "current": cur, "comparison": comparison}))
+}
+
+#[cfg(test)]
+mod t {
+    use super::*;
+    use crate::db::Db;
+    use rusqlite::params;
+
+    fn job(c: &rusqlite::Connection, repo: &str, t0: i64, pr: i64) -> i64 {
+        c.execute(
+            "insert into jobs(repo,num,kind,st,pr,t0) values(?,1,'fix','vet',?,?)",
+            params![repo, if pr > 0 { Some(pr) } else { None }, t0],
+        )
+        .unwrap();
+        c.last_insert_rowid()
+    }
+
+    fn attempt(c: &rusqlite::Connection, job: i64, n: i64, model: &str, outcome: &str) {
+        c.execute(
+            "insert into fix_attempts(job,attempt,model,started,finished,elapsed_ms,outcome)
+             values(?,?,?,1,2,1,?)",
+            params![job, n, model, outcome],
+        )
+        .unwrap();
+    }
+
+    fn pr(c: &rusqlite::Connection, repo: &str, num: i64, st: &str) {
+        c.execute(
+            "insert into prs(repo,num,st) values(?,?,?)",
+            params![repo, num, st],
+        )
+        .unwrap();
+    }
+
+    fn cost(c: &rusqlite::Connection, job: i64, usd: Option<f64>, sub: i64, state: &str) {
+        c.execute(
+            "insert into cost(t,day,job,repo,w,md,sub,usd,state) values(1,'d',?,'o/r','fix','m',?,?,?)",
+            params![job, sub, usd, state],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn metrics_separate_counts_rates_unknown_costs_and_phases() {
+        let db = Db::mem();
+        let at = 100 * DAY;
+        let now = at - DAY; // inside the current window
+        let c = db.0.lock().unwrap();
+        // m1: first pass accepted, merged, complete cost (paid 2 + subscription 1).
+        let a = job(&c, "o/r", now, 1);
+        attempt(&c, a, 1, "m1", "accepted");
+        pr(&c, "o/r", 1, "merged");
+        cost(&c, a, Some(2.0), 0, "settled");
+        cost(&c, a, Some(1.0), 1, "settled");
+        // mA fails first, m1 fixes it: the failure is mA's first pass, the
+        // merged fix (uncertain cost) is m1's.
+        let b = job(&c, "o/r", now, 2);
+        attempt(&c, b, 1, "mA", "rejected");
+        attempt(&c, b, 2, "m1", "accepted");
+        pr(&c, "o/r", 2, "merged");
+        cost(&c, b, Some(5.0), 0, "uncertain");
+        // m1: merged without any cost row (unknown, not free).
+        let e = job(&c, "o/r", now, 4);
+        attempt(&c, e, 1, "m1", "accepted");
+        pr(&c, "o/r", 4, "merged");
+        // m1: PR closed without merge.
+        let d = job(&c, "o/r", now, 3);
+        attempt(&c, d, 1, "m1", "failed");
+        pr(&c, "o/r", 3, "closed");
+        // No attempt yet: model unknown; its PR has no known state.
+        let u = job(&c, "o/r", now, 9);
+        // A running first attempt is not a sample.
+        let r = job(&c, "o/r", now, 0);
+        c.execute(
+            "insert into fix_attempts(job,attempt,model,started) values(?,1,'m2',1)",
+            [r],
+        )
+        .unwrap();
+        // Baseline window job; and one older than both windows.
+        job(&c, "o/r", at - 40 * DAY, 0);
+        job(&c, "o/r", at - 200 * DAY, 0);
+        // Phase timeline of `a`: vet 1 s, ci 3 s, then done.
+        c.execute("update jobs set st='ci' where id=?", [a])
+            .unwrap();
+        c.execute("update jobs set st='ci' where id=?", [a])
+            .unwrap(); // unchanged: no entry
+        c.execute("update jobs set st='done' where id=?", [a])
+            .unwrap();
+        let ids: Vec<i64> = c
+            .prepare("select id from job_phase_log where job=? order by id")
+            .unwrap()
+            .query_map([a], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(ids.len(), 3, "creation and two real transitions");
+        for (id, t) in ids.iter().zip([10_000, 11_000, 14_000]) {
+            c.execute("update job_phase_log set t=? where id=?", params![t, id])
+                .unwrap();
+        }
+        // `d` has no timeline: created before the log existed.
+        c.execute("delete from job_phase_log where job=?", [d])
+            .unwrap();
+        // `u` predates the log but changed state since: partial timeline.
+        c.execute("delete from job_phase_log where job=?", [u])
+            .unwrap();
+        c.execute("update jobs set st='ci' where id=?", [u])
+            .unwrap();
+
+        let m = ops_metrics(&c, at).unwrap();
+        let cur = &m["current"];
+        let row = |model: &str| {
+            cur["by_repo_model"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|r| r["model"] == model)
+                .unwrap()
+                .clone()
+        };
+        let m1 = row("m1");
+        assert_eq!(m1["jobs"], 4);
+        assert_eq!(m1["first_pass"]["samples"], 3, "b's first attempt is mA's");
+        assert_eq!(m1["first_pass"]["accepted"], 2);
+        assert_eq!(m1["prs"]["merged"], 3);
+        assert_eq!(m1["prs"]["closed"], 1);
+        assert_eq!(m1["prs"]["merge_rate"], 0.75);
+        assert_eq!(m1["validated_fixes"], 3);
+        assert_eq!(m1["cost"]["validated_with_complete_cost"], 1);
+        assert_eq!(m1["cost"]["validated_with_unknown_cost"], 2);
+        assert_eq!(m1["cost"]["paid_usd_per_validated_fix"], 2.0);
+        assert_eq!(m1["cost"]["subscription_value_usd_per_validated_fix"], 1.0);
+        let ma = row("mA");
+        assert_eq!(ma["first_pass"]["samples"], 1);
+        assert_eq!(
+            ma["first_pass"]["accepted"], 0,
+            "mA's failure is not charged to m1"
+        );
+        assert_eq!(ma["jobs"], 0, "the merged fix is m1's");
+        let unknown = row("unknown");
+        assert_eq!(unknown["jobs"], 1);
+        assert!(
+            unknown["first_pass"]["rate"].is_null(),
+            "no samples is not 0%"
+        );
+        assert!(unknown["prs"]["merge_rate"].is_null());
+        assert_eq!(
+            unknown["prs"]["unknown_state"], 1,
+            "an untracked PR is unknown"
+        );
+        assert_eq!(unknown["prs"]["open"], 0, "not open");
+        assert!(unknown["cost"]["paid_usd_per_validated_fix"].is_null());
+        assert_eq!(
+            row("m2")["first_pass"]["samples"],
+            0,
+            "running attempt excluded"
+        );
+        assert_eq!(cur["total"]["jobs"], 6);
+        assert_eq!(
+            m["baseline"]["total"]["jobs"], 1,
+            "older jobs are outside both windows"
+        );
+        let phase = |p: &str| {
+            cur["phases"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|r| r["phase"] == p)
+                .unwrap()
+                .clone()
+        };
+        assert_eq!(phase("vet")["samples"], 1);
+        assert_eq!(phase("vet")["median_ms"], 1000);
+        assert_eq!(phase("ci")["median_ms"], 3000);
+        assert!(cur["phases"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|r| r["phase"] != "done"));
+        assert_eq!(
+            cur["phase_history"]["o/r"],
+            json!({"complete": 4, "partial": 1, "none": 1})
+        );
+        assert_eq!(
+            cur["jobs_in_open_phase"]["o/r"], 4,
+            "every job except `a` and `d`"
+        );
+        // Below the minimum samples, windows are shown but not compared.
+        assert!(m["comparison"]["first_pass_rate"].is_null());
+        assert!(m["comparison"]["merge_rate"].is_null());
+    }
+
+    #[test]
+    fn windows_are_compared_only_with_enough_samples() {
+        let db = Db::mem();
+        let at = 100 * DAY;
+        let c = db.0.lock().unwrap();
+        for (i, (t0, ok)) in (0..MIN_SAMPLES)
+            .map(|_| (at - 40 * DAY, false))
+            .chain((0..MIN_SAMPLES).map(|_| (at - DAY, true)))
+            .enumerate()
+        {
+            let n = i as i64 + 1;
+            let j = job(&c, "o/r", t0, n);
+            attempt(&c, j, 1, "m", if ok { "accepted" } else { "rejected" });
+            pr(&c, "o/r", n, if ok { "merged" } else { "closed" });
+        }
+        let m = ops_metrics(&c, at).unwrap();
+        assert_eq!(m["comparison"]["first_pass_rate"], 1.0);
+        assert_eq!(m["comparison"]["merge_rate"], 1.0);
+        assert_eq!(m["baseline"]["total"]["first_pass"]["samples"], MIN_SAMPLES);
+        assert_eq!(m["current"]["total"]["validated_fixes"], MIN_SAMPLES);
+        // One sample fewer in the baseline: no comparison.
+        c.execute(
+            "delete from jobs where t0=? and id=(select min(id) from jobs)",
+            [at - 40 * DAY],
+        )
+        .unwrap();
+        let m = ops_metrics(&c, at).unwrap();
+        assert!(m["comparison"]["first_pass_rate"].is_null());
+        assert_eq!(
+            c.query_row("select count(*) from job_phase_log where job=1", [], |r| {
+                r.get::<_, i64>(0)
+            })
+            .unwrap(),
+            0,
+            "a deleted job leaves no timeline"
+        );
+    }
+}

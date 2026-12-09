@@ -534,6 +534,26 @@ fn init(c: &mut Connection) -> anyhow::Result<()> {
         |row| row.get(0),
     )?;
     anyhow::ensure!(!stale_watcher_receipts, "watcher PR retirement failed");
+    // F16.1: durable phase timeline. Every job creation and every change of
+    // `st`, by any writer, is recorded with the database clock, so the time
+    // spent in each phase can be measured. A timeline is complete when it
+    // starts at the job's creation ('insert'), partial when the job existed
+    // before this log (only later transitions), and absent otherwise.
+    tx.execute_batch(
+        "create table if not exists job_phase_log(
+           id integer primary key, job integer not null, st text, t integer not null,
+           origin text not null check(origin in ('insert','update')));
+         create index if not exists job_phase_log_job on job_phase_log(job,id);
+         create trigger if not exists job_phase_log_insert after insert on jobs
+           begin insert into job_phase_log(job,st,t,origin)
+             values(new.id,new.st,cast((julianday('now')-2440587.5)*86400000 as integer),'insert'); end;
+         create trigger if not exists job_phase_log_update after update of st on jobs
+           when old.st is not new.st
+           begin insert into job_phase_log(job,st,t,origin)
+             values(new.id,new.st,cast((julianday('now')-2440587.5)*86400000 as integer),'update'); end;
+         create trigger if not exists job_phase_log_delete after delete on jobs
+           begin delete from job_phase_log where job=old.id; end;",
+    )?;
     // Invalidate observation tickets and remove historical metadata on activation
     // changes or removal, atomically with the repository mutation. Exact prefix,
     // not LIKE: repository names may contain wildcard characters.
