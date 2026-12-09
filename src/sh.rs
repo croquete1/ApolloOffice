@@ -203,7 +203,24 @@ pub async fn run(p: &str, a: &[String], r: Rq<'_>) -> Out {
 
 // The boolean is set only by a successful OS spawn, never inferred from stderr.
 pub(crate) async fn run_with_spawn(p: &str, a: &[String], r: Rq<'_>) -> (Out, bool) {
+    run_with_spawn_priority(p, a, r, false).await
+}
+
+async fn run_with_spawn_priority(
+    p: &str,
+    a: &[String],
+    r: Rq<'_>,
+    low_priority: bool,
+) -> (Out, bool) {
     let mut c = cmd(p, a);
+    #[cfg(windows)]
+    if low_priority {
+        // CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS. This applies to
+        // native local workers, not to the unrelated Docker/SSH client.
+        c.creation_flags(0x08000000 | 0x00004000);
+    }
+    #[cfg(not(windows))]
+    let _ = low_priority;
     c.stdin(if r.i.is_some() {
         Stdio::piped()
     } else {
@@ -652,6 +669,11 @@ fn sshv(h: &Ho) -> Vec<String> {
 }
 
 fn jobs(a: &App, h: &Ho) -> String {
+    if cfg!(windows) && h.ssh.is_empty() && !h.dk {
+        // Native priority is applied at process creation; Unix shell tools
+        // do not describe the Windows priority class.
+        return String::new();
+    }
     let c =
         a.db.kg(&format!("cpu:{}", h.id))
             .as_i64()
@@ -660,10 +682,15 @@ fn jobs(a: &App, h: &Ho) -> String {
     jobs_env(c, h.ln)
 }
 
-/// Every job command runs at the lowest CPU/IO priority on every worker
-/// (Docker, local and SSH), so interactive work keeps precedence. A CPU
-/// ceiling additionally bounds build parallelism per lane.
-const LOW_PRIORITY: &str = "renice -n 19 $$ >/dev/null 2>&1; ionice -c 3 -p $$ >/dev/null 2>&1\n";
+/// Request low CPU/IO priority on Unix workers and report an unconfirmed
+/// setting without claiming that every platform supports both mechanisms.
+const LOW_PRIORITY: &str = r#"if ! renice -n 19 $ >/dev/null 2>&1 || [ "$(ps -o ni= -p $ 2>/dev/null | tr -d '[:space:]')" != 19 ]; then
+  echo 'Apollo Office: worker CPU priority could not be confirmed' >&2
+fi
+if ! ionice -c 3 -p $ >/dev/null 2>&1 || [ "$(ionice -p $ 2>/dev/null)" != idle ]; then
+  echo 'Apollo Office: worker IO priority could not be confirmed' >&2
+fi
+"#;
 
 fn jobs_env(cpu: i64, lanes: i64) -> String {
     if cpu <= 0 {
@@ -1078,7 +1105,7 @@ async fn hxr(
         args.extend(command);
         (tool("ssh"), args)
     };
-    let r = run(
+    let r = run_with_spawn_priority(
         &p,
         &v,
         Rq {
@@ -1090,8 +1117,10 @@ async fn hxr(
             strip_worker_secrets: h.ssh.is_empty(),
             ..Default::default()
         },
+        h.ssh.is_empty() && !h.dk,
     )
-    .await;
+    .await
+    .0;
     if h.dk && r.c != 0 && (r.e.contains("is not running") || r.e.contains("No such container")) {
         a.lv.lock().unwrap().o.net.insert(id.into(), false);
     }
@@ -1217,7 +1246,8 @@ fn npm_orphan_cleanup_cmd_for(tmp_dir: &str) -> String {
          while IFS= read -r -d '' candidate; do \
          lock=\"$candidate/.owner.lock\"; \
          [ -f \"$lock\" ] && [ ! -L \"$lock\" ] || continue; \
-         flock -n \"$lock\" rm -rf -- \"$candidate\" || :; \
+         if flock -n -E 75 \"$lock\" rm -rf -- \"$candidate\"; then :; \
+         else rc=$?; [ \"$rc\" -eq 75 ] || exit 1; fi; \
          done"
     )
 }
@@ -1785,6 +1815,30 @@ mod t {
         assert!(active.exists(), "a live lock must prevent cleanup");
         assert!(unmarked.exists(), "unmarked legacy roots must fail closed");
         assert!(unrelated.exists(), "unrelated /tmp entries are untouched");
+        // A deletion error is not equivalent to a live lock. Force the
+        // actual flock subprocess to invoke a failing rm executable.
+        use std::os::unix::fs::PermissionsExt;
+        let bin = root.join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        std::fs::write(bin.join("rm"), "#!/bin/sh\nexit 1\n").unwrap();
+        std::fs::set_permissions(bin.join("rm"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::create_dir(&stale).unwrap();
+        std::fs::write(stale.join(".owner.lock"), "").unwrap();
+        assert!(std::process::Command::new("touch")
+            .arg("-d")
+            .arg("10 minutes ago")
+            .arg(&stale)
+            .status()
+            .unwrap()
+            .success());
+        let output = std::process::Command::new("bash")
+            .arg("-c")
+            .arg(npm_orphan_cleanup_cmd_for(root.to_str().unwrap()))
+            .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "deletion error must be reported");
+        assert!(stale.exists() && active.exists());
         unsafe { libc::flock(held_lock.as_raw_fd(), libc::LOCK_UN) };
         drop(held_lock);
         std::fs::remove_dir_all(root).unwrap();
@@ -2215,6 +2269,44 @@ mod t {
                 );
             }
         }
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn native_worker_starts_with_below_normal_priority() {
+        let (out, started) = run_with_spawn_priority(
+            "powershell.exe",
+            &[
+                "-NoProfile".into(),
+                "-NonInteractive".into(),
+                "-Command".into(),
+                "(Get-Process -Id $PID).PriorityClass.ToString()".into(),
+            ],
+            Rq::default(),
+            true,
+        )
+        .await;
+        assert!(started);
+        assert_eq!(out.c, 0, "{}", out.all());
+        assert_eq!(out.o.trim(), "BelowNormal");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unavailable_priority_is_diagnostic_not_a_false_success() {
+        let output = std::process::Command::new("bash")
+            .arg("-c")
+            .arg(format!(
+                "renice() {{ return 1; }}; ionice() {{ return 1; }}; {}echo job",
+                jobs_env(0, 1)
+            ))
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "job");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("CPU priority could not be confirmed"));
+        assert!(stderr.contains("IO priority could not be confirmed"));
     }
 
     #[test]
