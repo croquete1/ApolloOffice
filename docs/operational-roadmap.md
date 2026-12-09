@@ -504,6 +504,8 @@ Evidência integrada consolidada a partir do arquivo e dos lotes até #173. Não
 - [x] Ajustar novas admissões sem terminar trabalho existente; testes de pressão de recursos e telemetria ausente.
 
 ### F12 / P1 — Isolamento
+- **F12.2 — manutenção com pressão de disco (candidata, 09/12/2026):** base `350ea12`, frente `chatgpt/f12-2-idle-maintenance-20261209`, ficheiros `src/pipe_impl.rs` e `src/pipe_tests.rs`. Sonda e limpeza pelo transporte de manutenção, sem criar um diretório de cache npm antes de libertar disco; inventário de claims/hosts estrito na reserva de cache, sem interpretar host desconhecido como daemon independente. Regressões candidatas: transporte Docker simulado no caminho `disk()` e claims malformadas/desaparecidas, falha SQLite e alvo conhecido independente. Rustfmt/Clippy/testes e Docker real pendentes (sem toolchain local). Manutenção dos volumes não confiáveis e migração continuam abertas; não apagar volumes persistentes. 37/44, 14/17 fases.
+
 - [ ] Separar workers por confiança; bloquear acesso cruzado a checkouts, segredos e caches executáveis, preservar caches de downloads seguras.
 - [ ] Testar Docker real, SSH, credenciais, manutenção e migração sem perda de dados.
 
