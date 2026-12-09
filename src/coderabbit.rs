@@ -620,16 +620,13 @@ fn observation_key(repo: &str, number: i64) -> String {
     format!("coderabbit:observation:{repo}#{number}")
 }
 
-fn observation_row(
-    c: &rusqlite::Connection,
-    key: &str,
-) -> rusqlite::Result<Option<Value>> {
+fn observation_row(c: &rusqlite::Connection, key: &str) -> rusqlite::Result<Option<Value>> {
     let raw: Option<String> = c
         .query_row("select v from kv where k=?", [key], |r| r.get(0))
         .optional()?;
     raw.map(|raw| {
-        let value = crate::codex_usage::unique_json(&raw)
-            .map_err(|_| rusqlite::Error::InvalidQuery)?;
+        let value =
+            crate::codex_usage::unique_json(&raw).map_err(|_| rusqlite::Error::InvalidQuery)?;
         if !value.is_object() {
             return Err(rusqlite::Error::InvalidQuery);
         }
@@ -646,7 +643,9 @@ pub(crate) fn reserve(db: &crate::db::Db, repo: &str, number: i64) -> rusqlite::
     let ticket: String = tx.query_row(RESERVE, rusqlite::params![&key, repo], |r| r.get(0))?;
     expected["ticket"] = json!(&ticket);
     if ticket.len() != 32
-        || !ticket.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+        || !ticket
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
         || observation_row(&tx, &key)? != Some(expected)
     {
         return Err(rusqlite::Error::InvalidQuery);
@@ -2681,17 +2680,28 @@ mod tests {
         let db = crate::db::Db::mem();
         let repo = "croquete1/ApolloOffice";
         let key = observation_key(repo, 67);
-        db.0.lock().unwrap().execute(
-            "insert into rp(full,on_) values(?,1)", [repo],
-        ).unwrap();
-        db.0.lock().unwrap().execute_batch(
-            "create trigger mutate_ticket after insert on kv
+        db.0.lock()
+            .unwrap()
+            .execute("insert into rp(full,on_) values(?,1)", [repo])
+            .unwrap();
+        db.0.lock()
+            .unwrap()
+            .execute_batch(
+                "create trigger mutate_ticket after insert on kv
              when new.k='coderabbit:observation:croquete1/ApolloOffice#67'
              begin update kv set v=json_set(new.v,'$.ticket','wrong') where k=new.k; end;",
-        ).unwrap();
+            )
+            .unwrap();
         assert!(reserve(&db, repo, 67).is_err());
-        assert_eq!(db.try_n("select count(*) from kv where k=?", crate::pa![key.clone()]).unwrap(), 0);
-        db.0.lock().unwrap().execute_batch("drop trigger mutate_ticket").unwrap();
+        assert_eq!(
+            db.try_n("select count(*) from kv where k=?", crate::pa![key.clone()])
+                .unwrap(),
+            0
+        );
+        db.0.lock()
+            .unwrap()
+            .execute_batch("drop trigger mutate_ticket")
+            .unwrap();
         let ticket = reserve(&db, repo, 67).unwrap();
         let value = classify(&[row(HEAD)], &[], HEAD);
         assert!(save(&db, repo, 67, &ticket, &value).unwrap());
@@ -2702,10 +2712,27 @@ mod tests {
              when new.k='coderabbit:observation:croquete1/ApolloOffice#67'
              begin update kv set v=json_set(new.v,'$.observation.state','forged') where k=new.k; end;",
         ).unwrap();
-        assert!(save(&db, repo, 67, &next, &json!({"state":"pending","head":HEAD})).is_err());
+        assert!(save(
+            &db,
+            repo,
+            67,
+            &next,
+            &json!({"state":"pending","head":HEAD})
+        )
+        .is_err());
         assert_eq!(previous(&db, repo, 67), before);
-        db.0.lock().unwrap().execute_batch("drop trigger mutate_observation").unwrap();
-        assert!(save(&db, repo, 67, &next, &json!({"state":"pending","head":HEAD})).unwrap());
+        db.0.lock()
+            .unwrap()
+            .execute_batch("drop trigger mutate_observation")
+            .unwrap();
+        assert!(save(
+            &db,
+            repo,
+            67,
+            &next,
+            &json!({"state":"pending","head":HEAD})
+        )
+        .unwrap());
         assert_eq!(previous(&db, repo, 67)["observation"]["state"], "pending");
     }
 
