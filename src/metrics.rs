@@ -360,8 +360,10 @@ mod t {
         pr(&c, "o/r", 1, "merged");
         cost(&c, a, Some(0.8), 0, "settled");
         cost(&c, b, Some(0.2), 0, "settled");
-        c.execute("update cost set md='mA' where job=?", [a]).unwrap();
-        c.execute("update cost set md='mB' where job=?", [b]).unwrap();
+        c.execute("update cost set md='mA' where job=?", [a])
+            .unwrap();
+        c.execute("update cost set md='mB' where job=?", [b])
+            .unwrap();
         let result = ops_metrics(&c, at).unwrap();
         assert_eq!(result["baseline"]["total"]["validated_fixes"], 1);
         assert_eq!(result["current"]["total"]["validated_fixes"], 0);
@@ -372,14 +374,20 @@ mod t {
             .find(|row| row["model"] == "mixed")
             .unwrap();
         assert_eq!(mixed["cost"]["paid_usd_per_validated_fix"], 1.0);
-        assert_eq!(result["current"]["consumption_by_repo_model"][0]["model"], "mB");
+        assert_eq!(
+            result["current"]["consumption_by_repo_model"][0]["model"],
+            "mB"
+        );
         assert_eq!(
             result["current"]["consumption_by_repo_model"][0]["known_paid_usd"],
             0.2
         );
         c.execute("delete from cost where job=?", [b]).unwrap();
         let result = ops_metrics(&c, at).unwrap();
-        assert_eq!(result["baseline"]["total"]["cost"]["validated_with_unknown_cost"], 1);
+        assert_eq!(
+            result["baseline"]["total"]["cost"]["validated_with_unknown_cost"],
+            1
+        );
         assert!(result["baseline"]["total"]["cost"]["paid_usd_per_validated_fix"].is_null());
     }
 
