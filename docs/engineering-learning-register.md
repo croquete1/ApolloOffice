@@ -591,3 +591,11 @@ Lição: depois de cada merge, confirmar o run de push no SHA exato (`gh run lis
 
 ### F16.3 — confirmação antes de efeitos (candidata)
 - Restaurar a BD só é seguro enquanto nenhum efeito externo pode ter ocorrido: confirmar saúde antes de iniciar workers e nunca reverter depois da confirmação. Marcador de instalação com contador de arranques distingue primeiro arranque de tentativa morta; executável não atribuível ao novo nem ao par de recuperação falha fechado. Mover estado falhado para diretório próprio em vez de apagar; repetir rollback interrompido deve ser idempotente. Provar com o binário real em processo, não só com o predicado.
+
+
+### Auditoria pós-integração — #545 (09/12/2026, candidata)
+- Um hash ilegível não comprova o executável anterior; retirar o marcador apenas após identidade positiva e distinguir tentativa que arrancou de substituição que nunca arrancou. Tratar sidecar inacessível como erro; coordenar os comandos CLI que inicializam SQLite com as transições de atualização, sem bloquear o daemon durante operação normal. Não extrapolar o lock para binários anteriores ou escritores externos.
+- Validar a imagem efetiva do contentor, namespaces e dispositivos, tipo/driver/opções dos volumes e ownership; usar o ID completo observado nas chamadas posteriores. A aceitação Docker deve reproduzir divergência de namespace e confirmar ausência de execução antes de revalidar. A validação não substitui confiança no daemon nem prova autenticidade da imagem construída.
+- Separar jobs/tentativas, PR única (coorte do primeiro job retido) e custo total da correção; atribuir consumo conhecido pelo modelo do recibo e tornar explícitas amostras incompletas. Não interpretar custo da PR como consumo do modelo vencedor.
+- Prioridade baixa é uma propriedade a confirmar, não um comando a executar silenciosamente. O Windows local tem classe nativa; prioridade IO Windows e SSH real exigem validação própria. Na manutenção, distinguir lock ocupado de erro de eliminação; conservar caches/dados de identidade incerta.
+- Regressões candidatas, sem execução Rust/Docker local. Não marcar aceitação sem CI integral no SHA exato e pós-merge. Não criar workflows ou dependências adicionais.
