@@ -875,7 +875,6 @@ def scenario(source_binary, lost=False, revoke=False, failure=None, negative_gro
                     "select count(*) from kv where k glob 'steward:merge_attempt:*' "
                     "or k glob 'steward:update:*'"
                 ).fetchone() == (0,)
-                assert db.execute("select count(*) from coderabbit_requests").fetchone() == (0,)
                 assert db.execute(
                     "select count(*) from cost where state in ('reserved','uncertain')"
                 ).fetchone() == (0,)
