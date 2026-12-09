@@ -102,6 +102,7 @@ class Handler(SimpleHTTPRequestHandler):
             probe = r"""
 <script>
 (function () {
+  if (window.top !== window) return; // the 390 px iframe only renders
   // Sample the live raster, not merely the existence of a canvas element.
   function canvasPainted(canvas) {
     if (!canvas || !canvas.width || !canvas.height) return false;
@@ -133,8 +134,60 @@ class Handler(SimpleHTTPRequestHandler):
     }
     return h;
   }
-  function verify(motion) {
-    var errors = [];
+  // Headless --dump-dom keeps the window at least 500 px wide; real phones
+  // are 390 px. Responsive checks run in a 390x844 iframe of the same page.
+  function responsiveErrors(doc) {
+    var found = [];
+    // Rendered text extent (text may overflow its element's box).
+    function textRect(el) {
+      var range = el.ownerDocument.createRange();
+      range.selectNodeContents(el);
+      return range.getBoundingClientRect();
+    }
+    function overlaps(a, b) {
+      var r = textRect(a), q = textRect(b);
+      return r.width && q.width && r.left < q.right - 1 && q.left < r.right - 1 &&
+             r.top < q.bottom - 1 && q.top < r.bottom - 1;
+    }
+    doc.querySelectorAll(".ao-metric").forEach(function (card) {
+      var sub = card.querySelector(".ao-metric-sub");
+      if (!sub) return;
+      card.querySelectorAll("span:first-of-type small, span:first-of-type strong").forEach(function (t) {
+        if (overlaps(sub, t)) found.push("Texto sobreposto no indicador: \"" + sub.textContent.trim() +
+                                         "\" sobre \"" + t.textContent.trim() + "\"");
+      });
+      if (sub.scrollWidth > sub.clientWidth + 1) found.push("Texto truncado no indicador: " + sub.textContent.trim());
+    });
+    doc.querySelectorAll(".ao-pixel-tools button, .ao-pixel-tools select").forEach(function (el) {
+      if (el.scrollWidth > el.clientWidth + 1 || el.getBoundingClientRect().right > doc.documentElement.clientWidth + 1)
+        found.push("Controlo truncado na barra de projeto: " + (el.textContent || el.value).trim().slice(0, 30) +
+                   " (" + el.scrollWidth + ">" + el.clientWidth + ")");
+    });
+    if (doc.documentElement.scrollWidth > doc.documentElement.clientWidth + 1)
+      found.push("Overflow horizontal a 390 px");
+    return found;
+  }
+  function phoneCheck(done) {
+    if (!window.__AO_SMOKE_MOBILE__) { done([]); return; }
+    var frame = document.createElement("iframe");
+    frame.style.cssText = "position:absolute;left:0;top:0;width:390px;height:844px;border:0;visibility:hidden";
+    frame.src = location.pathname + location.search;
+    var started = Date.now();
+    frame.onload = function () {
+      (function wait() {
+        var doc = frame.contentDocument, m = doc && doc.getElementById("aoMetricWorkers");
+        if ((m && m.textContent.trim() !== "—") || Date.now() - started > 4000) {
+          var w = frame.contentWindow.innerWidth;
+          var found = w === 390 ? responsiveErrors(doc) : ["Viewport móvel de teste com " + w + " px"];
+          frame.remove();
+          done(found);
+        } else setTimeout(wait, 50);
+      })();
+    };
+    document.body.appendChild(frame);
+  }
+  function verify(motion, phone) {
+    var errors = (phone || []).slice();
     function assert(value, message) { if (!value) errors.push(message); }
     try {
       // F15.1: active movements. With motion on the scene animates; the
@@ -347,7 +400,7 @@ class Handler(SimpleHTTPRequestHandler):
             nextDraw(function (drew) {
               motion.still.push([a, drew ? rasterHash(cv) : "no-redraw"]);
               if (left > 1) pair(left - 1);
-              else { window.AO.pixelMotion = true; verify(motion); }
+              else { window.AO.pixelMotion = true; phoneCheck(function (phone) { verify(motion, phone); }); }
             });
           });
         }
@@ -447,7 +500,7 @@ def run_case(browser: str, active: bool, screenshot: Path | None = None,
                        "--no-first-run", "--no-default-browser-check", "--enable-logging=stderr",
                        "--disable-renderer-backgrounding", "--disable-background-timer-throttling",
                        "--disable-backgrounding-occluded-windows",
-                       f"--user-data-dir={profile}", "--virtual-time-budget=20000",
+                       f"--user-data-dir={profile}", "--virtual-time-budget=26000",
                        f"--window-size={viewport}", "--dump-dom", url]
             result = subprocess.run(command, capture_output=True, text=True, timeout=45)
             if result.returncode != 0:

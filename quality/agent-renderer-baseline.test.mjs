@@ -9,7 +9,7 @@ import test from "node:test";
 
 const baseline = {
   "body.js": "93c4db11d741e5ef6a7723ebf2f65d8231ed603e",
-  "pixel-dashboard.css": "36aca44abd1258b4a1fb80ef99fbbcec6e0d24c3",
+  "pixel-dashboard.css": "ddfe603b11ed9cd784a4bd7ace7f0ace0d9ac876",
   "office-motion.js": "eda2b8e4255b2b26c790e2c3b1f3f24e50d890a6",
   "office-v2.css": "1572d11f21ea8aeb229d8f917a6f25d6b6d76798",
   "office-v2.js": "3a7c07eb4fba01b584a97979647e1b270751559d",
