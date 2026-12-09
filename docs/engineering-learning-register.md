@@ -569,3 +569,9 @@ Lição: depois de cada merge, confirmar o run de push no SHA exato (`gh run lis
 - Primeira execução completa de `cargo test --bin apollo-office` em Linux, no ramo da #528: 867 PASS, **1 falha não identificada** (a saída filtrada não registou o nome do teste).
 - As cinco execuções completas seguintes passaram (868 PASS, 0 falhas).
 - **Causa-raiz desconhecida.** A instabilidade não é considerada resolvida pelos reruns. Se voltar a ocorrer, guardar a saída integral (nome do teste e mensagem do panic) e investigar estado partilhado entre testes paralelos (ver #521: `temp_dir()` partilhado).
+
+### Lição F12.2 — medição indisponível não é pressão de disco (09/12/2026)
+- #535, `9be287c`, CI PR 48315139853 e push 48317140983 verdes: validar resultado e conteúdo de df/du antes de decidir limpeza; pipeline não pode ocultar falha do produtor. Revalidar após cada remoção e parar perante erro. Regressão do consumidor real em Ubuntu, controlo positivo e reserva libertada.
+- F16.3 (#533 candidata): falha de exec/spawn não comprova arranque saudável; não consumir a única cópia de recuperação nem relançar após falha de instalação. Distinguir recuperação do executável de recuperação da base de dados após migração. Prova completa pendente.
+
+- Complemento F16.3: associar a cópia original do executável ao snapshot da mesma atualização, antes de substituir o binário; uma cópia rotativa .old não basta para recuperação histórica. Regressão candidata confirma preservação do par após alteração do backup rotativo.
