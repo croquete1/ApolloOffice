@@ -780,12 +780,16 @@ pub fn dkup_untrusted(name: &str, repo: &str, cpu: i64) -> String {
 docker image inspect {im} >/dev/null 2>&1 || {{ echo 'worker image missing; set up the machine first' >&2; exit 4; }}
 paused=$(docker inspect -f '{{{{.State.Paused}}}}' {name} 2>/dev/null)
 if [ "$paused" = true ]; then echo 'repository container is paused; retry after it resumes' >&2; exit 6; fi
-actual=$(docker inspect -f '{{{{.Config.Image}}}}|{{{{index .Config.Labels "apollo-office.trust"}}}}|{{{{index .Config.Labels "apollo-office.repo"}}}}|{{{{.HostConfig.Privileged}}}}|{{{{json .HostConfig.CapDrop}}}}|{{{{json .HostConfig.SecurityOpt}}}}|' {name} 2>/dev/null)
-if [ -n "$actual" ]; then
-  mounts=$(docker inspect -f '{{{{range .Mounts}}}}{{{{.Name}}}}:{{{{.Destination}}}}{{{{"\n"}}}}{{{{end}}}}' {name} | sed '/^$/d' | LC_ALL=C sort | paste -sd ';')
-  if [ "$actual$mounts;" != {expected} ]; then docker rm -f {name} >/dev/null 2>&1 || {{ echo 'cannot replace a non-conforming repository container' >&2; exit 5; }}; fi
+validated=
+if actual=$(docker inspect -f '{{{{.Config.Image}}}}|{{{{index .Config.Labels "apollo-office.trust"}}}}|{{{{index .Config.Labels "apollo-office.repo"}}}}|{{{{.HostConfig.Privileged}}}}|{{{{json .HostConfig.CapDrop}}}}|{{{{json .HostConfig.SecurityOpt}}}}|' {name} 2>&1); then
+  mounts=$(docker inspect -f '{{{{range .Mounts}}}}{{{{.Name}}}}:{{{{.Destination}}}}{{{{"\n"}}}}{{{{end}}}}' {name}) || {{ echo 'cannot inspect the repository container' >&2; exit 7; }}
+  mounts=$(printf '%s\n' "$mounts" | sed '/^$/d' | LC_ALL=C sort | paste -sd ';')
+  if [ "$actual$mounts;" != {expected} ]; then docker rm -f {name} >/dev/null 2>&1 || {{ echo 'cannot replace a non-conforming repository container' >&2; exit 5; }}; else validated=1; fi
+else
+  case "$actual" in *'No such'*) ;; *) echo 'cannot inspect the repository container' >&2; exit 7;; esac
 fi
 r=$(docker inspect -f '{{{{.State.Running}}}}' {name} 2>/dev/null)
+if [ -n "$r" ] && [ -z "$validated" ]; then echo 'repository container was not validated; refusing to reuse it' >&2; exit 7; fi
 m=$(( $(docker info --format '{{{{.MemTotal}}}}' 2>/dev/null || echo 0) / 1048576 - 3072 ))
 [ "$m" -lt 2048 ] && m=2048
 if [ -z "$r" ]; then docker run -d --init --name {name} --label apollo-office.trust=untrusted --label apollo-office.repo={qrepo} --restart unless-stopped --cap-drop ALL --security-opt no-new-privileges --cpus {cpu} --cpu-shares 128 --memory "$m"m --memory-swap "$m"m -v {name}-work:/work -v {name}-cargo:/usr/local/cargo/registry -v {name}-npm:/var/cache/apollo-npm {im} sleep infinity >/dev/null || exit 3; elif [ "$r" != true ]; then docker start {name} >/dev/null || exit 3; fi
@@ -1683,6 +1687,44 @@ mod t {
             !script.contains("docker build"),
             "never builds an image from repository input"
         );
+    }
+
+    /// A failed inspection of an existing container must refuse the command,
+    /// never let a later inspection reuse the container unvalidated.
+    #[cfg(unix)]
+    #[test]
+    fn untrusted_container_is_never_reused_when_inspection_fails() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("ao-dkup-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fake = dir.join("docker");
+        // `image inspect` succeeds; the first container inspection fails with
+        // a transient error; any later one reports a running container.
+        std::fs::write(
+            &fake,
+            format!(
+                "#!/bin/sh\ncase \"$1 $2\" in 'image inspect') exit 0;; esac\n\
+                 if [ \"$1\" = inspect ]; then\n\
+                 if [ ! -e {s} ]; then : > {s}; echo 'error during connect' >&2; exit 1; fi\n\
+                 echo true; exit 0; fi\n\
+                 echo \"$@\" >> {log}; exit 0\n",
+                s = dir.join("seen").display(),
+                log = dir.join("log").display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let name = untrusted_container("o/a");
+        let out = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(dkup_untrusted(&name, "o/a", 1))
+            .env("PATH", format!("{}:/usr/bin:/bin", dir.display()))
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(out.status.code(), Some(7), "{stdout}");
+        assert!(!stdout.contains("ok"));
     }
 
     #[cfg(unix)]

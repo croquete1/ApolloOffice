@@ -824,6 +824,7 @@ fn save_host_config(db: &crate::db::Db, requested: HostRecord) -> rusqlite::Resu
     }
     clear_host_readiness(&transaction, &expected.id)?;
     write_host_setup(&transaction, &expected)?;
+    crate::db::sync_trust_schema_version(&transaction)?;
     transaction.commit()?;
 
     let setup_value = expected.setup_receipt();
@@ -5693,6 +5694,34 @@ mod t {
             16,
             "no untrusted repository, rollback allowed again"
         );
+    }
+
+    #[test]
+    fn restricted_machines_lock_out_binaries_without_trust_tiers() {
+        let db = crate::db::Db::mem();
+        let mut host = HostRecord {
+            id: "h1".into(),
+            ssh: "".into(),
+            dk: 1,
+            ln: 1,
+            ci: 1,
+            gb: 50,
+            raw: 0,
+            on: 1,
+            t0: 1,
+            no: String::new(),
+            cpu: 0,
+            trust: "untrusted".into(),
+        };
+        save_host_config(&db, host.clone()).unwrap();
+        assert_eq!(
+            db.n("pragma user_version", pa![]),
+            crate::db::UNTRUSTED_SCHEMA_VERSION,
+            "an old binary would run trusted repositories on an untrusted-only machine"
+        );
+        host.trust = "any".into();
+        save_host_config(&db, host).unwrap();
+        assert_eq!(db.n("pragma user_version", pa![]), 16);
     }
 
     #[tokio::test]

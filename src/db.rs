@@ -173,17 +173,20 @@ create table if not exists coderabbit_cycles(repo text not null, number integer 
 ";
 
 const SCHEMA_VERSION: i64 = 16;
-/// F12.1 rollback guard: while any repository is untrusted the database is
-/// marked with this version, which binaries without trust tiers refuse to open
-/// (they would run untrusted code in the shared worker).
+/// F12.1 rollback guard: while any trust policy exists that binaries without
+/// trust tiers would ignore (an untrusted repository, or a machine restricted
+/// to one tier) the database is marked with this version, which those
+/// binaries refuse to open.
 pub(crate) const UNTRUSTED_SCHEMA_VERSION: i64 = 17;
 const MAX_SCHEMA_VERSION: i64 = UNTRUSTED_SCHEMA_VERSION;
 
 /// Marks the schema version from the current trust tiers, inside the caller's
-/// transaction (16 without untrusted repositories, 17 with any).
+/// transaction (16 without trust policies, 17 with any untrusted repository
+/// or any machine whose tier is not `any`).
 pub(crate) fn sync_trust_schema_version(tx: &rusqlite::Transaction) -> rusqlite::Result<()> {
     let untrusted: bool = tx.query_row(
-        "select exists(select 1 from rp where trust='untrusted')",
+        "select exists(select 1 from rp where trust='untrusted')
+             or exists(select 1 from hs where trust<>'any')",
         [],
         |r| r.get(0),
     )?;
