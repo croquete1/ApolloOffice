@@ -140,7 +140,16 @@ jobs:
           ' _ "$(id -u)" "$(id -g)" "$PWD/quality/provider_process_acceptance.py" "$PWD/target/release/apollo-office"
       - name: Control Room browser smoke test (Chromium)
         if: runner.os == 'Linux'
-        run: python3 quality/browser_smoke.py
+        run: python3 quality/browser_smoke.py --screenshot visual-reference/desktop-active.png --mobile-screenshot visual-reference/mobile-active.png
+      # F15.1: screenshots of the exact HEAD for the visual reference review.
+      - name: Upload Control Room visual reference
+        if: runner.os == 'Linux' && always()
+        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+        with:
+          name: control-room-visual-reference
+          path: visual-reference/
+          if-no-files-found: warn
+          retention-days: 30
       - name: Independent acceptance and optional adapter tests
         if: runner.os == 'Linux'
         run: |
