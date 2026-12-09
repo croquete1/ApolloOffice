@@ -217,13 +217,10 @@ async fn main() -> anyhow::Result<()> {
         } => {}
     }
     if *ax.restart.lock().unwrap() {
-        match upd::install(&ax) {
-            Ok(()) => upd::relaunch(&ax.me),
-            Err(e) => {
-                eprintln!("update failed: {e}");
-                upd::relaunch(&ax.me)
-            }
-        }
+        // Never relaunch after a failed installation: the executable identity
+        // or the restoration of its predecessor may be uncertain.
+        upd::install(&ax).map_err(|e| anyhow::anyhow!("update failed: {e}"))?;
+        upd::relaunch(&ax.me);
     }
     Ok(())
 }
