@@ -834,7 +834,9 @@ pub async fn maintain_isolated_npm_caches(a: &App, h: &Ho) -> Out {
     if !accepts(h, "untrusted") {
         return Out::default();
     }
-    let Ok(rows) = a.db.try_all("select full,trust from rp order by full", pa![]) else {
+    let Ok(rows) =
+        a.db.try_all("select full,trust from rp order by full", pa![])
+    else {
         return Out {
             c: 1,
             e: "repository inventory unavailable".into(),
@@ -844,7 +846,9 @@ pub async fn maintain_isolated_npm_caches(a: &App, h: &Ho) -> Out {
     let mut repos = Vec::new();
     let mut targets = std::collections::HashSet::new();
     for row in rows {
-        let Some(repo) = row["full"].as_str().filter(|repo| crate::coderabbit::valid_repo(repo))
+        let Some(repo) = row["full"]
+            .as_str()
+            .filter(|repo| crate::coderabbit::valid_repo(repo))
         else {
             return Out {
                 c: 1,
@@ -1946,16 +1950,15 @@ mod t {
         // Exercise the same maintenance executor with a small limit on the
         // disposable daemon. Checkout and another repository must survive.
         run("o/a", "mkdir -p /var/cache/apollo-npm/_npx; dd if=/dev/zero of=/var/cache/apollo-npm/_npx/payload bs=1024 count=512 2>/dev/null").await;
-        let maintenance = hraw(
-            &host,
-            &isolated_cache_maintenance_script("o/a", 128),
-            180,
-        )
-        .await;
+        let maintenance = hraw(&host, &isolated_cache_maintenance_script("o/a", 128), 180).await;
         assert_eq!(maintenance.c, 0, "{}", maintenance.all());
         assert!(maintenance.o.contains("npm cache cleaned"));
         run("o/a", "set -e; test ! -e /var/cache/apollo-npm/_npx; test -f /work/o__a/mark; test -f /usr/local/cargo/registry/poison").await;
-        run("o/b", "set -e; test ! -e /work/o__a/mark; test ! -e /usr/local/cargo/registry/poison").await;
+        run(
+            "o/b",
+            "set -e; test ! -e /work/o__a/mark; test ! -e /usr/local/cargo/registry/poison",
+        )
+        .await;
         let missing = hraw(
             &host,
             &isolated_cache_maintenance_script("o/absent", 128),
@@ -1970,12 +1973,7 @@ mod t {
         let tamper = hraw(&host, &format!(
             "docker rm -f {a_name} >/dev/null && docker run -d --name {a_name} --label apollo-office.trust=untrusted --label apollo-office.repo=o/a -v {a_name}-work:/work -v {name}-work:/trusted {} sleep infinity >/dev/null && echo tampered", im()), 120).await;
         assert_eq!(tamper.o.trim(), "tampered", "{}", tamper.all());
-        let refused = hraw(
-            &host,
-            &isolated_cache_maintenance_script("o/a", 128),
-            180,
-        )
-        .await;
+        let refused = hraw(&host, &isolated_cache_maintenance_script("o/a", 128), 180).await;
         assert_ne!(refused.c, 0, "{}", refused.all());
         let seen = run("o/a", "test ! -e /trusted/o__trusted/secret && test -f /work/o__a/mark && grep CapEff /proc/self/status").await;
         assert!(
