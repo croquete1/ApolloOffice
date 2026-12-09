@@ -10166,16 +10166,34 @@ impl Drop for IdleCacheGuard {
     }
 }
 
-/// Clears an oversized npm download cache only while no work can enter the host.
-async fn clean_idle_npm_cache(a: &Ax, host: &crate::sh::Ho) {
-    if !host.dk {
-        return;
-    }
-    let Some(_reservation) = IdleCacheGuard::claim(a, &host.id) else {
+// The executing task, not its caller, owns the maintenance reservation.
+// Cancelling an await must not admit another worker while cleanup is running.
+async fn clean_idle_npm_cache_with<F, Fut>(a: &Ax, host: &crate::sh::Ho, execute: F)
+where
+    F: FnOnce(Ax, String) -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = Out> + Send + 'static,
+{
+    let Some(reservation) = IdleCacheGuard::claim_configured(a, host) else {
         return;
     };
-    let result =
-        crate::sh::hx_maintenance(a, &host.id, &crate::sh::npm_cache_cleanup_cmd(), 600).await;
+    let app = a.clone();
+    let id = host.id.clone();
+    let result = match tokio::spawn(async move {
+        let _reservation = reservation;
+        execute(app, id).await
+    })
+    .await
+    {
+        Ok(result) => result,
+        Err(error) => {
+            a.say(
+                "ci",
+                &format!("[{}] npm cache executor failed: {error}", host.id),
+                None,
+            );
+            return;
+        }
+    };
     if result.c == 0 && result.o.contains("npm cache cleaned") {
         a.say(
             "ci",
@@ -10192,6 +10210,14 @@ async fn clean_idle_npm_cache(a: &Ax, host: &crate::sh::Ho) {
             None,
         );
     }
+}
+
+/// Clears an oversized npm download cache only while no work can enter the host.
+async fn clean_idle_npm_cache(a: &Ax, host: &crate::sh::Ho) {
+    clean_idle_npm_cache_with(a, host, |a, id| async move {
+        crate::sh::hx_maintenance(&a, &id, &crate::sh::npm_cache_cleanup_cmd(), 600).await
+    })
+    .await;
 }
 
 pub async fn guard(a: Ax) {
