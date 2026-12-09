@@ -718,40 +718,97 @@ fn replace_verified_update(a: &Ax, bin: &[u8], f0: &Path) -> std::io::Result<()>
     Ok(())
 }
 
-/// Reexecutes the updated program; on Unix exec failure, restores the old binary.
+fn previous_executable(me: &Path) -> PathBuf {
+    me.with_extension(if cfg!(windows) { "old.exe" } else { "old" })
+}
+
+// A launch failure occurs before the new process starts. Restore only the
+// executable; retain its recovery copy and the database snapshot for diagnosis.
+// Never restore a database automatically after a child may have migrated it.
+fn restore_previous_executable(me: &Path) -> std::io::Result<()> {
+    let old = previous_executable(me);
+    let recovery = me.with_extension(format!(
+        "rollback-{}",
+        hex::encode(rand::random::<[u8; 16]>())
+    ));
+    let result = (|| {
+        let mut source = std::fs::File::open(&old)?;
+        let mut target = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&recovery)?;
+        std::io::copy(&mut source, &mut target)?;
+        target.set_permissions(source.metadata()?.permissions())?;
+        target.sync_all()?;
+        drop(target);
+        std::fs::rename(&recovery, me)?;
+        #[cfg(unix)]
+        std::fs::File::open(
+            me.parent()
+                .ok_or_else(|| std::io::Error::other("no executable directory"))?,
+        )?
+        .sync_all()?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&recovery);
+    }
+    result
+}
+
+/// Relaunch after a successful installation only. A failed launch is an error,
+/// even if the previous executable can be restored. Leave recovery to the
+/// operator rather than starting an unverified binary or hiding the failure.
 pub fn relaunch(me: &Path) -> ! {
     let args: Vec<String> = std::env::args().skip(1).collect();
     #[cfg(unix)]
-    {
+    let error = {
         use std::os::unix::process::CommandExt;
-        let e = std::process::Command::new(me).args(&args).exec();
-        eprintln!("restart failed: {e}");
-        let old = me.with_extension("old");
-        if old.exists() && std::fs::rename(&old, me).is_ok() {
-            eprintln!("restored previous Apollo Office executable");
-            let fallback = std::process::Command::new(me).args(&args).exec();
-            eprintln!("rollback restart failed: {fallback}");
-        }
-        std::process::exit(1);
-    }
+        std::process::Command::new(me).args(&args).exec()
+    };
     #[cfg(not(unix))]
-    {
-        let _ = std::process::Command::new(me).args(&args).spawn();
-        std::process::exit(0);
+    let error = match std::process::Command::new(me).args(&args).spawn() {
+        Ok(_) => std::process::exit(0),
+        Err(error) => error,
+    };
+    eprintln!("restart failed: {error}");
+    match restore_previous_executable(me) {
+        Ok(()) => eprintln!("previous executable restored; manual restart required"),
+        Err(error) => eprintln!("executable rollback failed: {error}"),
     }
+    std::process::exit(1);
 }
 
-/// Removes Windows restart leftovers after a successful new process launch.
-pub fn cleanup(me: &Path) {
-    if cfg!(windows) {
-        let _ = std::fs::remove_file(me.with_extension("old.exe"));
-    }
-}
+// Keep the previous executable until recovery/health is explicitly verified.
+pub fn cleanup(_me: &Path) {}
 
 #[cfg(test)]
 mod t {
     use super::*;
     use ed25519_dalek::{Signer, SigningKey};
+
+    #[test]
+    fn rollback_restores_previous_binary_without_consuming_the_backup() {
+        let root = std::env::temp_dir().join(format!(
+            "apollo-rollback-{}",
+            hex::encode(rand::random::<[u8; 16]>())
+        ));
+        let _cleanup = crate::test_support::TempDirGuard::new(root.clone());
+        std::fs::create_dir(&root).unwrap();
+        let me = root.join(if cfg!(windows) {
+            "office.exe"
+        } else {
+            "office"
+        });
+        let old = previous_executable(&me);
+        std::fs::write(&me, b"failed replacement").unwrap();
+        assert!(restore_previous_executable(&me).is_err());
+        assert_eq!(std::fs::read(&me).unwrap(), b"failed replacement");
+        std::fs::write(&old, b"previous executable").unwrap();
+        restore_previous_executable(&me).unwrap();
+        assert_eq!(std::fs::read(&me).unwrap(), b"previous executable");
+        assert_eq!(std::fs::read(&old).unwrap(), b"previous executable");
+    }
 
     #[test]
     fn replacement_requires_a_verified_database_backup_and_preserves_old_binary() {
