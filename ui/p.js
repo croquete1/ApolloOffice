@@ -131,12 +131,6 @@
         <label>Pull requests</label><select name="mode"><option value="ask" ${r.mode !== "auto" ? "selected" : ""}>wait for my approval</option><option value="auto" ${r.mode === "auto" ? "selected" : ""}>submit automatically</option></select>
         <label>Encaminhar revisões para correção</label>${tg("steward_repair", r.steward_repair, "Criar trabalhos de revisão apenas para PRs próprias com pedidos humanos validados")}
         <div class="hint">Desligado por defeito. Requer pedido CHANGES_REQUESTED no HEAD atual, autor com permissões, Guard aprovado, ausência de duplicações e de trabalho de revisão pendente. Encaminha para o Fixer e os gates habituais; não faz merge.</div>
-        <label>Elegibilidade CodeRabbit OSS gratuita confirmada</label>${tg("coderabbit_free_confirmed", r.coderabbit_free_confirmed, "confirmar o plano Free OSS e pay-as-you-go desligado")}
-        <div class="hint">Desligado por defeito. É uma confirmação explícita do proprietário; o Apollo Office não verifica a faturação nem a quota global da conta CodeRabbit. Ative apenas quando a conta mostrar elegibilidade Free OSS e os produtos pagos estiverem desligados.</div>
-        <label>Pedidos de revisão CodeRabbit OSS</label>${tg("coderabbit_review", r.coderabbit_review, "pedir revisão CodeRabbit OSS em PRs públicas elegíveis")}
-        <div class="hint">Desligado por defeito e bloqueado até a confirmação Free OSS acima estar ativa. Usa apenas o comando GitHub @coderabbitai review em PRs públicas, com limite local Apollo Office de 3 pedidos por hora e 2 por PR. Outros pedidos CodeRabbit ficam fora deste limite local. Nunca chama Agent, scans on-demand pagos ou autofix.</div>
-        <label>Encaminhar findings CodeRabbit para o Fixer</label>${tg("coderabbit_repair", r.coderabbit_repair, "enviar findings atuais e validados do CodeRabbit para o Fixer")}
-        <div class="hint">Desligado por defeito. Exige identidade exata do bot, comentário inline no HEAD atual e aprovação do Guard; mantém Fixer, testes/CI e Reviewer independente. Limita a dois ciclos por PR e nunca faz merge. O Fixer pode consumir a quota/custo do modelo configurado.</div>
         <label>Fechar PRs substituídas</label>${tg("steward_close", r.steward_close, "Fechar automaticamente PRs próprias já substituídas")}
         <div class="hint">Desligado por defeito. Só fecha uma PR sua quando outra PR sua, para a branch principal, já foi integrada e fechou a mesma issue. Confirma o estado atual no GitHub e deixa um comentário com a PR que a substituiu.</div>
         <label>Integração automática (restrita)</label>${tg("auto_merge", r.auto_merge, "Integrar PRs elegíveis após verificar os requisitos")}
@@ -958,10 +952,6 @@
             <div class="hint">Prioridade P${esc(String(p.priority ?? 9))} · Estado: ${esc(p.state)} · CI: ${esc(p.checks)} · Revisão: ${esc(p.review || "não verificada")}</div>
             <div class="hint">HEAD ${esc(shortSha(p.head_sha))} · base ${esc(p.base || "?")} @ ${esc(shortSha(p.base_sha))} · atualizada: ${esc(p.updated_at ? new Date(p.updated_at).toLocaleString("pt-PT") : "n/d")}</div>
             <div class="hint">Próximo passo: ${esc(p.next_action || "Rever PR")}</div>
-            ${p.coderabbit_previous?.state === "unavailable" ? '<div class="warn">Histórico CodeRabbit indisponível — não é possível confirmar a última consulta.</div>' : p.coderabbit_previous?.observation ? `<div class="hint">Última consulta CodeRabbit (histórico, não validada agora): ${esc(new Date(p.coderabbit_previous.checked_at).toLocaleString("pt-PT"))} · HEAD ${esc(shortSha(p.coderabbit_previous.observation.head))} · ${p.coderabbit_previous.observation.head === p.head_sha ? "mesmo HEAD" : "HEAD anterior"}</div>` : ""}
-            ${p.coderabbit_request?.latest ? `<div class="hint">Pedido CodeRabbit OSS: ${esc(({sent:"enviado",sending:"em curso",uncertain:"incerto — verifique o GitHub",cancelled:"cancelado"})[p.coderabbit_request.latest.status] || "estado desconhecido")} · HEAD ${esc(shortSha(p.coderabbit_request.latest.head))} · não equivale a aprovação</div>` : ""}
-            ${p.coderabbit_findings?.summary?.length ? `<div class="hint">Findings CodeRabbit (histórico de todos os HEADs): ${p.coderabbit_findings.summary.map((item) => `${esc(String(item.n))} ${esc(item.severity)} · ${esc(item.state)}${item.job_state ? `/${esc(item.job_state)}` : ""}`).join("; ")} · sugestão consultiva</div>` : ""}
-            <div class="acts"><button type="button" data-cr-repo="${esc(repo)}" data-cr-number="${esc(p.number)}" data-cr-head="${esc(p.head_sha)}">Consultar CodeRabbit</button><span class="hint" role="status"></span></div>
             ${p.recheck ? `<div class="hint">Revalidação #${esc(String(p.recheck.id))}: ${esc(p.recheck.state)} · ${esc(elapsed(p.recheck.age_ms))} · HEAD/base: ${p.recheck.matches_head && p.recheck.matches_base ? "atuais" : "desatualizados"}${p.recheck.why ? " · " + esc(p.recheck.why) : ""}</div>` : ""}
             ${p.branch_update ? `<div class="${p.branch_update.status === "error" || p.branch_update.status === "blocked" ? "warn" : "hint"}">Atualização da branch: ${esc(p.branch_update.message || p.branch_update.error || p.branch_update.status)} · ${esc(p.branch_update.status)}</div>` : ""}
             ${p.overlaps?.length ? `<div class="hint bad2">Ficheiros em comum com: #${p.overlaps.map(Number).join(", #")}</div>` : ""}
@@ -970,33 +960,6 @@
       </div></div>`;
     }).join("") || '<div class="empty">Não existem repositórios ativos.</div>'}`;
     B.querySelector("#steRefresh").onclick = steward;
-    for (const button of B.querySelectorAll("[data-cr-repo]")) {
-      button.onclick = async () => {
-        if (button.disabled) return;
-        button.disabled = true;
-        const status = button.nextElementSibling;
-        status.textContent = "A consultar evidência no GitHub…";
-        try {
-          const head = button.dataset.crHead;
-          const result = await post({repo:button.dataset.crRepo,number:Number(button.dataset.crNumber),head}, "/api/steward/coderabbit");
-          if (!button.isConnected || cur !== "steward" || dr.hidden) return;
-          const labels = {
-            observed_current:"Evidência de revisão no HEAD indicado",
-            stale:"Evidência de revisão desatualizada",
-            not_observed:"Nenhuma evidência observada",
-            unknown:"Cobertura não confirmada",
-            pending:"Revisão em processamento",
-            skipped:"Revisão não executada",
-            rate_limited:"Limite de consultas GitHub atingido; tente mais tarde",
-            busy:"Capacidade de consulta ocupada; tente mais tarde",
-            unavailable:"Consulta indisponível ou PR alterada"
-          };
-          status.textContent = (result.head === head && Object.hasOwn(labels,result.state) ? labels[result.state] : labels.unavailable) + " · não equivale a aprovação";
-        } catch {
-          if (button.isConnected) status.textContent = "Consulta indisponível";
-        } finally { button.disabled = false; }
-      };
-    }
   };
   A.steward = steward;
 
