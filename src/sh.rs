@@ -750,24 +750,49 @@ pub fn untrusted_container(repo: &str) -> String {
     )
 }
 
-/// Creates or starts an untrusted repository's container. It mounts only its
-/// own checkout and executable (Cargo) volumes; the content-addressed npm
-/// download cache is the only shared volume. No capabilities, no privilege
-/// escalation. The image is the machine's verified worker image.
+/// Expected identity of an untrusted container as `docker inspect` reports it
+/// (mounts sorted): image, labels, privilege flags and exactly its own volumes.
+pub fn untrusted_identity(name: &str, repo: &str) -> String {
+    let mut mounts = [
+        format!("{name}-work:/work"),
+        format!("{name}-cargo:/usr/local/cargo/registry"),
+        format!("{name}-npm:/var/cache/apollo-npm"),
+    ];
+    mounts.sort();
+    format!(
+        "{}|untrusted|{}|false|[\"ALL\"]|[\"no-new-privileges\"]|{};",
+        im(),
+        repo.to_lowercase(),
+        mounts.join(";")
+    )
+}
+
+/// Creates, starts or revalidates an untrusted repository's container. It has
+/// only its own checkout, Cargo and npm volumes (no cache is shared with any
+/// other worker, so none can be poisoned for them), no capabilities and no
+/// privilege escalation, from the machine's verified image. An existing
+/// container whose identity, mounts or restrictions differ is replaced before
+/// any command runs (its volumes are kept).
 pub fn dkup_untrusted(name: &str, repo: &str, cpu: i64) -> String {
-    let npm = format!("{}-npm-downloads", ct());
+    let repo = repo.to_lowercase();
     format!(
         r#"command -v docker >/dev/null || {{ echo 'docker is not installed'; exit 2; }}
 docker image inspect {im} >/dev/null 2>&1 || {{ echo 'worker image missing; set up the machine first' >&2; exit 4; }}
 paused=$(docker inspect -f '{{{{.State.Paused}}}}' {name} 2>/dev/null)
 if [ "$paused" = true ]; then echo 'repository container is paused; retry after it resumes' >&2; exit 6; fi
+actual=$(docker inspect -f '{{{{.Config.Image}}}}|{{{{index .Config.Labels "apollo-office.trust"}}}}|{{{{index .Config.Labels "apollo-office.repo"}}}}|{{{{.HostConfig.Privileged}}}}|{{{{json .HostConfig.CapDrop}}}}|{{{{json .HostConfig.SecurityOpt}}}}|' {name} 2>/dev/null)
+if [ -n "$actual" ]; then
+  mounts=$(docker inspect -f '{{{{range .Mounts}}}}{{{{.Name}}}}:{{{{.Destination}}}}{{{{"\n"}}}}{{{{end}}}}' {name} | sed '/^$/d' | LC_ALL=C sort | paste -sd ';')
+  if [ "$actual$mounts;" != {expected} ]; then docker rm -f {name} >/dev/null 2>&1 || {{ echo 'cannot replace a non-conforming repository container' >&2; exit 5; }}; fi
+fi
 r=$(docker inspect -f '{{{{.State.Running}}}}' {name} 2>/dev/null)
 m=$(( $(docker info --format '{{{{.MemTotal}}}}' 2>/dev/null || echo 0) / 1048576 - 3072 ))
 [ "$m" -lt 2048 ] && m=2048
-if [ -z "$r" ]; then docker run -d --init --name {name} --label apollo-office.trust=untrusted --label apollo-office.repo={repo} --restart unless-stopped --cap-drop ALL --security-opt no-new-privileges --cpus {cpu} --cpu-shares 128 --memory "$m"m --memory-swap "$m"m -v {name}-work:/work -v {name}-cargo:/usr/local/cargo/registry -v {npm}:/var/cache/apollo-npm {im} sleep infinity >/dev/null || exit 3; elif [ "$r" != true ]; then docker start {name} >/dev/null || exit 3; fi
+if [ -z "$r" ]; then docker run -d --init --name {name} --label apollo-office.trust=untrusted --label apollo-office.repo={qrepo} --restart unless-stopped --cap-drop ALL --security-opt no-new-privileges --cpus {cpu} --cpu-shares 128 --memory "$m"m --memory-swap "$m"m -v {name}-work:/work -v {name}-cargo:/usr/local/cargo/registry -v {name}-npm:/var/cache/apollo-npm {im} sleep infinity >/dev/null || exit 3; elif [ "$r" != true ]; then docker start {name} >/dev/null || exit 3; fi
 echo ok"#,
         im = im(),
-        repo = q(repo),
+        qrepo = q(&repo),
+        expected = q(&untrusted_identity(name, &repo)),
         cpu = cpu.max(1),
     )
 }
@@ -1635,13 +1660,21 @@ mod t {
         assert!(script.contains(&format!("-v {a_name}-work:/work ")));
         assert!(script.contains(&format!("-v {a_name}-cargo:/usr/local/cargo/registry ")));
         assert!(
-            script.contains(&format!("-v {}-npm-downloads:/var/cache/apollo-npm ", ct())),
-            "only the content-addressed download cache is shared"
+            script.contains(&format!("-v {a_name}-npm:/var/cache/apollo-npm ")),
+            "no cache is shared with other workers"
         );
         assert!(
             !script.contains(&format!("{}-work:", ct()))
                 && !script.contains(&format!("{}-cargo:", ct()))
+                && !script.contains("npm-downloads")
         );
+        assert!(
+            script.contains("docker rm -f")
+                && script.contains(&q(&untrusted_identity(&a_name, "o/a"))),
+            "existing containers are revalidated"
+        );
+        assert!(untrusted_identity(&a_name, "O/A")
+            .contains("|untrusted|o/a|false|[\"ALL\"]|[\"no-new-privileges\"]|"));
         assert!(
             script.contains("--cap-drop ALL")
                 && script.contains("--security-opt no-new-privileges")
@@ -1742,18 +1775,29 @@ mod t {
         assert!(seen.contains("CapEff:\t0000000000000000"), "{seen}");
         assert!(seen.contains("tools-ok"), "{seen}");
         // o/b cannot see o/a's checkout nor its poisoned executable cache.
-        let seen = run("o/b", "test ! -e /work/o__a/mark && echo no-a-checkout; test ! -e /usr/local/cargo/registry/poison && echo no-a-registry; cat /var/cache/apollo-npm/apollo-isolation-probe").await;
+        let seen = run("o/b", "test ! -e /work/o__a/mark && echo no-a-checkout; test ! -e /usr/local/cargo/registry/poison && echo no-a-registry; test ! -e /var/cache/apollo-npm/apollo-isolation-probe && echo no-a-npm").await;
         assert!(
             seen.contains("no-a-checkout") && seen.contains("no-a-registry"),
             "{seen}"
         );
         assert!(
-            seen.contains("shared-ok"),
-            "the content-addressed download cache stays shared: {seen}"
+            seen.contains("no-a-npm"),
+            "untrusted npm writes reach no other worker: {seen}"
         );
-        // The shared trusted worker never sees untrusted state.
-        let seen = run("o/trusted", "test ! -e /work/o__a/mark && test ! -e /usr/local/cargo/registry/poison && echo trusted-clean").await;
+        // The shared trusted worker never sees untrusted state, npm included.
+        let seen = run("o/trusted", "test ! -e /work/o__a/mark && test ! -e /usr/local/cargo/registry/poison && test ! -e /var/cache/apollo-npm/apollo-isolation-probe && echo trusted-clean").await;
         assert_eq!(seen, "trusted-clean");
+        // A non-conforming existing container (here: the trusted checkout
+        // volume mounted in) is replaced before the next command runs.
+        let a_name = untrusted_container("o/a");
+        let tamper = hraw(&host, &format!(
+            "docker rm -f {a_name} >/dev/null && docker run -d --name {a_name} --label apollo-office.trust=untrusted --label apollo-office.repo=o/a -v {a_name}-work:/work -v {name}-work:/trusted {} sleep infinity >/dev/null && echo tampered", im()), 120).await;
+        assert_eq!(tamper.o.trim(), "tampered", "{}", tamper.all());
+        let seen = run("o/a", "test ! -e /trusted/o__trusted/secret && test -f /work/o__a/mark && grep CapEff /proc/self/status").await;
+        assert!(
+            seen.contains("CapEff:\t0000000000000000"),
+            "replaced with its own volumes and restrictions: {seen}"
+        );
     }
 
     // Run only on an isolated, disposable Docker daemon (the hosted CI runner).
