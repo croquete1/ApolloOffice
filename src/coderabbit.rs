@@ -689,10 +689,34 @@ pub(crate) fn save(
 
 pub(crate) fn previous(db: &crate::db::Db, repo: &str, number: i64) -> Value {
     // Display-only historical data; never used in scheduling or merge decisions.
-    let row = db.kg(&observation_key(repo, number));
-    let value = &row["observation"];
-    if !value.is_object() || row["checked_at"].as_i64().is_none() {
+    let unavailable = || json!({"state":"unavailable"});
+    let Ok(c) = db.0.lock() else {
+        return unavailable();
+    };
+    let row = match observation_row(&c, &observation_key(repo, number)) {
+        Ok(Some(row)) => row,
+        Ok(None) => return Value::Null,
+        Err(_) => return unavailable(),
+    };
+    if !row["ticket"].as_str().is_some_and(|ticket| {
+        ticket.len() == 32
+            && ticket.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+    }) {
+        return unavailable();
+    }
+    // A reservation with no completed observation is legitimate.
+    if row.get("observation").is_none() && row.get("checked_at").is_none() {
         return Value::Null;
+    }
+    let value = &row["observation"];
+    if !value["head"].as_str().is_some_and(valid_sha)
+        || !matches!(
+            value["state"].as_str(),
+            Some("unknown" | "pending" | "skipped" | "observed_current" | "stale" | "not_observed")
+        )
+        || !row["checked_at"].as_i64().is_some_and(|at| at > 0)
+    {
+        return unavailable();
     }
     json!({"observation":value,"checked_at":row["checked_at"]})
 }
@@ -2675,6 +2699,36 @@ mod tests {
         assert!(previous(&db, repo, 67).is_null());
         assert!(!save(&db, repo, 67, &fourth, &value).unwrap());
     }
+    #[test]
+    fn historical_observation_distinguishes_absence_from_unavailable() {
+        let db = crate::db::Db::mem();
+        let repo = "croquete1/ApolloOffice";
+        let key = observation_key(repo, 67);
+        db.0.lock()
+            .unwrap()
+            .execute("insert into rp(full,on_) values(?,1)", [repo])
+            .unwrap();
+        assert!(previous(&db, repo, 67).is_null());
+        let ticket = reserve(&db, repo, 67).unwrap();
+        assert!(previous(&db, repo, 67).is_null());
+        let value = classify(&[row(HEAD)], &[], HEAD);
+        assert!(save(&db, repo, 67, &ticket, &value).unwrap());
+        assert_eq!(previous(&db, repo, 67)["observation"], value);
+        for raw in [
+            format!(r#"{{"ticket":"{ticket}","observation":{{"head":"{HEAD}","state":"pending","state":"skipped"}},"checked_at":1}}"#),
+            format!(r#"{{"ticket":"{ticket}","observation":[],"checked_at":1}}"#),
+            format!(r#"{{"ticket":"{ticket}","observation":{{"head":"bad","state":"pending"}},"checked_at":1}}"#),
+            format!(r#"{{"ticket":"{ticket}","checked_at":1}}"#),
+        ] {
+            db.0.lock().unwrap().execute(
+                "update kv set v=? where k=?", rusqlite::params![raw, &key],
+            ).unwrap();
+            assert_eq!(previous(&db, repo, 67), json!({"state":"unavailable"}));
+        }
+        db.0.lock().unwrap().execute_batch("alter table kv rename to unavailable_kv").unwrap();
+        assert_eq!(previous(&db, repo, 67), json!({"state":"unavailable"}));
+    }
+
     #[test]
     fn observation_receipts_are_rolled_back_when_triggers_mutate_them() {
         let db = crate::db::Db::mem();
