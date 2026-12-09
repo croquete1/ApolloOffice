@@ -822,6 +822,30 @@ Matriz de prova sobre a main `4f2c62b`. Nenhuma caixa F17 é marcada neste lote.
   - Validação local com a toolchain do CI (rustc/rustfmt 1.100.1): `cargo fmt --check`, preflight Rustfmt, `cargo clippy --locked --all-targets -D warnings` e `git diff --check` limpos; `cargo test --locked` Linux 887/0/7 ignorados, E2E 2/2, instance lock 1/1, update recovery 1/1. RED por mutação controlada (revertida): retirar `type` da identidade, ignorar o orçamento de bytes consumido, aceitar PR fechada e contar admissões recusadas fazem falhar, cada uma, o teste correspondente. Não substitui o CI Ubuntu/Windows. Testes de lógica com leitor injetado, não transporte HTTP real nem o serviço CodeRabbit. F17.5 é candidata a fecho após CI verde no HEAD da PR e pós-merge; F17.1/F17.2 dependem de prova no serviço.
 - **F17.5 fechada:** #542 integrada em `bc73489` (squash do HEAD `e7edaab`); CI do HEAD [48353435034](https://github.com/croquete1/ApolloOffice/actions/runs/48353435034) verde (Ubuntu 887/0/7 no primeiro HEAD, Windows 797/0/1) e [pós-merge 48356066994](https://github.com/croquete1/ApolloOffice/actions/runs/48356066994) verde. Sem revisão externa (CodeRabbit skipped, sem pedidos). F17.1–F17.4 continuam abertas.
 
+### F17.3/F17.4 — aceitação com revisões reais do CodeRabbit (candidata, 09/12/2026)
+- **Dados reais:** 45 PRs deste repositório têm revisões do CodeRabbit. As respostas GitHub de #77, #134, #138 e #141 foram gravadas só por leitura em `src/testdata/coderabbit/`. Mantêm-se apenas os campos lidos por `src/coderabbit.rs`, mais `html_url`, com os valores tal como vieram. No teste, `state` passa a `open` porque as PRs já foram integradas.
+- **Caminho de produção:** `observe` passa a delegar em `observe_with`, que recebe o leitor GitHub por injeção, sem mudança de comportamento. O teste reproduz o caminho completo: identidade e visibilidade do repositório, PR antes e depois, três inventários paginados, contagens, classificação, findings e comandos manuais.
+- **Resultados:**
+  - #77: `observed_current` pelo resumo que cobre o HEAD final.
+  - #134: `observed_current` pela revisão formal mais recente. Os dois `@coderabbitai review` manuais bloqueiam pedidos automáticos.
+  - #138: `observed_current` pelo resumo.
+  - #141: `skipped`. O skip mais recente traz embutida a cobertura antiga de `10f5381` e não a herda.
+  - Testes negativos com os mesmos dados reais:
+    - HEAD pedido diferente do HEAD da PR (o commit revisto primeiro);
+    - HEAD alterado durante a leitura;
+    - comentário novo durante a leitura;
+    - conta parecida `coderabbitai`, que fica `not_observed` e sem findings.
+- **Defeitos encontrados pelos dados reais e corrigidos:**
+  1. O GitHub avança o `commit_id` dos comentários inline que ainda se aplicam. Um finding revisto noutro commit (#77 `4681075094`, #141 `4709824248`) contava como finding do HEAD. Agora `findings` exige também `original_commit_id == HEAD`, ou seja, o SHA realmente revisto.
+  2. O formato real começa com o marcador gerado e uma linha `**… Major** · …`, por isso todos os findings reais ficavam `unclassified` e a prioridade Critical/Major/Minor/Trivial perdia-se. Agora mapeiam para critical/high/medium/low; o resto continua `unclassified`.
+  - A observação passa a indicar `omitted_finding_count`: findings do bot no HEAD que não chegam ao Guard, por localização ou corpo inválidos ou por excederem o orçamento de entrada. Em #77 são 3, com 12 utilizáveis (8 high, 4 medium).
+- **Validação local** com rustc/rustfmt 1.100.1:
+  - fmt, preflight, `clippy -D warnings` e `git diff --check` limpos.
+  - `cargo test --locked` 898/0/9 ignorados, mais as suites de integração verdes.
+  - RED: sem a verificação do SHA de origem falham 3 testes; sem o formato real de severidade falham 2.
+- **Limites:** respostas gravadas reproduzidas, não transporte em direto. Não houve pedidos ao serviço. F17.3/F17.4 ficam candidatas a fecho após CI do HEAD e pós-merge.
+- **F17.2:** `.coderabbit.yaml` está conforme o AGENTS.md (auto e incremental OFF, drafts e status ON, `request_changes_workflow` OFF). Os dados reais mostram revisões manuais concluídas no HEAD exato (#134). A allowance incluída e a configuração efetiva no serviço continuam por confirmar no painel; F17.2 e F17.1 continuam abertas.
+
 ### F16.3 — entrega incremental #533 (09/12/2026)
 - `1c1fa8c` integrada; CI PR [48332234444](https://github.com/croquete1/ApolloOffice/actions/runs/48332234444) verde (Ubuntu 878/0/7; Windows 788/0/1), regressões de recuperação em ambas. Push [48334874735](https://github.com/croquete1/ApolloOffice/actions/runs/48334874735) aprovado. Sem prova de restauro SQLite após migração, arranque saudável ou drain integral; F16.3 aberta.
 

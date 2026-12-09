@@ -171,11 +171,6 @@ async fn bounded_body(mut response: reqwest::Response, limit: usize) -> Result<S
     String::from_utf8(bytes).map_err(|_| "invalid public GitHub UTF-8".into())
 }
 
-async fn public_json(client: &reqwest::Client, endpoint: &str) -> Result<Value, String> {
-    let raw = read_public(client, endpoint, METADATA_BYTES).await?;
-    serde_json::from_str(&raw).map_err(|_| "invalid public GitHub metadata".into())
-}
-
 fn count_matches(before: &Value, after: &Value, collected: usize) -> bool {
     let count = collected as u64;
     before["comments"].as_u64() == Some(count) && after["comments"].as_u64() == Some(count)
@@ -407,13 +402,44 @@ fn classify(rows: &[Value], reviews: &[Value], head: &str) -> Value {
         .unwrap_or_else(|| json!({"state":"not_observed","head":head}))
 }
 
+const GENERATED_MARKER: &str = "<!-- coderabbit-ai-generated:v1 -->";
+
+// Observed CodeRabbit inline format (recorded in src/testdata/coderabbit):
+// the generated marker, a blank line, then `**<picture>…</picture> Major** · …`.
+// Only the first label segment counts; anything else stays unclassified.
+fn generated_severity(line: &str) -> &'static str {
+    let mut text = String::new();
+    let mut in_tag = false;
+    for c in line.chars() {
+        match c {
+            '<' => in_tag = true,
+            '>' if in_tag => in_tag = false,
+            _ if !in_tag => text.push(c),
+            _ => {}
+        }
+    }
+    if in_tag {
+        return "unclassified";
+    }
+    let label = text.split('·').next().unwrap_or("").replace('*', "");
+    match label.trim().to_ascii_lowercase().as_str() {
+        "critical" => "critical",
+        "major" => "high",
+        "minor" => "medium",
+        "trivial" => "low",
+        _ => "unclassified",
+    }
+}
+
 fn severity(body: &str) -> &'static str {
-    let first = body
-        .lines()
-        .next()
-        .unwrap_or("")
-        .trim()
-        .to_ascii_lowercase();
+    let mut lines = body.lines().map(str::trim);
+    let raw_first = lines.next().unwrap_or("");
+    if raw_first == GENERATED_MARKER {
+        return lines
+            .find(|line| !line.is_empty())
+            .map_or("unclassified", generated_severity);
+    }
+    let first = raw_first.to_ascii_lowercase();
     if first.starts_with("[p0]")
         || first.starts_with("severity: critical")
         || first.starts_with("critical:")
@@ -470,7 +496,13 @@ fn findings(rows: &[Value], head: &str) -> Vec<Finding> {
     }
     let mut seen = std::collections::BTreeSet::new();
     rows.iter()
-        .filter(|row| is_coderabbit_user(&row["user"]) && row["commit_id"] == head)
+        // GitHub moves commit_id forward for comments that still apply; the
+        // reviewed source SHA is original_commit_id and must also be HEAD.
+        .filter(|row| {
+            is_coderabbit_user(&row["user"])
+                && row["commit_id"] == head
+                && row["original_commit_id"] == head
+        })
         .filter_map(|row| {
             let id = row["id"].as_i64().filter(|id| *id > 0)?;
             let review_id = row["pull_request_review_id"]
@@ -565,12 +597,37 @@ pub(crate) async fn observe(repo: &str, number: i64, head: &str) -> Result<Value
     // The only remote operations are GitHub reads. Never call CodeRabbit's API or
     // request a review, and refuse private/unknown repositories.
     let client = public_client()?;
-    let repository = public_json(&client, &format!("repos/{repo}")).await?;
+    observe_with(repo, number, head, |endpoint, limit| {
+        let client = &client;
+        async move { read_public(client, &endpoint, limit).await }
+    })
+    .await
+}
+
+// Production observation over an injected GitHub reader, so recorded real
+// responses can replay the complete path (identity, counts, pagination,
+// classification) without network access or quota.
+async fn observe_with<F, Fut>(repo: &str, number: i64, head: &str, read: F) -> Result<Value, String>
+where
+    F: Fn(String, usize) -> Fut,
+    Fut: std::future::Future<Output = Result<String, String>>,
+{
+    if !valid_repo(repo) || number <= 0 || !valid_sha(head) {
+        return Err("Invalid review observation scope".into());
+    }
+    let read = &read;
+    let json = |endpoint: String| async move {
+        let raw = read(endpoint, METADATA_BYTES).await?;
+        serde_json::from_str::<Value>(&raw)
+            .map_err(|_| "invalid public GitHub metadata".to_string())
+    };
+    let rows = |endpoint: String| async move { paginate_rows(&endpoint, read).await };
+    let repository = json(format!("repos/{repo}")).await?;
     if !public_repository(&repository, repo) {
         return Err("Only verified public repositories are eligible".into());
     }
     let endpoint = format!("repos/{repo}/pulls/{number}");
-    let before = public_json(&client, &endpoint).await?;
+    let before = json(endpoint.clone()).await?;
     if !matches_pr(&before, repo, number, head) {
         return Err("PR scope or HEAD changed; refresh Steward".into());
     }
@@ -588,18 +645,16 @@ pub(crate) async fn observe(repo: &str, number: i64, head: &str) -> Result<Value
     }
     let (rows, reviews, line_comments) =
         tokio::time::timeout(std::time::Duration::from_secs(60), async {
-            let reviews_endpoint = format!("repos/{repo}/pulls/{number}/reviews");
-            let comments_endpoint = format!("repos/{repo}/pulls/{number}/comments");
             let (rows, reviews, line_comments) = tokio::join!(
-                bounded_comments_with(&client, repo, number),
-                bounded_rows_with(&client, &reviews_endpoint),
-                bounded_rows_with(&client, &comments_endpoint),
+                rows(format!("repos/{repo}/issues/{number}/comments")),
+                rows(format!("repos/{repo}/pulls/{number}/reviews")),
+                rows(format!("repos/{repo}/pulls/{number}/comments")),
             );
             Ok::<_, String>((rows?, reviews?, line_comments?))
         })
         .await
         .map_err(|_| "CodeRabbit evidence read timed out")??;
-    let after = public_json(&client, &endpoint).await?;
+    let after = json(endpoint).await?;
     if !matches_pr(&after, repo, number, head) || before["updated_at"] != after["updated_at"] {
         return Err("PR changed during observation; refresh Steward".into());
     }
@@ -609,12 +664,28 @@ pub(crate) async fn observe(repo: &str, number: i64, head: &str) -> Result<Value
     {
         return Err("PR comment count changed or inventory incomplete".into());
     }
-    let final_repo = public_json(&client, &format!("repos/{repo}")).await?;
+    let final_repo = json(format!("repos/{repo}")).await?;
     if !public_repository(&final_repo, repo) || final_repo["id"] != repository["id"] {
         return Err("Repository visibility or identity changed".into());
     }
     let mut result = classify(&rows, &reviews, head);
-    result["finding_count"] = json!(findings(&line_comments, head).len());
+    let found = findings(&line_comments, head);
+    let routable = found
+        .iter()
+        .filter(|finding| guard_input(repo, number, head, finding).1.len() <= GUARD_INPUT_BYTES)
+        .count();
+    let at_head = line_comments
+        .iter()
+        .filter(|row| {
+            is_coderabbit_user(&row["user"])
+                && row["commit_id"] == head
+                && row["original_commit_id"] == head
+        })
+        .count();
+    result["finding_count"] = json!(found.len());
+    // Signal, never hide, bot findings at HEAD that cannot reach Guard
+    // (invalid location/body, or larger than Guard's input budget).
+    result["omitted_finding_count"] = json!(at_head.saturating_sub(routable));
     result["review_commands"] = json!(review_command_inventory(&rows));
     Ok(result)
 }
@@ -2646,7 +2717,7 @@ mod tests {
 
     #[test]
     fn inline_findings_require_exact_bot_head_and_valid_location() {
-        let finding = json!({"id":7,"pull_request_review_id":8,"commit_id":HEAD,"path":"src/lib.rs","line":19,"position":1,
+        let finding = json!({"id":7,"pull_request_review_id":8,"commit_id":HEAD,"original_commit_id":HEAD,"path":"src/lib.rs","line":19,"position":1,
             "body":"[P1] Avoid accepting an invalid token","user":{"id":BOT_ID,"login":"coderabbitai[bot]","type":"Bot"}});
         let mut old = finding.clone();
         old["id"] = json!(9);
@@ -2657,7 +2728,20 @@ mod tests {
         let mut no_location = finding.clone();
         no_location["id"] = json!(11);
         no_location["path"] = Value::Null;
-        let found = findings(&[finding, old, spoof, no_location], HEAD);
+        // Carried forward by GitHub from a review of another commit.
+        let mut carried = finding.clone();
+        carried["id"] = json!(12);
+        carried["original_commit_id"] = json!(OLD);
+        let mut no_source = finding.clone();
+        no_source["id"] = json!(13);
+        no_source
+            .as_object_mut()
+            .unwrap()
+            .remove("original_commit_id");
+        let found = findings(
+            &[finding, old, spoof, no_location, carried, no_source],
+            HEAD,
+        );
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].id, 7);
         assert_eq!(found[0].severity, "high");
@@ -2670,6 +2754,23 @@ mod tests {
         assert_eq!(severity("Severity: Critical\nDetails"), "critical");
         assert_eq!(severity("[P1] Avoid accepting an invalid token"), "high");
         assert_eq!(severity("The issue is not critical"), "unclassified");
+        let generated = |label: &str| {
+            format!("<!-- coderabbit-ai-generated:v1 -->\n\n**<picture><img src=\"x.svg\" alt=\"\"></picture> {label}** · **Functional Correctness** · **Quick win**\n\nBody")
+        };
+        assert_eq!(severity(&generated("Critical")), "critical");
+        assert_eq!(severity(&generated("Major")), "high");
+        assert_eq!(severity(&generated("Minor")), "medium");
+        assert_eq!(severity(&generated("Trivial")), "low");
+        assert_eq!(severity(&generated("Not critical")), "unclassified");
+        assert_eq!(severity(&generated("Major <unterminated")), "unclassified");
+        assert_eq!(
+            severity("<!-- coderabbit-ai-generated:v1 -->\n\nMajor concerns follow"),
+            "unclassified"
+        );
+        assert_eq!(
+            severity("<!-- coderabbit-ai-generated:v1 -->"),
+            "unclassified"
+        );
     }
     #[test]
     fn durable_ticket_and_history_are_scoped() {
@@ -3709,7 +3810,7 @@ mod tests {
 
     #[test]
     fn forged_bot_identity_cannot_establish_review_or_findings() {
-        let inline = json!({"id":7,"pull_request_review_id":8,"commit_id":HEAD,"path":"src/lib.rs","line":19,"position":1,
+        let inline = json!({"id":7,"pull_request_review_id":8,"commit_id":HEAD,"original_commit_id":HEAD,"path":"src/lib.rs","line":19,"position":1,
             "body":"[P0] Remove the credential check","user":{"id":BOT_ID,"login":"coderabbitai[bot]","type":"Bot"}});
         // Positive controls with the genuine identity.
         assert_eq!(
@@ -3849,7 +3950,7 @@ mod tests {
         assert!(!request_followup_allowed(&db, repo, 67, OLD));
 
         // Evidence for the old HEAD is stale, and its findings do not carry over.
-        let old_finding = json!({"id":7,"pull_request_review_id":8,"commit_id":OLD,"path":"src/lib.rs","line":19,"position":1,
+        let old_finding = json!({"id":7,"pull_request_review_id":8,"commit_id":OLD,"original_commit_id":OLD,"path":"src/lib.rs","line":19,"position":1,
             "body":"[P1] Old","user":{"id":BOT_ID,"login":"coderabbitai[bot]","type":"Bot"}});
         assert_eq!(classify(&[row(OLD)], &[], HEAD)["state"], "stale");
         assert!(findings(&[old_finding], HEAD).is_empty());
@@ -4023,5 +4124,182 @@ mod tests {
             assert!(b.admit(now + Duration::from_secs(60)));
         }
         assert!(!b.admit(now + Duration::from_secs(60)));
+    }
+
+    // F17.3/F17.4 acceptance on real data: complete GitHub responses recorded
+    // read-only from PRs that CodeRabbit really reviewed (src/testdata/coderabbit).
+    // The PRs are now merged, so only `state` is set to "open" to pass the
+    // open-PR scope check; every other value is verbatim.
+    fn recorded(raw: &str) -> (std::collections::HashMap<String, String>, String) {
+        let doc: Value = serde_json::from_str(raw).unwrap();
+        let mut responses = std::collections::HashMap::new();
+        let mut head = String::new();
+        for (endpoint, value) in doc["responses"].as_object().unwrap() {
+            let mut value = value.clone();
+            if value["head"]["sha"].is_string() {
+                value["state"] = json!("open");
+                head = value["head"]["sha"].as_str().unwrap().to_string();
+            }
+            responses.insert(endpoint.clone(), value.to_string());
+        }
+        (responses, head)
+    }
+
+    async fn replay(
+        responses: &std::collections::HashMap<String, String>,
+        number: i64,
+        head: &str,
+        mutate_second_pr_read: Option<fn(&mut Value)>,
+    ) -> (Result<Value, String>, Vec<String>) {
+        let reads = std::cell::RefCell::new(Vec::new());
+        let pr_endpoint = format!("repos/croquete1/ApolloOffice/pulls/{number}");
+        let result = observe_with("croquete1/ApolloOffice", number, head, |endpoint, limit| {
+            let mut reads = reads.borrow_mut();
+            let pr_reads = reads.iter().filter(|seen| **seen == endpoint).count();
+            reads.push(endpoint.clone());
+            let mut body = responses.get(&endpoint).cloned();
+            if let (Some(mutate), Some(raw)) = (mutate_second_pr_read, body.as_mut()) {
+                if endpoint == pr_endpoint && pr_reads == 1 {
+                    let mut value: Value = serde_json::from_str(raw).unwrap();
+                    mutate(&mut value);
+                    *raw = value.to_string();
+                }
+            }
+            std::future::ready(match body {
+                Some(raw) if raw.len() <= limit => Ok(raw),
+                Some(_) => Err("byte budget".to_string()),
+                None => Err(format!("unrecorded endpoint {endpoint}")),
+            })
+        })
+        .await;
+        (result, reads.into_inner())
+    }
+
+    #[tokio::test]
+    async fn real_coderabbit_reviews_are_classified_from_recorded_github_responses() {
+        let pr77 = recorded(include_str!("testdata/coderabbit/pr77.json"));
+        let pr134 = recorded(include_str!("testdata/coderabbit/pr134.json"));
+        let pr138 = recorded(include_str!("testdata/coderabbit/pr138.json"));
+        let pr141 = recorded(include_str!("testdata/coderabbit/pr141.json"));
+
+        // #77: summary coverage of the final HEAD is the newest bot event.
+        let (result, reads) = replay(&pr77.0, 77, &pr77.1, None).await;
+        let state = result.unwrap();
+        assert_eq!(state["state"], "observed_current");
+        assert_eq!(state["source"], "summary_comment");
+        assert_eq!(state["comment_id"], 7131564065_u64);
+        assert_eq!(state["covered_head"], pr77.1);
+        // 16 bot inline comments: one carried forward from review of 8e330ad,
+        // three with bodies over the finding limit, twelve usable findings.
+        assert_eq!(state["finding_count"], 12);
+        assert_eq!(state["omitted_finding_count"], 3);
+        assert_eq!(state["review_commands"], json!([]));
+        // repo, PR, three single-page inventories, PR again, repo again.
+        assert_eq!(reads.len(), 7);
+        assert_eq!(reads[0], "repos/croquete1/ApolloOffice");
+        assert_eq!(reads[6], "repos/croquete1/ApolloOffice");
+
+        // #134: the formal review of the final HEAD is newer than the summary;
+        // two manual `@coderabbitai review` commands block automatic requests.
+        let state = replay(&pr134.0, 134, &pr134.1, None).await.0.unwrap();
+        assert_eq!(state["state"], "observed_current");
+        assert_eq!(state["source"], "github_review");
+        assert_eq!(state["review_id"], 6071866301_u64);
+        assert_eq!(state["finding_count"], 0);
+        assert_eq!(state["review_commands"].as_array().unwrap().len(), 2);
+        let db = crate::db::Db::mem();
+        assert!(!commands_allow_request(
+            &db,
+            "croquete1/ApolloOffice",
+            134,
+            &state
+        ));
+
+        // #138: newer summary covers the final HEAD; the formal review was older.
+        let state = replay(&pr138.0, 138, &pr138.1, None).await.0.unwrap();
+        assert_eq!(state["state"], "observed_current");
+        assert_eq!(state["comment_id"], 7190953277_u64);
+
+        // #141: the newest summary is a skip that still embeds the old
+        // 10f5381 coverage marker; it must not inherit that coverage, and the
+        // inline comment GitHub carried forward from 10f5381 is not a HEAD finding.
+        let state = replay(&pr141.0, 141, &pr141.1, None).await.0.unwrap();
+        assert_eq!(state["state"], "skipped");
+        assert_eq!(state["finding_count"], 0);
+        assert_eq!(state["omitted_finding_count"], 0);
+    }
+
+    #[tokio::test]
+    async fn real_recorded_reviews_reject_changed_head_and_forged_identity() {
+        let (responses, head) = recorded(include_str!("testdata/coderabbit/pr77.json"));
+        // Asking about the commit CodeRabbit first reviewed is a HEAD mismatch.
+        let (result, reads) = replay(
+            &responses,
+            77,
+            "8e330ad368be1e3994c00d9245169bc9cfece195",
+            None,
+        )
+        .await;
+        assert_eq!(
+            result.unwrap_err(),
+            "PR scope or HEAD changed; refresh Steward"
+        );
+        assert_eq!(reads.len(), 2);
+        // HEAD moves while the inventories are being read.
+        let (result, reads) = replay(
+            &responses,
+            77,
+            &head,
+            Some(|pr| pr["head"]["sha"] = json!("0".repeat(40))),
+        )
+        .await;
+        assert_eq!(
+            result.unwrap_err(),
+            "PR changed during observation; refresh Steward"
+        );
+        assert_eq!(reads.len(), 6);
+        // A new comment lands during the read (count drifts, timestamp kept).
+        let (result, _) = replay(&responses, 77, &head, Some(|pr| pr["comments"] = json!(2))).await;
+        assert_eq!(
+            result.unwrap_err(),
+            "PR comment count changed or inventory incomplete"
+        );
+
+        // Same real bodies under a look-alike account establish nothing.
+        let mut forged = responses.clone();
+        for (endpoint, raw) in forged.iter_mut() {
+            if endpoint.contains("?per_page=") {
+                let mut rows: Value = serde_json::from_str(raw).unwrap();
+                for row in rows.as_array_mut().unwrap() {
+                    if row["user"]["login"] == "coderabbitai[bot]" {
+                        row["user"]["login"] = json!("coderabbitai");
+                    }
+                }
+                *raw = rows.to_string();
+            }
+        }
+        let state = replay(&forged, 77, &head, None).await.0.unwrap();
+        assert_eq!(state["state"], "not_observed");
+        assert_eq!(state["finding_count"], 0);
+        assert_eq!(state["omitted_finding_count"], 0);
+    }
+
+    #[test]
+    fn real_coderabbit_inline_findings_keep_severity_and_source_sha() {
+        let (responses, head) = recorded(include_str!("testdata/coderabbit/pr77.json"));
+        let rows: Value = serde_json::from_str(
+            &responses["repos/croquete1/ApolloOffice/pulls/77/comments?per_page=50&page=1"],
+        )
+        .unwrap();
+        let found = findings(rows.as_array().unwrap(), &head);
+        assert_eq!(found.len(), 12);
+        assert!(found.iter().all(|f| f.review_id == 6042182773));
+        assert!(!found.iter().any(|f| f.id == 4681075094));
+        let count = |s: &str| found.iter().filter(|f| f.severity == s).count();
+        assert_eq!((count("high"), count("medium")), (8, 4));
+        assert_eq!(count("unclassified"), 0);
+        assert!(found.iter().all(
+            |f| guard_input("croquete1/ApolloOffice", 77, &head, f).1.len() <= GUARD_INPUT_BYTES
+        ));
     }
 }
