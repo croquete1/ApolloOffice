@@ -179,14 +179,16 @@ jobs:
           trap cleanup EXIT
           cargo test --locked real_docker_worker_lifecycle -- --ignored --nocapture
           cargo test --locked real_docker_untrusted_repositories_are_isolated -- --ignored --nocapture
+          python3 quality/worker_node_acceptance.py
+          python3 quality/worker_build_failure_acceptance.py
+          # F12.2: last, because the migration proof replaces the worker container
+          # (Node versions installed by fnm live in its filesystem, not a volume).
           cargo test --locked real_docker_image_migration_preserves_worker_data -- --ignored --nocapture
           # Synthetic credentials only: the proof checks none reaches a worker.
           GH_TOKEN=apollo-synthetic-gh NPM_TOKEN=apollo-synthetic-npm \
             AWS_SECRET_ACCESS_KEY=apollo-synthetic-aws OPENAI_API_KEY=apollo-synthetic-openai \
             ANTHROPIC_AUTH_TOKEN=apollo-synthetic-anthropic \
             cargo test --locked real_docker_jobs_get_no_credentials_and_stop_with_their_transport -- --ignored --nocapture
-          python3 quality/worker_node_acceptance.py
-          python3 quality/worker_build_failure_acceptance.py
 
       - name: Real SSH worker transport (isolated loopback)
         if: runner.os == 'Linux'
