@@ -8,6 +8,8 @@
 
 ## Continuidade operacional — atualizar a cada lote
 
+**Checkpoint F12.2 transporte/migração (09/12/2026):** candidata sobre `f4e5fad` (39/44, 15/17): watchdog de transporte nos comandos de jobs (stdin retido; EOF termina o job), cliente `ssh` sem segredos de worker, provas reais SSH (perda de ligação e cancelamento), Docker (migração de imagem sem perda, credenciais sintéticas, cancelamento de `docker exec`). Fecho de F12.2 depende do CI do HEAD e do pós-merge. F17.1–F17.4 continuam abertas.
+
 **Checkpoint de 09/12/2026 — #534/#535 integradas:** main `9be287c`; CI pós-merge 48311746125 e 48317140983 verdes. Checklist reconciliada nesta candidata #533: 37/44, 14/17; F12.2, F16.3 e F17.1–F17.5 abertas. F16.3: backup pré-instalação emparelhado com cópia do executável e recuperação sem ocultar falha de arranque; CI e aceitação de instalação/rollback pendentes. #532 integrada em `2f27edf` (CI PR 48321025328 verde, push 48331765550 aprovado); sem consumo CodeRabbit ou merge por histórico consultivo.
 
 
