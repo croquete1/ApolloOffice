@@ -1044,12 +1044,14 @@ fn npm_cache_cleanup_cmd_for(cache_dir: &str, limit_kib: u64) -> String {
     format!(
         "cache='{quoted}'; \
          if [ -d \"$cache\" ]; then \
-         kb=$(du -sk \"$cache\" 2>/dev/null | awk '{{print $1}}'); \
-         case \"$kb\" in ''|*[!0-9]*) exit 0;; esac; \
+         measured=$(du -sk \"$cache\" 2>/dev/null) || exit 1; \
+         kb=$(printf '%s\\n' \"$measured\" | awk '{{print $1}}') || exit 1; \
+         case \"$kb\" in ''|*[!0-9]*) exit 1;; esac; \
          if [ \"$kb\" -gt {limit_kib} ]; then \
          npm_config_cache=\"$cache\" npm cache clean --force >/dev/null 2>&1 || exit 1; \
          rm -rf -- \"$cache/_npx\" || exit 1; \
-         remaining=$(du -sk \"$cache\" 2>/dev/null | awk '{{print $1}}'); \
+         measured=$(du -sk \"$cache\" 2>/dev/null) || exit 1; \
+         remaining=$(printf '%s\\n' \"$measured\" | awk '{{print $1}}') || exit 1; \
          case \"$remaining\" in ''|*[!0-9]*) exit 1;; esac; \
          [ \"$remaining\" -le {limit_kib} ] || exit 1; \
          echo 'npm cache cleaned'; \
@@ -1486,7 +1488,7 @@ mod t {
         assert!(cmd.contains("du -sk \"$cache\""));
         assert!(cmd.contains("npm_config_cache=\"$cache\" npm cache clean --force"));
         assert!(cmd.contains("rm -rf -- \"$cache/_npx\""));
-        assert!(cmd.contains("remaining=$(du -sk"));
+        assert!(cmd.contains("measured=$(du -sk"));
         assert!(cmd.contains("-gt 4194304"));
         assert!(!cmd.contains("docker volume rm"));
         assert!(!cmd.contains("node_modules"));
@@ -1544,6 +1546,16 @@ mod t {
         assert!(!failed.status.success());
         assert!(cache.join("_npx/payload").exists());
         assert!(!String::from_utf8_lossy(&failed.stdout).contains("npm cache cleaned"));
+        // A producer can print a plausible size and still fail. Its exit
+        // status must prevent deletion, not be hidden by awk's success.
+        std::fs::write(&npm, "#!/bin/sh\nexit 0\n").unwrap();
+        let du = bin.join("du");
+        std::fs::write(&du, "#!/bin/sh\nprintf '99999\\t%s\\n' \"$2\"\nexit 1\n").unwrap();
+        std::fs::set_permissions(&du, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let unavailable = run(64);
+        assert!(!unavailable.status.success());
+        assert!(cache.join("_npx/payload").exists());
+        assert!(!String::from_utf8_lossy(&unavailable.stdout).contains("npm cache cleaned"));
         std::fs::remove_dir_all(root).unwrap();
     }
 

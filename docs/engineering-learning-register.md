@@ -575,3 +575,7 @@ Lição: depois de cada merge, confirmar o run de push no SHA exato (`gh run lis
 - F16.3 (#533 candidata): falha de exec/spawn não comprova arranque saudável; não consumir a única cópia de recuperação nem relançar após falha de instalação. Distinguir recuperação do executável de recuperação da base de dados após migração. Prova completa pendente.
 
 - Complemento F16.3: associar a cópia original do executável ao snapshot da mesma atualização, antes de substituir o binário; uma cópia rotativa .old não basta para recuperação histórica. Regressão candidata confirma preservação do par após alteração do backup rotativo.
+
+### F12.2 — reserva e medição de cache npm (#536, candidata)
+- Cancelamento do chamador não deve libertar reserva do executor; verificar configuração capturada, alias e alvo independente. Após substituir o caminho de produção, restringir auxiliares exclusivos de teste a cfg(test), sem suprimir warnings Clippy.
+- Capturar exit status de du antes de interpretar saída numérica; uma medição parcial não autoriza limpeza nem confirma sucesso. CI novo pendente.

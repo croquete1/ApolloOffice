@@ -4363,6 +4363,44 @@ open(os.path.join(d, "finished"), "w").write("0")
         assert!(IdleCacheGuard::claim(&a, "worker1").is_none());
     }
 
+    #[tokio::test]
+    async fn cancelling_cache_cleanup_keeps_the_target_reserved_until_execution_ends() {
+        let db = crate::db::Db::mem();
+        db.run("insert into rp(full,ci) values('o/r','true')", pa![]);
+        db.run(
+            "insert into hs(id,ssh,ln,dk,on_) values('one','host-one',1,1,1),('alias','host-one',1,1,1),('other','host-two',1,1,1)",
+            pa![],
+        );
+        let a = std::sync::Arc::new(crate::app::App::new(
+            db, std::env::temp_dir(), 1, "x".into(),
+        ));
+        let host = crate::sh::try_ho(&a, "one").unwrap().unwrap();
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        let parent = {
+            let a = a.clone();
+            tokio::spawn(async move {
+                clean_idle_npm_cache_with(&a, &host, |_, _| async move {
+                    entered_tx.send(()).unwrap();
+                    release_rx.await.unwrap();
+                    Out { c: 1, o: String::new(), e: "fixture".into() }
+                }).await;
+            })
+        };
+        entered_rx.await.unwrap();
+        parent.abort();
+        assert!(parent.await.unwrap_err().is_cancelled());
+        assert!(IdleCacheGuard::claim(&a, "alias").is_none());
+        assert!(IdleCacheGuard::claim(&a, "other").is_some());
+        release_tx.send(()).unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while !a.cache_maintenance.lock().unwrap().is_empty() {
+                tokio::task::yield_now().await;
+            }
+        }).await.unwrap();
+        assert!(IdleCacheGuard::claim(&a, "alias").is_some());
+    }
+
     #[test]
     fn idle_cache_maintenance_requires_resolved_claims() {
         let db = crate::db::Db::mem();

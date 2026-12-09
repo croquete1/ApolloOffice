@@ -806,4 +806,10 @@ A prova Docker real e a separação de volumes foram aprovadas; F12.1 ficou aber
 - **F12.1 fechada** (aprovação do proprietário): #528 integrada em `7094c79`; CI do HEAD [48272837170](https://github.com/croquete1/ApolloOffice/actions/runs/48272837170) e [pós-merge 48275649383](https://github.com/croquete1/ApolloOffice/actions/runs/48275649383) verdes em Ubuntu/Windows com as duas provas Docker reais. Manutenção, SSH e credenciais reais continuam em F12.2.
 
 ### F17.3/F17.5 — entrega integrada (#532, 09/12/2026)
-- `2f27edf` na main; CI do HEAD `2a77621` [48321025328](https://github.com/croquete1/ApolloOffice/actions/runs/48321025328) verde (Ubuntu 876/0/7; Windows 786/0/1). Três regressões do recibo, histórico e rota HTTP aprovadas em ambas as plataformas. CI pós-merge [48331765550](https://github.com/croquete1/ApolloOffice/actions/runs/48331765550) pendente na observação. Sem revisão externa independente, pedidos ao serviço, custos ou autoridade de merge. F17 continua aberta.
+- `2f27edf` na main; CI do HEAD `2a77621` [48321025328](https://github.com/croquete1/ApolloOffice/actions/runs/48321025328) verde (Ubuntu 876/0/7; Windows 786/0/1). Três regressões do recibo, histórico e rota HTTP aprovadas em ambas as plataformas. CI pós-merge [48331765550](https://github.com/croquete1/ApolloOffice/actions/runs/48331765550) aprovado. Sem revisão externa independente, pedidos ao serviço, custos ou autoridade de merge. F17 continua aberta.
+
+### F16.3 — entrega incremental #533 (09/12/2026)
+- `1c1fa8c` integrada; CI PR [48332234444](https://github.com/croquete1/ApolloOffice/actions/runs/48332234444) verde (Ubuntu 878/0/7; Windows 788/0/1), regressões de recuperação em ambas. Push [48334874735](https://github.com/croquete1/ApolloOffice/actions/runs/48334874735) pendente na observação. Sem prova de restauro SQLite após migração, arranque saudável ou drain integral; F16.3 aberta.
+
+### F12.2 — manutenção npm (candidata #536)
+- Reserva pertence à tarefa executora e não ao chamador; valida configuração capturada. Regressão de cancelamento com aliases e daemon independente. Medição parcial ou inválida de du não autoriza limpeza; teste negativo no script real com saída numérica e falha. CI anterior 48332082445 falhou Clippy (auxiliares agora exclusivos dos testes); novo CI obrigatório. Volumes não confiáveis e migração continuam por provar.
