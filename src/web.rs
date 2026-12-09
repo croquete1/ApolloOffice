@@ -6298,6 +6298,40 @@ mod t {
     }
 
     #[tokio::test]
+    async fn steward_route_distinguishes_invalid_coderabbit_history_from_absence() {
+        let db = crate::db::Db::mem();
+        db.run("insert into rp(full,on_) values('o/r',1)", pa![]);
+        let head = "a".repeat(40);
+        db.ks(
+            "steward:o/r",
+            &json!({"prs":[{"number":1,"head_sha":head},{"number":2,"head_sha":head}]}),
+        );
+        let ticket = crate::coderabbit::reserve(&db, "o/r", 1).unwrap();
+        let value = json!({"head":head,"state":"pending"});
+        assert!(crate::coderabbit::save(&db, "o/r", 1, &ticket, &value).unwrap());
+        let a = std::sync::Arc::new(crate::app::App::new(
+            db, std::env::temp_dir(), 1, "x".into(),
+        ));
+        let read = |app: Ax| async move {
+            let response = api(&app, &Method::GET, "/api/steward", "", Value::Null).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            let bytes = to_bytes(response.into_body(), 262144).await.unwrap();
+            serde_json::from_slice::<Value>(&bytes).unwrap()
+        };
+        let report = read(a.clone()).await;
+        assert_eq!(report["repos"][0]["report"]["prs"][0]["coderabbit_previous"]["observation"], value);
+        assert!(report["repos"][0]["report"]["prs"][1]["coderabbit_previous"].is_null());
+        let raw = format!(r#"{{"ticket":"{ticket}","checked_at":1,"observation":{{"head":"{head}","state":"pending","state":"skipped"}}}}"#);
+        a.db.0.lock().unwrap().execute(
+            "update kv set v=? where k='coderabbit:observation:o/r#1'",
+            [raw],
+        ).unwrap();
+        let report = read(a.clone()).await;
+        assert_eq!(report["repos"][0]["report"]["prs"][0]["coderabbit_previous"], json!({"state":"unavailable"}));
+        assert!(report["repos"][0]["report"]["prs"][1]["coderabbit_previous"].is_null());
+    }
+
+    #[tokio::test]
     async fn coderabbit_route_reports_busy_without_remote_request() {
         let db = crate::db::Db::mem();
         db.run("insert into rp(full) values('o/r')", pa![]);
