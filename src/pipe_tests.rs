@@ -4402,6 +4402,29 @@ open(os.path.join(d, "finished"), "w").write("0")
     }
 
     #[test]
+    fn configured_cache_maintenance_refuses_setup_on_daemon_alias() {
+        let db = crate::db::Db::mem();
+        db.run(
+            "insert into hs(id,ssh,ln,dk,on_) values('one','host-one',1,1,1),('alias','host-one',1,1,1),('other','host-two',1,1,1)",
+            pa![],
+        );
+        let a = std::sync::Arc::new(crate::app::App::new(
+            db, std::env::temp_dir(), 1, "x".into(),
+        ));
+        let one = crate::sh::try_ho(&a, "one").unwrap().unwrap();
+        let other = crate::sh::try_ho(&a, "other").unwrap().unwrap();
+        a.host_setup.lock().unwrap().insert("alias".into());
+        assert!(IdleCacheGuard::claim_configured(&a, &one).is_none());
+        assert!(IdleCacheGuard::claim_configured(&a, &other).is_some());
+        a.host_setup.lock().unwrap().clear();
+        a.db.ks("host_setup:alias", &json!(true));
+        assert!(IdleCacheGuard::claim_configured(&a, &one).is_none());
+        assert!(IdleCacheGuard::claim_configured(&a, &other).is_some());
+        a.db.run("delete from kv where k='host_setup:alias'", pa![]);
+        assert!(IdleCacheGuard::claim_configured(&a, &one).is_some());
+    }
+
+    #[test]
     fn idle_cache_maintenance_requires_resolved_claims() {
         let db = crate::db::Db::mem();
         db.run(

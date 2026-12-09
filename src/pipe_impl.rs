@@ -10127,6 +10127,27 @@ impl IdleCacheGuard {
             return None;
         }
         let target = docker_cache_target_for(&configured)?;
+        // A setup reservation for another alias of the same daemon can
+        // change its containers. Only the explicitly authorized alias may
+        // have a pending setup while claiming this maintenance target.
+        let hosts = crate::sh::try_hosts(a).ok()?;
+        let setup = a.host_setup.lock().ok()?;
+        for alias in hosts.iter().filter(|h| {
+            h.id != expected.id && docker_cache_target_for(h).as_deref() == Some(&target)
+        }) {
+            if setup.contains(&alias.id)
+                || !matches!(
+                    a.db.try_n(
+                        "select exists(select 1 from kv where k=?)",
+                        pa![format!("host_setup:{}", alias.id)]
+                    ),
+                    Ok(0)
+                )
+            {
+                return None;
+            }
+        }
+        std::mem::drop(setup);
         Self::claim_target(a, target)
     }
 
@@ -10217,7 +10238,23 @@ where
 /// Clears an oversized npm download cache only while no work can enter the host.
 async fn clean_idle_npm_cache(a: &Ax, host: &crate::sh::Ho) {
     clean_idle_npm_cache_with(a, host, |a, id| async move {
-        crate::sh::hx_maintenance(&a, &id, &crate::sh::npm_cache_cleanup_cmd(), 600).await
+        let Some(host) = crate::sh::try_ho(&a, &id).ok().flatten() else {
+            return Out {
+                c: 1,
+                e: "machine configuration unavailable".into(),
+                ..Out::default()
+            };
+        };
+        let mut shared =
+            crate::sh::hx_maintenance(&a, &id, &crate::sh::npm_cache_cleanup_cmd(), 600).await;
+        let isolated = crate::sh::maintain_isolated_npm_caches(&a, &host).await;
+        if isolated.c != 0 {
+            shared.c = isolated.c;
+            shared.e = isolated.e;
+        } else if isolated.o.contains("npm cache cleaned") {
+            shared.o.push_str("\nnpm cache cleaned");
+        }
+        shared
     })
     .await;
 }
