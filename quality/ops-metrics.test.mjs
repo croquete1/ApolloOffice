@@ -9,11 +9,12 @@ assert.ok(start>=0 && end>start);
 const esc=s=>String(s??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"})[c]);
 const render=m=>runInNewContext(source.slice(start,end)+"\nopsMetricsHtml(m);",{m,esc,Number,Math,Array});
 const row={repo:"o/r",model:"m1",jobs:4,first_pass:{samples:4,accepted:2,rate:0.5},
-  prs:{merged:3,closed:1,open:0,decided:4,merge_rate:0.75},validated_per_30d:3,
+  prs:{merged:3,closed:1,open:0,unknown_state:2,decided:4,merge_rate:0.75},validated_per_30d:3,
   cost:{validated_with_complete_cost:1,validated_with_unknown_cost:2,paid_usd_per_validated_fix:2,subscription_value_usd_per_validated_fix:1}};
 test("both windows show counts beside rates, costs and phases",()=>{
   const html=render({baseline:{days:60,by_repo_model:[],phases:[]},
-    current:{days:30,by_repo_model:[row],phases:[{repo:"o/r",phase:"ci",samples:1,median_ms:3000,avg_ms:3000}]},
+    current:{days:30,by_repo_model:[row],phases:[{repo:"o/r",phase:"ci",samples:1,median_ms:3000,avg_ms:3000}],
+      phase_history:{"o/r":{complete:4,partial:1,none:1}},jobs_in_open_phase:{"o/r":3}},
     comparison:{min_samples:5,first_pass_rate:null,merge_rate:0.25}});
   assert.match(html,/Baseline: sem jobs/);
   assert.match(html,/2\/4 · 50%/);
@@ -23,6 +24,9 @@ test("both windows show counts beside rates, costs and phases",()=>{
   assert.match(html,/<td>ci<\/td><td class="n">1<\/td><td class="n">3 s<\/td>/);
   assert.match(html,/1\.ª passagem amostras insuficientes, merge \+25 p\.p\./);
   assert.match(html,/não efeito causal/);
+  assert.match(html,/3\/4 \(0 abertos\)<\/td><td class="n">2<\/td>/,"PRs with unknown state are shown apart");
+  assert.match(html,/<td>o\/r<\/td><td class="n">4<\/td><td class="n">1<\/td><td class="n">1<\/td><td class="n">3<\/td>/,"complete, partial, none and open-phase counts");
+  assert.match(html,/modelo da primeira tentativa/);
 });
 test("unavailable or malformed data never throws nor shows zero for unknown",()=>{
   assert.match(render(null),/Métricas indisponíveis/);

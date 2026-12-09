@@ -24,6 +24,7 @@ struct Group {
     merged: i64,
     closed: i64,
     open: i64,
+    pr_unknown: i64,
     cost_known: i64,
     cost_unknown: i64,
     paid: f64,
@@ -45,6 +46,7 @@ impl Group {
             "first_pass": {"samples": self.first_samples, "accepted": self.first_accepted,
                            "rate": ratio(self.first_accepted, self.first_samples)},
             "prs": {"opened": self.prs, "merged": self.merged, "closed": self.closed, "open": self.open,
+                    "unknown_state": self.pr_unknown,
                     "decided": self.merged + self.closed,
                     "merge_rate": ratio(self.merged, self.merged + self.closed)},
             "validated_fixes": self.merged,
@@ -80,6 +82,9 @@ fn window(c: &rusqlite::Connection, from: i64, to: i64) -> rusqlite::Result<Valu
         "select j.id, coalesce(j.repo,''),
            (select f.model from fix_attempts f where f.job=j.id
               order by (f.outcome='accepted') desc, f.id desc limit 1),
+           (select f.model from fix_attempts f where f.job=j.id and f.attempt=1
+              and f.finished is not null and f.outcome in ('accepted','rejected','failed')
+              order by f.id limit 1),
            (select f.outcome from fix_attempts f where f.job=j.id and f.attempt=1
               and f.finished is not null and f.outcome in ('accepted','rejected','failed')
               order by f.id limit 1),
@@ -99,25 +104,31 @@ fn window(c: &rusqlite::Connection, from: i64, to: i64) -> rusqlite::Result<Valu
             r.get::<_, String>(1)?,
             r.get::<_, Option<String>>(2)?,
             r.get::<_, Option<String>>(3)?,
-            r.get::<_, i64>(4)?,
-            r.get::<_, Option<String>>(5)?,
-            r.get::<_, i64>(6)?,
+            r.get::<_, Option<String>>(4)?,
+            r.get::<_, i64>(5)?,
+            r.get::<_, Option<String>>(6)?,
             r.get::<_, i64>(7)?,
-            r.get::<_, f64>(8)?,
+            r.get::<_, i64>(8)?,
             r.get::<_, f64>(9)?,
+            r.get::<_, f64>(10)?,
         ))
     })?;
     for row in rows {
-        let (id, repo, model, first, pr, pr_st, cost_rows, cost_bad, paid, sub) = row?;
+        let (id, repo, model, first_model, first, pr, pr_st, cost_rows, cost_bad, paid, sub) = row?;
         ids.push((id, repo.clone()));
+        // First pass belongs to the model of the first attempt: if model A
+        // fails and B fixes it, A's failure is never charged to B.
+        if let (Some(fm), Some(o)) = (first_model, first) {
+            let g = groups.entry((repo.clone(), fm)).or_default();
+            g.first_samples += 1;
+            g.first_accepted += i64::from(o == "accepted");
+        }
+        // Jobs, PRs and costs belong to the model whose candidate was accepted
+        // (else the last one tried).
         let g = groups
             .entry((repo, model.unwrap_or_else(|| "unknown".into())))
             .or_default();
         g.jobs += 1;
-        if let Some(o) = first {
-            g.first_samples += 1;
-            g.first_accepted += i64::from(o == "accepted");
-        }
         if pr > 0 {
             g.prs += 1;
             match pr_st.as_deref() {
@@ -133,21 +144,33 @@ fn window(c: &rusqlite::Connection, from: i64, to: i64) -> rusqlite::Result<Valu
                     }
                 }
                 Some("closed") => g.closed += 1,
-                _ => g.open += 1,
+                Some("open") => g.open += 1,
+                // Not tracked or an unexpected state: unknown, not open.
+                _ => g.pr_unknown += 1,
             }
         }
     }
     // Time per phase: duration of each logged state until the next one.
     let mut phases: BTreeMap<(String, String), Vec<i64>> = BTreeMap::new();
     let mut open: BTreeMap<String, i64> = BTreeMap::new();
-    let mut untracked: BTreeMap<String, i64> = BTreeMap::new();
-    let mut log = c.prepare("select st, t from job_phase_log where job=? order by id")?;
+    let mut history: BTreeMap<String, Value> = BTreeMap::new();
+    let mut log = c.prepare("select st, t, origin from job_phase_log where job=? order by id")?;
     for (id, repo) in &ids {
-        let entries: Vec<(Option<String>, i64)> = log
-            .query_map([id], |r| Ok((r.get(0)?, r.get(1)?)))?
+        let entries: Vec<(Option<String>, i64, String)> = log
+            .query_map([id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
             .collect::<rusqlite::Result<_>>()?;
+        // Complete: starts at creation. Partial: the job predates the log, so
+        // its first phase has no known start. None: no entry at all.
+        let kind = match entries.first() {
+            None => "none",
+            Some(e) if e.2 == "insert" => "complete",
+            Some(_) => "partial",
+        };
+        let h = history
+            .entry(repo.clone())
+            .or_insert_with(|| json!({"complete": 0, "partial": 0, "none": 0}));
+        h[kind] = json!(h[kind].as_i64().unwrap_or(0) + 1);
         if entries.is_empty() {
-            *untracked.entry(repo.clone()).or_default() += 1;
             continue;
         }
         for w in entries.windows(2) {
@@ -182,6 +205,7 @@ fn window(c: &rusqlite::Connection, from: i64, to: i64) -> rusqlite::Result<Valu
         total.merged += g.merged;
         total.closed += g.closed;
         total.open += g.open;
+        total.pr_unknown += g.pr_unknown;
         total.cost_known += g.cost_known;
         total.cost_unknown += g.cost_unknown;
         total.paid += g.paid;
@@ -202,7 +226,7 @@ fn window(c: &rusqlite::Connection, from: i64, to: i64) -> rusqlite::Result<Valu
         "by_repo_model": by_model,
         "phases": phase_rows,
         "jobs_in_open_phase": open,
-        "jobs_without_phase_log": untracked,
+        "phase_history": history,
     }))
 }
 
@@ -282,9 +306,10 @@ mod t {
         pr(&c, "o/r", 1, "merged");
         cost(&c, a, Some(2.0), 0, "settled");
         cost(&c, a, Some(1.0), 1, "settled");
-        // m1: first attempt rejected, second accepted, merged, uncertain cost.
+        // mA fails first, m1 fixes it: the failure is mA's first pass, the
+        // merged fix (uncertain cost) is m1's.
         let b = job(&c, "o/r", now, 2);
-        attempt(&c, b, 1, "m1", "rejected");
+        attempt(&c, b, 1, "mA", "rejected");
         attempt(&c, b, 2, "m1", "accepted");
         pr(&c, "o/r", 2, "merged");
         cost(&c, b, Some(5.0), 0, "uncertain");
@@ -296,8 +321,8 @@ mod t {
         let d = job(&c, "o/r", now, 3);
         attempt(&c, d, 1, "m1", "failed");
         pr(&c, "o/r", 3, "closed");
-        // No attempt yet: model unknown, no PR.
-        job(&c, "o/r", now, 0);
+        // No attempt yet: model unknown; its PR has no known state.
+        let u = job(&c, "o/r", now, 9);
         // A running first attempt is not a sample.
         let r = job(&c, "o/r", now, 0);
         c.execute(
@@ -330,6 +355,11 @@ mod t {
         // `d` has no timeline: created before the log existed.
         c.execute("delete from job_phase_log where job=?", [d])
             .unwrap();
+        // `u` predates the log but changed state since: partial timeline.
+        c.execute("delete from job_phase_log where job=?", [u])
+            .unwrap();
+        c.execute("update jobs set st='ci' where id=?", [u])
+            .unwrap();
 
         let m = ops_metrics(&c, at).unwrap();
         let cur = &m["current"];
@@ -344,7 +374,7 @@ mod t {
         };
         let m1 = row("m1");
         assert_eq!(m1["jobs"], 4);
-        assert_eq!(m1["first_pass"]["samples"], 4);
+        assert_eq!(m1["first_pass"]["samples"], 3, "b's first attempt is mA's");
         assert_eq!(m1["first_pass"]["accepted"], 2);
         assert_eq!(m1["prs"]["merged"], 3);
         assert_eq!(m1["prs"]["closed"], 1);
@@ -354,6 +384,13 @@ mod t {
         assert_eq!(m1["cost"]["validated_with_unknown_cost"], 2);
         assert_eq!(m1["cost"]["paid_usd_per_validated_fix"], 2.0);
         assert_eq!(m1["cost"]["subscription_value_usd_per_validated_fix"], 1.0);
+        let ma = row("mA");
+        assert_eq!(ma["first_pass"]["samples"], 1);
+        assert_eq!(
+            ma["first_pass"]["accepted"], 0,
+            "mA's failure is not charged to m1"
+        );
+        assert_eq!(ma["jobs"], 0, "the merged fix is m1's");
         let unknown = row("unknown");
         assert_eq!(unknown["jobs"], 1);
         assert!(
@@ -361,6 +398,11 @@ mod t {
             "no samples is not 0%"
         );
         assert!(unknown["prs"]["merge_rate"].is_null());
+        assert_eq!(
+            unknown["prs"]["unknown_state"], 1,
+            "an untracked PR is unknown"
+        );
+        assert_eq!(unknown["prs"]["open"], 0, "not open");
         assert!(unknown["cost"]["paid_usd_per_validated_fix"].is_null());
         assert_eq!(
             row("m2")["first_pass"]["samples"],
@@ -389,7 +431,10 @@ mod t {
             .unwrap()
             .iter()
             .all(|r| r["phase"] != "done"));
-        assert_eq!(cur["jobs_without_phase_log"]["o/r"], 1);
+        assert_eq!(
+            cur["phase_history"]["o/r"],
+            json!({"complete": 4, "partial": 1, "none": 1})
+        );
         assert_eq!(
             cur["jobs_in_open_phase"]["o/r"], 4,
             "every job except `a` and `d`"
