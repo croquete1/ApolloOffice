@@ -582,3 +582,16 @@ Lição: depois de cada merge, confirmar o run de push no SHA exato (`gh run lis
 
 ### F16.3 — validação do par antes de restauro (#537, candidata)
 - Recibo de checksums local e versão de esquema distingue par completo de cópia incompleta/adulterada; não comprova autenticidade de release. Exportar para diretório novo, verificar a cópia e nunca sobrescrever dados ativos durante diagnóstico. Testar consumidor CLI real e conservar snapshot original; CI pendente.
+
+### F16.3 — snapshot após shutdown (#539, candidata)
+- O drain de admissão não comprova ausência de escritores: parar o runtime antes de instalar, exigir exclusividade de App/Db e reservar o slot de escrita SQLite até completar a substituição. VACUUM INTO com ligação leitora e BEGIN IMMEDIATE separado confirmado em SQLite WAL e DELETE no ensaio local. Regressões Rust pendentes; não substituir aceitação de arranque/rollback.
+
+### F12.2 — manutenção dedicada (#538 integrada)
+- Inspecionar e executar por ID imutável, sem criar contentores ou volumes; conferir identidade e mounts, recusar setup concorrente por alias. Prova Docker real passou no CI 48342490878; regressão do alias passou Ubuntu/Windows. Não extrapolar a prova para migração ou SSH real.
+
+### F16.3 — confirmação antes de efeitos (candidata)
+- Restaurar a BD só é seguro enquanto nenhum efeito externo pode ter ocorrido: confirmar saúde antes de iniciar workers e nunca reverter depois da confirmação. Marcador de instalação com contador de arranques distingue primeiro arranque de tentativa morta; executável não atribuível ao novo nem ao par de recuperação falha fechado. Mover estado falhado para diretório próprio em vez de apagar; repetir rollback interrompido deve ser idempotente. Provar com o binário real em processo, não só com o predicado.
+
+### F12.2 — um transporte perdido não termina o processo remoto (#546 integrada)
+- Sem pty, o sshd não sinaliza o processo quando o canal fecha, e um `docker exec` cancelado também não: o job continua até ao timeout interno. Manter o stdin aberto do lado do chamador e terminar no EOF; com GNU timeout, sinalizar o grupo do `timeout` (matar primeiro o filho deixa-o sair antes de reencaminhar) e enviar o SIGKILL final de um auxiliar destacado: a escalada `-k` do próprio `timeout` não alcançou um neto que ignorava TERM no runner Ubuntu, e a shell exterior para o watchdog assim que o `timeout` sai. Comandos em segundo plano de uma shell não interativa leem /dev/null por omissão: redirecionar `<&0` explicitamente. Fixtures que leem o stdin até EOF (`cat > ficheiro`) deixam de terminar quando o transporte retém o stdin; devem consumir apenas o script. Provar RED desligando os sinais do watchdog, não com `sleep` que segura o stdout.
+- Provas que substituem o contentor partilhado (migração) apagam estado do sistema de ficheiros do contentor (ex.: Node instalado por fnm) de que outras aceitações do mesmo passo dependem: corrê-las no fim do passo.

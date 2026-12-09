@@ -126,12 +126,94 @@ fn url(d: &db::Db, port: u16) -> anyhow::Result<String> {
     ))
 }
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
+fn main() -> anyhow::Result<()> {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    match runtime.block_on(run())? {
+        Exit::Done => Ok(()),
+        Exit::Install(app, _instance_lock) => {
+            // Keep the data-directory lock while stopping every async task and
+            // replacing the executable. Never install on a still-running runtime.
+            install_after_runtime_shutdown(runtime, &app, upd::install)?;
+            upd::relaunch(&app.me);
+        }
+        Exit::RollBack {
+            dd,
+            me,
+            lock: _instance_lock,
+        } => {
+            // No worker ran in this process; the database handle is closed.
+            drop(runtime);
+            upd::rollback_in_place(&dd, &me)
+                .map_err(|e| anyhow::anyhow!("update rollback failed: {e}"))?;
+            upd::relaunch_restored(&me);
+        }
+    }
+}
+
+enum Exit {
+    Done,
+    Install(Ax, std::fs::File),
+    RollBack {
+        dd: PathBuf,
+        me: PathBuf,
+        lock: std::fs::File,
+    },
+}
+
+// Everything a newly installed executable must prove before any worker,
+// scheduler or external effect starts: database opened and migrated, job
+// recovery succeeded, listener bound and, for a pending update, the health
+// confirmation persisted.
+async fn start_checked(
+    dd: &std::path::Path,
+    me: &std::path::Path,
+    port: u16,
+    pending: bool,
+) -> anyhow::Result<(Ax, tokio::net::TcpListener)> {
+    let d = open(dd)?;
+    d.ks("port", &serde_json::json!(port));
+    let l = tokio::net::TcpListener::bind(("127.0.0.1", port))
+        .await
+        .map_err(|e| {
+            anyhow::anyhow!(
+                "Port {port} is taken ({e}). Is ApolloOffice already running? Otherwise pick --port."
+            )
+        })?;
+    let ax: Ax = Arc::new(App::new(d, dd.to_path_buf(), port, me.to_path_buf()));
+    pipe::recover(&ax)
+        .map_err(|e| anyhow::anyhow!("job recovery failed; workers not started: {e}"))?;
+    if pending {
+        upd::confirm_install(&ax)
+            .map_err(|e| anyhow::anyhow!("update health confirmation failed: {e}"))?;
+        eprintln!("update {} confirmed healthy", app::V);
+    }
+    Ok((ax, l))
+}
+
+fn install_after_runtime_shutdown(
+    runtime: tokio::runtime::Runtime,
+    app: &Ax,
+    install: impl FnOnce(&Ax) -> std::io::Result<()>,
+) -> anyhow::Result<()> {
+    drop(runtime);
+    if !app.drain.load(std::sync::atomic::Ordering::SeqCst)
+        || !*app.restart.lock().unwrap()
+        || Arc::strong_count(app) != 1
+        || Arc::strong_count(&app.db.0) != 1
+        || !upd::idle(app)
+    {
+        anyhow::bail!("update refused: office did not reach exclusive quiescence");
+    }
+    install(app).map_err(|e| anyhow::anyhow!("update failed: {e}"))
+}
+
+async fn run() -> anyhow::Result<Exit> {
     let a = A::parse();
     if let Some(C::Mcp { port, token }) = &a.c {
         mcp::bridge(*port, token.clone()).await;
-        return Ok(());
+        return Ok(Exit::Done);
     }
     let dd = app::ddir(a.data.clone());
     let me = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("apollo-office"));
@@ -140,14 +222,14 @@ async fn main() -> anyhow::Result<()> {
             let d = open(&dd)?;
             let p = d.kg("port").as_u64().unwrap_or(a.port as u64) as u16;
             println!("One-time login link (valid 10 minutes):\n{}", url(&d, p)?);
-            return Ok(());
+            return Ok(Exit::Done);
         }
         Some(C::Autostart { on }) => {
             println!(
                 "{}",
                 sys::autostart(on == "on", &me, &dd, a.port).map_err(anyhow::Error::msg)?
             );
-            return Ok(());
+            return Ok(Exit::Done);
         }
         Some(C::RecoverUpdate {
             backup,
@@ -155,7 +237,7 @@ async fn main() -> anyhow::Result<()> {
         }) => {
             upd::export_recovery(&backup, &destination)?;
             println!("Recovery pair exported to {}", destination.display());
-            return Ok(());
+            return Ok(Exit::Done);
         }
         Some(C::Status) => {
             let d = open(&dd)?;
@@ -171,29 +253,41 @@ async fn main() -> anyhow::Result<()> {
                 d.n("select count(*) from prs where st='open'", pa![]),
                 d.n("select count(*) from prs where st='merged'", pa![])
             );
-            return Ok(());
+            return Ok(Exit::Done);
         }
         _ => {}
     }
     // Keep the same file handle alive until process exit/reexec. Never
     // remove the lock file: another process may already have opened it.
     let _instance_lock = lock_data_dir(&dd)?;
-    upd::cleanup(&me);
-    let d = open(&dd)?;
-    d.ks("port", &serde_json::json!(a.port));
-    let l = match tokio::net::TcpListener::bind(("127.0.0.1", a.port)).await {
-        Ok(l) => l,
-        Err(e) => {
-            eprintln!(
-                "Port {} is taken ({e}). Is ApolloOffice already running? Otherwise pick --port.",
-                a.port
-            );
-            std::process::exit(1);
+    let pending = match upd::begin_startup(&dd, &me)? {
+        upd::StartupUpdate::Normal => false,
+        upd::StartupUpdate::Pending => true,
+        upd::StartupUpdate::RollBack => {
+            eprintln!("previous start of the installed update was not confirmed healthy");
+            return Ok(Exit::RollBack {
+                dd,
+                me,
+                lock: _instance_lock,
+            });
         }
     };
-    let ax: Ax = Arc::new(App::new(d, dd.clone(), a.port, me));
-    pipe::recover(&ax)
-        .map_err(|e| anyhow::anyhow!("job recovery failed; workers not started: {e}"))?;
+    let (ax, l) = match start_checked(&dd, &me, a.port, pending).await {
+        Ok(started) => started,
+        Err(e) if pending => {
+            eprintln!("{e}; rolling back the update in place");
+            return Ok(Exit::RollBack {
+                dd,
+                me,
+                lock: _instance_lock,
+            });
+        }
+        Err(e) if e.to_string().starts_with("Port ") => {
+            eprintln!("{e}");
+            std::process::exit(1);
+        }
+        Err(e) => return Err(e),
+    };
     tokio::spawn(net::watch(ax.clone()));
     tokio::spawn(pipe::lanes(ax.clone()));
     tokio::spawn(pipe::guard(ax.clone()));
@@ -231,11 +325,60 @@ async fn main() -> anyhow::Result<()> {
             tokio::time::sleep(std::time::Duration::from_secs(5)).await;
         } => {}
     }
-    if *ax.restart.lock().unwrap() {
-        // Never relaunch after a failed installation: the executable identity
-        // or the restoration of its predecessor may be uncertain.
-        upd::install(&ax).map_err(|e| anyhow::anyhow!("update failed: {e}"))?;
-        upd::relaunch(&ax.me);
+    let restart = *ax.restart.lock().unwrap();
+    Ok(if restart {
+        Exit::Install(ax, _instance_lock)
+    } else {
+        Exit::Done
+    })
+}
+
+#[cfg(test)]
+mod update_shutdown_tests {
+    use super::*;
+    use std::sync::atomic::Ordering;
+
+    #[test]
+    fn installation_runs_only_after_runtime_tasks_release_the_database() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let app = Arc::new(App::new(
+            db::Db::mem(),
+            std::env::temp_dir(),
+            1,
+            "fixture".into(),
+        ));
+        app.drain.store(true, Ordering::SeqCst);
+        *app.restart.lock().unwrap() = true;
+        let worker = app.clone();
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        runtime.spawn(async move {
+            entered_tx.send(()).unwrap();
+            std::future::pending::<()>().await;
+            drop(worker);
+        });
+        entered_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        assert!(Arc::strong_count(&app) > 1);
+        let installed = std::cell::Cell::new(false);
+        install_after_runtime_shutdown(runtime, &app, |_| {
+            installed.set(true);
+            Ok(())
+        })
+        .unwrap();
+        assert!(installed.get());
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let retained_db = app.db.clone();
+        assert!(install_after_runtime_shutdown(runtime, &app, |_| {
+            panic!("installation must not run with a retained database writer")
+        })
+        .is_err());
+        drop(retained_db);
     }
-    Ok(())
 }

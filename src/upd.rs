@@ -787,6 +787,361 @@ pub fn export_recovery(source: &Path, destination: &Path) -> std::io::Result<()>
     Ok(())
 }
 
+// Pending-install marker. Written durably before the executable is replaced
+// and removed only after the new executable confirms health on startup, before
+// any worker or external effect can run. A start that cannot confirm health
+// restores the recovery pair in place; a remaining marker on a second start
+// means the previous attempt died before confirmation.
+const PENDING_INSTALL: &str = "update-pending.json";
+
+fn sync_dir(dir: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    std::fs::File::open(dir)?.sync_all()?;
+    #[cfg(not(unix))]
+    let _ = dir;
+    Ok(())
+}
+
+fn valid_recovery_name(name: &str) -> bool {
+    name.strip_prefix("update-backup-").is_some_and(|hex| {
+        hex.len() == 32
+            && hex
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    })
+}
+
+fn valid_sha256(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct PendingInstall {
+    recovery: String,
+    from: String,
+    executable_sha256: String,
+    starts: u64,
+}
+
+impl PendingInstall {
+    fn to_json(&self) -> Value {
+        json!({
+            "format": 1,
+            "recovery": self.recovery,
+            "from": self.from,
+            "executable_sha256": self.executable_sha256,
+            "starts": self.starts
+        })
+    }
+
+    fn parse(raw: &str) -> std::io::Result<PendingInstall> {
+        let invalid = || std::io::Error::other("invalid pending update marker");
+        let value = crate::codex_usage::unique_json(raw).map_err(|_| invalid())?;
+        let object = value.as_object().ok_or_else(invalid)?;
+        if object.len() != 5 || object.get("format") != Some(&json!(1)) {
+            return Err(invalid());
+        }
+        let text = |key: &str| {
+            object
+                .get(key)
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .ok_or_else(invalid)
+        };
+        let pending = PendingInstall {
+            recovery: text("recovery")?,
+            from: text("from")?,
+            executable_sha256: text("executable_sha256")?,
+            starts: object
+                .get("starts")
+                .and_then(Value::as_u64)
+                .ok_or_else(invalid)?,
+        };
+        if !valid_recovery_name(&pending.recovery)
+            || !valid_sha256(&pending.executable_sha256)
+            || pending.from.is_empty()
+            || pending.from.len() > 64
+            || pending.starts > 1
+        {
+            return Err(invalid());
+        }
+        Ok(pending)
+    }
+}
+
+fn read_pending_install(dd: &Path) -> std::io::Result<Option<PendingInstall>> {
+    let path = dd.join(PENDING_INSTALL);
+    match std::fs::symlink_metadata(&path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+        Ok(meta) if !meta.file_type().is_file() => {
+            return Err(std::io::Error::other("invalid pending update marker file"))
+        }
+        Ok(_) => {}
+    }
+    let bytes = read_bounded_update(std::fs::File::open(path)?, 4 * 1024)?;
+    let raw = std::str::from_utf8(&bytes).map_err(std::io::Error::other)?;
+    PendingInstall::parse(raw).map(Some)
+}
+
+// Atomic replace with readback: a marker that cannot be confirmed durably
+// must stop the caller before the executable changes or workers start.
+fn write_pending_install(dd: &Path, pending: &PendingInstall) -> std::io::Result<()> {
+    let part = dd.join(format!("{PENDING_INSTALL}.part"));
+    let _ = std::fs::remove_file(&part);
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&part)?;
+    file.write_all(pending.to_json().to_string().as_bytes())?;
+    file.sync_all()?;
+    drop(file);
+    std::fs::rename(&part, dd.join(PENDING_INSTALL))?;
+    sync_dir(dd)?;
+    if read_pending_install(dd)?.as_ref() != Some(pending) {
+        return Err(std::io::Error::other(
+            "pending update marker readback failed",
+        ));
+    }
+    Ok(())
+}
+
+fn remove_pending_install(dd: &Path) -> std::io::Result<()> {
+    match std::fs::remove_file(dd.join(PENDING_INSTALL)) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error),
+        _ => {}
+    }
+    sync_dir(dd)?;
+    if std::fs::symlink_metadata(dd.join(PENDING_INSTALL)).is_ok() {
+        return Err(std::io::Error::other("pending update marker still present"));
+    }
+    Ok(())
+}
+
+#[derive(Debug, PartialEq)]
+pub enum StartupUpdate {
+    /// No unconfirmed installation; start normally.
+    Normal,
+    /// First start of a newly installed executable; confirm health before
+    /// starting workers, otherwise roll back in place.
+    Pending,
+    /// An earlier start of the installed executable did not confirm health.
+    RollBack,
+}
+
+/// Classify the start while holding the data-directory lock and before the
+/// database is opened. Fails closed on any marker or executable it cannot
+/// attribute to the recorded installation.
+pub fn begin_startup(dd: &Path, me: &Path) -> std::io::Result<StartupUpdate> {
+    let Some(mut pending) = read_pending_install(dd)? else {
+        return Ok(StartupUpdate::Normal);
+    };
+    let current = recovery_hash(me)?;
+    if current == pending.executable_sha256 {
+        if pending.starts >= 1 {
+            return Ok(StartupUpdate::RollBack);
+        }
+        pending.starts = 1;
+        write_pending_install(dd, &pending)?;
+        return Ok(StartupUpdate::Pending);
+    }
+    let recovery = dd.join(&pending.recovery);
+    let receipt = read_recovery_receipt(&recovery)?;
+    if receipt["executable_sha256"].as_str() == Some(current.as_str()) {
+        // The new executable never ran: replacement or launch failed and
+        // the previous executable is in place. The database is untouched.
+        remove_pending_install(dd)?;
+        eprintln!("unconfirmed update did not take effect; marker cleared");
+        return Ok(StartupUpdate::Normal);
+    }
+    Err(std::io::Error::other(
+        "executable matches neither the pending update nor its recovery pair; \
+         refusing to start (use recover-update)",
+    ))
+}
+
+/// Health confirmation for a pending installation. Called after the database
+/// opened and migrated, job recovery succeeded and the listener is bound, but
+/// before workers, schedulers or the updater start.
+pub fn confirm_install(a: &Ax) -> std::io::Result<()> {
+    let pending = read_pending_install(&a.dd)?
+        .ok_or_else(|| std::io::Error::other("no pending update to confirm"))?;
+    if pending.starts != 1 || recovery_hash(&a.me)? != pending.executable_sha256 {
+        return Err(std::io::Error::other(
+            "pending update does not match this start",
+        ));
+    }
+    let receipt = read_recovery_receipt(&a.dd.join(&pending.recovery))?;
+    let snapshot_schema = receipt["schema"]
+        .as_i64()
+        .ok_or_else(|| std::io::Error::other("invalid recovery schema"))?;
+    {
+        let c =
+            a.db.0
+                .lock()
+                .map_err(|_| std::io::Error::other("database lock unavailable"))?;
+        let integrity: String = c
+            .query_row("pragma quick_check", [], |r| r.get(0))
+            .map_err(std::io::Error::other)?;
+        let schema: i64 = c
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .map_err(std::io::Error::other)?;
+        if integrity != "ok" {
+            return Err(std::io::Error::other("database integrity check failed"));
+        }
+        if schema < snapshot_schema {
+            return Err(std::io::Error::other(
+                "database schema is older than the pre-update snapshot",
+            ));
+        }
+    }
+    let record = json!({
+        "version": crate::app::V,
+        "from": pending.from,
+        "executable_sha256": pending.executable_sha256,
+        "recovery": pending.recovery,
+        "at": now()
+    });
+    a.db.try_ks("upd_confirmed", &record)
+        .map_err(std::io::Error::other)?;
+    if a.db.kg("upd_confirmed") != record {
+        return Err(std::io::Error::other("health confirmation readback failed"));
+    }
+    remove_pending_install(&a.dd)
+}
+
+fn copy_synced(from: &Path, to: &Path) -> std::io::Result<()> {
+    let _ = std::fs::remove_file(to);
+    let mut input = std::fs::File::open(from)?;
+    let mut output = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(to)?;
+    std::io::copy(&mut input, &mut output)?;
+    output.set_permissions(input.metadata()?.permissions())?;
+    output.sync_all()?;
+    Ok(())
+}
+
+/// Restore the verified recovery pair in place after a failed or unconfirmed
+/// start. The caller holds the data-directory lock and no database handle.
+/// The failed database (with sidecars) is moved aside, never deleted. Each
+/// step is idempotent, so an interrupted rollback resumes on the next start.
+pub fn rollback_in_place(dd: &Path, me: &Path) -> std::io::Result<PathBuf> {
+    let pending = read_pending_install(dd)?
+        .ok_or_else(|| std::io::Error::other("no pending update to roll back"))?;
+    let recovery = dd.join(&pending.recovery);
+    let receipt = read_recovery_receipt(&recovery)?;
+    if receipt["asset"].as_str() != Some(asset()) {
+        return Err(std::io::Error::other(
+            "recovery pair is for another platform",
+        ));
+    }
+    let previous_sha = receipt["executable_sha256"]
+        .as_str()
+        .ok_or_else(|| std::io::Error::other("invalid recovery receipt"))?
+        .to_string();
+    let current = recovery_hash(me)?;
+    if current != pending.executable_sha256 && current != previous_sha {
+        return Err(std::io::Error::other(
+            "executable matches neither the pending update nor its recovery pair",
+        ));
+    }
+    let failed = dd.join(format!(
+        "update-failed-{}",
+        hex::encode(rand::random::<[u8; 16]>())
+    ));
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(&failed)?;
+    let mut note = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(failed.join("rollback.json"))?;
+    note.write_all(
+        json!({"pending": pending.to_json(), "executable_sha256": current, "at": now()})
+            .to_string()
+            .as_bytes(),
+    )?;
+    note.sync_all()?;
+    drop(note);
+    for name in [
+        "office.db",
+        "office.db-wal",
+        "office.db-shm",
+        "office.db-journal",
+    ] {
+        let path = dd.join(name);
+        if std::fs::symlink_metadata(&path).is_ok() {
+            std::fs::rename(&path, failed.join(name))?;
+        }
+    }
+    sync_dir(&failed)?;
+    sync_dir(dd)?;
+    let part = dd.join("office.db.rollback-part");
+    copy_synced(&recovery.join("office.db"), &part)?;
+    std::fs::rename(&part, dd.join("office.db"))?;
+    sync_dir(dd)?;
+    if Some(recovery_hash(&dd.join("office.db"))?.as_str()) != receipt["database_sha256"].as_str() {
+        return Err(std::io::Error::other(
+            "restored database does not match receipt",
+        ));
+    }
+    if current != previous_sha {
+        let part = me.with_extension("rollback-part");
+        copy_synced(&recovery_executable(&recovery), &part)?;
+        if cfg!(windows) {
+            // A running executable can be renamed but not overwritten.
+            let aside = me.with_extension("failed.exe");
+            let _ = std::fs::remove_file(&aside);
+            std::fs::rename(me, &aside)?;
+            if let Err(error) = std::fs::rename(&part, me) {
+                let _ = std::fs::rename(&aside, me);
+                return Err(error);
+            }
+        } else {
+            std::fs::rename(&part, me)?;
+        }
+        sync_dir(
+            me.parent()
+                .ok_or_else(|| std::io::Error::other("no executable directory"))?,
+        )?;
+        if recovery_hash(me)? != previous_sha {
+            return Err(std::io::Error::other(
+                "restored executable does not match receipt",
+            ));
+        }
+    }
+    remove_pending_install(dd)?;
+    eprintln!(
+        "update rolled back in place from {}; failed state kept at {}",
+        recovery.display(),
+        failed.display()
+    );
+    Ok(failed)
+}
+
+// A second SQLite connection reserves the writer slot without preventing the
+// existing read connection from producing a logical VACUUM INTO snapshot.
+// Keep the reservation until binary replacement is complete.
+fn reserve_database_writer(path: &Path) -> std::io::Result<rusqlite::Connection> {
+    let c =
+        rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)
+            .map_err(std::io::Error::other)?;
+    c.busy_timeout(Duration::ZERO)
+        .map_err(std::io::Error::other)?;
+    c.execute_batch("begin immediate")
+        .map_err(std::io::Error::other)?;
+    Ok(c)
+}
+
 /// Installs the hash-verified staged binary, preserving the previous executable.
 pub fn install(a: &Ax) -> std::io::Result<()> {
     let (url, key) = channel().map_err(std::io::Error::other)?;
@@ -799,12 +1154,19 @@ pub fn install(a: &Ax) -> std::io::Result<()> {
             "staged update does not match the signed checksum",
         ));
     }
+    let _writer = reserve_database_writer(&a.dd.join("office.db"))?;
     replace_verified_update(a, &bin, &f0)
 }
 
 // Only called after signed staging and checksum verification (or isolated
 // tests). A failed backup must leave the executable and staged update intact.
 fn replace_verified_update(a: &Ax, bin: &[u8], f0: &Path) -> std::io::Result<()> {
+    // An earlier installation must be confirmed or rolled back first.
+    if std::fs::symlink_metadata(a.dd.join(PENDING_INSTALL)).is_ok() {
+        return Err(std::io::Error::other(
+            "an earlier update is still unconfirmed",
+        ));
+    }
     let backup = backup_update_database(a)?;
     let me = &a.me;
     // Keep a version-specific executable beside its database snapshot.
@@ -830,6 +1192,29 @@ fn replace_verified_update(a: &Ax, bin: &[u8], f0: &Path) -> std::io::Result<()>
     #[cfg(unix)]
     std::fs::File::open(recovery_dir)?.sync_all()?;
     eprintln!("recovery pair retained at {}", recovery_dir.display());
+    let pending = PendingInstall {
+        recovery: recovery_dir
+            .file_name()
+            .and_then(|name| name.to_str())
+            .filter(|name| valid_recovery_name(name))
+            .ok_or_else(|| std::io::Error::other("invalid recovery directory"))?
+            .to_string(),
+        from: crate::app::V.to_string(),
+        executable_sha256: hex::encode(Sha256::digest(bin)),
+        starts: 0,
+    };
+    write_pending_install(&a.dd, &pending)?;
+    let replaced = replace_executable(me, bin);
+    if replaced.is_err() && recovery_hash(me).ok().as_deref() != Some(&pending.executable_sha256) {
+        // The previous executable is still in place: nothing to confirm.
+        let _ = remove_pending_install(&a.dd);
+    }
+    replaced?;
+    let _ = std::fs::remove_file(f0);
+    Ok(())
+}
+
+fn replace_executable(me: &Path, bin: &[u8]) -> std::io::Result<()> {
     let f = me.with_extension(if cfg!(windows) { "upd.exe" } else { "upd" });
     let _ = std::fs::remove_file(&f);
     write_synced_update(&f, bin)?;
@@ -865,7 +1250,6 @@ fn replace_verified_update(a: &Ax, bin: &[u8], f0: &Path) -> std::io::Result<()>
         #[cfg(not(unix))]
         std::fs::rename(&f, me)?;
     }
-    let _ = std::fs::remove_file(f0);
     Ok(())
 }
 
@@ -910,18 +1294,30 @@ fn restore_previous_executable(me: &Path) -> std::io::Result<()> {
 /// Relaunch after a successful installation only. A failed launch is an error,
 /// even if the previous executable can be restored. Leave recovery to the
 /// operator rather than starting an unverified binary or hiding the failure.
-pub fn relaunch(me: &Path) -> ! {
+fn exec_self(me: &Path) -> std::io::Error {
     let args: Vec<String> = std::env::args().skip(1).collect();
     #[cfg(unix)]
-    let error = {
+    {
         use std::os::unix::process::CommandExt;
         std::process::Command::new(me).args(&args).exec()
-    };
+    }
     #[cfg(not(unix))]
-    let error = match std::process::Command::new(me).args(&args).spawn() {
+    match std::process::Command::new(me).args(&args).spawn() {
         Ok(_) => std::process::exit(0),
         Err(error) => error,
-    };
+    }
+}
+
+/// Start the executable restored by an in-place rollback. A launch failure
+/// leaves the restored pair in place for a manual start.
+pub fn relaunch_restored(me: &Path) -> ! {
+    let error = exec_self(me);
+    eprintln!("restart after rollback failed: {error}; start Apollo Office manually");
+    std::process::exit(1);
+}
+
+pub fn relaunch(me: &Path) -> ! {
+    let error = exec_self(me);
     eprintln!("restart failed: {error}");
     match restore_previous_executable(me) {
         Ok(()) => eprintln!("previous executable restored; manual restart required"),
@@ -930,13 +1326,37 @@ pub fn relaunch(me: &Path) -> ! {
     std::process::exit(1);
 }
 
-// Keep the previous executable until recovery/health is explicitly verified.
-pub fn cleanup(_me: &Path) {}
-
 #[cfg(test)]
 mod t {
     use super::*;
     use ed25519_dalek::{Signer, SigningKey};
+
+    #[test]
+    fn update_writer_reservation_allows_snapshot_but_rejects_other_writers() {
+        let root = std::env::temp_dir().join(format!(
+            "apollo-update-writer-{}",
+            hex::encode(rand::random::<[u8; 16]>())
+        ));
+        let _cleanup = crate::test_support::TempDirGuard::new(root.clone());
+        std::fs::create_dir(&root).unwrap();
+        let path = root.join("office.db");
+        let c = rusqlite::Connection::open(&path).unwrap();
+        c.busy_timeout(Duration::ZERO).unwrap();
+        c.execute_batch("pragma journal_mode=wal; create table fixture(value integer); insert into fixture values(1);").unwrap();
+        let reservation = reserve_database_writer(&path).unwrap();
+        assert!(reserve_database_writer(&path).is_err());
+        assert!(c.execute("insert into fixture values(2)", []).is_err());
+        let snapshot = root.join("snapshot.db");
+        c.execute("vacuum into ?1", [snapshot.to_str().unwrap()])
+            .unwrap();
+        let copy = rusqlite::Connection::open(&snapshot).unwrap();
+        let value: i64 = copy
+            .query_row("select value from fixture", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(value, 1);
+        drop(reservation);
+        assert_eq!(c.execute("insert into fixture values(2)", []).unwrap(), 1);
+    }
 
     #[test]
     fn rollback_restores_previous_binary_without_consuming_the_backup() {
@@ -1557,5 +1977,221 @@ mod t {
             channel_id(&base, &key),
             channel_id("https://other.example", &key)
         );
+    }
+
+    fn pending_fixture(name: &str) -> (PathBuf, crate::test_support::TempDirGuard) {
+        let root = std::env::temp_dir().join(format!(
+            "apollo-{name}-{}",
+            hex::encode(rand::random::<[u8; 16]>())
+        ));
+        let guard = crate::test_support::TempDirGuard::new(root.clone());
+        std::fs::create_dir_all(root.join("data")).unwrap();
+        (root, guard)
+    }
+
+    fn exe_path(root: &Path) -> PathBuf {
+        root.join(if cfg!(windows) {
+            "office.exe"
+        } else {
+            "office"
+        })
+    }
+
+    // Install through the production path: snapshot, recovery pair, marker.
+    fn install_fixture(root: &Path) -> (PathBuf, PathBuf) {
+        let data = root.join("data");
+        let me = exe_path(root);
+        std::fs::write(&me, b"old executable").unwrap();
+        let staged = root.join("staged.bin");
+        std::fs::write(&staged, b"new executable").unwrap();
+        let db = crate::db::Db::open(&data.join("office.db")).unwrap();
+        db.ks("fixture", &json!("before"));
+        let a = std::sync::Arc::new(crate::app::App::new(db, data.clone(), 1, me.clone()));
+        replace_verified_update(&a, b"new executable", &staged).unwrap();
+        // A second install is refused until this one is confirmed.
+        std::fs::write(&staged, b"newer executable").unwrap();
+        assert!(replace_verified_update(&a, b"newer executable", &staged).is_err());
+        assert_eq!(std::fs::read(&me).unwrap(), b"new executable");
+        drop(a);
+        (data, me)
+    }
+
+    fn pending(data: &Path) -> PendingInstall {
+        read_pending_install(data).unwrap().unwrap()
+    }
+
+    fn snapshot_count(data: &Path, prefix: &str) -> usize {
+        std::fs::read_dir(data)
+            .unwrap()
+            .filter(|e| {
+                e.as_ref()
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(prefix)
+            })
+            .count()
+    }
+
+    #[test]
+    fn unconfirmed_install_rolls_back_database_and_executable_in_place() {
+        let (root, _guard) = pending_fixture("rollback-in-place");
+        let (data, me) = install_fixture(&root);
+        let marker = pending(&data);
+        assert_eq!(marker.starts, 0);
+        assert_eq!(marker.from, crate::app::V);
+        assert_eq!(
+            marker.executable_sha256,
+            hex::encode(Sha256::digest(b"new executable"))
+        );
+        assert_eq!(begin_startup(&data, &me).unwrap(), StartupUpdate::Pending);
+        assert_eq!(pending(&data).starts, 1);
+        // The new executable migrates and writes, then dies before confirming.
+        {
+            let c = rusqlite::Connection::open(data.join("office.db")).unwrap();
+            c.execute_batch(
+                "pragma journal_mode=wal; update kv set v='\"after\"' where k='fixture'; \
+                 pragma user_version=999;",
+            )
+            .unwrap();
+            // Keep a WAL sidecar on disk, as a crashed process would. On
+            // Windows an open handle would block the rename a crash releases.
+            if cfg!(windows) {
+                drop(c);
+            } else {
+                std::mem::forget(c);
+            }
+        }
+        assert_eq!(begin_startup(&data, &me).unwrap(), StartupUpdate::RollBack);
+        let failed = rollback_in_place(&data, &me).unwrap();
+        assert_eq!(std::fs::read(&me).unwrap(), b"old executable");
+        assert!(read_pending_install(&data).unwrap().is_none());
+        let db = crate::db::Db::open(&data.join("office.db")).unwrap();
+        assert_eq!(db.kg("fixture"), json!("before"));
+        drop(db);
+        // The failed state is preserved for diagnosis, never deleted.
+        let failed_db = rusqlite::Connection::open_with_flags(
+            failed.join("office.db"),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        let version: i64 = failed_db
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, 999);
+        assert!(failed.join("rollback.json").is_file());
+        assert_eq!(snapshot_count(&data, "update-backup-"), 1);
+        assert_eq!(begin_startup(&data, &me).unwrap(), StartupUpdate::Normal);
+    }
+
+    #[test]
+    fn healthy_start_confirms_once_and_keeps_the_new_executable() {
+        let (root, _guard) = pending_fixture("confirm-install");
+        let (data, me) = install_fixture(&root);
+        assert_eq!(begin_startup(&data, &me).unwrap(), StartupUpdate::Pending);
+        let db = crate::db::Db::open(&data.join("office.db")).unwrap();
+        // Negative control: a database older than the snapshot is unhealthy.
+        let schema: i64 = {
+            let c = db.0.lock().unwrap();
+            let v = c
+                .pragma_query_value(None, "user_version", |r| r.get(0))
+                .unwrap();
+            c.pragma_update(None, "user_version", v - 1).unwrap();
+            v
+        };
+        let a = std::sync::Arc::new(crate::app::App::new(db, data.clone(), 1, me.clone()));
+        assert!(confirm_install(&a).is_err());
+        assert_eq!(pending(&data).starts, 1);
+        assert_eq!(a.db.kg("upd_confirmed"), Value::Null);
+        a.db.0
+            .lock()
+            .unwrap()
+            .pragma_update(None, "user_version", schema)
+            .unwrap();
+        confirm_install(&a).unwrap();
+        assert!(read_pending_install(&data).unwrap().is_none());
+        let record = a.db.kg("upd_confirmed");
+        assert_eq!(record["version"], json!(crate::app::V));
+        assert_eq!(record["recovery"], json!(pending_name(&data)));
+        assert!(confirm_install(&a).is_err());
+        drop(a);
+        assert_eq!(begin_startup(&data, &me).unwrap(), StartupUpdate::Normal);
+        assert_eq!(std::fs::read(&me).unwrap(), b"new executable");
+    }
+
+    fn pending_name(data: &Path) -> String {
+        std::fs::read_dir(data)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .find(|n| n.starts_with("update-backup-"))
+            .unwrap()
+    }
+
+    #[test]
+    fn rollback_refuses_tampered_pairs_and_unknown_executables_without_changes() {
+        let (root, _guard) = pending_fixture("rollback-refused");
+        let (data, me) = install_fixture(&root);
+        assert_eq!(begin_startup(&data, &me).unwrap(), StartupUpdate::Pending);
+        let live = std::fs::read(data.join("office.db")).unwrap();
+        let recovery = data.join(pending_name(&data));
+        let saved = std::fs::read(recovery_executable(&recovery)).unwrap();
+        std::fs::write(recovery_executable(&recovery), b"tampered").unwrap();
+        assert!(rollback_in_place(&data, &me).is_err());
+        assert_eq!(std::fs::read(&me).unwrap(), b"new executable");
+        assert_eq!(std::fs::read(data.join("office.db")).unwrap(), live);
+        assert_eq!(pending(&data).starts, 1);
+        assert_eq!(snapshot_count(&data, "update-failed-"), 0);
+        std::fs::write(recovery_executable(&recovery), &saved).unwrap();
+        // An executable attributable to neither side fails closed.
+        std::fs::write(&me, b"unknown executable").unwrap();
+        assert!(begin_startup(&data, &me).is_err());
+        assert!(rollback_in_place(&data, &me).is_err());
+        assert_eq!(std::fs::read(data.join("office.db")).unwrap(), live);
+        assert_eq!(pending(&data).starts, 1);
+        // Positive control: the restored pair is still usable.
+        std::fs::write(&me, b"new executable").unwrap();
+        rollback_in_place(&data, &me).unwrap();
+        assert_eq!(std::fs::read(&me).unwrap(), b"old executable");
+    }
+
+    #[test]
+    fn install_that_never_took_effect_clears_marker_without_touching_data() {
+        let (root, _guard) = pending_fixture("install-not-taken");
+        let (data, me) = install_fixture(&root);
+        // Launch failed and the previous executable was restored.
+        std::fs::write(&me, b"old executable").unwrap();
+        let live = std::fs::read(data.join("office.db")).unwrap();
+        assert_eq!(begin_startup(&data, &me).unwrap(), StartupUpdate::Normal);
+        assert!(read_pending_install(&data).unwrap().is_none());
+        assert_eq!(std::fs::read(data.join("office.db")).unwrap(), live);
+        assert_eq!(snapshot_count(&data, "update-failed-"), 0);
+    }
+
+    #[test]
+    fn pending_marker_rejects_ambiguous_or_unsafe_contents() {
+        let sha = "a".repeat(64);
+        let ok = format!(
+            r#"{{"format":1,"recovery":"update-backup-{}","from":"1.0.0","executable_sha256":"{sha}","starts":0}}"#,
+            "0".repeat(32)
+        );
+        assert!(PendingInstall::parse(&ok).is_ok());
+        for bad in [
+            ok.replace("update-backup-", "../update-backup-"),
+            ok.replace(r#""starts":0"#, r#""starts":2"#),
+            ok.replace(r#""starts":0"#, r#""starts":0,"starts":1"#),
+            ok.replace(r#""format":1"#, r#""format":2"#),
+            ok.replace(&sha, &"A".repeat(64)),
+            ok.replace(r#""from":"1.0.0""#, r#""from":"""#),
+            ok.replace('}', r#","extra":true}"#),
+        ] {
+            assert!(PendingInstall::parse(&bad).is_err(), "{bad}");
+        }
+        let (root, _guard) = pending_fixture("marker-invalid");
+        let data = root.join("data");
+        std::fs::write(data.join(PENDING_INSTALL), b"{not json").unwrap();
+        let me = exe_path(&root);
+        std::fs::write(&me, b"x").unwrap();
+        assert!(begin_startup(&data, &me).is_err());
+        assert!(rollback_in_place(&data, &me).is_err());
     }
 }

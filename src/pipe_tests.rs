@@ -4462,7 +4462,9 @@ open(os.path.join(d, "finished"), "w").write("0")
         let probe = root.join("probe");
         let cleanup = root.join("cleanup");
         std::fs::write(&fake, format!(
-            "#!/bin/sh\nif [ -e {probe} ]; then cat > {cleanup}; echo 'free 30 GB, office 1 GB'; else cat > {probe}; echo need; fi\n",
+            // Like `docker exec -i ... bash -s`, consume the job script and
+            // finish while the caller still holds the transport open (F12.2).
+            "#!/bin/sh\ncapture() {{ prev=; : > \"$1\"; while IFS= read -r line; do printf '%s\\n' \"$line\" >> \"$1\"; if [ \"$prev\" = 'exit \"$_ao_rc\"' ] && [ \"$line\" = '}}' ]; then return; fi; prev=$line; done; }}\nif [ -e {probe} ]; then capture {cleanup}; echo 'free 30 GB, office 1 GB'; else capture {probe}; echo need; fi\n",
             probe=crate::sh::q(&probe.display().to_string()),
             cleanup=crate::sh::q(&cleanup.display().to_string()),
         )).unwrap();
