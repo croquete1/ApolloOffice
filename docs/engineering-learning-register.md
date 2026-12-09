@@ -588,3 +588,6 @@ Lição: depois de cada merge, confirmar o run de push no SHA exato (`gh run lis
 
 ### F12.2 — manutenção dedicada (#538 integrada)
 - Inspecionar e executar por ID imutável, sem criar contentores ou volumes; conferir identidade e mounts, recusar setup concorrente por alias. Prova Docker real passou no CI 48342490878; regressão do alias passou Ubuntu/Windows. Não extrapolar a prova para migração ou SSH real.
+
+### F16.3 — confirmação antes de efeitos (candidata)
+- Restaurar a BD só é seguro enquanto nenhum efeito externo pode ter ocorrido: confirmar saúde antes de iniciar workers e nunca reverter depois da confirmação. Marcador de instalação com contador de arranques distingue primeiro arranque de tentativa morta; executável não atribuível ao novo nem ao par de recuperação falha fechado. Mover estado falhado para diretório próprio em vez de apagar; repetir rollback interrompido deve ser idempotente. Provar com o binário real em processo, não só com o predicado.
