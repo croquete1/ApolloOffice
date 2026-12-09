@@ -8,6 +8,8 @@
 
 ## Continuidade operacional — atualizar a cada lote
 
+**Checkpoint CodeRabbit eliminado (09/12/2026):** integração removida (módulo, Steward, pipeline, rota web, opções e painel UI); trabalhos CodeRabbit antigos são descartados com revisão manual; tabelas SQLite antigas ficam inertes. F17 retirada da checklist: 39/39 critérios, 16/16 fases. A app CodeRabbit no GitHub tem de ser desinstalada pelo proprietário; `.coderabbit.yaml` fica só a desligar revisões até lá.
+
 **Checkpoint F12.2 fechada (09/12/2026):** #546 integrada em `47017de`, CI do HEAD 48372859283 verde (cinco provas reais Docker/SSH), pós-merge [48375482788](https://github.com/croquete1/ApolloOffice/actions/runs/48375482788) verde. 40/44 critérios, 16/17 fases; abertas F17.1–F17.4 (F17.1/F17.2 dependem de prova no painel CodeRabbit/app GitHub pelo proprietário).
 
 **Checkpoint F12.2 transporte/migração (09/12/2026):** candidata sobre `f4e5fad` (39/44, 15/17): watchdog de transporte nos comandos de jobs (stdin retido; EOF termina o job), cliente `ssh` sem segredos de worker, provas reais SSH (perda de ligação e cancelamento), Docker (migração de imagem sem perda, credenciais sintéticas, cancelamento de `docker exec`). Fecho de F12.2 depende do CI do HEAD e do pós-merge. F17.1–F17.4 continuam abertas.
@@ -203,7 +205,7 @@ A tabela resume a checklist oficial; os identificadores Fxx.y usados neste docum
 | F14 — Perfis operacionais | P2 | 1/1 | Encerrada no âmbito definido |
 | F15 — Dashboard operacional | P2 | 2/3 | F15.1 aberta |
 | F16 — Métricas e validação | P2 | 0/3 | Pendente |
-| F17 — CodeRabbit OSS e revisão externa | P1 | 1/5 | F17.5 fechada (#542); F17.1–F17.4 pendentes, dependências externas |
+| F17 — CodeRabbit OSS e revisão externa | P1 | — | Retirada (09/12/2026): CodeRabbit eliminado do projeto por decisão do proprietário |
 | **Total** | | **33/44** | **11 pendentes (25,0%)** |
 
 ## 4. Checklist integral dos 44 critérios e execução proposta
@@ -339,13 +341,9 @@ Preservar política e regressões. F11/F06/F07 mantêm os seus próprios limites
 
 **Trabalho:** aplicar métricas de CI desde já e distinguir melhoria observada de hipótese. #400 remove processos externos `head`/`grep` redundantes nas sondagens timeout; não houve melhoria temporal significativa demonstrada no ensaio Linux e o ganho Windows está por medir. Auditar tempos por step, amostras equivalentes, falhas e reruns. Preservar watchdogs e testes; otimizar cache, concorrência e preflight somente com evidência. Para release, preparar ensaio de instalação/rollback e assinatura independente, sem publicar nem operar produção sem autorização expressa aplicável. O fecho de F16.3 pode exigir intervenção do proprietário.
 
-### F17 / P1 — CodeRabbit OSS e revisão externa (1/5)
+### F17 / P1 — CodeRabbit OSS e revisão externa — retirada
 
-- [ ] **F17.1** Confirmar plano OSS e consumo pago OFF no serviço; contexto limitado a repos públicos autorizados; sem Agent/autofix/scans faturados/subscrições; YAML não prova faturação.
-- [ ] **F17.2** Verificar configuração default branch e revisão manual de draft no HEAD exato; allowance incluída; não reenviar perante resultado incerto.
-- [ ] **F17.3** Integração opt-in por repo, fonte GitHub autenticada, identidade app/SHA, evidência, texto externo não confiável; bot não é mantenedor/aprovador.
-- [ ] **F17.4** Sinal consultivo no Watcher/Steward; dedup por repo/PR/HEAD/review; distinguir ausente/pendente/obsoleto/indisponível/revisto; correções requerem autorização, Guard, reprodução, Reviewer independente e testes; sem novas permissões de merge.
-- [x] **F17.5** Testar spoof, mudança HEAD, paginação, duplicados, falha API, quota e ausência de CodeRabbit; estados reais, defaults e canvas preservados.
+Por decisão do proprietário (09/12/2026), o CodeRabbit foi eliminado do projeto; a integração foi removida do código e os critérios F17.1–F17.5 saem da checklist (39/39, 16/16).
 
 **Trabalho:** auditar tabelas `coderabbit_requests`, `coderabbit_findings`, `coderabbit_cycles` e integração existente antes de criar código. Separar estado do serviço e do GitHub. Testar simulações e leitura autenticada sem gerar pedidos pagos. Confirmar plano/allowance real com o proprietário quando necessário; não deduzir condições comerciais de documentação antiga nem de YAML. Manter auto/incremental OFF, drafts/status ON e request_changes_workflow OFF. Se faltar comprovação do serviço, registar bloqueio e continuar frentes independentes; não fazer pedidos incertos.
 
@@ -358,10 +356,10 @@ A ordem seguinte é uma recomendação de handoff, subordinada ao estado remoto 
 | 0 | Concluir #403 e confirmar pós-merge | Auditar F07.2 sem mexer nos mesmos ficheiros | Inventariar F09.1 |
 | 1 | F04.1/F04.2: operações críticas e matriz de aceitação | F07.2: reserva concorrente | F09.1: paginação/incremental |
 | 2 | F05.1/F05.2: espera durável e replay | F06.1: breaker e limites | F10.2: agrupamento e plano |
-| 3 | F12.1/F12.2: isolamento | F08.1/F08.2 e F11: routing/recursos | F17.3–5: integração consultiva, se elegível |
-| 4 | F16.2/F16.3: matriz final e release/rollback autorizados | F13.2/F16.1: eficácia e métricas | F15.1/F15.2 e F17.1–2: validação visual e condições de serviço |
+| 3 | F12.1/F12.2: isolamento | F08.1/F08.2 e F11: routing/recursos | — (F17 retirada) |
+| 4 | F16.2/F16.3: matriz final e release/rollback autorizados | F13.2/F16.1: eficácia e métricas | F15.1/F15.2: validação visual |
 
-Começar desde já a medição F16.1 e preflight F16.2. Validar F17.1/F17.2 antes de qualquer pedido real ao CodeRabbit, independentemente da onda. A dependência externa de F16.3 ou F17 não deve bloquear código independente. Reordenar por dependências observadas; no máximo três frentes independentes, alterações a ficheiros críticos/migrações e merges serializados. Pelo menos uma frente deve estar dirigida ao encerramento de um critério, não apenas ao aumento do número de testes.
+Começar desde já a medição F16.1 e preflight F16.2. A dependência externa de F16.3 ou F17 não deve bloquear código independente. Reordenar por dependências observadas; no máximo três frentes independentes, alterações a ficheiros críticos/migrações e merges serializados. Pelo menos uma frente deve estar dirigida ao encerramento de um critério, não apenas ao aumento do número de testes.
 
 **Distribuição indicativa:** 70% entrega funcional/aceitação, 20% correções/validação, 10% investigação/aprendizagem aplicada. Medir resultados reais: critérios fechados, primeira passagem, duração mediana comparável, execuções redundantes, regressões e efeitos sem duplicação. Metas de processo (não resultados já alcançados): >95% CI à primeira, zero falhas de Rustfmt, reduzir mediana do CI em 20–30% e execuções redundantes em 50%, sem eliminar gates. Experiências sem benefício medido não contam como ganhos de desempenho.
 
