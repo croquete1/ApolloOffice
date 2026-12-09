@@ -989,15 +989,16 @@ async fn hxo(
 /// open for the life of the command (`Rq::hold_stdin`): EOF means the SSH
 /// channel, the `docker exec` attachment or the local supervisor is gone, and
 /// the job is terminated instead of running on as an orphan. GNU timeout leads
-/// its own process group, forwards the signal to it and escalates to SIGKILL
-/// after 5 s, so it alone is signalled (killing its child first would let it
-/// exit before forwarding to the group). Without it only the job shell and its
+/// its own process group: the whole group gets SIGTERM and, 6 s later, SIGKILL
+/// from a detached helper (the outer shell stops the watchdog once timeout
+/// exits, and timeout's own escalation does not reliably reach the group on
+/// every coreutils version). Without GNU timeout only the job shell and its
 /// direct children are signalled (best effort). Background commands of a non-interactive shell
 /// read /dev/null by default, hence the explicit `<&0`.
 fn supervised_job(s: &str, t: u64) -> String {
     let boundary = format!("APOLLO_JOB_{}", hex::encode(rand::random::<[u8; 16]>()));
     format!(
-        "{{\n_ao_gnu=; _ao_has_gnu_timeout && _ao_gnu=1\n( if [ -n \"$_ao_gnu\" ]; then exec timeout -k 5 {t}s bash -s; else exec bash -s; fi <<'{boundary}'\n{PRE}{NODE_PRE}{s}\n{boundary}\n) &\n_ao_job=$!\n( while IFS= read -r _ao_line; do :; done; if [ -z \"$_ao_gnu\" ] && command -v pkill >/dev/null 2>&1; then pkill -TERM -P \"$_ao_job\" 2>/dev/null; fi; kill -TERM \"$_ao_job\" 2>/dev/null; sleep 6; kill -KILL \"$_ao_job\" 2>/dev/null ) <&0 &\n_ao_watch=$!\nwait \"$_ao_job\"; _ao_rc=$?\nkill \"$_ao_watch\" 2>/dev/null\nexit \"$_ao_rc\"\n}}\n"
+        "{{\n_ao_gnu=; _ao_has_gnu_timeout && _ao_gnu=1\n( if [ -n \"$_ao_gnu\" ]; then exec timeout -k 5 {t}s bash -s; else exec bash -s; fi <<'{boundary}'\n{PRE}{NODE_PRE}{s}\n{boundary}\n) &\n_ao_job=$!\n( while IFS= read -r _ao_line; do :; done; if [ -n \"$_ao_gnu\" ]; then kill -TERM -- \"-$_ao_job\" 2>/dev/null || kill -TERM \"$_ao_job\" 2>/dev/null; ( sleep 6; kill -KILL -- \"-$_ao_job\" ) >/dev/null 2>&1 & else command -v pkill >/dev/null 2>&1 && pkill -TERM -P \"$_ao_job\" 2>/dev/null; kill -TERM \"$_ao_job\" 2>/dev/null; fi ) <&0 &\n_ao_watch=$!\nwait \"$_ao_job\"; _ao_rc=$?\nkill \"$_ao_watch\" 2>/dev/null\nexit \"$_ao_rc\"\n}}\n"
     )
 }
 
