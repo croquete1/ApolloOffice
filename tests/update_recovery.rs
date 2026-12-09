@@ -26,7 +26,11 @@ fn recovery_command_exports_verified_pair_without_opening_live_database() {
     let c = rusqlite::Connection::open(&database).unwrap();
     c.execute_batch("create table fixture(value text); insert into fixture values('before'); pragma user_version=17;").unwrap();
     drop(c);
-    let executable = if cfg!(windows) { "office.exe" } else { "office" };
+    let executable = if cfg!(windows) {
+        "office.exe"
+    } else {
+        "office"
+    };
     std::fs::write(backup.join(executable), b"previous executable").unwrap();
     let asset = match (std::env::consts::OS, std::env::consts::ARCH) {
         ("windows", "aarch64") => "apollo-office-windows-arm64.exe",
@@ -76,6 +80,9 @@ fn recovery_command_exports_verified_pair_without_opening_live_database() {
     let rejected = fixture.0.join("rejected");
     assert!(!run(&rejected).status.success());
     assert!(!rejected.exists());
-    assert_eq!(std::fs::read(live.join("office.db")).unwrap(), b"live sentinel");
+    assert_eq!(
+        std::fs::read(live.join("office.db")).unwrap(),
+        b"live sentinel"
+    );
     assert!(!live.join("office.lock").exists());
 }

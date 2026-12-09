@@ -661,7 +661,11 @@ fn backup_update_database(a: &Ax) -> std::io::Result<PathBuf> {
 // Recovery receipts detect incomplete copies and accidental corruption. They
 // are local checksums, not release signatures or proof of authenticity.
 fn recovery_executable(dir: &Path) -> PathBuf {
-    dir.join(if cfg!(windows) { "office.exe" } else { "office" })
+    dir.join(if cfg!(windows) {
+        "office.exe"
+    } else {
+        "office"
+    })
 }
 
 fn recovery_hash(path: &Path) -> std::io::Result<String> {
@@ -733,8 +737,7 @@ fn read_recovery_receipt(dir: &Path) -> std::io::Result<Value> {
     }
     let bytes = read_bounded_update(std::fs::File::open(path)?, 16 * 1024)?;
     let raw = std::str::from_utf8(&bytes).map_err(std::io::Error::other)?;
-    let expected =
-        crate::codex_usage::unique_json(raw).map_err(std::io::Error::other)?;
+    let expected = crate::codex_usage::unique_json(raw).map_err(std::io::Error::other)?;
     if expected != recovery_receipt(dir)? {
         return Err(std::io::Error::other("recovery receipt mismatch"));
     }
@@ -754,7 +757,10 @@ pub fn export_recovery(source: &Path, destination: &Path) -> std::io::Result<()>
     builder.create(destination)?;
     for (from, to) in [
         (source.join("office.db"), destination.join("office.db")),
-        (recovery_executable(source), recovery_executable(destination)),
+        (
+            recovery_executable(source),
+            recovery_executable(destination),
+        ),
     ] {
         let mut input = std::fs::File::open(&from)?;
         let mut output = std::fs::OpenOptions::new()
@@ -1069,13 +1075,12 @@ mod t {
         assert_eq!((tier.as_str(), version), ("untrusted", 17));
         drop(c);
         assert!(export_recovery(&backups[0], &restored).is_err());
-        let live_version: i64 = a
-            .db
-            .0
-            .lock()
-            .unwrap()
-            .pragma_query_value(None, "user_version", |r| r.get(0))
-            .unwrap();
+        let live_version: i64 =
+            a.db.0
+                .lock()
+                .unwrap()
+                .pragma_query_value(None, "user_version", |r| r.get(0))
+                .unwrap();
         assert_eq!(live_version, 18);
         // Tampering with the backup must not create another export.
         std::fs::write(&paired_executable, b"corrupt").unwrap();
