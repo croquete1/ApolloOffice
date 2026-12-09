@@ -199,7 +199,7 @@ A tabela resume a checklist oficial; os identificadores Fxx.y usados neste docum
 | F14 — Perfis operacionais | P2 | 1/1 | Encerrada no âmbito definido |
 | F15 — Dashboard operacional | P2 | 2/3 | F15.1 aberta |
 | F16 — Métricas e validação | P2 | 0/3 | Pendente |
-| F17 — CodeRabbit OSS e revisão externa | P1 | 0/5 | Pendente; dependências externas |
+| F17 — CodeRabbit OSS e revisão externa | P1 | 1/5 | F17.5 fechada (#542); F17.1–F17.4 pendentes, dependências externas |
 | **Total** | | **33/44** | **11 pendentes (25,0%)** |
 
 ## 4. Checklist integral dos 44 critérios e execução proposta
@@ -335,13 +335,13 @@ Preservar política e regressões. F11/F06/F07 mantêm os seus próprios limites
 
 **Trabalho:** aplicar métricas de CI desde já e distinguir melhoria observada de hipótese. #400 remove processos externos `head`/`grep` redundantes nas sondagens timeout; não houve melhoria temporal significativa demonstrada no ensaio Linux e o ganho Windows está por medir. Auditar tempos por step, amostras equivalentes, falhas e reruns. Preservar watchdogs e testes; otimizar cache, concorrência e preflight somente com evidência. Para release, preparar ensaio de instalação/rollback e assinatura independente, sem publicar nem operar produção sem autorização expressa aplicável. O fecho de F16.3 pode exigir intervenção do proprietário.
 
-### F17 / P1 — CodeRabbit OSS e revisão externa (0/5)
+### F17 / P1 — CodeRabbit OSS e revisão externa (1/5)
 
 - [ ] **F17.1** Confirmar plano OSS e consumo pago OFF no serviço; contexto limitado a repos públicos autorizados; sem Agent/autofix/scans faturados/subscrições; YAML não prova faturação.
 - [ ] **F17.2** Verificar configuração default branch e revisão manual de draft no HEAD exato; allowance incluída; não reenviar perante resultado incerto.
 - [ ] **F17.3** Integração opt-in por repo, fonte GitHub autenticada, identidade app/SHA, evidência, texto externo não confiável; bot não é mantenedor/aprovador.
 - [ ] **F17.4** Sinal consultivo no Watcher/Steward; dedup por repo/PR/HEAD/review; distinguir ausente/pendente/obsoleto/indisponível/revisto; correções requerem autorização, Guard, reprodução, Reviewer independente e testes; sem novas permissões de merge.
-- [ ] **F17.5** Testar spoof, mudança HEAD, paginação, duplicados, falha API, quota e ausência de CodeRabbit; estados reais, defaults e canvas preservados.
+- [x] **F17.5** Testar spoof, mudança HEAD, paginação, duplicados, falha API, quota e ausência de CodeRabbit; estados reais, defaults e canvas preservados.
 
 **Trabalho:** auditar tabelas `coderabbit_requests`, `coderabbit_findings`, `coderabbit_cycles` e integração existente antes de criar código. Separar estado do serviço e do GitHub. Testar simulações e leitura autenticada sem gerar pedidos pagos. Confirmar plano/allowance real com o proprietário quando necessário; não deduzir condições comerciais de documentação antiga nem de YAML. Manter auto/incremental OFF, drafts/status ON e request_changes_workflow OFF. Se faltar comprovação do serviço, registar bloqueio e continuar frentes independentes; não fazer pedidos incertos.
 
