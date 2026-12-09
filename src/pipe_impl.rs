@@ -9905,6 +9905,18 @@ fn claim_disk_inventory(
     Ok((reservation, protected))
 }
 
+// Do not interpret unavailable or malformed disk measurements as pressure.
+// Capture the producer's exit status before parsing its output (POSIX sh).
+const DISK_MEASURE: &str = r#"measure() {
+    df_raw=$(df -Pk .) || return 1
+    du_raw=$(du -sk .) || return 1
+    free=$(printf '%s\n' "$df_raw" | awk 'NR==2 && $4 ~ /^[0-9]+$/ {print int($4/1048576)}') || return 1
+    used=$(printf '%s\n' "$du_raw" | awk 'NR==1 && $1 ~ /^[0-9]+$/ {print int($1/1048576)}') || return 1
+    case "$free" in ''|*[!0-9]*) return 1;; esac
+    case "$used" in ''|*[!0-9]*) return 1;; esac
+}
+"#;
+
 async fn disk_with<F, Fut>(a: &Ax, h: &crate::sh::Ho, execute: F) -> Out
 where
     F: FnOnce(Ax, String, String, u64) -> Fut + Send + 'static,
@@ -9933,7 +9945,7 @@ where
         .collect::<Vec<_>>()
         .join(" ");
     let script = format!(
-        "cd \"{b}\" 2>/dev/null || exit 0\nfr() {{ df -Pk . | awk 'NR==2{{print int($4/1048576)}}'; }}\nus() {{ du -sk . 2>/dev/null | awk '{{print int($1/1048576)}}'; }}\ngd() {{ [ \"$(fr)\" -ge 20 ] && [ \"$(us)\" -le {gb} ]; }}\nwhile ! gd; do t=$(ls -1td */ 2>/dev/null | grep -F -v -x {exclusions} | while read d; do for x in target node_modules .venv build dist; do [ -d \"$d$x\" ] && echo \"$d$x\"; done; done | tail -1); [ -z \"$t\" ] && break; echo \"rm $t\"; rm -rf \"$t\"; done\nwhile ! gd; do o=$(ls -1td */ 2>/dev/null | grep -F -v -x {exclusions} | tail -1); [ -z \"$o\" ] && break; echo \"rm $o\"; rm -rf \"$o\"; done\nf=$(fr); if [ \"$f\" -lt 5 ]; then echo \"hard $f\"; fi\necho \"free $(fr) GB, office $(us) GB\"",
+        "cd \"{b}\" 2>/dev/null || exit 0\n{DISK_MEASURE}\nmeasure || {{ echo 'disk measurement unavailable' >&2; exit 1; }}\ngd() {{ [ \"$free\" -ge 20 ] && [ \"$used\" -le {gb} ]; }}\nwhile ! gd; do t=$(ls -1td */ 2>/dev/null | grep -F -v -x {exclusions} | while read d; do for x in target node_modules .venv build dist; do [ -d \"$d$x\" ] && echo \"$d$x\"; done; done | tail -1); [ -z \"$t\" ] && break; echo \"rm $t\"; rm -rf \"$t\" || exit 1; measure || exit 1; done\nwhile ! gd; do o=$(ls -1td */ 2>/dev/null | grep -F -v -x {exclusions} | tail -1); [ -z \"$o\" ] && break; echo \"rm $o\"; rm -rf \"$o\" || exit 1; measure || exit 1; done\nif [ \"$free\" -lt 5 ]; then echo \"hard $free\"; fi\necho \"free $free GB, office $used GB\"",
         b = hb(a, h),
         gb = h.gb,
         exclusions = exclusions,
@@ -9957,18 +9969,74 @@ where
     }
 }
 
+#[cfg(all(test, unix))]
+#[tokio::test]
+async fn disk_guard_requires_successful_measurements_before_deletion() {
+    let root = std::env::temp_dir().join(format!(
+        "apollo-disk-measure-{}",
+        hex::encode(rand::random::<[u8; 16]>())
+    ));
+    let _cleanup = crate::test_support::TempDirGuard::new(root.clone());
+    let app_dir = root.join("app");
+    let checkout = app_dir.join("work/o__r");
+    let db = crate::db::Db::mem();
+    db.run("insert into hs(id,dk,on_) values('fixture',0,1)", pa![]);
+    let a = std::sync::Arc::new(crate::app::App::new(
+        db,
+        app_dir,
+        1,
+        "x".into(),
+    ));
+    let host = crate::sh::try_ho(&a, "fixture").unwrap().unwrap();
+    let df = "df() { printf '%s\\n' 'Filesystem 1024-blocks Used Available Capacity Mounted on' 'fixture 100000000 99000000 1000 99% .'; }";
+    let du = "du() { printf '%s\\n' '100000000 .'; }";
+    for (commands, valid) in [
+        (format!("{df}\ndu() {{ printf '%s\\n' '100000000 .'; return 1; }}"), false),
+        (format!("{du}\ndf() {{ return 1; }}"), false),
+        (format!("{df}\ndu() {{ echo malformed; }}"), false),
+        (format!("{df}\n{du}"), true),
+    ] {
+        std::fs::create_dir_all(checkout.join("target")).unwrap();
+        std::fs::write(checkout.join("target/keep"), "fixture").unwrap();
+        let result = disk_with(&a, &host, move |_, _, script, _| async move {
+            let output = tokio::process::Command::new("bash")
+                .arg("-c")
+                .arg(format!("{commands}\n{script}"))
+                .output()
+                .await
+                .unwrap();
+            Out {
+                c: output.status.code().unwrap_or(-1),
+                o: String::from_utf8_lossy(&output.stdout).into_owned(),
+                e: String::from_utf8_lossy(&output.stderr).into_owned(),
+            }
+        })
+        .await;
+        assert_eq!(result.c == 0, valid, "{}", result.e);
+        assert_eq!(checkout.join("target/keep").exists(), !valid);
+        assert!(a.cache_maintenance.lock().unwrap().is_empty());
+    }
+}
+
 /// Read-only probe: no reservation, so admission is not blocked while `du`
 /// walks the office directory on hosts that have enough space.
 fn disk_probe_script(base: &str, gb: impl std::fmt::Display) -> String {
     format!(
-        "cd \"{base}\" 2>/dev/null || {{ echo ok; exit 0; }}\nfr=$(df -Pk . | awk 'NR==2{{print int($4/1048576)}}')\nus=$(du -sk . 2>/dev/null | awk '{{print int($1/1048576)}}')\nif [ \"$fr\" -ge 20 ] && [ \"$us\" -le {gb} ]; then echo ok; else echo need; fi\necho \"free $fr GB, office $us GB\""
+        "cd \"{base}\" 2>/dev/null || {{ echo ok; exit 0; }}\n{DISK_MEASURE}\nmeasure || {{ echo 'disk measurement unavailable' >&2; exit 1; }}\nif [ \"$free\" -ge 20 ] && [ \"$used\" -le {gb} ]; then echo ok; else echo need; fi\necho \"free $free GB, office $used GB\""
     )
 }
 
 async fn disk(a: &Ax, h: &crate::sh::Ho) -> Out {
     let probe = crate::sh::hx_maintenance(a, &h.id, &disk_probe_script(&hb(a, h), h.gb), 300).await;
-    if probe.c == 0 && probe.o.lines().next() == Some("ok") {
+    if probe.c != 0 || probe.o.lines().next() == Some("ok") {
         return probe;
+    }
+    if probe.o.lines().next() != Some("need") {
+        return Out {
+            c: -1,
+            o: probe.o,
+            e: "disk probe returned an invalid decision".into(),
+        };
     }
     disk_with(a, h, |a, id, script, timeout| async move {
         crate::sh::hx_maintenance(&a, &id, &script, timeout).await
