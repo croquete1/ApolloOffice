@@ -781,12 +781,14 @@ docker image inspect {im} >/dev/null 2>&1 || {{ echo 'worker image missing; set 
 paused=$(docker inspect -f '{{{{.State.Paused}}}}' {name} 2>/dev/null)
 if [ "$paused" = true ]; then echo 'repository container is paused; retry after it resumes' >&2; exit 6; fi
 validated=
-if actual=$(docker inspect -f '{{{{.Config.Image}}}}|{{{{index .Config.Labels "apollo-office.trust"}}}}|{{{{index .Config.Labels "apollo-office.repo"}}}}|{{{{.HostConfig.Privileged}}}}|{{{{json .HostConfig.CapDrop}}}}|{{{{json .HostConfig.SecurityOpt}}}}|' {name} 2>&1); then
-  mounts=$(docker inspect -f '{{{{range .Mounts}}}}{{{{.Name}}}}:{{{{.Destination}}}}{{{{"\n"}}}}{{{{end}}}}' {name}) || {{ echo 'cannot inspect the repository container' >&2; exit 7; }}
+# Existence is decided by an explicit listing, never by matching the text of
+# an inspection error (it differs between Docker versions).
+present=$(docker ps -aq --no-trunc --filter name='^/{name}$' 2>&1) || {{ echo "cannot list repository containers: $present" >&2; exit 7; }}
+if [ -n "$present" ]; then
+  actual=$(docker inspect -f '{{{{.Config.Image}}}}|{{{{index .Config.Labels "apollo-office.trust"}}}}|{{{{index .Config.Labels "apollo-office.repo"}}}}|{{{{.HostConfig.Privileged}}}}|{{{{json .HostConfig.CapDrop}}}}|{{{{json .HostConfig.SecurityOpt}}}}|' {name} 2>&1) || {{ echo "cannot inspect the repository container: $actual" >&2; exit 7; }}
+  mounts=$(docker inspect -f '{{{{range .Mounts}}}}{{{{.Name}}}}:{{{{.Destination}}}}{{{{"\n"}}}}{{{{end}}}}' {name} 2>&1) || {{ echo "cannot inspect the repository container: $mounts" >&2; exit 7; }}
   mounts=$(printf '%s\n' "$mounts" | sed '/^$/d' | LC_ALL=C sort | paste -sd ';')
   if [ "$actual$mounts;" != {expected} ]; then docker rm -f {name} >/dev/null 2>&1 || {{ echo 'cannot replace a non-conforming repository container' >&2; exit 5; }}; else validated=1; fi
-else
-  case "$actual" in *'No such'*) ;; *) echo 'cannot inspect the repository container' >&2; exit 7;; esac
 fi
 r=$(docker inspect -f '{{{{.State.Running}}}}' {name} 2>/dev/null)
 if [ -n "$r" ] && [ -z "$validated" ]; then echo 'repository container was not validated; refusing to reuse it' >&2; exit 7; fi
@@ -1706,7 +1708,7 @@ mod t {
             &fake,
             format!(
                 "#!/bin/sh\necho \"$@\" >> {log}\n\
-                 case \"$1 $2\" in 'image inspect') exit 0;; esac\n\
+                 case \"$1 $2\" in 'image inspect') exit 0;; 'ps -aq') echo abc123; exit 0;; esac\n\
                  if [ \"$1\" = inspect ]; then case \"$*\" in\n\
                  *State.Paused*) echo false;;\n\
                  *Config.Image*) echo 'error during connect' >&2; exit 1;;\n\
@@ -1729,6 +1731,10 @@ mod t {
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(out.status.code(), Some(7), "{stdout}\n{calls}");
         assert!(!stdout.contains("ok"));
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("error during connect"),
+            "the original Docker error is reported"
+        );
         assert!(
             calls.lines().any(|l| l.contains("Config.Image")),
             "the identity inspection is the one that failed: {calls}"
