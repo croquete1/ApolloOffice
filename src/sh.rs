@@ -1698,18 +1698,21 @@ mod t {
         let dir = std::env::temp_dir().join(format!("ao-dkup-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let fake = dir.join("docker");
-        // `image inspect` succeeds; the first container inspection fails with
-        // a transient error; any later one reports a running container.
+        // `image inspect` succeeds and the container is not paused; the
+        // identity inspection fails with a transient error; any other
+        // inspection would report a running container. Every call is logged.
+        let log = dir.join("log");
         std::fs::write(
             &fake,
             format!(
-                "#!/bin/sh\ncase \"$1 $2\" in 'image inspect') exit 0;; esac\n\
-                 if [ \"$1\" = inspect ]; then\n\
-                 if [ ! -e {s} ]; then : > {s}; echo 'error during connect' >&2; exit 1; fi\n\
-                 echo true; exit 0; fi\n\
-                 echo \"$@\" >> {log}; exit 0\n",
-                s = dir.join("seen").display(),
-                log = dir.join("log").display()
+                "#!/bin/sh\necho \"$@\" >> {log}\n\
+                 case \"$1 $2\" in 'image inspect') exit 0;; esac\n\
+                 if [ \"$1\" = inspect ]; then case \"$*\" in\n\
+                 *State.Paused*) echo false;;\n\
+                 *Config.Image*) echo 'error during connect' >&2; exit 1;;\n\
+                 *) echo true;; esac; exit 0; fi\n\
+                 exit 0\n",
+                log = log.display()
             ),
         )
         .unwrap();
@@ -1722,9 +1725,21 @@ mod t {
             .output()
             .unwrap();
         let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+        let calls = std::fs::read_to_string(&log).unwrap_or_default();
         let _ = std::fs::remove_dir_all(&dir);
-        assert_eq!(out.status.code(), Some(7), "{stdout}");
+        assert_eq!(out.status.code(), Some(7), "{stdout}\n{calls}");
         assert!(!stdout.contains("ok"));
+        assert!(
+            calls.lines().any(|l| l.contains("Config.Image")),
+            "the identity inspection is the one that failed: {calls}"
+        );
+        assert!(
+            !calls.contains("State.Running")
+                && !calls.lines().any(|l| ["start", "run", "rm", "exec", "info"]
+                    .iter()
+                    .any(|op| l.starts_with(&format!("{op} ")))),
+            "refused at the identity inspection, before any reuse: {calls}"
+        );
     }
 
     #[cfg(unix)]

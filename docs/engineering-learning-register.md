@@ -564,3 +564,8 @@ Um CI verde posterior não torna aprovado um CI pós-merge que falhou ou não ex
 - **#500** (`a79bff9`): sem CI de push, porque o GitHub Actions não criou execuções durante a indisponibilidade de 07/12; #501–#503 foram integradas sem essa evidência.
 - **#521** (`a63053c`, run [48156837216](https://github.com/croquete1/ApolloOffice/actions/runs/48156837216)): falha só em Windows em `opt_in_forecast_defers_only_codex_background_and_recovers` (`provider_limit("codex:")` não vazio). O CI da PR tinha passado. Causa: os ficheiros de hold de fornecedor (#510–#512) são escritos em `<dd>/provider-hold`, e muitos testes usam o `temp_dir()` partilhado como `dd` e correm em paralelo; um hold `codex` transitório de outro teste era carregado por `App::new`. Correção na PR seguinte: em testes, `dd == temp_dir()` usa um subdiretório por processo e thread; os testes de reinício continuam com diretório próprio. Não relacionada com F15.2.
 Lição: depois de cada merge, confirmar o run de push no SHA exato (`gh run list --commit <sha>`), não apenas o run mais recente do `main`, e não avançar sem ele. Se o Actions não disparar, parar e reportar.
+
+### Instabilidade local não identificada (#528, 09/12/2026 — em aberto)
+- Primeira execução completa de `cargo test --bin apollo-office` em Linux, no ramo da #528: 867 PASS, **1 falha não identificada** (a saída filtrada não registou o nome do teste).
+- As cinco execuções completas seguintes passaram (868 PASS, 0 falhas).
+- **Causa-raiz desconhecida.** A instabilidade não é considerada resolvida pelos reruns. Se voltar a ocorrer, guardar a saída integral (nome do teste e mensagem do panic) e investigar estado partilhado entre testes paralelos (ver #521: `temp_dir()` partilhado).

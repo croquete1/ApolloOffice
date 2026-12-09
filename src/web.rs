@@ -5719,6 +5719,13 @@ mod t {
             crate::db::UNTRUSTED_SCHEMA_VERSION,
             "an old binary would run trusted repositories on an untrusted-only machine"
         );
+        host.trust = "trusted".into();
+        save_host_config(&db, host.clone()).unwrap();
+        assert_eq!(
+            db.n("pragma user_version", pa![]),
+            crate::db::UNTRUSTED_SCHEMA_VERSION,
+            "an old binary would run untrusted repositories on a trusted-only machine"
+        );
         host.trust = "any".into();
         save_host_config(&db, host).unwrap();
         assert_eq!(db.n("pragma user_version", pa![]), 16);
