@@ -961,10 +961,7 @@ async fn maintain_isolated_npm_caches_with_limit(a: &App, h: &Ho, limit_kib: u64
     let mut repos = Vec::new();
     let mut targets = std::collections::HashSet::new();
     for row in rows {
-        let Some(repo) = row["full"]
-            .as_str()
-            .filter(|repo| crate::coderabbit::valid_repo(repo))
-        else {
+        let Some(repo) = row["full"].as_str().filter(|repo| valid_repo(repo)) else {
             return Out {
                 c: 1,
                 e: "invalid repository inventory".into(),
@@ -1697,6 +1694,20 @@ fn api_pages(output: &str) -> Result<Vec<Value>, String> {
         rows.extend(items);
     }
     Ok(rows)
+}
+
+// owner/name with GitHub's allowed characters; rejects paths and queries.
+fn valid_repo(repo: &str) -> bool {
+    let parts: Vec<_> = repo.split('/').collect();
+    parts.len() == 2
+        && parts.iter().all(|s| {
+            !s.is_empty()
+                && *s != "."
+                && *s != ".."
+                && s.len() <= 100
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        })
 }
 
 #[cfg(test)]
