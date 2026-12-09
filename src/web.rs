@@ -6310,7 +6310,10 @@ mod t {
         let value = json!({"head":head,"state":"pending"});
         assert!(crate::coderabbit::save(&db, "o/r", 1, &ticket, &value).unwrap());
         let a = std::sync::Arc::new(crate::app::App::new(
-            db, std::env::temp_dir(), 1, "x".into(),
+            db,
+            std::env::temp_dir(),
+            1,
+            "x".into(),
         ));
         let read = |app: Ax| async move {
             let response = api(&app, &Method::GET, "/api/steward", "", Value::Null).await;
@@ -6319,15 +6322,27 @@ mod t {
             serde_json::from_slice::<Value>(&bytes).unwrap()
         };
         let report = read(a.clone()).await;
-        assert_eq!(report["repos"][0]["report"]["prs"][0]["coderabbit_previous"]["observation"], value);
+        assert_eq!(
+            report["repos"][0]["report"]["prs"][0]["coderabbit_previous"]["observation"],
+            value
+        );
         assert!(report["repos"][0]["report"]["prs"][1]["coderabbit_previous"].is_null());
-        let raw = format!(r#"{{"ticket":"{ticket}","checked_at":1,"observation":{{"head":"{head}","state":"pending","state":"skipped"}}}}"#);
-        a.db.0.lock().unwrap().execute(
-            "update kv set v=? where k='coderabbit:observation:o/r#1'",
-            [raw],
-        ).unwrap();
+        let raw = format!(
+            r#"{{"ticket":"{ticket}","checked_at":1,"observation":{{"head":"{head}","state":"pending","state":"skipped"}}}}"#
+        );
+        a.db.0
+            .lock()
+            .unwrap()
+            .execute(
+                "update kv set v=? where k='coderabbit:observation:o/r#1'",
+                [raw],
+            )
+            .unwrap();
         let report = read(a.clone()).await;
-        assert_eq!(report["repos"][0]["report"]["prs"][0]["coderabbit_previous"], json!({"state":"unavailable"}));
+        assert_eq!(
+            report["repos"][0]["report"]["prs"][0]["coderabbit_previous"],
+            json!({"state":"unavailable"})
+        );
         assert!(report["repos"][0]["report"]["prs"][1]["coderabbit_previous"].is_null());
     }
 
