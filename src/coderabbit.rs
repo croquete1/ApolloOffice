@@ -700,7 +700,9 @@ pub(crate) fn previous(db: &crate::db::Db, repo: &str, number: i64) -> Value {
     };
     if !row["ticket"].as_str().is_some_and(|ticket| {
         ticket.len() == 32
-            && ticket.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+            && ticket
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
     }) {
         return unavailable();
     }
@@ -2715,17 +2717,25 @@ mod tests {
         assert!(save(&db, repo, 67, &ticket, &value).unwrap());
         assert_eq!(previous(&db, repo, 67)["observation"], value);
         for raw in [
-            format!(r#"{{"ticket":"{ticket}","observation":{{"head":"{HEAD}","state":"pending","state":"skipped"}},"checked_at":1}}"#),
+            format!(
+                r#"{{"ticket":"{ticket}","observation":{{"head":"{HEAD}","state":"pending","state":"skipped"}},"checked_at":1}}"#
+            ),
             format!(r#"{{"ticket":"{ticket}","observation":[],"checked_at":1}}"#),
-            format!(r#"{{"ticket":"{ticket}","observation":{{"head":"bad","state":"pending"}},"checked_at":1}}"#),
+            format!(
+                r#"{{"ticket":"{ticket}","observation":{{"head":"bad","state":"pending"}},"checked_at":1}}"#
+            ),
             format!(r#"{{"ticket":"{ticket}","checked_at":1}}"#),
         ] {
-            db.0.lock().unwrap().execute(
-                "update kv set v=? where k=?", rusqlite::params![raw, &key],
-            ).unwrap();
+            db.0.lock()
+                .unwrap()
+                .execute("update kv set v=? where k=?", rusqlite::params![raw, &key])
+                .unwrap();
             assert_eq!(previous(&db, repo, 67), json!({"state":"unavailable"}));
         }
-        db.0.lock().unwrap().execute_batch("alter table kv rename to unavailable_kv").unwrap();
+        db.0.lock()
+            .unwrap()
+            .execute_batch("alter table kv rename to unavailable_kv")
+            .unwrap();
         assert_eq!(previous(&db, repo, 67), json!({"state":"unavailable"}));
     }
 
