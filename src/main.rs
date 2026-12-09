@@ -294,7 +294,9 @@ mod update_shutdown_tests {
             std::future::pending::<()>().await;
             drop(worker);
         });
-        entered_rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+        entered_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
         assert!(Arc::strong_count(&app) > 1);
         let installed = std::cell::Cell::new(false);
         install_after_runtime_shutdown(runtime, &app, |_| {

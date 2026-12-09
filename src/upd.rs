@@ -791,11 +791,9 @@ pub fn export_recovery(source: &Path, destination: &Path) -> std::io::Result<()>
 // existing read connection from producing a logical VACUUM INTO snapshot.
 // Keep the reservation until binary replacement is complete.
 fn reserve_database_writer(path: &Path) -> std::io::Result<rusqlite::Connection> {
-    let c = rusqlite::Connection::open_with_flags(
-        path,
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
-    )
-    .map_err(std::io::Error::other)?;
+    let c =
+        rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)
+            .map_err(std::io::Error::other)?;
     c.busy_timeout(Duration::ZERO)
         .map_err(std::io::Error::other)?;
     c.execute_batch("begin immediate")
