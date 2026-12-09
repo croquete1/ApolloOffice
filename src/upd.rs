@@ -677,8 +677,29 @@ pub fn install(a: &Ax) -> std::io::Result<()> {
 // tests). A failed backup must leave the executable and staged update intact.
 fn replace_verified_update(a: &Ax, bin: &[u8], f0: &Path) -> std::io::Result<()> {
     let backup = backup_update_database(a)?;
-    eprintln!("database backup retained at {}", backup.display());
     let me = &a.me;
+    // Keep a version-specific executable beside its database snapshot.
+    // The rolling .old file alone is overwritten by a subsequent update.
+    let recovery_dir = backup
+        .parent()
+        .ok_or_else(|| std::io::Error::other("no backup directory"))?;
+    let executable = recovery_dir.join(if cfg!(windows) {
+        "office.exe"
+    } else {
+        "office"
+    });
+    let mut source = std::fs::File::open(me)?;
+    let mut target = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&executable)?;
+    std::io::copy(&mut source, &mut target)?;
+    target.set_permissions(source.metadata()?.permissions())?;
+    target.sync_all()?;
+    drop(target);
+    #[cfg(unix)]
+    std::fs::File::open(recovery_dir)?.sync_all()?;
+    eprintln!("recovery pair retained at {}", recovery_dir.display());
     let f = me.with_extension(if cfg!(windows) { "upd.exe" } else { "upd" });
     let _ = std::fs::remove_file(&f);
     write_synced_update(&f, bin)?;
@@ -868,6 +889,21 @@ mod t {
             })
             .collect();
         assert_eq!(backups.len(), 1);
+        let paired_executable = backups[0].join(if cfg!(windows) {
+            "office.exe"
+        } else {
+            "office"
+        });
+        assert_eq!(
+            std::fs::read(&paired_executable).unwrap(),
+            b"old executable"
+        );
+        // A subsequent rolling backup must not change this recovery pair.
+        std::fs::write(previous_executable(&me), b"later executable").unwrap();
+        assert_eq!(
+            std::fs::read(&paired_executable).unwrap(),
+            b"old executable"
+        );
         let c = rusqlite::Connection::open_with_flags(
             backups[0].join("office.db"),
             rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
