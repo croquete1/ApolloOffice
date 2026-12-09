@@ -10046,6 +10046,7 @@ async fn disk(a: &Ax, h: &crate::sh::Ho) -> Out {
 
 /// Identifies the Docker daemon used by a configured host. Different host IDs
 /// pointing at the same local or SSH Docker target must share one reservation.
+#[cfg(test)]
 fn docker_cache_target(a: &Ax, host: &str) -> Option<String> {
     let configured = crate::sh::try_ho(a, host).ok()??;
     docker_cache_target_for(&configured)
@@ -10070,6 +10071,7 @@ pub(crate) struct IdleCacheGuard {
 }
 
 impl IdleCacheGuard {
+    #[cfg(test)]
     pub(crate) fn claim(a: &Ax, host: &str) -> Option<Self> {
         // The same lock serializes admission and cache-cleanup reservation.
         let _transition = a.update_transition.lock().unwrap();
