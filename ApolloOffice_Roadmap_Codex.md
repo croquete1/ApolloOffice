@@ -140,7 +140,7 @@
 | CI #484 | [47683310953](https://github.com/croquete1/ApolloOffice/actions/runs/47683310953) verde Ubuntu/Windows; [pós-merge 47684968616](https://github.com/croquete1/ApolloOffice/actions/runs/47684968616) em execução na observação; gate obrigatório |
 | Outras PRs | #483/#484 integradas |
 | Reviews | #484 sem threads/reviews externas; CodeRabbit skipped |
-| Estado oficial | 33/44, 13/17 fases (09/12/2026, décima auditoria): F13 fechada; F12.1 em auditoria (lacunas residuais da #527 corrigidas). Ver docs/operational-roadmap.md |
+| Estado oficial | 34/44, 13/17 fases (09/12/2026, auditoria da #528): F12.1 fechada (main `7094c79`, pós-merge 48275649383); F16.1 candidata. Ver docs/operational-roadmap.md |
 | Worktree F07 | `codex/f07-observed-reservations-20261204`, HEAD `f6af598`, 34 commits atrás de main; alterações locais preservadas e ainda sem PR |
 | Toolchain e gates locais F07 | Rust 1.100.1; Rustfmt, Clippy, release, Rust 660/0/1 ignorado e E2E 2/2; Node 147/147. Python `quality` (99: 7 falhas, 23 erros, 8 ignorados) e adapters/OpenCode (9 erros) não passam no Windows; são Linux-only no workflow e falham aqui por `resource`, `UnixStreamServer` e diferenças CRLF/config |
 | Armazenamento | `dev-maintenance` reportou estado `ok`; os postflights limparam 0 bytes e preservaram caches/worktrees |
@@ -298,7 +298,7 @@ A4. Fechar a matriz de admissão, quota, aprovação e merge: identificar fronte
 
 ### F12 / P1 — Isolamento (0/2)
 
-- [ ] **F12.1** Separar workers por confiança; bloquear acesso cruzado a checkouts, segredos e caches executáveis; preservar caches de downloads seguras.
+- [x] **F12.1** Separar workers por confiança; bloquear acesso cruzado a checkouts, segredos e caches executáveis; preservar caches de downloads seguras.
 - [ ] **F12.2** Docker real, SSH, credenciais, manutenção e migração sem perda de dados.
 
 **Trabalho:** inventariar mounts, volumes, caches, credenciais, subprocessos e limites de host. Isolar por job/repo conforme confiança; não partilhar instalação executável nem tokens indevidos; cache content-addressed de downloads pode ser partilhada com proteção. Testar dois repos concorrentes, tentativa de acesso cruzado, limpeza apenas quando idle, falha de build/recriação, SSH isolado, restart e rollback de migração. Não testar credenciais reais em logs ou ambientes não autorizados.

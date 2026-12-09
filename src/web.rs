@@ -1676,7 +1676,13 @@ fn costs(a: &Ax) -> Value {
         x["nm"] = json!(crate::prov::name(r["model"].as_str().unwrap_or("")));
         fm.push(x);
     }
+    // Computed under its own lock, before the other queries take theirs.
+    let ops_metrics = {
+        let c = a.db.0.lock().unwrap();
+        crate::metrics::ops_metrics(&c, at).ok()
+    };
     json!({
+        "ops_metrics": ops_metrics,
         "today": a.db.one("select sum(case when sub=0 then usd end) usd, sum(case when sub=1 then usd end) val, sum(case when usd is null then 1 else 0 end) unk from cost where day=?", pa![crate::db::day()]),
         "days": a.db.all("select day, sum(case when sub=0 then usd end) usd, sum(case when sub=1 then usd end) val from cost where day>=date('now','localtime','-13 day') group by day order by day desc", pa![]),
         "repos": a.db.all("select repo, sum(case when sub=0 then usd end) usd, sum(case when sub=1 then usd end) val, count(distinct job) jobs from cost where t>=? and repo<>'' group by repo order by 2 desc", pa![t30]),
