@@ -995,15 +995,18 @@ async fn exec_target(a: &App, h: &Ho, repo: Option<&str>) -> Result<Option<Strin
                 .collect::<String>()
         ));
     }
-    let id = r
-        .o
-        .trim()
-        .strip_prefix("container:")
-        .filter(|id| {
-            id.len() == 64
-                && id.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-        })
-        .ok_or_else(|| "repository container returned no validated immutable identity".to_string())?;
+    let id =
+        r.o.trim()
+            .strip_prefix("container:")
+            .filter(|id| {
+                id.len() == 64
+                    && id
+                        .bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            })
+            .ok_or_else(|| {
+                "repository container returned no validated immutable identity".to_string()
+            })?;
     Ok(Some(id.to_string()))
 }
 
@@ -2098,9 +2101,19 @@ mod t {
         assert_eq!(tamper.o.trim(), "tampered", "{}", tamper.all());
         let refused = hraw(&host, &isolated_cache_maintenance_script("o/a", 128), 180).await;
         assert_ne!(refused.c, 0, "{}", refused.all());
-        let before = hraw(&host, &format!("docker inspect -f '{{{{.Id}}}}' {a_name}"), 30).await;
+        let before = hraw(
+            &host,
+            &format!("docker inspect -f '{{{{.Id}}}}' {a_name}"),
+            30,
+        )
+        .await;
         run("o/a", "test -f /work/o__a/mark").await;
-        let after = hraw(&host, &format!("docker inspect -f '{{{{.Id}}}}' {a_name}"), 30).await;
+        let after = hraw(
+            &host,
+            &format!("docker inspect -f '{{{{.Id}}}}' {a_name}"),
+            30,
+        )
+        .await;
         assert_eq!(before.c, 0);
         assert_eq!(after.c, 0);
         assert_ne!(before.o.trim(), after.o.trim());
