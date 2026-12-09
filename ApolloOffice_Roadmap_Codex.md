@@ -8,6 +8,8 @@
 
 ## Continuidade operacional — atualizar a cada lote
 
+**Auditoria #545 — reconciliação de 09/12/2026:** CI [48382904855](https://github.com/croquete1/ApolloOffice/actions/runs/48382904855) aprovado em Ubuntu e Windows no HEAD `d02be30`. A main avançou cinco integrações (#549–#553), incluindo remoção do CodeRabbit (#550), atualização de dependências de segurança e gate cargo audit. Checklist oficial 39/39 e 16/16; F17 retirada por decisão do proprietário, não reintroduzir. #540 obsoleta. A candidata #545 conserva recuperação de atualização, isolamento Docker, prioridades, métricas e manutenção; F11.1/F12.1/F16.1/F16.3 sob revalidação sem revogar caixas oficiais. Reconciliada com `e2bab87`, sem reverter alterações de segurança nem modificar gates. Novo CI integral obrigatório; #544 mantém bloqueio de release até validação de F16.3. Sem execução Rust/Docker local.
+
 **Checkpoint CodeRabbit eliminado (09/12/2026):** integração removida (módulo, Steward, pipeline, rota web, opções e painel UI); trabalhos CodeRabbit antigos são descartados com revisão manual; tabelas SQLite antigas ficam inertes. F17 retirada da checklist: 39/39 critérios, 16/16 fases. A app CodeRabbit no GitHub tem de ser desinstalada pelo proprietário; `.coderabbit.yaml` fica só a desligar revisões até lá.
 
 **Checkpoint F12.2 fechada (09/12/2026):** #546 integrada em `47017de`, CI do HEAD 48372859283 verde (cinco provas reais Docker/SSH), pós-merge [48375482788](https://github.com/croquete1/ApolloOffice/actions/runs/48375482788) verde. 40/44 critérios, 16/17 fases; abertas F17.1–F17.4 (F17.1/F17.2 dependem de prova no painel CodeRabbit/app GitHub pelo proprietário).
@@ -193,24 +195,24 @@ A tabela resume a checklist oficial; os identificadores Fxx.y usados neste docum
 | F02 — Pedidos de revisão duráveis | P0 | 3/3 | Encerrada no âmbito definido |
 | F03 — Um PR Steward | P0 | 3/3 | Encerrada no âmbito definido |
 | F04 — SQLite | P0 | 3/3 | Encerrada no âmbito definido |
-| F05 — Retoma diferida e lanes | P1 | 2/2 | Fecho proposto no âmbito definido |
+| F05 — Retoma diferida e lanes | P1 | 2/2 | Encerrada no âmbito definido |
 | F06 — Independência dos fornecedores | P1 | 2/2 | Encerrada no âmbito definido |
 | F07 — Quota Codex preventiva | P1 | 2/2 | Encerrada no âmbito definido |
-| F08 — Routing adaptativo | P1 | 2/2 | Concluída |
+| F08 — Routing adaptativo | P1 | 2/2 | Encerrada no âmbito definido |
 | F09 — Sincronização integral | P1 | 2/2 | Encerrada no âmbito definido |
 | F10 — Fila inteligente | P1 | 3/3 | Encerrada no âmbito definido |
-| F11 — Recursos adaptativos | P1 | 2/2 | Concluída |
-| F12 — Isolamento | P1 | 0/2 | Pendente |
-| F13 — Aprendizagem supervisionada | P2 | 2/2 | Concluída |
+| F11 — Recursos adaptativos | P1 | 2/2 | Encerrada; sob revalidação na #545 |
+| F12 — Isolamento | P1 | 2/2 | Encerrada; sob revalidação na #545 |
+| F13 — Aprendizagem supervisionada | P2 | 2/2 | Encerrada no âmbito definido |
 | F14 — Perfis operacionais | P2 | 1/1 | Encerrada no âmbito definido |
-| F15 — Dashboard operacional | P2 | 2/3 | F15.1 aberta |
-| F16 — Métricas e validação | P2 | 0/3 | Pendente |
+| F15 — Dashboard operacional | P2 | 3/3 | Encerrada no âmbito definido |
+| F16 — Métricas e validação | P2 | 3/3 | Encerrada; sob revalidação na #545 |
 | F17 — CodeRabbit OSS e revisão externa | P1 | — | Retirada (09/12/2026): CodeRabbit eliminado do projeto por decisão do proprietário |
-| **Total** | | **33/44** | **11 pendentes (25,0%)** |
+| **Total oficial na main de base** | | **39/39** | **16/16 fases; quatro critérios sob revalidação** |
 
 ## 4. Checklist integral dos 44 critérios e execução proposta
 
-Os 19 itens marcados como concluídos refletem o estado oficial observado, com o âmbito de testes declarado no repositório. Os restantes 25 são objetivos a comprovar, não funcionalidades declaradas ausentes: auditar primeiro o que já existe. As provas sugeridas abaixo são propostas de execução para Codex.
+Os 39 itens marcados refletem a checklist oficial da main de base. F17 foi retirada por decisão do proprietário; quatro critérios anteriormente fechados estão sob revalidação na #545.
 
 ### F01 / P0 — Integração seletiva upstream (4/4)
 
@@ -305,7 +307,7 @@ A4. Fechar a matriz de admissão, quota, aprovação e merge: identificar fronte
 
 **Trabalho:** recolher capacidades reais e distinguir ausência de zero; respeitar limites do host, daemon Docker e proprietário. Controlar admissão com histerese e reserva concorrente. Não matar jobs em curso para reduzir carga automaticamente. Testar pressão crescente/decrescente, métricas inválidas, hosts distintos, alteração manual e recuperação de capacidade. Preservar evidência F01 de manutenção sem recriação ativa.
 
-### F12 / P1 — Isolamento (0/2)
+### F12 / P1 — Isolamento (2/2)
 
 - [x] **F12.1** Separar workers por confiança; bloquear acesso cruzado a checkouts, segredos e caches executáveis; preservar caches de downloads seguras.
 - [ ] **F12.2** Docker real, SSH, credenciais, manutenção e migração sem perda de dados.
@@ -325,7 +327,7 @@ A4. Fechar a matriz de admissão, quota, aprovação e merge: identificar fronte
 
 Preservar política e regressões. F11/F06/F07 mantêm os seus próprios limites e não são substituídos por perfis.
 
-### F15 / P2 — Dashboard operacional (2/3)
+### F15 / P2 — Dashboard operacional (3/3)
 
 - [x] **F15.1** Preservar a interface atual visual e funcional; regressão desktop/mobile, canvas, disposição, personagens, animações, navegação e ações; não integrar #47.
 - [x] **F15.2** Mostrar próxima tarefa elegível, dependências, bloqueios, quota, cooldown, razões de seleção, histórico e tempos por fase; dados reais ou desconhecidos.
@@ -333,7 +335,7 @@ Preservar política e regressões. F11/F06/F07 mantêm os seus próprios limites
 
 **Trabalho:** auditar UI atual antes de alterar; acrescentar informação operacional apenas em superfícies compatíveis, sem redesenho. Consumir dados persistidos com estados de ausência, stale e erro distintos. Testes JS de renderização e interação, Chromium em viewports desktop/mobile, regressão visual e acessibilidade, sessão expirada/rede falhada e atualização dinâmica sem perder filtros. Não inferir autorização de estado visual.
 
-### F16 / P2 — Métricas e validação (0/3)
+### F16 / P2 — Métricas e validação (3/3)
 
 - [x] **F16.1** Produtividade por repo/modelo, primeira passagem, tempo por fase, taxa de merge e custo por correção validada; distinguir contagens/amostras; comparar baseline e medições.
 - [x] **F16.2** Gates Rustfmt, Clippy, Rust, Node, Python quality/adapters, Chromium desktop/mobile, Docker real e fornecedores autorizados.

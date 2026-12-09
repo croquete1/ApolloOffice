@@ -91,13 +91,23 @@ fn open(dd: &std::path::Path) -> anyhow::Result<db::Db> {
 // The server owns recovery and all worker lanes for this directory. A port
 // lock alone cannot prevent a second instance from recovering live work.
 fn lock_data_dir(dd: &std::path::Path) -> anyhow::Result<std::fs::File> {
+    lock_named_file(dd, "office.lock")
+}
+
+// Independent of the long-lived daemon lock so login-link and status remain
+// available during normal operation, but cannot open SQLite during updates.
+fn lock_update_transition(dd: &std::path::Path) -> anyhow::Result<std::fs::File> {
+    lock_named_file(dd, "office-update.lock")
+}
+
+fn lock_named_file(dd: &std::path::Path, name: &str) -> anyhow::Result<std::fs::File> {
     prepare_data_dir(dd)?;
     let file = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
         .create(true)
         .truncate(false)
-        .open(dd.join("office.lock"))?;
+        .open(dd.join(name))?;
     let started = std::time::Instant::now();
     loop {
         match file.try_lock() {
@@ -134,6 +144,7 @@ fn main() -> anyhow::Result<()> {
         Exit::Install(app, _instance_lock) => {
             // Keep the data-directory lock while stopping every async task and
             // replacing the executable. Never install on a still-running runtime.
+            let _transition = lock_update_transition(&app.dd)?;
             install_after_runtime_shutdown(runtime, &app, upd::install)?;
             upd::relaunch(&app.me);
         }
@@ -144,6 +155,7 @@ fn main() -> anyhow::Result<()> {
         } => {
             // No worker ran in this process; the database handle is closed.
             drop(runtime);
+            let _transition = lock_update_transition(&dd)?;
             upd::rollback_in_place(&dd, &me)
                 .map_err(|e| anyhow::anyhow!("update rollback failed: {e}"))?;
             upd::relaunch_restored(&me);
@@ -172,7 +184,7 @@ async fn start_checked(
     pending: bool,
 ) -> anyhow::Result<(Ax, tokio::net::TcpListener)> {
     let d = open(dd)?;
-    d.ks("port", &serde_json::json!(port));
+    d.try_ks("port", &serde_json::json!(port))?;
     let l = tokio::net::TcpListener::bind(("127.0.0.1", port))
         .await
         .map_err(|e| {
@@ -218,6 +230,8 @@ async fn run() -> anyhow::Result<Exit> {
     let me = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("apollo-office"));
     match a.c {
         Some(C::LoginLink) => {
+            let _transition = lock_update_transition(&dd)?;
+            upd::ensure_no_pending_install(&dd)?;
             let d = open(&dd)?;
             let p = d.kg("port").as_u64().unwrap_or(a.port as u64) as u16;
             println!("One-time login link (valid 10 minutes):\n{}", url(&d, p)?);
@@ -239,6 +253,8 @@ async fn run() -> anyhow::Result<Exit> {
             return Ok(Exit::Done);
         }
         Some(C::Status) => {
+            let _transition = lock_update_transition(&dd)?;
+            upd::ensure_no_pending_install(&dd)?;
             let d = open(&dd)?;
             println!("ApolloOffice {}  Data: {}", app::V, dd.display());
             println!(
@@ -259,6 +275,7 @@ async fn run() -> anyhow::Result<Exit> {
     // Keep the same file handle alive until process exit/reexec. Never
     // remove the lock file: another process may already have opened it.
     let _instance_lock = lock_data_dir(&dd)?;
+    let transition = lock_update_transition(&dd)?;
     let pending = match upd::begin_startup(&dd, &me)? {
         upd::StartupUpdate::Normal => false,
         upd::StartupUpdate::Pending => true,
@@ -287,6 +304,7 @@ async fn run() -> anyhow::Result<Exit> {
         }
         Err(e) => return Err(e),
     };
+    drop(transition);
     tokio::spawn(net::watch(ax.clone()));
     tokio::spawn(pipe::lanes(ax.clone()));
     tokio::spawn(pipe::guard(ax.clone()));
@@ -336,6 +354,30 @@ async fn run() -> anyhow::Result<Exit> {
 mod update_shutdown_tests {
     use super::*;
     use std::sync::atomic::Ordering;
+
+    #[test]
+    fn update_transition_lock_is_independent_of_daemon_lock() {
+        let root = std::env::temp_dir().join(format!(
+            "apollo-update-cli-{}",
+            hex::encode(rand::random::<[u8; 16]>())
+        ));
+        let _cleanup = crate::test_support::TempDirGuard::new(root.clone());
+        let daemon = lock_data_dir(&root).unwrap();
+        let transition = lock_update_transition(&root).unwrap();
+        let other = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(root.join("office-update.lock"))
+            .unwrap();
+        assert!(matches!(
+            other.try_lock(),
+            Err(std::fs::TryLockError::WouldBlock)
+        ));
+        drop(transition);
+        assert!(other.try_lock().is_ok());
+        drop(other);
+        drop(daemon);
+    }
 
     #[test]
     fn installation_runs_only_after_runtime_tasks_release_the_database() {

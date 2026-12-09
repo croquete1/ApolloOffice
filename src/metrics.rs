@@ -88,14 +88,8 @@ fn window(c: &rusqlite::Connection, from: i64, to: i64) -> rusqlite::Result<Valu
            (select f.outcome from fix_attempts f where f.job=j.id and f.attempt=1
               and f.finished is not null and f.outcome in ('accepted','rejected','failed')
               order by f.id limit 1),
-           coalesce(j.pr,0), p.st,
-           (select count(*) from cost x where x.job=j.id),
-           (select count(*) from cost x where x.job=j.id and (x.usd is null
-              or x.state<>'settled' or x.usage_complete<>1)),
-           (select coalesce(sum(x.usd),0) from cost x where x.job=j.id and x.sub=0),
-           (select coalesce(sum(x.usd),0) from cost x where x.job=j.id and x.sub=1)
-         from jobs j left join prs p on p.repo=j.repo and p.num=j.pr
-         where j.kind='fix' and j.t0>=? and j.t0<?",
+           j.t0
+         from jobs j where j.kind='fix' and j.t0>=? and j.t0<?",
     )?;
     let mut ids = vec![];
     let rows = st.query_map(params![from, to], |r| {
@@ -106,15 +100,10 @@ fn window(c: &rusqlite::Connection, from: i64, to: i64) -> rusqlite::Result<Valu
             r.get::<_, Option<String>>(3)?,
             r.get::<_, Option<String>>(4)?,
             r.get::<_, i64>(5)?,
-            r.get::<_, Option<String>>(6)?,
-            r.get::<_, i64>(7)?,
-            r.get::<_, i64>(8)?,
-            r.get::<_, f64>(9)?,
-            r.get::<_, f64>(10)?,
         ))
     })?;
     for row in rows {
-        let (id, repo, model, first_model, first, pr, pr_st, cost_rows, cost_bad, paid, sub) = row?;
+        let (id, repo, model, first_model, first, _) = row?;
         ids.push((id, repo.clone()));
         // First pass belongs to the model of the first attempt: if model A
         // fails and B fixes it, A's failure is never charged to B.
@@ -123,33 +112,95 @@ fn window(c: &rusqlite::Connection, from: i64, to: i64) -> rusqlite::Result<Valu
             g.first_samples += 1;
             g.first_accepted += i64::from(o == "accepted");
         }
-        // Jobs, PRs and costs belong to the model whose candidate was accepted
-        // (else the last one tried).
+        // Job attribution is separate from unique PRs and actual consumption.
         let g = groups
             .entry((repo, model.unwrap_or_else(|| "unknown".into())))
             .or_default();
         g.jobs += 1;
-        if pr > 0 {
-            g.prs += 1;
-            match pr_st.as_deref() {
-                Some("merged") => {
-                    g.merged += 1;
-                    // A job without cost rows has an unknown cost, not zero.
-                    if cost_rows > 0 && cost_bad == 0 {
-                        g.cost_known += 1;
-                        g.paid += paid;
-                        g.sub += sub;
-                    } else {
-                        g.cost_unknown += 1;
-                    }
+    }
+    // Assign each PR to the cohort of its earliest retained fix job, even if
+    // subsequent jobs are in another window. Distinct models are not credited
+    // to an arbitrary winner; the PR is attributed to the mixed bucket.
+    let mut pr_query = c.prepare(
+        "with linked as (
+           select j.id, j.repo, j.pr, j.t0,
+             coalesce((select f.model from fix_attempts f where f.job=j.id
+               order by (f.outcome='accepted') desc, f.id desc limit 1),'unknown') model,
+             (select count(*) from cost x where x.job=j.id) cost_rows,
+             (select count(*) from cost x where x.job=j.id and not coalesce(
+               typeof(x.usd) in ('integer','real') and x.usd>=0 and x.usd<1e308
+               and x.state='settled' and x.usage_complete=1 and x.sub in (0,1),0)) cost_bad,
+             (select coalesce(sum(x.usd),0) from cost x where x.job=j.id and x.sub=0) paid,
+             (select coalesce(sum(x.usd),0) from cost x where x.job=j.id and x.sub=1) sub
+           from jobs j where j.kind='fix' and j.pr>0
+         )
+         select coalesce(l.repo,''), case when min(l.model)=max(l.model)
+             then min(l.model) else 'mixed' end,
+           p.st, sum(case when l.cost_rows=0 or l.cost_bad<>0 then 1 else 0 end),
+           sum(l.paid), sum(l.sub)
+         from linked l left join prs p on p.repo=l.repo and p.num=l.pr
+         group by l.repo,l.pr,p.st having min(l.t0)>=? and min(l.t0)<?",
+    )?;
+    let prs = pr_query.query_map(params![from, to], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, Option<String>>(2)?,
+            r.get::<_, i64>(3)?,
+            r.get::<_, f64>(4)?,
+            r.get::<_, f64>(5)?,
+        ))
+    })?;
+    for row in prs {
+        let (repo, model, pr_st, incomplete_jobs, paid, sub) = row?;
+        let g = groups.entry((repo, model)).or_default();
+        g.prs += 1;
+        match pr_st.as_deref() {
+            Some("merged") => {
+                g.merged += 1;
+                // Every associated job must have complete observed costs.
+                if incomplete_jobs == 0 && paid.is_finite() && sub.is_finite() {
+                    g.cost_known += 1;
+                    g.paid += paid;
+                    g.sub += sub;
+                } else {
+                    g.cost_unknown += 1;
                 }
-                Some("closed") => g.closed += 1,
-                Some("open") => g.open += 1,
-                // Not tracked or an unexpected state: unknown, not open.
-                _ => g.pr_unknown += 1,
             }
+            Some("closed") => g.closed += 1,
+            Some("open") => g.open += 1,
+            // Not tracked or an unexpected state: unknown, not open.
+            _ => g.pr_unknown += 1,
         }
     }
+    // Actual consumption by the model on the receipt, never by the winning
+    // candidate. Known subtotals are partial when unknown_receipts is nonzero.
+    let mut consumption_query = c.prepare(
+        "with receipts as (
+           select coalesce(j.repo,'') repo, coalesce(nullif(x.md,''),'unknown') model,
+             x.sub, x.usd, coalesce(typeof(x.usd) in ('integer','real')
+               and x.usd>=0 and x.usd<1e308 and x.state='settled'
+               and x.usage_complete=1 and x.sub in (0,1),0) known
+           from cost x join jobs j on j.id=x.job
+           where j.kind='fix' and j.t0>=? and j.t0<?
+         )
+         select repo,model,count(*),sum(1-known),
+           sum(case when known and sub=0 then usd end),
+           sum(case when known and sub=1 then usd end)
+         from receipts group by repo,model order by repo,model",
+    )?;
+    let consumption = consumption_query
+        .query_map(params![from, to], |r| {
+            Ok(json!({
+                "repo":r.get::<_, String>(0)?,
+                "model":r.get::<_, String>(1)?,
+                "receipts":r.get::<_, i64>(2)?,
+                "unknown_receipts":r.get::<_, i64>(3)?,
+                "known_paid_usd":r.get::<_, Option<f64>>(4)?,
+                "known_subscription_value_usd":r.get::<_, Option<f64>>(5)?,
+            }))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
     // Time per phase: duration of each logged state until the next one.
     let mut phases: BTreeMap<(String, String), Vec<i64>> = BTreeMap::new();
     let mut open: BTreeMap<String, i64> = BTreeMap::new();
@@ -224,6 +275,9 @@ fn window(c: &rusqlite::Connection, from: i64, to: i64) -> rusqlite::Result<Valu
         "from": from, "to": to, "days": days,
         "total": total.json(days),
         "by_repo_model": by_model,
+        "pr_cohort": "earliest_retained_fix_job",
+        "cost_basis": "whole_pr_attributed_to_candidate_model_or_mixed",
+        "consumption_by_repo_model": consumption,
         "phases": phase_rows,
         "jobs_in_open_phase": open,
         "phase_history": history,
@@ -292,6 +346,49 @@ mod t {
             params![job, sub, usd, state],
         )
         .unwrap();
+    }
+
+    #[test]
+    fn unique_pr_cohort_and_receipt_model_consumption_are_independent() {
+        let db = Db::mem();
+        let at = 100 * DAY;
+        let c = db.0.lock().unwrap();
+        let a = job(&c, "o/r", at - 40 * DAY, 1);
+        let b = job(&c, "o/r", at - DAY, 1);
+        attempt(&c, a, 1, "mA", "accepted");
+        attempt(&c, b, 1, "mB", "accepted");
+        pr(&c, "o/r", 1, "merged");
+        cost(&c, a, Some(0.8), 0, "settled");
+        cost(&c, b, Some(0.2), 0, "settled");
+        c.execute("update cost set md='mA' where job=?", [a])
+            .unwrap();
+        c.execute("update cost set md='mB' where job=?", [b])
+            .unwrap();
+        let result = ops_metrics(&c, at).unwrap();
+        assert_eq!(result["baseline"]["total"]["validated_fixes"], 1);
+        assert_eq!(result["current"]["total"]["validated_fixes"], 0);
+        let mixed = result["baseline"]["by_repo_model"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["model"] == "mixed")
+            .unwrap();
+        assert_eq!(mixed["cost"]["paid_usd_per_validated_fix"], 1.0);
+        assert_eq!(
+            result["current"]["consumption_by_repo_model"][0]["model"],
+            "mB"
+        );
+        assert_eq!(
+            result["current"]["consumption_by_repo_model"][0]["known_paid_usd"],
+            0.2
+        );
+        c.execute("delete from cost where job=?", [b]).unwrap();
+        let result = ops_metrics(&c, at).unwrap();
+        assert_eq!(
+            result["baseline"]["total"]["cost"]["validated_with_unknown_cost"],
+            1
+        );
+        assert!(result["baseline"]["total"]["cost"]["paid_usd_per_validated_fix"].is_null());
     }
 
     #[test]

@@ -28,6 +28,18 @@ test("both windows show counts beside rates, costs and phases",()=>{
   assert.match(html,/<td>o\/r<\/td><td class="n">4<\/td><td class="n">1<\/td><td class="n">1<\/td><td class="n">3<\/td>/,"complete, partial, none and open-phase counts");
   assert.match(html,/modelo da primeira tentativa/);
 });
+test("PR cost attribution is separate from known receipt consumption",()=>{
+  const html=render({baseline:{days:60,by_repo_model:[row],phases:[]},
+    current:{days:30,by_repo_model:[row],phases:[],consumption_by_repo_model:[
+      {repo:"o/r",model:"mA",receipts:2,unknown_receipts:1,known_paid_usd:0.8,known_subscription_value_usd:null},
+      {repo:"o/r",model:"mB",receipts:1,unknown_receipts:0,known_paid_usd:0.2,known_subscription_value_usd:null}]},
+    comparison:{}});
+  assert.match(html,/PRs únicas integradas\/decididas/);
+  assert.match(html,/Consumo conhecido por modelo do recibo/);
+  assert.match(html,/<td>mA<\/td><td class="n">2<\/td><td class="n">1<\/td><td class="n">\$0\.80<\/td><td class="n">–<\/td>/);
+  assert.match(html,/<td>mB<\/td><td class="n">1<\/td><td class="n">0<\/td><td class="n">\$0\.20<\/td>/);
+  assert.match(html,/não apenas o modelo vencedor/);
+});
 test("unavailable or malformed data never throws nor shows zero for unknown",()=>{
   assert.match(render(null),/Métricas indisponíveis/);
   const html=render({baseline:{by_repo_model:[null,{repo:"<b>",model:"m",first_pass:{rate:"x"},cost:{}}]},current:{},comparison:null});
