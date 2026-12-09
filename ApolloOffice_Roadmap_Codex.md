@@ -143,7 +143,7 @@
 | CI #484 | [47683310953](https://github.com/croquete1/ApolloOffice/actions/runs/47683310953) verde Ubuntu/Windows; [pós-merge 47684968616](https://github.com/croquete1/ApolloOffice/actions/runs/47684968616) em execução na observação; gate obrigatório |
 | Outras PRs | #483/#484 integradas |
 | Reviews | #484 sem threads/reviews externas; CodeRabbit skipped |
-| Estado oficial | 37/44, 14/17 fases (09/12/2026): F12.1, F15.1 e F16.1 fechadas (#529 em `423616b`, pós-merge 48290370617); F16.2 fechada (gates obrigatórios, main protegida com `enforce_admins`; fornecedores reais fora do âmbito), confirmada no pós-merge 48294675748. Ver docs/operational-roadmap.md |
+| Estado oficial | 38/44, 15/17 fases (09/12/2026): F16.3 fechada com aprovação do proprietário (#539 `a974c9a`, #541). Antes: F12.1, F15.1 e F16.1 fechadas (#529 em `423616b`, pós-merge 48290370617); F16.2 fechada (gates obrigatórios, main protegida com `enforce_admins`; fornecedores reais fora do âmbito), confirmada no pós-merge 48294675748. Ver docs/operational-roadmap.md |
 | Worktree F07 | `codex/f07-observed-reservations-20261204`, HEAD `f6af598`, 34 commits atrás de main; alterações locais preservadas e ainda sem PR |
 | Toolchain e gates locais F07 | Rust 1.100.1; Rustfmt, Clippy, release, Rust 660/0/1 ignorado e E2E 2/2; Node 147/147. Python `quality` (99: 7 falhas, 23 erros, 8 ignorados) e adapters/OpenCode (9 erros) não passam no Windows; são Linux-only no workflow e falham aqui por `resource`, `UnixStreamServer` e diferenças CRLF/config |
 | Armazenamento | `dev-maintenance` reportou estado `ok`; os postflights limparam 0 bytes e preservaram caches/worktrees |
@@ -331,7 +331,7 @@ Preservar política e regressões. F11/F06/F07 mantêm os seus próprios limites
 
 - [x] **F16.1** Produtividade por repo/modelo, primeira passagem, tempo por fase, taxa de merge e custo por correção validada; distinguir contagens/amostras; comparar baseline e medições.
 - [x] **F16.2** Gates Rustfmt, Clippy, Rust, Node, Python quality/adapters, Chromium desktop/mobile, Docker real e fornecedores autorizados.
-- [ ] **F16.3** Sem versão assinada sem gates, backup, drain, validação de instalação e rollback; não concluir sem resultados.
+- [x] **F16.3** Sem versão assinada sem gates, backup, drain, validação de instalação e rollback; não concluir sem resultados.
 
 **Trabalho:** aplicar métricas de CI desde já e distinguir melhoria observada de hipótese. #400 remove processos externos `head`/`grep` redundantes nas sondagens timeout; não houve melhoria temporal significativa demonstrada no ensaio Linux e o ganho Windows está por medir. Auditar tempos por step, amostras equivalentes, falhas e reruns. Preservar watchdogs e testes; otimizar cache, concorrência e preflight somente com evidência. Para release, preparar ensaio de instalação/rollback e assinatura independente, sem publicar nem operar produção sem autorização expressa aplicável. O fecho de F16.3 pode exigir intervenção do proprietário.
 
@@ -571,3 +571,5 @@ Limites: não prova atomicidade entre Git/GitHub e SQLite (efeitos externos fica
 **Checkpoint #537/#539 (09/12/2026):** #537 integrada `71a907f`, CI PR 48339258572 verde, push 48341686069 aprovado. #539 candidata quiescência e reserva SQLite. #538 manutenção isolada, alias de daemon e testes Docker sob reserva; correção CI E0277/Rustfmt publicada. 37/44, 14/17; sete critérios permanecem abertos.
 
 **Checkpoint #538:** integrada `4f2c62b`, CI 48342490878 verde, prova Docker real aprovada; pós-merge por confirmar. #539 CI anterior 48342624329: Windows 791/0/1 incluindo as duas regressões; Ubuntu Rustfmt (dois blocos corrigidos em `34f3e64`). Novo HEAD reconciliado exige CI próprio. Checklist 37/44, 14/17.
+
+**Checkpoint F16.3 saúde/rollback (09/12/2026):** candidata sobre #539: marcador de instalação pendente, confirmação de saúde antes de workers, rollback in-place da BD e executável com relançamento do anterior; 5 regressões unitárias e 3 de processo real verdes localmente (Linux). CI 48347697270 verde Ubuntu/Windows; #539 integrada `a974c9a`; F16.3 fechada com aprovação do proprietário: 38/44, 15/17. Abertas F12.2 e F17.
