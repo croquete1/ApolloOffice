@@ -582,3 +582,6 @@ Lição: depois de cada merge, confirmar o run de push no SHA exato (`gh run lis
 
 ### F16.3 — validação do par antes de restauro (#537, candidata)
 - Recibo de checksums local e versão de esquema distingue par completo de cópia incompleta/adulterada; não comprova autenticidade de release. Exportar para diretório novo, verificar a cópia e nunca sobrescrever dados ativos durante diagnóstico. Testar consumidor CLI real e conservar snapshot original; CI pendente.
+
+### F16.3 — snapshot após shutdown (#539, candidata)
+- O drain de admissão não comprova ausência de escritores: parar o runtime antes de instalar, exigir exclusividade de App/Db e reservar o slot de escrita SQLite até completar a substituição. VACUUM INTO com ligação leitora e BEGIN IMMEDIATE separado confirmado em SQLite WAL e DELETE no ensaio local. Regressões Rust pendentes; não substituir aceitação de arranque/rollback.
