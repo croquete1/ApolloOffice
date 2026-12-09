@@ -620,13 +620,39 @@ fn observation_key(repo: &str, number: i64) -> String {
     format!("coderabbit:observation:{repo}#{number}")
 }
 
+fn observation_row(
+    c: &rusqlite::Connection,
+    key: &str,
+) -> rusqlite::Result<Option<Value>> {
+    let raw: Option<String> = c
+        .query_row("select v from kv where k=?", [key], |r| r.get(0))
+        .optional()?;
+    raw.map(|raw| {
+        let value = crate::codex_usage::unique_json(&raw)
+            .map_err(|_| rusqlite::Error::InvalidQuery)?;
+        if !value.is_object() {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
+        Ok(value)
+    })
+    .transpose()
+}
+
 pub(crate) fn reserve(db: &crate::db::Db, repo: &str, number: i64) -> rusqlite::Result<String> {
-    let c = db.0.lock().unwrap();
-    c.query_row(
-        RESERVE,
-        rusqlite::params![observation_key(repo, number), repo],
-        |r| r.get(0),
-    )
+    let mut c = db.0.lock().unwrap();
+    let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let key = observation_key(repo, number);
+    let mut expected = observation_row(&tx, &key)?.unwrap_or_else(|| json!({}));
+    let ticket: String = tx.query_row(RESERVE, rusqlite::params![&key, repo], |r| r.get(0))?;
+    expected["ticket"] = json!(&ticket);
+    if ticket.len() != 32
+        || !ticket.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+        || observation_row(&tx, &key)? != Some(expected)
+    {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
+    tx.commit()?;
+    Ok(ticket)
 }
 
 pub(crate) fn save(
@@ -636,18 +662,30 @@ pub(crate) fn save(
     ticket: &str,
     value: &Value,
 ) -> rusqlite::Result<bool> {
-    let c = db.0.lock().unwrap();
-    let changed = c.execute(
+    let mut c = db.0.lock().unwrap();
+    let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let key = observation_key(repo, number);
+    let Some(mut expected) = observation_row(&tx, &key)? else {
+        return Ok(false);
+    };
+    if expected["ticket"].as_str() != Some(ticket) {
+        return Ok(false);
+    }
+    let at = crate::db::now();
+    let changed = tx.execute(
         SAVE,
-        rusqlite::params![
-            observation_key(repo, number),
-            ticket,
-            value.to_string(),
-            crate::db::now(),
-            repo
-        ],
+        rusqlite::params![&key, ticket, value.to_string(), at, repo],
     )?;
-    Ok(changed == 1)
+    if changed != 1 {
+        return Ok(false);
+    }
+    expected["observation"] = value.clone();
+    expected["checked_at"] = json!(at);
+    if observation_row(&tx, &key)? != Some(expected) {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
+    tx.commit()?;
+    Ok(true)
 }
 
 pub(crate) fn previous(db: &crate::db::Db, repo: &str, number: i64) -> Value {
@@ -2638,6 +2676,39 @@ mod tests {
         assert!(previous(&db, repo, 67).is_null());
         assert!(!save(&db, repo, 67, &fourth, &value).unwrap());
     }
+    #[test]
+    fn observation_receipts_are_rolled_back_when_triggers_mutate_them() {
+        let db = crate::db::Db::mem();
+        let repo = "croquete1/ApolloOffice";
+        let key = observation_key(repo, 67);
+        db.0.lock().unwrap().execute(
+            "insert into rp(full,on_) values(?,1)", [repo],
+        ).unwrap();
+        db.0.lock().unwrap().execute_batch(
+            "create trigger mutate_ticket after insert on kv
+             when new.k='coderabbit:observation:croquete1/ApolloOffice#67'
+             begin update kv set v=json_set(new.v,'$.ticket','wrong') where k=new.k; end;",
+        ).unwrap();
+        assert!(reserve(&db, repo, 67).is_err());
+        assert_eq!(db.try_n("select count(*) from kv where k=?", crate::pa![key.clone()]).unwrap(), 0);
+        db.0.lock().unwrap().execute_batch("drop trigger mutate_ticket").unwrap();
+        let ticket = reserve(&db, repo, 67).unwrap();
+        let value = classify(&[row(HEAD)], &[], HEAD);
+        assert!(save(&db, repo, 67, &ticket, &value).unwrap());
+        let before = previous(&db, repo, 67);
+        let next = reserve(&db, repo, 67).unwrap();
+        db.0.lock().unwrap().execute_batch(
+            "create trigger mutate_observation after update on kv
+             when new.k='coderabbit:observation:croquete1/ApolloOffice#67'
+             begin update kv set v=json_set(new.v,'$.observation.state','forged') where k=new.k; end;",
+        ).unwrap();
+        assert!(save(&db, repo, 67, &next, &json!({"state":"pending","head":HEAD})).is_err());
+        assert_eq!(previous(&db, repo, 67), before);
+        db.0.lock().unwrap().execute_batch("drop trigger mutate_observation").unwrap();
+        assert!(save(&db, repo, 67, &next, &json!({"state":"pending","head":HEAD})).unwrap());
+        assert_eq!(previous(&db, repo, 67)["observation"]["state"], "pending");
+    }
+
     #[test]
     fn page_budgets_and_duplicates_fail_closed() {
         let (mut rows, mut ids, mut bytes) = (Vec::new(), BTreeSet::new(), 0);
