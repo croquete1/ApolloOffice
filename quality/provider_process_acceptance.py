@@ -22,6 +22,17 @@ from watcher_process_acceptance import (
 )
 
 
+def stage_binary(source, target):
+    """Copy the daemon binary in a child process.
+
+    A write descriptor held by this multi-threaded process can be inherited by
+    a concurrent fork in another scenario; exec of the copy then fails with
+    ETXTBSY ("Text file busy"). cp owns the only write descriptor and has
+    exited before the copy runs.
+    """
+    subprocess.run(["cp", "-p", "--", str(source), str(target)], check=True)
+
+
 def provider(name):
     root = Path(os.environ["WATCHER_FIXTURE"])
     args = sys.argv[2:]
@@ -298,7 +309,7 @@ def scenario(source_binary, primary, alternate, free_first=False):
     with acceptance_directory(prefix="apollo-provider-") as directory:
         root = Path(directory)
         binary = root / "apollo-office"
-        shutil.copy2(source_binary, binary)
+        stage_binary(source_binary, binary)
         (root / "home").mkdir()
         for name, mode in [("gh", "--fake-gh"), ("claude", "--fake-cc"), ("codex", "--fake-codex")]:
             cli = root / name
