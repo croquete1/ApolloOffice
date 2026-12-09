@@ -600,12 +600,72 @@ fn read_bounded_update(reader: impl Read, limit: usize) -> std::io::Result<Vec<u
     Ok(bin)
 }
 
+/// Retain a consistent logical SQLite snapshot before replacing an executable.
+/// The directory is new and private; never overwrite an earlier recovery copy.
+fn backup_update_database(a: &Ax) -> std::io::Result<PathBuf> {
+    let dir = a.dd.join(format!(
+        "update-backup-{}",
+        hex::encode(rand::random::<[u8; 16]>())
+    ));
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(&dir)?;
+    let path = dir.join("office.db");
+    let name = path
+        .to_str()
+        .ok_or_else(|| std::io::Error::other("backup path is not UTF-8"))?;
+    let c = a
+        .db
+        .0
+        .lock()
+        .map_err(|_| std::io::Error::other("database lock unavailable"))?;
+    let version: i64 = c
+        .pragma_query_value(None, "user_version", |r| r.get(0))
+        .map_err(std::io::Error::other)?;
+    c.execute("VACUUM INTO ?1", [name])
+        .map_err(std::io::Error::other)?;
+    let check = rusqlite::Connection::open_with_flags(
+        &path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .map_err(std::io::Error::other)?;
+    let integrity: String = check
+        .query_row("pragma quick_check", [], |r| r.get(0))
+        .map_err(std::io::Error::other)?;
+    let copied_version: i64 = check
+        .pragma_query_value(None, "user_version", |r| r.get(0))
+        .map_err(std::io::Error::other)?;
+    if integrity != "ok" || copied_version != version {
+        return Err(std::io::Error::other("database backup validation failed"));
+    }
+    drop(check);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+    }
+    std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&path)?
+        .sync_all()?;
+    #[cfg(unix)]
+    {
+        std::fs::File::open(&dir)?.sync_all()?;
+        std::fs::File::open(&a.dd)?.sync_all()?;
+    }
+    Ok(path)
+}
+
 /// Installs the hash-verified staged binary, preserving the previous executable.
 pub fn install(a: &Ax) -> std::io::Result<()> {
     let (url, key) = channel().map_err(std::io::Error::other)?;
     let sha = staged_checksum(&a.db.kg("upd"), &url, &key, crate::app::V, asset())
         .map_err(std::io::Error::other)?;
-    let me = &a.me;
     let f0 = staged(a);
     let bin = read_bounded_update(std::fs::File::open(&f0)?, MAX_UPDATE_BYTES)?;
     if sha.len() != 64 || hex::encode(Sha256::digest(&bin)) != sha {
@@ -613,9 +673,18 @@ pub fn install(a: &Ax) -> std::io::Result<()> {
             "staged update does not match the signed checksum",
         ));
     }
+    replace_verified_update(a, &bin, &f0)
+}
+
+// Only called after signed staging and checksum verification (or isolated
+// tests). A failed backup must leave the executable and staged update intact.
+fn replace_verified_update(a: &Ax, bin: &[u8], f0: &Path) -> std::io::Result<()> {
+    let backup = backup_update_database(a)?;
+    eprintln!("database backup retained at {}", backup.display());
+    let me = &a.me;
     let f = me.with_extension(if cfg!(windows) { "upd.exe" } else { "upd" });
     let _ = std::fs::remove_file(&f);
-    std::fs::write(&f, &bin)?;
+    write_synced_update(&f, bin)?;
     if cfg!(windows) {
         let old = me.with_extension("old.exe");
         let _ = std::fs::remove_file(&old);
@@ -648,7 +717,7 @@ pub fn install(a: &Ax) -> std::io::Result<()> {
         #[cfg(not(unix))]
         std::fs::rename(&f, me)?;
     }
-    let _ = std::fs::remove_file(&f0);
+    let _ = std::fs::remove_file(f0);
     Ok(())
 }
 
@@ -686,6 +755,61 @@ pub fn cleanup(me: &Path) {
 mod t {
     use super::*;
     use ed25519_dalek::{Signer, SigningKey};
+
+    #[test]
+    fn replacement_requires_a_verified_database_backup_and_preserves_old_binary() {
+        let root = std::env::temp_dir().join(format!(
+            "apollo-install-backup-{}",
+            hex::encode(rand::random::<[u8; 16]>())
+        ));
+        let _cleanup = crate::test_support::TempDirGuard::new(root.clone());
+        std::fs::create_dir(&root).unwrap();
+        let data = root.join("data");
+        let me = root.join(if cfg!(windows) { "office.exe" } else { "office" });
+        let staged = root.join("staged.bin");
+        std::fs::write(&me, b"old executable").unwrap();
+        std::fs::write(&staged, b"new executable").unwrap();
+        // Force backup-directory creation to fail before binary replacement.
+        std::fs::write(&data, b"not a directory").unwrap();
+        let a = std::sync::Arc::new(crate::app::App::new(
+            crate::db::Db::mem(), data.clone(), 1, me.clone(),
+        ));
+        assert!(replace_verified_update(&a, b"new executable", &staged).is_err());
+        assert_eq!(std::fs::read(&me).unwrap(), b"old executable");
+        assert_eq!(std::fs::read(&staged).unwrap(), b"new executable");
+        drop(a);
+        std::fs::remove_file(&data).unwrap();
+        std::fs::create_dir(&data).unwrap();
+        let db = crate::db::Db::open(&data.join("office.db")).unwrap();
+        {
+            let c = db.0.lock().unwrap();
+            c.execute("insert into rp(full,trust) values('o/r','untrusted')", []).unwrap();
+            c.pragma_update(None, "user_version", 17).unwrap();
+        }
+        let a = std::sync::Arc::new(crate::app::App::new(
+            db, data.clone(), 1, me.clone(),
+        ));
+        replace_verified_update(&a, b"new executable", &staged).unwrap();
+        assert_eq!(std::fs::read(&me).unwrap(), b"new executable");
+        assert_eq!(
+            std::fs::read(me.with_extension(if cfg!(windows) { "old.exe" } else { "old" })).unwrap(),
+            b"old executable"
+        );
+        assert!(!staged.exists());
+        let backups: Vec<_> = std::fs::read_dir(&data)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.file_name().unwrap().to_string_lossy().starts_with("update-backup-"))
+            .collect();
+        assert_eq!(backups.len(), 1);
+        let c = rusqlite::Connection::open_with_flags(
+            backups[0].join("office.db"), rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        ).unwrap();
+        let tier: String = c.query_row("select trust from rp where full='o/r'", [], |r| r.get(0)).unwrap();
+        let version: i64 = c.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
+        assert_eq!(tier, "untrusted");
+        assert_eq!(version, 17);
+    }
 
     #[test]
     fn staged_write_syncs_the_writable_handle() {
