@@ -4364,6 +4364,68 @@ open(os.path.join(d, "finished"), "w").write("0")
     }
 
     #[test]
+    fn idle_cache_maintenance_requires_resolved_claims() {
+        let db = crate::db::Db::mem();
+        db.run(
+            "insert into hs(id,ssh,ln,dk,on_) values('one','host-one',1,1,1),('two','host-two',1,1,1)",
+            pa![],
+        );
+        let a = std::sync::Arc::new(crate::app::App::new(
+            db, std::env::temp_dir(), 1, "x".into(),
+        ));
+        a.act.lock().unwrap().insert("o/r two".into());
+        assert!(IdleCacheGuard::claim(&a, "one").is_some());
+        assert!(IdleCacheGuard::claim(&a, "two").is_none());
+        a.act.lock().unwrap().clear();
+        for claim in ["o/r missing", "malformed"] {
+            a.act.lock().unwrap().insert(claim.into());
+            assert!(IdleCacheGuard::claim(&a, "one").is_none());
+            a.act.lock().unwrap().clear();
+        }
+        assert!(IdleCacheGuard::claim(&a, "one").is_some());
+        a.db.run("alter table hs rename to unavailable_hs", pa![]);
+        assert!(IdleCacheGuard::claim(&a, "one").is_none());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn disk_guard_uses_maintenance_transport_without_allocating_npm_cache() {
+        let _env = lock_provider_command_env().await;
+        let root = std::env::temp_dir().join(format!(
+            "apollo-disk-full-{}",
+            hex::encode(rand::random::<[u8; 16]>())
+        ));
+        let _cleanup = TempDirGuard::new(root.clone());
+        std::fs::create_dir(&root).unwrap();
+        let fake = root.join("docker");
+        let probe = root.join("probe");
+        let cleanup = root.join("cleanup");
+        std::fs::write(&fake, format!(
+            "#!/bin/sh\nif [ -e {probe} ]; then cat > {cleanup}; echo 'free 30 GB, office 1 GB'; else cat > {probe}; echo need; fi\n",
+            probe=crate::sh::q(&probe.display().to_string()),
+            cleanup=crate::sh::q(&cleanup.display().to_string()),
+        )).unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let _docker = EnvVarGuard::set("APOLLO_OFFICE_DOCKER", fake.as_os_str());
+        let db = crate::db::Db::mem();
+        db.run("insert into hs(id,dk,on_) values('local',1,1)", pa![]);
+        let a = std::sync::Arc::new(crate::app::App::new(
+            db, root.clone(), 1, "x".into(),
+        ));
+        let host = crate::sh::try_ho(&a, "local").unwrap().unwrap();
+        let out = disk(&a, &host).await;
+        assert_eq!(out.c, 0, "{}", out.all());
+        let first = std::fs::read_to_string(probe).unwrap();
+        let second = std::fs::read_to_string(cleanup).unwrap();
+        assert!(first.contains("echo need"));
+        assert!(second.contains("while ! gd"));
+        for script in [first, second] {
+            assert!(!script.contains("npm_job_cache=$(mktemp"), "maintenance allocated an npm root");
+        }
+        assert!(a.cache_maintenance.lock().unwrap().is_empty());
+    }
+
+    #[test]
     fn cache_maintenance_serializes_aliases_of_the_same_docker_target() {
         let db = crate::db::Db::mem();
         db.run("insert into rp(full,ci) values('o/r','true')", pa![]);
