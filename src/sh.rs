@@ -803,6 +803,87 @@ echo ok"#,
     )
 }
 
+// Maintenance must not create/start/replace an isolated container. Inspect
+// the exact immutable ID and refuse unexpected mounts or security settings.
+fn isolated_cache_maintenance_script(repo: &str, limit_kib: u64) -> String {
+    let name = untrusted_container(repo);
+    let expected = q(&untrusted_identity(&name, repo));
+    let cleanup = npm_cache_cleanup_cmd_for(NPM_DOWNLOAD_CACHE_DIR, limit_kib);
+    format!(
+        r#"set -o pipefail
+present=$(docker ps -aq --no-trunc --filter name='^/{name}$') || exit 7
+[ -n "$present" ] || exit 0
+case "$present" in *[!0-9a-f]*) exit 7;; esac
+[ "${{#present}}" -eq 64 ] || exit 7
+state=$(docker inspect -f '{{{{.State.Running}}}}|{{{{.State.Paused}}}}' "$present") || exit 7
+case "$state" in 'true|false') ;; 'false|false'|'true|true') exit 0;; *) exit 7;; esac
+actual=$(docker inspect -f '{{{{.Config.Image}}}}|{{{{index .Config.Labels "apollo-office.trust"}}}}|{{{{index .Config.Labels "apollo-office.repo"}}}}|{{{{.HostConfig.Privileged}}}}|{{{{json .HostConfig.CapDrop}}}}|{{{{json .HostConfig.SecurityOpt}}}}|' "$present") || exit 7
+mounts=$(docker inspect -f '{{{{range .Mounts}}}}{{{{.Name}}}}:{{{{.Destination}}}}{{{{"\n"}}}}{{{{end}}}}' "$present") || exit 7
+mounts=$(printf '%s\n' "$mounts" | sed '/^$/d' | LC_ALL=C sort | paste -sd ';') || exit 7
+[ "$actual$mounts;" = {expected} ] || exit 7
+docker exec -i "$present" timeout -k 5 120s bash -s <<'APOLLO_CACHE_MAINTENANCE'
+{cleanup}
+APOLLO_CACHE_MAINTENANCE
+"#
+    )
+}
+
+/// Called under the daemon's idle-cache reservation. A failed inventory is
+/// not an empty inventory; never enumerate unconfigured containers for cleanup.
+pub async fn maintain_isolated_npm_caches(a: &App, h: &Ho) -> Out {
+    if !accepts(h, "untrusted") {
+        return Out::default();
+    }
+    let Ok(rows) = a.db.try_all("select full,trust from rp order by full", pa![]) else {
+        return Out {
+            c: 1,
+            e: "repository inventory unavailable".into(),
+            ..Out::default()
+        };
+    };
+    let mut repos = Vec::new();
+    let mut targets = std::collections::HashSet::new();
+    for row in rows {
+        let Some(repo) = row["full"].as_str().filter(|repo| crate::coderabbit::valid_repo(repo))
+        else {
+            return Out {
+                c: 1,
+                e: "invalid repository inventory".into(),
+                ..Out::default()
+            };
+        };
+        match row["trust"].as_str() {
+            Some("trusted") => {}
+            Some("untrusted") if targets.insert(untrusted_container(repo)) => {
+                repos.push(repo.to_string());
+            }
+            _ => {
+                return Out {
+                    c: 1,
+                    e: "ambiguous repository inventory".into(),
+                    ..Out::default()
+                };
+            }
+        }
+    }
+    let mut result = Out::default();
+    for repo in repos {
+        let out = hraw(
+            h,
+            &isolated_cache_maintenance_script(&repo, NPM_CACHE_LIMIT_KIB),
+            180,
+        )
+        .await;
+        if out.c != 0 {
+            result.c = out.c;
+            result.e = "isolated npm cache maintenance refused or failed".into();
+        } else if out.o.lines().any(|line| line == "npm cache cleaned") {
+            result.o = "npm cache cleaned".into();
+        }
+    }
+    result
+}
+
 /// Where a repository's command runs: `None` for the machine's shared
 /// worker (or directly on a non-Docker machine), or a dedicated container.
 async fn exec_target(a: &App, h: &Ho, repo: Option<&str>) -> Result<Option<String>, String> {
@@ -1862,12 +1943,40 @@ mod t {
         // The shared trusted worker never sees untrusted state, npm included.
         let seen = run("o/trusted", "test ! -e /work/o__a/mark && test ! -e /usr/local/cargo/registry/poison && test ! -e /var/cache/apollo-npm/apollo-isolation-probe && echo trusted-clean").await;
         assert_eq!(seen, "trusted-clean");
+        // Exercise the same maintenance executor with a small limit on the
+        // disposable daemon. Checkout and another repository must survive.
+        run("o/a", "mkdir -p /var/cache/apollo-npm/_npx; dd if=/dev/zero of=/var/cache/apollo-npm/_npx/payload bs=1024 count=512 2>/dev/null").await;
+        let maintenance = hraw(
+            &host,
+            &isolated_cache_maintenance_script("o/a", 128),
+            180,
+        )
+        .await;
+        assert_eq!(maintenance.c, 0, "{}", maintenance.all());
+        assert!(maintenance.o.contains("npm cache cleaned"));
+        run("o/a", "set -e; test ! -e /var/cache/apollo-npm/_npx; test -f /work/o__a/mark; test -f /usr/local/cargo/registry/poison").await;
+        run("o/b", "set -e; test ! -e /work/o__a/mark; test ! -e /usr/local/cargo/registry/poison").await;
+        let missing = hraw(
+            &host,
+            &isolated_cache_maintenance_script("o/absent", 128),
+            180,
+        )
+        .await;
+        assert_eq!(missing.c, 0, "{}", missing.all());
+        assert!(missing.o.trim().is_empty());
         // A non-conforming existing container (here: the trusted checkout
         // volume mounted in) is replaced before the next command runs.
         let a_name = untrusted_container("o/a");
         let tamper = hraw(&host, &format!(
             "docker rm -f {a_name} >/dev/null && docker run -d --name {a_name} --label apollo-office.trust=untrusted --label apollo-office.repo=o/a -v {a_name}-work:/work -v {name}-work:/trusted {} sleep infinity >/dev/null && echo tampered", im()), 120).await;
         assert_eq!(tamper.o.trim(), "tampered", "{}", tamper.all());
+        let refused = hraw(
+            &host,
+            &isolated_cache_maintenance_script("o/a", 128),
+            180,
+        )
+        .await;
+        assert_ne!(refused.c, 0, "{}", refused.all());
         let seen = run("o/a", "test ! -e /trusted/o__trusted/secret && test -f /work/o__a/mark && grep CapEff /proc/self/status").await;
         assert!(
             seen.contains("CapEff:\t0000000000000000"),
