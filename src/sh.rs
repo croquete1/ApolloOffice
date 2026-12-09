@@ -754,9 +754,9 @@ pub fn untrusted_container(repo: &str) -> String {
 /// (mounts sorted): image, labels, privilege flags and exactly its own volumes.
 pub fn untrusted_identity(name: &str, repo: &str) -> String {
     let mut mounts = [
-        format!("{name}-work:/work"),
-        format!("{name}-cargo:/usr/local/cargo/registry"),
-        format!("{name}-npm:/var/cache/apollo-npm"),
+        format!("volume:local:{name}-work:/work:true"),
+        format!("volume:local:{name}-cargo:/usr/local/cargo/registry:true"),
+        format!("volume:local:{name}-npm:/var/cache/apollo-npm:true"),
     ];
     mounts.sort();
     format!(
@@ -767,60 +767,112 @@ pub fn untrusted_identity(name: &str, repo: &str) -> String {
     )
 }
 
-/// Creates, starts or revalidates an untrusted repository's container. It has
-/// only its own checkout, Cargo and npm volumes (no cache is shared with any
-/// other worker, so none can be poisoned for them), no capabilities and no
-/// privilege escalation, from the machine's verified image. An existing
-/// container whose identity, mounts or restrictions differ is replaced before
-/// any command runs (its volumes are kept).
+// All inspection and mutation targets after enumeration are immutable IDs.
+// Inspect the image ID behind the configured tag, not merely Config.Image.
+// A volume backed by a host bind mount is not a dedicated local volume.
+fn untrusted_inspection(name: &str, repo: &str) -> String {
+    format!(
+        r#"valid_container_id() {{
+  case "$1" in ''|*[!0-9a-f]*) return 1;; esac
+  [ "${{#1}}" -eq 64 ]
+}}
+resolve_image() {{
+  expected_image=$(docker image inspect -f '{{{{.Id}}}}' {im}) || return 1
+  case "$expected_image" in sha256:*) ;; *) return 1;; esac
+  valid_container_id "${{expected_image#sha256:}}"
+}}
+owned_container() {{
+  owner=$(docker inspect -f '{{{{.Name}}}}|{{{{index .Config.Labels "apollo-office.trust"}}}}|{{{{index .Config.Labels "apollo-office.repo"}}}}' "$1") || return 7
+  [ "$owner" = {owner} ]
+}}
+inspect_isolated() {{
+  actual=$(docker inspect -f '{{{{.Config.Image}}}}|{{{{index .Config.Labels "apollo-office.trust"}}}}|{{{{index .Config.Labels "apollo-office.repo"}}}}|{{{{.HostConfig.Privileged}}}}|{{{{json .HostConfig.CapDrop}}}}|{{{{json .HostConfig.SecurityOpt}}}}|' "$1" 2>&1) || {{ echo "cannot inspect the repository container: $actual" >&2; return 7; }}
+  mounts=$(docker inspect -f '{{{{range .Mounts}}}}{{{{.Type}}}}:{{{{.Driver}}}}:{{{{.Name}}}}:{{{{.Destination}}}}:{{{{.RW}}}}{{{{"\n"}}}}{{{{end}}}}' "$1") || return 7
+  mounts=$(printf '%s\n' "$mounts" | sed '/^$/d' | LC_ALL=C sort | paste -sd ';') || return 7
+  [ "$actual$mounts;" = {expected} ] || return 1
+  owned_container "$1" || return 7
+  actual_image=$(docker inspect -f '{{{{.Image}}}}' "$1") || return 7
+  [ "$actual_image" = "$expected_image" ] || return 1
+  isolation=$(docker inspect -f '{{{{.HostConfig.NetworkMode}}}}|{{{{.HostConfig.PidMode}}}}|{{{{.HostConfig.IpcMode}}}}|{{{{.HostConfig.UTSMode}}}}|{{{{.HostConfig.UsernsMode}}}}|{{{{.HostConfig.CgroupnsMode}}}}|{{{{len .HostConfig.CapAdd}}}}|{{{{len .HostConfig.Devices}}}}|{{{{len .HostConfig.DeviceRequests}}}}|{{{{len .HostConfig.DeviceCgroupRules}}}}' "$1") || return 7
+  case "$isolation" in
+    'default||private|||private|0|0|0|0'|'bridge||private|||private|0|0|0|0'|'default||shareable|||private|0|0|0|0'|'bridge||shareable|||private|0|0|0|0') ;;
+    *) return 1;;
+  esac
+  for volume in {name}-work {name}-cargo {name}-npm; do
+    identity=$(docker volume inspect -f '{{{{.Driver}}}}|{{{{len .Options}}}}|{{{{.Scope}}}}' "$volume") || return 7
+    [ "$identity" = 'local|0|local' ] || return 7
+  done
+}}
+"#,
+        im = im(),
+        owner = q(&format!("/{name}|untrusted|{}", repo.to_lowercase())),
+        expected = q(&untrusted_identity(name, repo)),
+    )
+}
+
+/// Creates, starts or revalidates a repository container and returns only
+/// the exact validated ID. Existing containers are replaced only when their
+/// ownership is proven and their identity differs; volumes are preserved.
 pub fn dkup_untrusted(name: &str, repo: &str, cpu: i64) -> String {
     let repo = repo.to_lowercase();
+    let inspection = untrusted_inspection(name, &repo);
     format!(
-        r#"command -v docker >/dev/null || {{ echo 'docker is not installed'; exit 2; }}
-docker image inspect {im} >/dev/null 2>&1 || {{ echo 'worker image missing; set up the machine first' >&2; exit 4; }}
-paused=$(docker inspect -f '{{{{.State.Paused}}}}' {name} 2>/dev/null)
-if [ "$paused" = true ]; then echo 'repository container is paused; retry after it resumes' >&2; exit 6; fi
-validated=
-# Existence is decided by an explicit listing, never by matching the text of
-# an inspection error (it differs between Docker versions).
-present=$(docker ps -aq --no-trunc --filter name='^/{name}$' 2>&1) || {{ echo "cannot list repository containers: $present" >&2; exit 7; }}
+        r#"set -o pipefail
+command -v docker >/dev/null || {{ echo 'docker is not installed'; exit 2; }}
+{inspection}
+resolve_image || {{ echo 'worker image identity unavailable; set up the machine first' >&2; exit 4; }}
+present=$(docker ps -aq --no-trunc --filter name='^/{name}$') || exit 7
 if [ -n "$present" ]; then
-  actual=$(docker inspect -f '{{{{.Config.Image}}}}|{{{{index .Config.Labels "apollo-office.trust"}}}}|{{{{index .Config.Labels "apollo-office.repo"}}}}|{{{{.HostConfig.Privileged}}}}|{{{{json .HostConfig.CapDrop}}}}|{{{{json .HostConfig.SecurityOpt}}}}|' {name} 2>&1) || {{ echo "cannot inspect the repository container: $actual" >&2; exit 7; }}
-  mounts=$(docker inspect -f '{{{{range .Mounts}}}}{{{{.Name}}}}:{{{{.Destination}}}}{{{{"\n"}}}}{{{{end}}}}' {name} 2>&1) || {{ echo "cannot inspect the repository container: $mounts" >&2; exit 7; }}
-  mounts=$(printf '%s\n' "$mounts" | sed '/^$/d' | LC_ALL=C sort | paste -sd ';')
-  if [ "$actual$mounts;" != {expected} ]; then docker rm -f {name} >/dev/null 2>&1 || {{ echo 'cannot replace a non-conforming repository container' >&2; exit 5; }}; else validated=1; fi
+  valid_container_id "$present" || exit 7
+  paused=$(docker inspect -f '{{{{.State.Paused}}}}' "$present") || exit 7
+  case "$paused" in true) echo 'repository container is paused; retry after it resumes' >&2; exit 6;; false) ;; *) exit 7;; esac
+  if inspect_isolated "$present"; then :; else
+    rc=$?
+    [ "$rc" -eq 1 ] || exit 7
+    owned_container "$present" || exit 7
+    docker rm -f "$present" >/dev/null || exit 5
+    present=
+  fi
 fi
-r=$(docker inspect -f '{{{{.State.Running}}}}' {name} 2>/dev/null)
-if [ -n "$r" ] && [ -z "$validated" ]; then echo 'repository container was not validated; refusing to reuse it' >&2; exit 7; fi
-m=$(( $(docker info --format '{{{{.MemTotal}}}}' 2>/dev/null || echo 0) / 1048576 - 3072 ))
-[ "$m" -lt 2048 ] && m=2048
-if [ -z "$r" ]; then docker run -d --init --name {name} --label apollo-office.trust=untrusted --label apollo-office.repo={qrepo} --restart unless-stopped --cap-drop ALL --security-opt no-new-privileges --cpus {cpu} --cpu-shares 128 --memory "$m"m --memory-swap "$m"m -v {name}-work:/work -v {name}-cargo:/usr/local/cargo/registry -v {name}-npm:/var/cache/apollo-npm {im} sleep infinity >/dev/null || exit 3; elif [ "$r" != true ]; then docker start {name} >/dev/null || exit 3; fi
-echo ok"#,
+if [ -z "$present" ]; then
+  m=$(( $(docker info --format '{{{{.MemTotal}}}}' 2>/dev/null || echo 0) / 1048576 - 3072 ))
+  [ "$m" -lt 2048 ] && m=2048
+  present=$(docker run -d --init --name {name} --label apollo-office.trust=untrusted --label apollo-office.repo={qrepo} --restart unless-stopped --cap-drop ALL --security-opt no-new-privileges --network bridge --ipc private --cgroupns private --cpus {cpu} --cpu-shares 128 --memory "$m"m --memory-swap "$m"m -v {name}-work:/work -v {name}-cargo:/usr/local/cargo/registry -v {name}-npm:/var/cache/apollo-npm {im} sleep infinity) || exit 3
+  valid_container_id "$present" || exit 7
+  inspect_isolated "$present" || exit 7
+else
+  r=$(docker inspect -f '{{{{.State.Running}}}}' "$present") || exit 7
+  case "$r" in true) ;; false) docker start "$present" >/dev/null || exit 3;; *) exit 7;; esac
+fi
+state=$(docker inspect -f '{{{{.State.Running}}}}|{{{{.State.Paused}}}}' "$present") || exit 7
+[ "$state" = 'true|false' ] || exit 7
+printf 'container:%s\n' "$present""#,
         im = im(),
         qrepo = q(&repo),
-        expected = q(&untrusted_identity(name, &repo)),
         cpu = cpu.max(1),
     )
 }
 
-// Maintenance must not create/start/replace an isolated container. Inspect
-// the exact immutable ID and refuse unexpected mounts or security settings.
+// Maintenance never creates, starts or replaces a container. Validate exactly
+// the same isolation policy as job admission before executing maintenance.
 fn isolated_cache_maintenance_script(repo: &str, limit_kib: u64) -> String {
     let name = untrusted_container(repo);
-    let expected = q(&untrusted_identity(&name, repo));
-    let cleanup = npm_cache_cleanup_cmd_for(NPM_DOWNLOAD_CACHE_DIR, limit_kib);
+    let inspection = untrusted_inspection(&name, repo);
+    let cleanup = format!(
+        "{} || exit 1; {}",
+        npm_orphan_cleanup_cmd_for("/tmp"),
+        npm_cache_cleanup_cmd_for(NPM_DOWNLOAD_CACHE_DIR, limit_kib)
+    );
     format!(
         r#"set -o pipefail
+{inspection}
 present=$(docker ps -aq --no-trunc --filter name='^/{name}$') || exit 7
 [ -n "$present" ] || exit 0
-case "$present" in *[!0-9a-f]*) exit 7;; esac
-[ "${{#present}}" -eq 64 ] || exit 7
+valid_container_id "$present" || exit 7
 state=$(docker inspect -f '{{{{.State.Running}}}}|{{{{.State.Paused}}}}' "$present") || exit 7
 case "$state" in 'true|false') ;; 'false|false'|'true|true') exit 0;; *) exit 7;; esac
-actual=$(docker inspect -f '{{{{.Config.Image}}}}|{{{{index .Config.Labels "apollo-office.trust"}}}}|{{{{index .Config.Labels "apollo-office.repo"}}}}|{{{{.HostConfig.Privileged}}}}|{{{{json .HostConfig.CapDrop}}}}|{{{{json .HostConfig.SecurityOpt}}}}|' "$present") || exit 7
-mounts=$(docker inspect -f '{{{{range .Mounts}}}}{{{{.Name}}}}:{{{{.Destination}}}}{{{{"\n"}}}}{{{{end}}}}' "$present") || exit 7
-mounts=$(printf '%s\n' "$mounts" | sed '/^$/d' | LC_ALL=C sort | paste -sd ';') || exit 7
-[ "$actual$mounts;" = {expected} ] || exit 7
+resolve_image || exit 7
+inspect_isolated "$present" || exit 7
 docker exec -i "$present" timeout -k 5 120s bash -s <<'APOLLO_CACHE_MAINTENANCE'
 {cleanup}
 APOLLO_CACHE_MAINTENANCE
@@ -916,7 +968,16 @@ async fn exec_target(a: &App, h: &Ho, repo: Option<&str>) -> Result<Option<Strin
                 .collect::<String>()
         ));
     }
-    Ok(Some(name))
+    let id = r
+        .o
+        .trim()
+        .strip_prefix("container:")
+        .filter(|id| {
+            id.len() == 64
+                && id.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        })
+        .ok_or_else(|| "repository container returned no validated immutable identity".to_string())?;
+    Ok(Some(id.to_string()))
 }
 
 /// Runs a command of a repository's job on the right isolated target.
@@ -1777,6 +1838,13 @@ mod t {
         );
         assert!(untrusted_identity(&a_name, "O/A")
             .contains("|untrusted|o/a|false|[\"ALL\"]|[\"no-new-privileges\"]|"));
+        assert!(script.contains("docker image inspect -f"));
+        assert!(script.contains(".HostConfig.PidMode"));
+        assert!(script.contains(".HostConfig.DeviceRequests"));
+        assert!(script.contains("docker volume inspect"));
+        assert!(script.contains("docker rm -f \"$present\""));
+        assert!(script.contains("docker start \"$present\""));
+        assert!(script.contains("printf 'container:%s"));
         assert!(
             script.contains("--cap-drop ALL")
                 && script.contains("--security-opt no-new-privileges")
@@ -1804,7 +1872,7 @@ mod t {
             &fake,
             format!(
                 "#!/bin/sh\necho \"$@\" >> {log}\n\
-                 case \"$1 $2\" in 'image inspect') exit 0;; 'ps -aq') echo abc123; exit 0;; esac\n\
+                 case \"$1 $2\" in 'image inspect') echo sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa; exit 0;; 'ps -aq') echo bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb; exit 0;; esac\n\
                  if [ \"$1\" = inspect ]; then case \"$*\" in\n\
                  *State.Paused*) echo false;;\n\
                  *Config.Image*) echo 'error during connect' >&2; exit 1;;\n\
@@ -1816,7 +1884,7 @@ mod t {
         .unwrap();
         std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
         let name = untrusted_container("o/a");
-        let out = std::process::Command::new("sh")
+        let out = std::process::Command::new("bash")
             .arg("-c")
             .arg(dkup_untrusted(&name, "o/a", 1))
             .env("PATH", format!("{}:/usr/bin:/bin", dir.display()))
@@ -1968,6 +2036,20 @@ mod t {
         .await;
         assert_eq!(missing.c, 0, "{}", missing.all());
         assert!(missing.o.trim().is_empty());
+        // A container with otherwise correct labels/mounts but a host PID
+        // namespace must not execute a repository command or maintenance.
+        let a_name = untrusted_container("o/a");
+        let tamper = hraw(&host, &format!(
+            "docker rm -f {a_name} >/dev/null && docker run -d --name {a_name} --label apollo-office.trust=untrusted --label apollo-office.repo=o/a --cap-drop ALL --security-opt no-new-privileges --pid host --network bridge --ipc private --cgroupns private -v {a_name}-work:/work -v {a_name}-cargo:/usr/local/cargo/registry -v {a_name}-npm:/var/cache/apollo-npm {} sleep infinity >/dev/null && echo tampered", im()), 120).await;
+        assert_eq!(tamper.o.trim(), "tampered", "{}", tamper.all());
+        let refused = hraw(&host, &isolated_cache_maintenance_script("o/a", 128), 180).await;
+        assert_ne!(refused.c, 0, "{}", refused.all());
+        let before = hraw(&host, &format!("docker inspect -f '{{{{.Id}}}}' {a_name}"), 30).await;
+        run("o/a", "test -f /work/o__a/mark").await;
+        let after = hraw(&host, &format!("docker inspect -f '{{{{.Id}}}}' {a_name}"), 30).await;
+        assert_eq!(before.c, 0);
+        assert_eq!(after.c, 0);
+        assert_ne!(before.o.trim(), after.o.trim());
         // A non-conforming existing container (here: the trusted checkout
         // volume mounted in) is replaced before the next command runs.
         let a_name = untrusted_container("o/a");
