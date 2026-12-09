@@ -831,6 +831,10 @@ APOLLO_CACHE_MAINTENANCE
 /// Called under the daemon's idle-cache reservation. A failed inventory is
 /// not an empty inventory; never enumerate unconfigured containers for cleanup.
 pub async fn maintain_isolated_npm_caches(a: &App, h: &Ho) -> Out {
+    maintain_isolated_npm_caches_with_limit(a, h, NPM_CACHE_LIMIT_KIB).await
+}
+
+async fn maintain_isolated_npm_caches_with_limit(a: &App, h: &Ho, limit_kib: u64) -> Out {
     if !accepts(h, "untrusted") {
         return Out::default();
     }
@@ -874,7 +878,7 @@ pub async fn maintain_isolated_npm_caches(a: &App, h: &Ho) -> Out {
     for repo in repos {
         let out = hraw(
             h,
-            &isolated_cache_maintenance_script(&repo, NPM_CACHE_LIMIT_KIB),
+            &isolated_cache_maintenance_script(&repo, limit_kib),
             180,
         )
         .await;
@@ -1950,7 +1954,9 @@ mod t {
         // Exercise the same maintenance executor with a small limit on the
         // disposable daemon. Checkout and another repository must survive.
         run("o/a", "mkdir -p /var/cache/apollo-npm/_npx; dd if=/dev/zero of=/var/cache/apollo-npm/_npx/payload bs=1024 count=512 2>/dev/null").await;
-        let maintenance = hraw(&host, &isolated_cache_maintenance_script("o/a", 128), 180).await;
+        let reservation = crate::pipe::IdleCacheGuard::claim_configured(&a, &host).unwrap();
+        let maintenance = maintain_isolated_npm_caches_with_limit(&a, &host, 128).await;
+        drop(reservation);
         assert_eq!(maintenance.c, 0, "{}", maintenance.all());
         assert!(maintenance.o.contains("npm cache cleaned"));
         run("o/a", "set -e; test ! -e /var/cache/apollo-npm/_npx; test -f /work/o__a/mark; test -f /usr/local/cargo/registry/poison").await;

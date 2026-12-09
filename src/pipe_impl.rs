@@ -10127,6 +10127,27 @@ impl IdleCacheGuard {
             return None;
         }
         let target = docker_cache_target_for(&configured)?;
+        // A setup reservation for another alias of the same daemon can
+        // change its containers. Only the explicitly authorized alias may
+        // have a pending setup while claiming this maintenance target.
+        let hosts = crate::sh::try_hosts(a).ok()?;
+        let setup = a.host_setup.lock().ok()?;
+        for alias in hosts.iter().filter(|h| {
+            h.id != expected.id && docker_cache_target_for(h).as_deref() == Some(&target)
+        }) {
+            if setup.contains(&alias.id)
+                || !matches!(
+                    a.db.try_n(
+                        "select exists(select 1 from kv where k=?)",
+                        pa![format!("host_setup:{}", alias.id)]
+                    ),
+                    Ok(0)
+                )
+            {
+                return None;
+            }
+        }
+        drop(setup);
         Self::claim_target(a, target)
     }
 

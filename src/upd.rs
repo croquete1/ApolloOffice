@@ -658,6 +658,135 @@ fn backup_update_database(a: &Ax) -> std::io::Result<PathBuf> {
     Ok(path)
 }
 
+// Recovery receipts detect incomplete copies and accidental corruption. They
+// are local checksums, not release signatures or proof of authenticity.
+fn recovery_executable(dir: &Path) -> PathBuf {
+    dir.join(if cfg!(windows) {
+        "office.exe"
+    } else {
+        "office"
+    })
+}
+
+fn recovery_hash(path: &Path) -> std::io::Result<String> {
+    if !std::fs::symlink_metadata(path)?.file_type().is_file() {
+        return Err(std::io::Error::other("recovery file is not a regular file"));
+    }
+    let mut file = std::fs::File::open(path)?;
+    let mut hash = Sha256::new();
+    let mut buffer = [0_u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buffer)?;
+        if n == 0 {
+            break;
+        }
+        hash.update(&buffer[..n]);
+    }
+    Ok(hex::encode(hash.finalize()))
+}
+
+fn recovery_receipt(dir: &Path) -> std::io::Result<Value> {
+    let database = dir.join("office.db");
+    let executable = recovery_executable(dir);
+    // A logical snapshot is self-contained; never accept external journals.
+    for suffix in ["office.db-wal", "office.db-shm", "office.db-journal"] {
+        if std::fs::symlink_metadata(dir.join(suffix)).is_ok() {
+            return Err(std::io::Error::other("recovery database has sidecars"));
+        }
+    }
+    let db_hash = recovery_hash(&database)?;
+    let executable_hash = recovery_hash(&executable)?;
+    let c = rusqlite::Connection::open_with_flags(
+        &database,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .map_err(std::io::Error::other)?;
+    let integrity: String = c
+        .query_row("pragma quick_check", [], |row| row.get(0))
+        .map_err(std::io::Error::other)?;
+    let version: i64 = c
+        .pragma_query_value(None, "user_version", |row| row.get(0))
+        .map_err(std::io::Error::other)?;
+    if integrity != "ok" {
+        return Err(std::io::Error::other("recovery database integrity failed"));
+    }
+    Ok(json!({
+        "format": 1,
+        "asset": asset(),
+        "schema": version,
+        "database_sha256": db_hash,
+        "executable_sha256": executable_hash
+    }))
+}
+
+fn write_recovery_receipt(dir: &Path) -> std::io::Result<()> {
+    let receipt = recovery_receipt(dir)?;
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(dir.join("recovery.json"))?;
+    file.write_all(receipt.to_string().as_bytes())?;
+    file.sync_all()?;
+    Ok(())
+}
+
+fn read_recovery_receipt(dir: &Path) -> std::io::Result<Value> {
+    let path = dir.join("recovery.json");
+    if !std::fs::symlink_metadata(&path)?.file_type().is_file() {
+        return Err(std::io::Error::other("invalid recovery receipt file"));
+    }
+    let bytes = read_bounded_update(std::fs::File::open(path)?, 16 * 1024)?;
+    let raw = std::str::from_utf8(&bytes).map_err(std::io::Error::other)?;
+    let expected = crate::codex_usage::unique_json(raw).map_err(std::io::Error::other)?;
+    if expected != recovery_receipt(dir)? {
+        return Err(std::io::Error::other("recovery receipt mismatch"));
+    }
+    Ok(expected)
+}
+
+// Export only into a new directory. No live database, executable, or
+// credentials are replaced; the operator can inspect the restored pair first.
+pub fn export_recovery(source: &Path, destination: &Path) -> std::io::Result<()> {
+    let expected = read_recovery_receipt(source)?;
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(destination)?;
+    for (from, to) in [
+        (source.join("office.db"), destination.join("office.db")),
+        (
+            recovery_executable(source),
+            recovery_executable(destination),
+        ),
+    ] {
+        let mut input = std::fs::File::open(&from)?;
+        let mut output = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&to)?;
+        std::io::copy(&mut input, &mut output)?;
+        output.set_permissions(input.metadata()?.permissions())?;
+        output.sync_all()?;
+    }
+    if expected != recovery_receipt(destination)? {
+        return Err(std::io::Error::other("exported recovery pair mismatch"));
+    }
+    write_recovery_receipt(destination)?;
+    #[cfg(unix)]
+    {
+        std::fs::File::open(destination)?.sync_all()?;
+        let parent = destination
+            .parent()
+            .filter(|path| !path.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        std::fs::File::open(parent)?.sync_all()?;
+    }
+    Ok(())
+}
+
 /// Installs the hash-verified staged binary, preserving the previous executable.
 pub fn install(a: &Ax) -> std::io::Result<()> {
     let (url, key) = channel().map_err(std::io::Error::other)?;
@@ -697,6 +826,7 @@ fn replace_verified_update(a: &Ax, bin: &[u8], f0: &Path) -> std::io::Result<()>
     target.set_permissions(source.metadata()?.permissions())?;
     target.sync_all()?;
     drop(target);
+    write_recovery_receipt(recovery_dir)?;
     #[cfg(unix)]
     std::fs::File::open(recovery_dir)?.sync_all()?;
     eprintln!("recovery pair retained at {}", recovery_dir.display());
@@ -917,6 +1047,46 @@ mod t {
             .unwrap();
         assert_eq!(tier, "untrusted");
         assert_eq!(version, 17);
+        drop(c);
+        // Simulate a later schema and data change in the live database.
+        {
+            let c = a.db.0.lock().unwrap();
+            c.execute("update rp set trust='trusted' where full='o/r'", [])
+                .unwrap();
+            c.pragma_update(None, "user_version", 18).unwrap();
+        }
+        let restored = root.join("restored");
+        export_recovery(&backups[0], &restored).unwrap();
+        assert_eq!(
+            std::fs::read(recovery_executable(&restored)).unwrap(),
+            b"old executable"
+        );
+        let c = rusqlite::Connection::open_with_flags(
+            restored.join("office.db"),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        let tier: String = c
+            .query_row("select trust from rp where full='o/r'", [], |r| r.get(0))
+            .unwrap();
+        let version: i64 = c
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap();
+        assert_eq!((tier.as_str(), version), ("untrusted", 17));
+        drop(c);
+        assert!(export_recovery(&backups[0], &restored).is_err());
+        let live_version: i64 =
+            a.db.0
+                .lock()
+                .unwrap()
+                .pragma_query_value(None, "user_version", |r| r.get(0))
+                .unwrap();
+        assert_eq!(live_version, 18);
+        // Tampering with the backup must not create another export.
+        std::fs::write(&paired_executable, b"corrupt").unwrap();
+        let rejected = root.join("rejected");
+        assert!(export_recovery(&backups[0], &rejected).is_err());
+        assert!(!rejected.exists());
     }
 
     #[test]

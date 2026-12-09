@@ -579,3 +579,6 @@ Lição: depois de cada merge, confirmar o run de push no SHA exato (`gh run lis
 ### F12.2 — reserva e medição de cache npm (#536, candidata)
 - Cancelamento do chamador não deve libertar reserva do executor; verificar configuração capturada, alias e alvo independente. Após substituir o caminho de produção, restringir auxiliares exclusivos de teste a cfg(test), sem suprimir warnings Clippy.
 - Capturar exit status de du antes de interpretar saída numérica; uma medição parcial não autoriza limpeza nem confirma sucesso. CI novo pendente.
+
+### F16.3 — validação do par antes de restauro (#537, candidata)
+- Recibo de checksums local e versão de esquema distingue par completo de cópia incompleta/adulterada; não comprova autenticidade de release. Exportar para diretório novo, verificar a cópia e nunca sobrescrever dados ativos durante diagnóstico. Testar consumidor CLI real e conservar snapshot original; CI pendente.
