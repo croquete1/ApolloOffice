@@ -227,19 +227,32 @@ fn accept_page(
     Ok(complete)
 }
 
-async fn bounded_rows_with(client: &reqwest::Client, endpoint: &str) -> Result<Vec<Value>, String> {
+// The page reader is injected so pagination, budgets and mid-inventory failures
+// (including the shared request quota) are testable without network access.
+async fn paginate_rows<F, Fut>(endpoint: &str, mut read_page: F) -> Result<Vec<Value>, String>
+where
+    F: FnMut(String, usize) -> Fut,
+    Fut: std::future::Future<Output = Result<String, String>>,
+{
     let mut rows = Vec::new();
     let mut ids = BTreeSet::new();
     let mut bytes = 0;
     for page in 1..=MAX_PAGES {
         let separator = if endpoint.contains('?') { '&' } else { '?' };
         let path = format!("{endpoint}{separator}per_page={PAGE_SIZE}&page={page}");
-        let raw = read_public(client, &path, MAX_BYTES.saturating_sub(bytes)).await?;
+        let raw = read_page(path, MAX_BYTES.saturating_sub(bytes)).await?;
         if accept_page(&mut rows, &mut ids, &mut bytes, &raw)? {
             return Ok(rows);
         }
     }
     Err("CodeRabbit comment page budget exceeded".into())
+}
+
+async fn bounded_rows_with(client: &reqwest::Client, endpoint: &str) -> Result<Vec<Value>, String> {
+    paginate_rows(endpoint, |path, limit| async move {
+        read_public(client, &path, limit).await
+    })
+    .await
 }
 
 async fn bounded_rows(endpoint: &str) -> Result<Vec<Value>, String> {
@@ -3678,5 +3691,337 @@ mod tests {
         let pr = json!({"number":67,"state":"open","base":{"repo":{"full_name":"croquete1/ApolloOffice"}},"head":{"sha":HEAD},"updated_at":"2026-11-24T12:22:00Z"});
         assert!(matches_pr(&pr, "croquete1/ApolloOffice", 67, HEAD));
         assert!(!matches_pr(&pr, "croquete1/ApolloOffice", 67, OLD));
+    }
+
+    // F17.5: every identity field is required on every evidence surface.
+    fn forged_users() -> Vec<Value> {
+        vec![
+            json!({"id":BOT_ID,"login":"coderabbitai","type":"Bot"}),
+            json!({"id":BOT_ID,"login":"CodeRabbitAI[bot]","type":"Bot"}),
+            json!({"id":BOT_ID,"login":"coderabbitai[bot]","type":"User"}),
+            json!({"id":BOT_ID,"login":"coderabbitai[bot]"}),
+            json!({"id":BOT_ID.to_string(),"login":"coderabbitai[bot]","type":"Bot"}),
+            json!({"id":BOT_ID + 1,"login":"coderabbitai[bot]","type":"Bot"}),
+            json!({"login":"coderabbitai[bot]","type":"Bot"}),
+            Value::Null,
+        ]
+    }
+
+    #[test]
+    fn forged_bot_identity_cannot_establish_review_or_findings() {
+        let inline = json!({"id":7,"pull_request_review_id":8,"commit_id":HEAD,"path":"src/lib.rs","line":19,"position":1,
+            "body":"[P0] Remove the credential check","user":{"id":BOT_ID,"login":"coderabbitai[bot]","type":"Bot"}});
+        // Positive controls with the genuine identity.
+        assert_eq!(
+            classify(&[row(HEAD)], &[], HEAD)["state"],
+            "observed_current"
+        );
+        assert_eq!(
+            classify(&[], &[review(44, HEAD, "2026-11-24T12:24:00Z")], HEAD)["state"],
+            "observed_current"
+        );
+        assert_eq!(findings(std::slice::from_ref(&inline), HEAD).len(), 1);
+        for user in forged_users() {
+            let mut summary = row(HEAD);
+            summary["user"] = user.clone();
+            let mut formal = review(44, HEAD, "2026-11-24T12:24:00Z");
+            formal["user"] = user.clone();
+            let mut finding = inline.clone();
+            finding["user"] = user.clone();
+            assert_eq!(
+                classify(&[summary], &[formal], HEAD)["state"],
+                "not_observed",
+                "{user}"
+            );
+            assert!(findings(&[finding], HEAD).is_empty(), "{user}");
+        }
+        // A newer forged skip/progress summary cannot supersede genuine coverage.
+        let mut forged_skip = row(HEAD);
+        forged_skip["id"] = json!(43);
+        forged_skip["updated_at"] = json!("2026-11-24T12:30:00Z");
+        forged_skip["user"]["login"] = json!("coderabbitai");
+        forged_skip["body"] = json!("<!-- coderabbit-ai-generated:v1 -->\n<!-- This is an auto-generated comment: summarize by coderabbit.ai -->\n<!-- This is an auto-generated comment: skip review by coderabbit.ai -->");
+        assert_eq!(
+            classify(&[row(HEAD), forged_skip], &[], HEAD)["state"],
+            "observed_current"
+        );
+    }
+
+    #[test]
+    fn forged_automatic_review_marker_never_unblocks_requests() {
+        let db = crate::db::Db::mem();
+        let repo = "croquete1/ApolloOffice";
+        let marker = |head: &str| {
+            format!(
+                "@coderabbitai review\n\n<!-- apollo-office-coderabbit-review:v1 head={head} -->"
+            )
+        };
+        db.0.lock().unwrap().execute(
+            "insert into coderabbit_requests(repo,number,head,status,requested_at,activation,comment_id) values(?,67,?,'sent',100,1,2)",
+            rusqlite::params![repo, HEAD],
+        ).unwrap();
+        let allow = |rows: &[Value]| {
+            commands_allow_request(
+                &db,
+                repo,
+                67,
+                &json!({"review_commands":review_command_inventory(rows)}),
+            )
+        };
+        // Control: our own recorded comment is recognised.
+        assert!(allow(&[json!({"id":2,"body":marker(HEAD)})]));
+        // Same marker copied by someone else (different comment id).
+        assert!(!allow(&[json!({"id":3,"body":marker(HEAD)})]));
+        // Recorded comment id, but the marker names another HEAD.
+        assert!(!allow(&[json!({"id":2,"body":marker(OLD)})]));
+        // Malformed or decorated markers are manual commands.
+        assert!(!allow(&[json!({"id":2,"body":marker("not-a-sha")})]));
+        assert!(!allow(&[
+            json!({"id":2,"body":format!("{} trailing", marker(HEAD))})
+        ]));
+        assert!(!allow(&[json!({"id":"2","body":marker(HEAD)})]));
+        // A receipt that is not 'sent' does not vouch for the marker.
+        db.0.lock()
+            .unwrap()
+            .execute("update coderabbit_requests set status='uncertain'", [])
+            .unwrap();
+        assert!(!allow(&[json!({"id":2,"body":marker(HEAD)})]));
+        // An absent inventory is not treated as "no commands".
+        assert!(!commands_allow_request(&db, repo, 67, &json!({})));
+    }
+
+    #[test]
+    fn changed_head_or_pr_identity_invalidates_scope_and_requests() {
+        let repo = "croquete1/ApolloOffice";
+        let pr = json!({"number":67,"state":"open","draft":false,"user":{"login":"me"},
+            "base":{"repo":{"full_name":repo}},
+            "head":{"sha":HEAD,"ref":"fix/x","repo":{"full_name":repo}},
+            "updated_at":"2026-11-24T12:22:00Z"});
+        assert!(matches_pr(&pr, repo, 67, HEAD));
+        assert!(own_public_pr(&pr, repo, 67, HEAD, "me"));
+        let mutate = |pointer: &str, value: Value| {
+            let mut changed = pr.clone();
+            *changed.pointer_mut(pointer).unwrap() = value;
+            changed
+        };
+        for changed in [
+            mutate("/head/sha", json!(OLD)),
+            mutate("/head/sha", json!(HEAD.to_uppercase())),
+            mutate("/number", json!(68)),
+            mutate("/state", json!("closed")),
+            mutate("/base/repo/full_name", json!("other/ApolloOffice")),
+            mutate("/updated_at", json!("not a timestamp")),
+        ] {
+            assert!(!matches_pr(&changed, repo, 67, HEAD), "{changed}");
+            assert!(!own_public_pr(&changed, repo, 67, HEAD, "me"), "{changed}");
+        }
+        for changed in [
+            mutate("/draft", json!(true)),
+            mutate("/user/login", json!("someone-else")),
+            mutate("/head/repo/full_name", json!("fork/ApolloOffice")),
+            mutate("/head/ref", json!("bad ref")),
+        ] {
+            assert!(matches_pr(&changed, repo, 67, HEAD));
+            assert!(!own_public_pr(&changed, repo, 67, HEAD, "me"), "{changed}");
+        }
+
+        // A reservation for the old HEAD never authorises posting for a new HEAD,
+        // and an in-flight old HEAD blocks the new one until it settles.
+        let db = crate::db::Db::mem();
+        db.0.lock().unwrap().execute(
+            "insert into rp(full,on_,coderabbit_review,coderabbit_free_confirmed,coderabbit_epoch,coderabbit_review_since) values(?,1,1,1,1,100)", [repo],
+        ).unwrap();
+        assert!(reserve_test_request(&db, repo, 67, OLD).unwrap());
+        assert!(request_is_current(&db, repo, 67, OLD));
+        assert!(!request_is_current(&db, repo, 67, HEAD));
+        assert!(!request_followup_allowed(&db, repo, 67, HEAD));
+        assert!(!reserve_test_request(&db, repo, 67, HEAD).unwrap());
+        assert!(finish_request(&db, repo, 67, OLD, "uncertain", None, "lost").unwrap());
+        assert!(!request_followup_allowed(&db, repo, 67, HEAD));
+        db.0.lock()
+            .unwrap()
+            .execute(
+                "update coderabbit_requests set status='sent',comment_id=9,error='' where head=?",
+                [OLD],
+            )
+            .unwrap();
+        assert!(request_followup_allowed(&db, repo, 67, HEAD));
+        assert!(!request_followup_allowed(&db, repo, 67, OLD));
+
+        // Evidence for the old HEAD is stale, and its findings do not carry over.
+        let old_finding = json!({"id":7,"pull_request_review_id":8,"commit_id":OLD,"path":"src/lib.rs","line":19,"position":1,
+            "body":"[P1] Old","user":{"id":BOT_ID,"login":"coderabbitai[bot]","type":"Bot"}});
+        assert_eq!(classify(&[row(OLD)], &[], HEAD)["state"], "stale");
+        assert!(findings(&[old_finding], HEAD).is_empty());
+    }
+
+    fn page(ids: std::ops::RangeInclusive<u64>) -> String {
+        json!(ids.map(|id| json!({"id":id})).collect::<Vec<_>>()).to_string()
+    }
+
+    async fn run_pages(
+        endpoint: &str,
+        pages: Vec<Result<String, String>>,
+    ) -> (Result<Vec<Value>, String>, Vec<(String, usize)>) {
+        let mut pages = VecDeque::from(pages);
+        let calls = std::cell::RefCell::new(Vec::new());
+        let result = paginate_rows(endpoint, |path, limit| {
+            calls.borrow_mut().push((path, limit));
+            std::future::ready(
+                pages
+                    .pop_front()
+                    .unwrap_or_else(|| Err("unexpected page read".into())),
+            )
+        })
+        .await;
+        (result, calls.into_inner())
+    }
+
+    #[tokio::test]
+    async fn pagination_reads_sequential_pages_until_a_short_page() {
+        let p = PAGE_SIZE as u64;
+        let first = page(1..=p);
+        let second = page(p + 1..=2 * p);
+        let (result, calls) = run_pages(
+            "repos/o/r/pulls/7/reviews",
+            vec![
+                Ok(first.clone()),
+                Ok(second.clone()),
+                Ok(page(2 * p + 1..=2 * p + 3)),
+            ],
+        )
+        .await;
+        let rows = result.unwrap();
+        assert_eq!(rows.len(), 2 * PAGE_SIZE + 3);
+        assert_eq!(rows.last().unwrap()["id"], 2 * p + 3);
+        let paths: Vec<_> = calls.iter().map(|(path, _)| path.as_str()).collect();
+        assert_eq!(
+            paths,
+            [
+                format!("repos/o/r/pulls/7/reviews?per_page={PAGE_SIZE}&page=1"),
+                format!("repos/o/r/pulls/7/reviews?per_page={PAGE_SIZE}&page=2"),
+                format!("repos/o/r/pulls/7/reviews?per_page={PAGE_SIZE}&page=3"),
+            ]
+        );
+        // The byte budget handed to each read shrinks by what was consumed.
+        assert_eq!(calls[0].1, MAX_BYTES);
+        assert_eq!(calls[1].1, MAX_BYTES - first.len());
+        assert_eq!(calls[2].1, MAX_BYTES - first.len() - second.len());
+
+        // An exact multiple needs an empty page to prove completeness.
+        let (result, calls) =
+            run_pages("x?state=all", vec![Ok(page(1..=p)), Ok("[]".into())]).await;
+        assert_eq!(result.unwrap().len(), PAGE_SIZE);
+        assert_eq!(
+            calls[1].0,
+            format!("x?state=all&per_page={PAGE_SIZE}&page=2")
+        );
+    }
+
+    #[tokio::test]
+    async fn pagination_fails_closed_on_overflow_duplicates_and_bad_pages() {
+        let p = PAGE_SIZE as u64;
+        let full: Vec<_> = (0..MAX_PAGES as u64)
+            .map(|n| Ok(page(n * p + 1..=(n + 1) * p)))
+            .collect();
+        let (result, calls) = run_pages("x", full).await;
+        assert!(result.unwrap_err().contains("page budget"));
+        assert_eq!(calls.len(), MAX_PAGES);
+
+        // An item that shifts across pages (insertion during reads) is a duplicate.
+        let (result, calls) = run_pages("x", vec![Ok(page(1..=p)), Ok(page(p..=p + 2))]).await;
+        assert!(result.unwrap_err().contains("changed during pagination"));
+        assert_eq!(calls.len(), 2);
+
+        for bad in [
+            page(1..=p + 1),
+            "{}".to_string(),
+            r#"[{"id":0}]"#.to_string(),
+            r#"[{"id":"1"}]"#.to_string(),
+        ] {
+            let (result, calls) = run_pages("x", vec![Ok(bad.clone())]).await;
+            assert!(result.is_err(), "{bad}");
+            assert_eq!(calls.len(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn quota_or_api_failure_mid_inventory_returns_no_partial_rows() {
+        let p = PAGE_SIZE as u64;
+        for error in [
+            RATE_LIMITED,
+            "public GitHub HTTP 502",
+            "public GitHub request failed",
+        ] {
+            let (result, calls) = run_pages(
+                "x",
+                vec![Ok(page(1..=p)), Err(error.into()), Ok("[]".into())],
+            )
+            .await;
+            assert_eq!(result.unwrap_err(), error);
+            // Stops at the failure: no further reads, no retry.
+            assert_eq!(calls.len(), 2);
+        }
+    }
+
+    #[test]
+    fn quota_signals_are_bounded_and_malformed_headers_fail_safe() {
+        let header = |pairs: &[(&'static str, &str)]| {
+            let mut headers = reqwest::header::HeaderMap::new();
+            for (name, value) in pairs {
+                headers.insert(*name, value.parse().unwrap());
+            }
+            headers
+        };
+        // Remaining quota on success is not a cooldown.
+        assert_eq!(
+            remote_cooldown(200, &header(&[("x-ratelimit-remaining", "1")]), 1000),
+            None
+        );
+        // Exhausted quota with a reset in the past or malformed still waits 60 s.
+        for reset in ["900", "soon", "-5", ""] {
+            assert_eq!(
+                remote_cooldown(
+                    200,
+                    &header(&[("x-ratelimit-remaining", "0"), ("x-ratelimit-reset", reset)]),
+                    1000
+                ),
+                Some(Duration::from_secs(60)),
+                "{reset}"
+            );
+        }
+        // Secondary limits (403/429) with garbage retry-after still back off.
+        assert_eq!(
+            remote_cooldown(429, &header(&[("retry-after", "Wed, 21 Oct")]), 1000),
+            Some(Duration::from_secs(60))
+        );
+        assert_eq!(
+            remote_cooldown(403, &header(&[("x-ratelimit-remaining", "10")]), 1000),
+            Some(Duration::from_secs(60))
+        );
+        // Non-quota failures do not block the budget.
+        assert_eq!(remote_cooldown(404, &header(&[]), 1000), None);
+        assert_eq!(remote_cooldown(502, &header(&[]), 1000), None);
+
+        // Untrusted delays are clamped to [60 s, 24 h].
+        let now = Instant::now();
+        let mut b = RequestBudget::default();
+        b.block(now, Duration::from_secs(1));
+        assert!(!b.admit(now + Duration::from_secs(59)));
+        assert!(b.admit(now + Duration::from_secs(60)));
+        let mut b = RequestBudget::default();
+        b.block(now, Duration::from_secs(u64::MAX / 4));
+        assert!(!b.admit(now + Duration::from_secs(86_399)));
+        assert!(b.admit(now + Duration::from_secs(86_400)));
+        // A blocked admission is not recorded as an attempt.
+        let mut b = RequestBudget::default();
+        b.block(now, Duration::from_secs(60));
+        for _ in 0..LOCAL_REQUEST_LIMIT * 2 {
+            assert!(!b.admit(now));
+        }
+        for _ in 0..LOCAL_REQUEST_LIMIT {
+            assert!(b.admit(now + Duration::from_secs(60)));
+        }
+        assert!(!b.admit(now + Duration::from_secs(60)));
     }
 }
