@@ -814,6 +814,7 @@ async fn cc(a: &Ax, o: Ask, dispatched: &mut bool) -> R<(String, Value)> {
             keep: false,
             strip_provider_secrets: crate::routing::enabled(a),
             strip_worker_secrets: false,
+            hold_stdin: false,
         },
     )
     .await;
