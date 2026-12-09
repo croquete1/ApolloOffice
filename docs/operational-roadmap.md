@@ -818,7 +818,10 @@ A prova Docker real e a separação de volumes foram aprovadas; F12.1 ficou aber
 - `recover-update --backup <diretório> --destination <novo-diretório>` valida recibo local de SHA-256, versão do esquema e integridade SQLite; exporta para destino exclusivo sem tocar no estado ativo. Regressões candidatas: simulação de alteração de esquema/dados, backup adulterado, destino existente, consumidor CLI real com base ativa preservada. Não é autenticação criptográfica nem rollback in-place; não copia vault, não inicia workers nem usa chaves/release reais. CI obrigatório; F16.3 aberta.
 
 ### F16.3 — exportação offline integrada (#537)
-- `71a907f` na main, CI PR 48339258572 aprovado (Ubuntu 879/0/7; Windows 789/0/1); consumidor CLI real em ambos. Push 48341686069 pendente na observação. Restauro in-place e confirmação de saúde pendentes.
+- `71a907f` na main, CI PR 48339258572 aprovado (Ubuntu 879/0/7; Windows 789/0/1); consumidor CLI real em ambos. Push 48341686069 aprovado. Restauro in-place e confirmação de saúde pendentes.
 
 ### F16.3 — quiescência e reserva SQLite (candidata #539)
 - Parar runtime Tokio antes da instalação, conservar lock de diretório, exigir drain/idle e propriedade exclusiva App/Db. Reserva SQLite BEGIN IMMEDIATE em ligação separada impede escritas concorrentes durante snapshot e substituição. Ensaio SQL descartável WAL e DELETE confirmou VACUUM INTO e bloqueio de escrita. Regressões Rust candidatas; CI obrigatório. Não comprova terminação de processos remotos, arranque saudável nem rollback in-place. F16.3 aberta.
+
+### F12.2 — manutenção isolada integrada (#538, 09/12/2026)
+- `4f2c62b` na main; CI PR [48342490878](https://github.com/croquete1/ApolloOffice/actions/runs/48342490878) verde (Ubuntu 880/0/7; Windows 790/0/1). Teste Docker real de manutenção sob reserva, preservação do checkout/Cargo e recusa de mounts não conformes aprovado; proteção de aliases em ambos os sistemas. CI pós-merge 48345274344 pendente na observação. F12.2 aberta: migração sem perda, SSH/credenciais reais e terminação perante perda de transporte por demonstrar.

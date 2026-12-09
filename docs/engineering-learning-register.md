@@ -585,3 +585,6 @@ Lição: depois de cada merge, confirmar o run de push no SHA exato (`gh run lis
 
 ### F16.3 — snapshot após shutdown (#539, candidata)
 - O drain de admissão não comprova ausência de escritores: parar o runtime antes de instalar, exigir exclusividade de App/Db e reservar o slot de escrita SQLite até completar a substituição. VACUUM INTO com ligação leitora e BEGIN IMMEDIATE separado confirmado em SQLite WAL e DELETE no ensaio local. Regressões Rust pendentes; não substituir aceitação de arranque/rollback.
+
+### F12.2 — manutenção dedicada (#538 integrada)
+- Inspecionar e executar por ID imutável, sem criar contentores ou volumes; conferir identidade e mounts, recusar setup concorrente por alias. Prova Docker real passou no CI 48342490878; regressão do alias passou Ubuntu/Windows. Não extrapolar a prova para migração ou SSH real.
