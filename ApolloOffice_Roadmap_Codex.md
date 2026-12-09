@@ -567,3 +567,7 @@ Limites: não prova atomicidade entre Git/GitHub e SQLite (efeitos externos fica
 **Checkpoint #533/#536 (09/12/2026):** #533 integrada `1c1fa8c`, CI PR 48332234444 verde, push 48334874735 aprovado; checklist publicada 37/44, 14/17, sete critérios abertos. #536 integrada `6bbe778`, CI PR 48335203698 verde, push 48337440473 pendente na observação. F16.3 ainda necessita de aceitação de instalação/rollback real.
 
 **Checkpoint #537:** candidata recuperação offline validada por recibo, exportação para destino novo, preservação do estado ativo; CI Ubuntu/Windows obrigatório. F16.3 permanece aberta (drain, arranque e rollback controlado). F12.2 aguarda prova de manutenção dos contentores isolados; F17 aguarda aceitação OSS sem custos.
+
+**Checkpoint #537/#539 (09/12/2026):** #537 integrada `71a907f`, CI PR 48339258572 verde, push 48341686069 aprovado. #539 candidata quiescência e reserva SQLite. #538 manutenção isolada, alias de daemon e testes Docker sob reserva; correção CI E0277/Rustfmt publicada. 37/44, 14/17; sete critérios permanecem abertos.
+
+**Checkpoint #538:** integrada `4f2c62b`, CI 48342490878 verde, prova Docker real aprovada; pós-merge por confirmar. #539 CI anterior 48342624329: Windows 791/0/1 incluindo as duas regressões; Ubuntu Rustfmt (dois blocos corrigidos em `34f3e64`). Novo HEAD reconciliado exige CI próprio. Checklist 37/44, 14/17.
