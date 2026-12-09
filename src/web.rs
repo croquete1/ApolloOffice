@@ -533,6 +533,7 @@ fn save_repo_settings(db: &crate::db::Db, repo: &str, b: &Value) -> rusqlite::Re
         "delete from kv where k=? or k like ?",
         rusqlite::params![format!("cired:{repo}"), format!("cired:{repo}@%")],
     )?;
+    crate::db::sync_trust_schema_version(&tx)?;
     tx.commit()?;
     crate::app::chg();
     Ok(())
@@ -2119,6 +2120,9 @@ fn import_config(a: &Ax, b: &Value, x: &Value) -> rusqlite::Result<(usize, usize
                 continue;
             }
             let v = &r[*k];
+            if *k == "trust" && !v.is_null() && !v.is_string() {
+                return Err(rusqlite::Error::InvalidQuery);
+            }
             // Impedir que valores numéricos contaminem o idioma persistido.
             if *k == "lang" && !v.is_string() {
                 continue;
@@ -2137,12 +2141,13 @@ fn import_config(a: &Ax, b: &Value, x: &Value) -> rusqlite::Result<(usize, usize
                     )?;
                 }
                 Value::String(t) if *k == "trust" => {
-                    if matches!(t.as_str(), "trusted" | "untrusted") {
-                        tx.execute(
-                            "update rp set trust=? where full=?",
-                            rusqlite::params![t, f],
-                        )?;
+                    if !matches!(t.as_str(), "trusted" | "untrusted") {
+                        return Err(rusqlite::Error::InvalidQuery);
                     }
+                    tx.execute(
+                        "update rp set trust=? where full=?",
+                        rusqlite::params![t, f],
+                    )?;
                 }
                 Value::String(t) if ["ci", "setup", "rules", "mode", "lang"].contains(k) => {
                     let t = if *k == "mode" && t != "auto" {
@@ -2187,8 +2192,15 @@ fn import_config(a: &Ax, b: &Value, x: &Value) -> rusqlite::Result<(usize, usize
             continue;
         }
         let i = |k: &str, d: i64, lo: i64, hi: i64| h[k].as_i64().unwrap_or(d).clamp(lo, hi);
+        // F12.1: a machine's accepted tiers are restored exactly; a backup
+        // from before trust tiers means "any". Anything else aborts the import.
+        let trust = match &h["trust"] {
+            Value::Null => "any".to_string(),
+            Value::String(t) if matches!(t.as_str(), "any" | "trusted" | "untrusted") => t.clone(),
+            _ => return Err(rusqlite::Error::InvalidQuery),
+        };
         tx.execute(
-            "insert into hs(id,ssh,dk,ln,ci,gb,raw,on_,t0,no,cpu) values(?,?,?,?,?,?,?,0,?,?,?)",
+            "insert into hs(id,ssh,dk,ln,ci,gb,raw,on_,t0,no,cpu,trust) values(?,?,?,?,?,?,?,0,?,?,?,?)",
             rusqlite::params![
                 id.to_string(),
                 ssh.to_string(),
@@ -2199,11 +2211,13 @@ fn import_config(a: &Ax, b: &Value, x: &Value) -> rusqlite::Result<(usize, usize
                 i("raw", 0, 0, 1),
                 now(),
                 crate::sh::head(h["no"].as_str().unwrap_or(""), 2000),
-                i("cpu", 0, 0, 256)
+                i("cpu", 0, 0, 256),
+                trust
             ],
         )?;
         nh += 1;
     }
+    crate::db::sync_trust_schema_version(&tx)?;
     tx.commit()?;
     Ok((nr, nh))
 }
@@ -3189,24 +3203,43 @@ async fn api(a: &Ax, m: &Method, p: &str, q: &str, b: Value) -> Response<Body> {
                 }
                 "set" => {
                     // Never move a repository between worker containers while
-                    // one of its jobs is running.
-                    let changes_trust = b["trust"].as_str().is_some_and(|t| {
-                        crate::sh::repo_trust(a, &r).map_or(true, |current| current != t)
-                    });
-                    if changes_trust
-                        && a.act
-                            .lock()
-                            .unwrap()
-                            .iter()
-                            .any(|e| e.split_once(' ').is_some_and(|(repo, _)| repo == r))
-                    {
-                        return er(
-                            StatusCode::CONFLICT,
-                            "trust cannot change while a job of this repository is running",
-                        );
+                    // one of its jobs is running. The check and the write share
+                    // the admission mutex, so no job can be admitted in between.
+                    enum Saved {
+                        Ok,
+                        Busy,
+                        Failed,
                     }
-                    if with_update_transition(a, || save_repo_settings(&a.db, &r, &b)).is_err() {
-                        return er(StatusCode::CONFLICT, "repository settings were not saved");
+                    let saved = with_update_transition(a, || {
+                        let changes_trust = b["trust"].as_str().is_some_and(|t| {
+                            crate::sh::repo_trust(a, &r).map_or(true, |current| current != t)
+                        });
+                        if changes_trust
+                            && a.act
+                                .lock()
+                                .unwrap()
+                                .iter()
+                                .any(|e| e.split_once(' ').is_some_and(|(repo, _)| repo == r))
+                        {
+                            return Saved::Busy;
+                        }
+                        if save_repo_settings(&a.db, &r, &b).is_ok() {
+                            Saved::Ok
+                        } else {
+                            Saved::Failed
+                        }
+                    });
+                    match saved {
+                        Saved::Ok => {}
+                        Saved::Busy => {
+                            return er(
+                                StatusCode::CONFLICT,
+                                "trust cannot change while a job of this repository is running",
+                            )
+                        }
+                        Saved::Failed => {
+                            return er(StatusCode::CONFLICT, "repository settings were not saved")
+                        }
                     }
                     a.sw.notify_one();
                     a.steward_wake.notify_one();
@@ -5549,6 +5582,117 @@ mod t {
             .execute_batch("alter table fix_attempts rename to unavailable_attempts")
             .unwrap();
         assert!(lesson_effect(&a, at).is_err());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn trust_change_and_admission_are_serialized_by_the_admission_mutex() {
+        let db = crate::db::Db::mem();
+        db.run("insert into rp(full) values('o/r')", pa![]);
+        let a = std::sync::Arc::new(crate::app::App::new(
+            db,
+            std::env::temp_dir(),
+            1,
+            "x".into(),
+        ));
+        // Hold the admission mutex as `admit` does, then admit "inside" it.
+        let guard = a.update_transition.lock().unwrap();
+        let request = {
+            let a = a.clone();
+            tokio::spawn(async move {
+                api(
+                    &a,
+                    &Method::POST,
+                    "/api/repo",
+                    "",
+                    json!({"op":"set","full":"o/r","trust":"untrusted"}),
+                )
+                .await
+                .status()
+            })
+        };
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        assert!(
+            !request.is_finished(),
+            "the trust change waits for the admission mutex"
+        );
+        a.act.lock().unwrap().insert("o/r local".into());
+        drop(guard);
+        assert_eq!(
+            request.await.unwrap(),
+            StatusCode::CONFLICT,
+            "a job admitted first blocks the move"
+        );
+        assert_eq!(crate::sh::repo_trust(&a, "o/r").unwrap(), "trusted");
+    }
+
+    #[test]
+    fn import_restores_trust_tiers_exactly_and_rejects_invalid_ones() {
+        let app = || {
+            std::sync::Arc::new(crate::app::App::new(
+                crate::db::Db::mem(),
+                std::env::temp_dir(),
+                1,
+                "x".into(),
+            ))
+        };
+        let backup = |repo_trust: Value, host_trust: Value| {
+            json!({"apollo_office":"x","set":{},
+            "repos":[{"full":"o/r","trust":repo_trust}],
+            "hosts":[{"id":"h1","ssh":"h1","dk":1,"trust":host_trust}]})
+        };
+        let a = app();
+        import(&a, &backup(json!("untrusted"), json!("untrusted"))).unwrap();
+        assert_eq!(crate::sh::repo_trust(&a, "o/r").unwrap(), "untrusted");
+        assert_eq!(
+            a.db.one("select trust from hs where id='h1'", pa![])
+                .unwrap()["trust"],
+            "untrusted"
+        );
+        assert_eq!(
+            a.db.n("pragma user_version", pa![]),
+            crate::db::UNTRUSTED_SCHEMA_VERSION,
+            "rollback guard follows the import"
+        );
+        // Pre-tier backups keep the previous behaviour.
+        let a = app();
+        import(&a, &backup(Value::Null, Value::Null)).unwrap();
+        assert_eq!(crate::sh::repo_trust(&a, "o/r").unwrap(), "trusted");
+        assert_eq!(
+            a.db.one("select trust from hs where id='h1'", pa![])
+                .unwrap()["trust"],
+            "any"
+        );
+        // Invalid tiers abort the whole import; nothing is saved.
+        for (r, h) in [
+            (json!("bogus"), Value::Null),
+            (json!(1), Value::Null),
+            (Value::Null, json!("bogus")),
+            (Value::Null, json!(true)),
+        ] {
+            let a = app();
+            assert!(import(&a, &backup(r, h)).is_err());
+            assert_eq!(a.db.n("select count(*) from rp", pa![]), 0);
+            assert_eq!(a.db.n("select count(*) from hs", pa![]), 0);
+        }
+    }
+
+    #[test]
+    fn untrusted_repositories_lock_out_binaries_without_trust_tiers() {
+        let db = crate::db::Db::mem();
+        db.run("insert into rp(full) values('o/r')", pa![]);
+        assert_eq!(db.n("pragma user_version", pa![]), 16);
+        save_repo_settings(&db, "o/r", &json!({"trust":"untrusted"})).unwrap();
+        assert_eq!(
+            db.n("pragma user_version", pa![]),
+            crate::db::UNTRUSTED_SCHEMA_VERSION,
+            "a binary that supports only schema 16 refuses this database"
+        );
+        save_repo_settings(&db, "o/r", &json!({"trust":"trusted"})).unwrap();
+        assert_eq!(
+            db.n("pragma user_version", pa![]),
+            16,
+            "no untrusted repository, rollback allowed again"
+        );
     }
 
     #[tokio::test]

@@ -173,6 +173,30 @@ create table if not exists coderabbit_cycles(repo text not null, number integer 
 ";
 
 const SCHEMA_VERSION: i64 = 16;
+/// F12.1 rollback guard: while any repository is untrusted the database is
+/// marked with this version, which binaries without trust tiers refuse to open
+/// (they would run untrusted code in the shared worker).
+pub(crate) const UNTRUSTED_SCHEMA_VERSION: i64 = 17;
+const MAX_SCHEMA_VERSION: i64 = UNTRUSTED_SCHEMA_VERSION;
+
+/// Marks the schema version from the current trust tiers, inside the caller's
+/// transaction (16 without untrusted repositories, 17 with any).
+pub(crate) fn sync_trust_schema_version(tx: &rusqlite::Transaction) -> rusqlite::Result<()> {
+    let untrusted: bool = tx.query_row(
+        "select exists(select 1 from rp where trust='untrusted')",
+        [],
+        |r| r.get(0),
+    )?;
+    tx.pragma_update(
+        None,
+        "user_version",
+        if untrusted {
+            UNTRUSTED_SCHEMA_VERSION
+        } else {
+            SCHEMA_VERSION
+        },
+    )
+}
 
 pub(crate) type CiMarkerRow = (String, String, String);
 
@@ -360,8 +384,8 @@ fn init(c: &mut Connection) -> anyhow::Result<()> {
     let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let version: i64 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
     anyhow::ensure!(
-        version <= SCHEMA_VERSION,
-        "database schema {version} is newer than supported {SCHEMA_VERSION}"
+        version <= MAX_SCHEMA_VERSION,
+        "database schema {version} is newer than supported {MAX_SCHEMA_VERSION}"
     );
     tx.execute_batch(SCH)?;
     for &(table, column, sql) in LEGACY_COLUMNS {
@@ -830,6 +854,7 @@ fn init(c: &mut Connection) -> anyhow::Result<()> {
         )?;
     }
     tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+    sync_trust_schema_version(&tx)?;
     tx.commit()?;
     Ok(())
 }
@@ -6019,7 +6044,7 @@ mod strict_db_tests {
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
         assert_eq!(version, 0);
-        c.pragma_update(None, "user_version", SCHEMA_VERSION + 1)
+        c.pragma_update(None, "user_version", MAX_SCHEMA_VERSION + 1)
             .unwrap();
         assert!(init(&mut c).is_err());
     }
