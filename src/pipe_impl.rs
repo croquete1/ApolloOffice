@@ -9966,12 +9966,12 @@ fn disk_probe_script(base: &str, gb: impl std::fmt::Display) -> String {
 }
 
 async fn disk(a: &Ax, h: &crate::sh::Ho) -> Out {
-    let probe = hx(a, &h.id, &disk_probe_script(&hb(a, h), h.gb), 300).await;
+    let probe = crate::sh::hx_maintenance(a, &h.id, &disk_probe_script(&hb(a, h), h.gb), 300).await;
     if probe.c == 0 && probe.o.lines().next() == Some("ok") {
         return probe;
     }
     disk_with(a, h, |a, id, script, timeout| async move {
-        hx(&a, &id, &script, timeout).await
+        crate::sh::hx_maintenance(&a, &id, &script, timeout).await
     })
     .await
 }
@@ -9979,7 +9979,7 @@ async fn disk(a: &Ax, h: &crate::sh::Ho) -> Out {
 /// Identifies the Docker daemon used by a configured host. Different host IDs
 /// pointing at the same local or SSH Docker target must share one reservation.
 fn docker_cache_target(a: &Ax, host: &str) -> Option<String> {
-    let configured = crate::sh::ho(a, host)?;
+    let configured = crate::sh::try_ho(a, host).ok()??;
     docker_cache_target_for(&configured)
 }
 
@@ -10052,7 +10052,7 @@ impl IdleCacheGuard {
         {
             return None;
         }
-        let configured = crate::sh::ho(a, &expected.id)?;
+        let configured = crate::sh::try_ho(a, &expected.id).ok()??;
         if configured != *expected {
             return None;
         }
@@ -10061,18 +10061,22 @@ impl IdleCacheGuard {
     }
 
     fn claim_target(a: &Ax, target: String) -> Option<Self> {
-        let active_hosts: Vec<String> = a
-            .act
-            .lock()
-            .unwrap()
-            .iter()
-            .filter_map(|claim| claim.rsplit_once(' ').map(|(_, h)| h.to_string()))
-            .collect();
-        if active_hosts
-            .iter()
-            .any(|active_host| docker_cache_target(a, active_host).as_deref() == Some(&target))
+        // A missing or unreadable host is not evidence that a running
+        // claim is on another Docker daemon. Refuse maintenance until the
+        // inventory is available; known independent targets remain eligible.
+        let hosts = crate::sh::try_hosts(a).ok()?;
         {
-            return None;
+            let active = a.act.lock().ok()?;
+            for claim in active.iter() {
+                let (repo, host) = claim.rsplit_once(' ')?;
+                if repo.is_empty() || host.is_empty() {
+                    return None;
+                }
+                let configured = hosts.iter().find(|h| h.id == host)?;
+                if docker_cache_target_for(configured).as_deref() == Some(&target) {
+                    return None;
+                }
+            }
         }
         if !a.cache_maintenance.lock().unwrap().insert(target.clone()) {
             return None;
