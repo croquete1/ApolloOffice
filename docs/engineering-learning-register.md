@@ -603,3 +603,6 @@ Lição: depois de cada merge, confirmar o run de push no SHA exato (`gh run lis
 - Métricas: separar jobs/tentativas, PR única (coorte do primeiro job retido) e custo total; consumo conhecido por recibo/modelo. Recuperação de atualização: hash ilegível não prova identidade e CLI deve respeitar transição de SQLite. Não declarar fecho adicional nem release sem CI exato e pós-merge.
 
 - Após remoção de uma integração por decisão do proprietário, reconciliar PRs concorrentes sobre a árvore atual, sem ressuscitar módulo, UI ou critérios retirados. O verde anterior não substitui CI com dependências novas e gate cargo audit.
+
+### ETXTBSY em acceptances Linux concorrentes (#554)
+- Se vários cenários de aceitação copiam o executável no processo Python multi-threaded, outro cenário pode fazer fork enquanto o destino ainda está aberto para escrita; o filho falha ao executar com `ETXTBSY`. Copiar por um processo filho concluído (`subprocess.run(["cp", "-p", "--", source, target], check=True)`) deixa a cópia fechada antes de qualquer execução concorrente. #554 aplica `stage_binary` às cinco acceptances que preparam o binário. CI pós-merge da main [48415283737](https://github.com/croquete1/ApolloOffice/actions/runs/48415283737) verde. Âmbito: fixtures de processo em Linux/Unix com `cp` disponível; não é comportamento do binário em produção.
