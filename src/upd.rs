@@ -915,10 +915,11 @@ fn remove_pending_install(dd: &Path) -> std::io::Result<()> {
         _ => {}
     }
     sync_dir(dd)?;
-    if std::fs::symlink_metadata(dd.join(PENDING_INSTALL)).is_ok() {
-        return Err(std::io::Error::other("pending update marker still present"));
+    match std::fs::symlink_metadata(dd.join(PENDING_INSTALL)) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+        Ok(_) => Err(std::io::Error::other("pending update marker still present")),
     }
-    Ok(())
 }
 
 #[derive(Debug, PartialEq)]
@@ -951,8 +952,12 @@ pub fn begin_startup(dd: &Path, me: &Path) -> std::io::Result<StartupUpdate> {
     let recovery = dd.join(&pending.recovery);
     let receipt = read_recovery_receipt(&recovery)?;
     if receipt["executable_sha256"].as_str() == Some(current.as_str()) {
-        // The new executable never ran: replacement or launch failed and
-        // the previous executable is in place. The database is untouched.
+        if pending.starts != 0 {
+            // The new executable may have migrated the database before dying.
+            // Restoring only the executable does not prove a safe rollback.
+            return Ok(StartupUpdate::RollBack);
+        }
+        // Replacement or launch failed before the new executable started.
         remove_pending_install(dd)?;
         eprintln!("unconfirmed update did not take effect; marker cleared");
         return Ok(StartupUpdate::Normal);
@@ -1079,8 +1084,10 @@ pub fn rollback_in_place(dd: &Path, me: &Path) -> std::io::Result<PathBuf> {
         "office.db-journal",
     ] {
         let path = dd.join(name);
-        if std::fs::symlink_metadata(&path).is_ok() {
-            std::fs::rename(&path, failed.join(name))?;
+        match std::fs::symlink_metadata(&path) {
+            Ok(_) => std::fs::rename(&path, failed.join(name))?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
         }
     }
     sync_dir(&failed)?;
@@ -1162,7 +1169,7 @@ pub fn install(a: &Ax) -> std::io::Result<()> {
 // tests). A failed backup must leave the executable and staged update intact.
 fn replace_verified_update(a: &Ax, bin: &[u8], f0: &Path) -> std::io::Result<()> {
     // An earlier installation must be confirmed or rolled back first.
-    if std::fs::symlink_metadata(a.dd.join(PENDING_INSTALL)).is_ok() {
+    if read_pending_install(&a.dd)?.is_some() {
         return Err(std::io::Error::other(
             "an earlier update is still unconfirmed",
         ));
@@ -1189,6 +1196,10 @@ fn replace_verified_update(a: &Ax, bin: &[u8], f0: &Path) -> std::io::Result<()>
     target.sync_all()?;
     drop(target);
     write_recovery_receipt(recovery_dir)?;
+    let receipt = read_recovery_receipt(recovery_dir)?;
+    let previous_sha = receipt["executable_sha256"]
+        .as_str()
+        .ok_or_else(|| std::io::Error::other("invalid recovery executable hash"))?;
     #[cfg(unix)]
     std::fs::File::open(recovery_dir)?.sync_all()?;
     eprintln!("recovery pair retained at {}", recovery_dir.display());
@@ -1205,12 +1216,27 @@ fn replace_verified_update(a: &Ax, bin: &[u8], f0: &Path) -> std::io::Result<()>
     };
     write_pending_install(&a.dd, &pending)?;
     let replaced = replace_executable(me, bin);
-    if replaced.is_err() && recovery_hash(me).ok().as_deref() != Some(&pending.executable_sha256) {
-        // The previous executable is still in place: nothing to confirm.
-        let _ = remove_pending_install(&a.dd);
+    if replaced.is_err() && previous_executable_confirmed(me, previous_sha) {
+        // Only positive evidence of the original executable permits clearing
+        // the marker. An unreadable or unrelated executable is uncertain.
+        remove_pending_install(&a.dd)?;
     }
     replaced?;
     let _ = std::fs::remove_file(f0);
+    Ok(())
+}
+
+fn previous_executable_confirmed(me: &Path, previous_sha: &str) -> bool {
+    recovery_hash(me).is_ok_and(|hash| hash == previous_sha)
+}
+
+/// CLI commands that open the database must not bypass pending recovery.
+pub fn ensure_no_pending_install(dd: &Path) -> std::io::Result<()> {
+    if read_pending_install(dd)?.is_some() {
+        return Err(std::io::Error::other(
+            "update recovery pending; start Apollo Office before accessing its database",
+        ));
+    }
     Ok(())
 }
 
@@ -2014,6 +2040,33 @@ mod t {
         assert_eq!(std::fs::read(&me).unwrap(), b"new executable");
         drop(a);
         (data, me)
+    }
+
+    #[test]
+    fn only_a_verified_previous_executable_allows_marker_retirement() {
+        let (root, _guard) = pending_fixture("previous-identity");
+        let (data, me) = install_fixture(&root);
+        let previous_sha = hex::encode(Sha256::digest(b"old executable"));
+        assert!(!previous_executable_confirmed(&me, &previous_sha));
+        std::fs::remove_file(&me).unwrap();
+        assert!(!previous_executable_confirmed(&me, &previous_sha));
+        assert!(ensure_no_pending_install(&data).is_err());
+        std::fs::write(&me, b"unrelated executable").unwrap();
+        assert!(!previous_executable_confirmed(&me, &previous_sha));
+        std::fs::write(&me, b"old executable").unwrap();
+        assert!(previous_executable_confirmed(&me, &previous_sha));
+        assert_eq!(begin_startup(&data, &me).unwrap(), StartupUpdate::Normal);
+        assert!(ensure_no_pending_install(&data).is_ok());
+    }
+
+    #[test]
+    fn previous_binary_after_unconfirmed_start_still_requires_database_rollback() {
+        let (root, _guard) = pending_fixture("previous-after-start");
+        let (data, me) = install_fixture(&root);
+        assert_eq!(begin_startup(&data, &me).unwrap(), StartupUpdate::Pending);
+        std::fs::write(&me, b"old executable").unwrap();
+        assert_eq!(begin_startup(&data, &me).unwrap(), StartupUpdate::RollBack);
+        assert_eq!(pending(&data).starts, 1);
     }
 
     fn pending(data: &Path) -> PendingInstall {
