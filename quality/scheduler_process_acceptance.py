@@ -7,7 +7,6 @@ from contextlib import closing
 import http.client
 import json
 from pathlib import Path
-import shutil
 import shlex
 import socket
 import subprocess
@@ -20,6 +19,17 @@ from watcher_process_acceptance import (
     isolated_network,
     running,
 )
+
+
+def stage_binary(source, target):
+    """Copy the daemon binary in a child process.
+
+    A write descriptor held by this multi-threaded process can be inherited by
+    a concurrent fork in another scenario; exec of the copy then fails with
+    ETXTBSY ("Text file busy"). cp owns the only write descriptor and has
+    exited before the copy runs.
+    """
+    subprocess.run(["cp", "-p", "--", str(source), str(target)], check=True)
 
 
 def snapshot(root):
@@ -51,7 +61,7 @@ def scenario(source_binary):
     with acceptance_directory(prefix="apollo-scheduler-") as directory:
         root = Path(directory)
         binary = root / "apollo-office"
-        shutil.copy2(source_binary, binary)
+        stage_binary(source_binary, binary)
         home = root / "home"
         home.mkdir()
         gh = root / "gh"
@@ -166,7 +176,7 @@ def lane_deferral_scenario(source_binary):
     with acceptance_directory(prefix="apollo-lane-deferral-") as directory:
         root = Path(directory)
         binary = root / "apollo-office"
-        shutil.copy2(source_binary, binary)
+        stage_binary(source_binary, binary)
         home = root / "home"
         home.mkdir()
         gh = root / "gh"
@@ -305,7 +315,7 @@ def publication_recovery_scenario(source_binary, unknown_number=False):
     with acceptance_directory(prefix="apollo-publication-recovery-") as directory:
         root = Path(directory)
         binary = root / "apollo-office"
-        shutil.copy2(source_binary, binary)
+        stage_binary(source_binary, binary)
         home = root / "home"
         home.mkdir()
         gh = root / "gh"
@@ -428,7 +438,7 @@ def startup_recovery_scenario(source_binary):
     with acceptance_directory(prefix="apollo-startup-recovery-") as directory:
         root = Path(directory)
         binary = root / "apollo-office"
-        shutil.copy2(source_binary, binary)
+        stage_binary(source_binary, binary)
         (root / "home").mkdir()
         env = {"PATH": "/usr/bin:/bin", "HOME": str(root / "home"),
                "APOLLO_OFFICE_FAST": "1", "APOLLO_OFFICE_GH": "/bin/false",
@@ -525,7 +535,7 @@ def profile_scenario(source_binary):
     with acceptance_directory(prefix="apollo-profiles-") as directory:
         root = Path(directory)
         binary = root / "apollo-office"
-        shutil.copy2(source_binary, binary)
+        stage_binary(source_binary, binary)
         (root / "home").mkdir()
         gh = root / "gh"
         gh.write_text("#!/bin/sh\ncase \"$1 $2\" in\n"
@@ -635,7 +645,7 @@ def quota_policy_scenario(source_binary):
     with acceptance_directory(prefix="apollo-quota-policy-") as directory:
         root = Path(directory)
         binary = root / "apollo-office"
-        shutil.copy2(source_binary, binary)
+        stage_binary(source_binary, binary)
         (root / "home").mkdir()
         codex = root / "codex"
         response_file = root / "quota.json"
@@ -753,7 +763,7 @@ def report_admission_scenario(source_binary):
     with acceptance_directory(prefix="apollo-report-admission-") as directory:
         root = Path(directory)
         binary = root / "apollo-office"
-        shutil.copy2(source_binary, binary)
+        stage_binary(source_binary, binary)
         (root / "home").mkdir()
         env = {"PATH": "/usr/bin:/bin", "HOME": str(root / "home"),
                "APOLLO_OFFICE_FAST": "1", "APOLLO_OFFICE_GH": "/bin/false",

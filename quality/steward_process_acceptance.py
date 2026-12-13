@@ -10,7 +10,6 @@ from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
-import shutil
 import subprocess
 import sys
 import time
@@ -29,6 +28,17 @@ HEAD = "c" * 40
 PREVIOUS_BASE = "d" * 40
 KEY = "steward:update:o/r#1"
 ERROR = "steward:merge_error:o/r"
+
+
+def stage_binary(source, target):
+    """Copy the daemon binary in a child process.
+
+    A write descriptor held by this multi-threaded process can be inherited by
+    a concurrent fork in another scenario; exec of the copy then fails with
+    ETXTBSY ("Text file busy"). cp owns the only write descriptor and has
+    exited before the copy runs.
+    """
+    subprocess.run(["cp", "-p", "--", str(source), str(target)], check=True)
 
 
 def fake_gh():
@@ -143,7 +153,7 @@ def scenario(source_binary, submit=False):
     with acceptance_directory(prefix="apollo-steward-") as directory:
         root = Path(directory)
         binary = root / "apollo-office"
-        shutil.copy2(source_binary, binary)
+        stage_binary(source_binary, binary)
         home = root / "home"
         home.mkdir()
         gh = root / "gh"
