@@ -438,9 +438,6 @@ fn save_repo_settings(db: &crate::db::Db, repo: &str, b: &Value) -> rusqlite::Re
         ("local_merge", 0),
         ("steward_repair", 0),
         ("steward_close", 0),
-        ("coderabbit_free_confirmed", 0),
-        ("coderabbit_review", 0),
-        ("coderabbit_repair", 0),
         ("auto_recover_drops", 0),
         ("maxo", 1),
         ("maxd", 1),
@@ -472,34 +469,10 @@ fn save_repo_settings(db: &crate::db::Db, repo: &str, b: &Value) -> rusqlite::Re
                     .or(v.as_i64())
                     .unwrap_or(0)
                     .clamp(0, 1);
-                if k == "on_" {
-                    tx.execute(
-                        "update rp set coderabbit_epoch=coderabbit_epoch + case when on_<>?1 then 1 else 0 end,coderabbit_review_since=case when on_<>?1 and ?1=1 and coderabbit_review=1 and coderabbit_free_confirmed=1 then ?2 else coderabbit_review_since end,on_=?1 where full=?3",
-                        rusqlite::params![x, now(), repo],
-                    )?;
-                } else if k == "coderabbit_review" {
-                    let at = now();
-                    tx.execute(
-                        "update rp set coderabbit_epoch=coderabbit_epoch + case when coderabbit_review<>? then 1 else 0 end,coderabbit_review_since=case when coderabbit_review<>? and ?=1 and on_=1 and coderabbit_free_confirmed=1 then ? else coderabbit_review_since end,coderabbit_review=? where full=?",
-                        rusqlite::params![x, x, x, at, x, repo],
-                    )?;
-                } else if k == "coderabbit_free_confirmed" {
-                    let at = now();
-                    tx.execute(
-                        "update rp set coderabbit_epoch=coderabbit_epoch + case when coderabbit_free_confirmed<>? then 1 else 0 end,coderabbit_review_since=case when coderabbit_free_confirmed<>? and ?=1 and on_=1 and coderabbit_review=1 then ? else coderabbit_review_since end,coderabbit_free_confirmed=? where full=?",
-                        rusqlite::params![x, x, x, at, x, repo],
-                    )?;
-                } else if k == "coderabbit_repair" {
-                    tx.execute(
-                        "update rp set coderabbit_epoch=coderabbit_epoch + case when coderabbit_repair<>? then 1 else 0 end,coderabbit_repair=? where full=?",
-                        rusqlite::params![x, x, repo],
-                    )?;
-                } else {
-                    tx.execute(
-                        &format!("update rp set {k}=? where full=?"),
-                        rusqlite::params![x, repo],
-                    )?;
-                }
+                tx.execute(
+                    &format!("update rp set {k}=? where full=?"),
+                    rusqlite::params![x, repo],
+                )?;
             }
             1 => {
                 let x = v.as_i64().unwrap_or(3).clamp(0, 10000);
@@ -2019,9 +1992,6 @@ const RPF: &[&str] = &[
     "local_merge",
     "steward_repair",
     "steward_close",
-    "coderabbit_free_confirmed",
-    "coderabbit_review",
-    "coderabbit_repair",
     "auto_recover_drops",
     "maxo",
     "maxd",
@@ -2111,19 +2081,13 @@ fn import_config(a: &Ax, b: &Value, x: &Value) -> rusqlite::Result<(usize, usize
             continue;
         }
         tx.execute(
-            "insert into rp(full,t0,coderabbit_epoch) values(?,?,?)",
-            rusqlite::params![f, now(), now()],
+            "insert into rp(full,t0) values(?,?)",
+            rusqlite::params![f, now()],
         )?;
         for k in RPF {
-            // External review requests, autonomous repair and automatic closing
-            // must be enabled explicitly on each installation after importing a backup.
-            if matches!(
-                *k,
-                "coderabbit_free_confirmed"
-                    | "coderabbit_review"
-                    | "coderabbit_repair"
-                    | "steward_close"
-            ) {
+            // Automatic closing must be enabled explicitly on each
+            // installation after importing a backup.
+            if *k == "steward_close" {
                 continue;
             }
             let v = &r[*k];
@@ -2939,9 +2903,6 @@ fn steward_report(a: &Ax, repo: &str) -> Value {
     if let Some(prs) = report["prs"].as_array_mut() {
         for pr in prs {
             let number = pr["number"].as_i64().unwrap_or(0);
-            pr["coderabbit_previous"] = crate::coderabbit::previous(&a.db, repo, number);
-            pr["coderabbit_request"] = crate::coderabbit::request_history(&a.db, repo, number);
-            pr["coderabbit_findings"] = crate::coderabbit::finding_status(&a.db, repo, number);
             let latest = jobs.iter().find(|j| j["pr"].as_i64() == Some(number));
             pr["recheck"] = latest.map(|job| {
                 let expected_head = job["d"]["expected_head"].as_str().unwrap_or("");
@@ -3200,9 +3161,10 @@ async fn api(a: &Ax, m: &Method, p: &str, q: &str, b: Value) -> Response<Body> {
                     let r = mt["full"].as_str().unwrap_or(&r).to_string();
                     let (c, s) = crate::gh::detect(&r).await;
                     if a.db.run(
-                        "insert or ignore into rp(full,ci,setup,mode,t0,coderabbit_epoch) values(?,?,?,?,?,?)",
-                        pa![r.clone(), c.clone(), s.clone(), "ask".to_string(), now(), now()],
-                    ) < 0 {
+                        "insert or ignore into rp(full,ci,setup,mode,t0) values(?,?,?,?,?)",
+                        pa![r.clone(), c.clone(), s.clone(), "ask".to_string(), now()],
+                    ) < 0
+                    {
                         return er(StatusCode::CONFLICT, "repository was not added");
                     }
                     a.sw.notify_one();
@@ -3447,38 +3409,6 @@ async fn api(a: &Ax, m: &Method, p: &str, q: &str, b: Value) -> Response<Body> {
             match crate::prov::test(a, &md).await {
                 Ok(t) => js(json!({"ok": true, "m": t})),
                 Err(e) => js(json!({"ok": false, "m": crate::wk::errm(&e)})),
-            }
-        }
-        ("POST", "/api/steward/coderabbit") => {
-            let repo = b["repo"].as_str().unwrap_or("");
-            let number = b["number"].as_i64().unwrap_or(0);
-            let head = b["head"].as_str().unwrap_or("");
-            if !crate::coderabbit::valid_scope(repo, number, head) {
-                return er(StatusCode::BAD_REQUEST, "invalid observation scope");
-            }
-            // Limit manual reads to PRs actually present in the current Steward snapshot.
-            let report = a.db.kg(&format!("steward:{repo}"));
-            if !report["prs"].as_array().is_some_and(|rows| {
-                rows.iter()
-                    .any(|pr| pr["number"].as_i64() == Some(number) && pr["head_sha"] == head)
-            }) {
-                return er(StatusCode::CONFLICT, "refresh Steward before observing");
-            }
-            let Ok(ticket) = crate::coderabbit::reserve(&a.db, repo, number) else {
-                return er(StatusCode::CONFLICT, "observation unavailable");
-            };
-            match crate::coderabbit::observe(repo, number, head).await {
-                Ok(value) => match crate::coderabbit::save(&a.db, repo, number, &ticket, &value) {
-                    Ok(true) => js(value),
-                    _ => js(json!({"state":"unavailable","head":head})),
-                },
-                Err(error) if error == crate::coderabbit::RATE_LIMITED => {
-                    js(json!({"state":"rate_limited","head":head}))
-                }
-                Err(error) if error == crate::coderabbit::OBSERVATION_BUSY => {
-                    js(json!({"state":"busy","head":head}))
-                }
-                Err(_) => js(json!({"state":"unavailable","head":head})),
             }
         }
         ("GET", "/api/steward") => js(json!({
@@ -6297,140 +6227,18 @@ mod t {
         assert_eq!(db.n("select count(*) from kv", pa![]), 1);
     }
 
-    #[tokio::test]
-    async fn steward_route_distinguishes_invalid_coderabbit_history_from_absence() {
-        let db = crate::db::Db::mem();
-        db.run("insert into rp(full,on_) values('o/r',1)", pa![]);
-        let head = "a".repeat(40);
-        db.ks(
-            "steward:o/r",
-            &json!({"prs":[{"number":1,"head_sha":head},{"number":2,"head_sha":head}]}),
-        );
-        let ticket = crate::coderabbit::reserve(&db, "o/r", 1).unwrap();
-        let value = json!({"head":head,"state":"pending"});
-        assert!(crate::coderabbit::save(&db, "o/r", 1, &ticket, &value).unwrap());
-        let a = std::sync::Arc::new(crate::app::App::new(
-            db,
-            std::env::temp_dir(),
-            1,
-            "x".into(),
-        ));
-        let read = |app: Ax| async move {
-            let response = api(&app, &Method::GET, "/api/steward", "", Value::Null).await;
-            assert_eq!(response.status(), StatusCode::OK);
-            let bytes = to_bytes(response.into_body(), 262144).await.unwrap();
-            serde_json::from_slice::<Value>(&bytes).unwrap()
-        };
-        let report = read(a.clone()).await;
-        assert_eq!(
-            report["repos"][0]["report"]["prs"][0]["coderabbit_previous"]["observation"],
-            value
-        );
-        assert!(report["repos"][0]["report"]["prs"][1]["coderabbit_previous"].is_null());
-        let raw = format!(
-            r#"{{"ticket":"{ticket}","checked_at":1,"observation":{{"head":"{head}","state":"pending","state":"skipped"}}}}"#
-        );
-        a.db.0
-            .lock()
-            .unwrap()
-            .execute(
-                "update kv set v=? where k='coderabbit:observation:o/r#1'",
-                [raw],
-            )
-            .unwrap();
-        let report = read(a.clone()).await;
-        assert_eq!(
-            report["repos"][0]["report"]["prs"][0]["coderabbit_previous"],
-            json!({"state":"unavailable"})
-        );
-        assert!(report["repos"][0]["report"]["prs"][1]["coderabbit_previous"].is_null());
-    }
-
-    #[tokio::test]
-    async fn coderabbit_route_reports_busy_without_remote_request() {
+    #[test]
+    fn removed_coderabbit_settings_cannot_be_enabled() {
         let db = crate::db::Db::mem();
         db.run("insert into rp(full) values('o/r')", pa![]);
-        let head = "a".repeat(40);
-        db.ks(
-            "steward:o/r",
-            &json!({"prs":[{"number":1,"head_sha":head}]}),
-        );
-        let a = std::sync::Arc::new(crate::app::App::new(
-            db,
-            std::env::temp_dir(),
-            1,
-            "x".into(),
-        ));
-        let _permits = crate::coderabbit::OBSERVATIONS
-            .acquire_many(2)
-            .await
-            .unwrap();
-        let response = api(
-            &a,
-            &Method::POST,
-            "/api/steward/coderabbit",
-            "",
-            json!({"repo":"o/r","number":1,"head":head}),
-        )
-        .await;
-        assert_eq!(response.status(), StatusCode::OK);
-        let bytes = to_bytes(response.into_body(), 4096).await.unwrap();
-        let value: Value = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(value["state"], "busy");
-        assert_eq!(value["head"], head);
-    }
-
-    #[test]
-    fn repository_reactivation_starts_new_review_eligibility_window() {
-        let db = crate::db::Db::mem();
-        db.run(
-            "insert into rp(full,on_,coderabbit_review,coderabbit_free_confirmed,coderabbit_review_since) values('o/r',1,1,1,100)",
-            pa![],
-        );
-        save_repo_settings(&db, "o/r", &json!({"on_":false})).unwrap();
-        let row = db.one("select * from rp where full='o/r'", pa![]).unwrap();
-        assert_eq!(row["coderabbit_review_since"], 100);
-        let before = now();
-        save_repo_settings(&db, "o/r", &json!({"on_":true})).unwrap();
-        let row = db.one("select * from rp where full='o/r'", pa![]).unwrap();
-        assert!(row["coderabbit_review_since"].as_i64().unwrap() >= before);
-        save_repo_settings(&db, "o/r", &json!({"on_":true})).unwrap();
-        let unchanged = db.one("select * from rp where full='o/r'", pa![]).unwrap();
-        assert_eq!(
-            row["coderabbit_review_since"],
-            unchanged["coderabbit_review_since"]
-        );
-        assert_eq!(row["coderabbit_epoch"], unchanged["coderabbit_epoch"]);
-    }
-
-    #[test]
-    fn repo_settings_rollback_preserves_activation_and_confirmation() {
-        let db = crate::db::Db::mem();
-        db.0.lock().unwrap().execute(
-            "insert into rp(full,coderabbit_review,coderabbit_free_confirmed,coderabbit_epoch,coderabbit_review_since) values('o/r',1,1,7,100)",
-            [],
-        ).unwrap();
-        db.0.lock().unwrap().execute_batch(
-            "create trigger fail_review before update of coderabbit_review on rp begin select raise(abort,'injected'); end;",
-        ).unwrap();
-        let changes = json!({"coderabbit_free_confirmed":false,"coderabbit_review":false});
-        assert!(save_repo_settings(&db, "o/r", &changes).is_err());
-        let state = db.one("select * from rp where full='o/r'", pa![]).unwrap();
-        assert_eq!(state["coderabbit_free_confirmed"], 1);
-        assert_eq!(state["coderabbit_review"], 1);
-        assert_eq!(state["coderabbit_epoch"], 7);
-        assert_eq!(state["coderabbit_review_since"], 100);
-        db.0.lock()
-            .unwrap()
-            .execute_batch("drop trigger fail_review")
-            .unwrap();
+        let changes = json!({"coderabbit_free_confirmed":true,"coderabbit_review":true,"coderabbit_repair":true,"lang":"pt-PT"});
         save_repo_settings(&db, "o/r", &changes).unwrap();
         let state = db.one("select * from rp where full='o/r'", pa![]).unwrap();
+        assert_eq!(state["lang"], "pt-PT");
         assert_eq!(state["coderabbit_free_confirmed"], 0);
         assert_eq!(state["coderabbit_review"], 0);
-        assert_eq!(state["coderabbit_epoch"], 9);
+        assert_eq!(state["coderabbit_repair"], 0);
     }
-
     #[test]
     fn repository_language_and_steward_close_are_saved() {
         let db = crate::db::Db::mem();

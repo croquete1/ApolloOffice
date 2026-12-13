@@ -153,17 +153,12 @@ async fn guard_batches(
     from: &str,
     job: Option<i64>,
     repo: Option<&str>,
-    partial: bool,
 ) -> R<Value> {
     let mut r = json!({});
     for c in xs.chunks(10) {
         a.flow(from, "guard", "check");
-        let v = match guard1(a, c.to_vec(), job, repo, 0).await {
-            Ok(value) => value,
-            Err(error) if partial && guard_unreadable(&error) => continue,
-            Err(error) => return Err(error),
-        };
-        if !partial && c.iter().any(|(id, _)| !v[id]["inj"].is_boolean()) {
+        let v = guard1(a, c.to_vec(), job, repo, 0).await?;
+        if c.iter().any(|(id, _)| !v[id]["inj"].is_boolean()) {
             return Err(X::E(GUARD_UNREADABLE.into()));
         }
         for (k, x) in v.as_object().cloned().unwrap_or_default() {
@@ -175,7 +170,7 @@ async fn guard_batches(
 }
 
 pub async fn guard(a: &Ax, xs: Vec<(String, String)>, from: &str, job: Option<i64>) -> R<Value> {
-    guard_batches(a, xs, from, job, None, false).await
+    guard_batches(a, xs, from, job, None).await
 }
 
 pub(crate) async fn guard_repo(
@@ -184,17 +179,7 @@ pub(crate) async fn guard_repo(
     from: &str,
     repo: &str,
 ) -> R<Value> {
-    guard_batches(a, xs, from, None, Some(repo), false).await
-}
-
-// CodeRabbit routing treats missing verdicts as unavailable, never as approval.
-pub(crate) async fn guard_partial(
-    a: &Ax,
-    xs: Vec<(String, String)>,
-    from: &str,
-    repo: &str,
-) -> R<Value> {
-    guard_batches(a, xs, from, None, Some(repo), true).await
+    guard_batches(a, xs, from, None, Some(repo)).await
 }
 
 #[cfg(test)]

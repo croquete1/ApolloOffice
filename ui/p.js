@@ -131,12 +131,6 @@
         <label>Pull requests</label><select name="mode"><option value="ask" ${r.mode !== "auto" ? "selected" : ""}>wait for my approval</option><option value="auto" ${r.mode === "auto" ? "selected" : ""}>submit automatically</option></select>
         <label>Encaminhar revisões para correção</label>${tg("steward_repair", r.steward_repair, "Criar trabalhos de revisão apenas para PRs próprias com pedidos humanos validados")}
         <div class="hint">Desligado por defeito. Requer pedido CHANGES_REQUESTED no HEAD atual, autor com permissões, Guard aprovado, ausência de duplicações e de trabalho de revisão pendente. Encaminha para o Fixer e os gates habituais; não faz merge.</div>
-        <label>Elegibilidade CodeRabbit OSS gratuita confirmada</label>${tg("coderabbit_free_confirmed", r.coderabbit_free_confirmed, "confirmar o plano Free OSS e pay-as-you-go desligado")}
-        <div class="hint">Desligado por defeito. É uma confirmação explícita do proprietário; o Apollo Office não verifica a faturação nem a quota global da conta CodeRabbit. Ative apenas quando a conta mostrar elegibilidade Free OSS e os produtos pagos estiverem desligados.</div>
-        <label>Pedidos de revisão CodeRabbit OSS</label>${tg("coderabbit_review", r.coderabbit_review, "pedir revisão CodeRabbit OSS em PRs públicas elegíveis")}
-        <div class="hint">Desligado por defeito e bloqueado até a confirmação Free OSS acima estar ativa. Usa apenas o comando GitHub @coderabbitai review em PRs públicas, com limite local Apollo Office de 3 pedidos por hora e 2 por PR. Outros pedidos CodeRabbit ficam fora deste limite local. Nunca chama Agent, scans on-demand pagos ou autofix.</div>
-        <label>Encaminhar findings CodeRabbit para o Fixer</label>${tg("coderabbit_repair", r.coderabbit_repair, "enviar findings atuais e validados do CodeRabbit para o Fixer")}
-        <div class="hint">Desligado por defeito. Exige identidade exata do bot, comentário inline no HEAD atual e aprovação do Guard; mantém Fixer, testes/CI e Reviewer independente. Limita a dois ciclos por PR e nunca faz merge. O Fixer pode consumir a quota/custo do modelo configurado.</div>
         <label>Fechar PRs substituídas</label>${tg("steward_close", r.steward_close, "Fechar automaticamente PRs próprias já substituídas")}
         <div class="hint">Desligado por defeito. Só fecha uma PR sua quando outra PR sua, para a branch principal, já foi integrada e fechou a mesma issue. Confirma o estado atual no GitHub e deixa um comentário com a PR que a substituiu.</div>
         <label>Integração automática (restrita)</label>${tg("auto_merge", r.auto_merge, "Integrar PRs elegíveis após verificar os requisitos")}
@@ -619,19 +613,20 @@
     const arr = (v) => Array.isArray(v) ? v.filter((x) => x && typeof x === "object") : [];
     const table = (h, rows) => `<div class="tw"><table class="tb"><tr>${h.map((x) => `<th class="${x[1] || ""}">${x[0]}</th>`).join("")}</tr>${rows.join("")}</table></div>`;
     const win = (label, x) => {
-      const rows = arr(x.by_repo_model), phases = arr(x.phases);
+      const rows = arr(x.by_repo_model), phases = arr(x.phases), consumption = arr(x.consumption_by_repo_model);
       const obj = (v) => v && typeof v === "object" && !Array.isArray(v) ? v : {};
       const hist = obj(x.phase_history), open = obj(x.jobs_in_open_phase);
       const repos = [...new Set([...Object.keys(hist), ...Object.keys(open)])].sort();
       const coverage = repos.length ? table([["Projeto"], ["Histórico completo", "n"], ["Parcial", "n"], ["Sem histórico", "n"], ["Em fase aberta", "n"]], repos.map((r) => { const h = obj(hist[r]); return `<tr><td>${esc(r)}</td><td class="n">${n(h.complete)}</td><td class="n">${n(h.partial)}</td><td class="n">${n(h.none)}</td><td class="n">${n(open[r])}</td></tr>`; })) : "";
       if (!rows.length) return `<div class="empty">${label}: sem jobs.</div>`;
-      return `<h5>${label} · ${n(x.days)} dias</h5>` + table([["Projeto"], ["Modelo"], ["Jobs", "n"], ["1.ª passagem", "n"], ["Integrados/decididos", "n"], ["PR desconhecido", "n"], ["Taxa de merge", "n"], ["Validadas/30 d", "n"], ["Pago/validada", "n"], ["Subscrição/validada", "n"], ["Custo desconhecido", "n"]],
+      return `<h5>${label} · ${n(x.days)} dias</h5>` + table([["Projeto"], ["Modelo candidato/coorte"], ["Jobs", "n"], ["1.ª passagem", "n"], ["PRs únicas integradas/decididas", "n"], ["PR desconhecido", "n"], ["Taxa de merge", "n"], ["Validadas/30 d", "n"], ["Pago total/PR validada", "n"], ["Subscrição total/PR validada", "n"], ["Custo desconhecido", "n"]],
         rows.map((r) => { const f = r.first_pass || {}, p = r.prs || {}, c = r.cost || {}; return `<tr><td>${esc(r.repo)}</td><td>${esc(r.model)}</td><td class="n">${n(r.jobs)}</td><td class="n">${n(f.accepted)}/${n(f.samples)} · ${pct(f.rate)}</td><td class="n">${n(p.merged)}/${n(p.decided)} (${n(p.open)} abertos)</td><td class="n">${n(p.unknown_state)}</td><td class="n">${pct(p.merge_rate)}</td><td class="n">${num(r.validated_per_30d) == null ? "–" : r.validated_per_30d.toFixed(1)}</td><td class="n">${usd(c.paid_usd_per_validated_fix)}</td><td class="n">${usd(c.subscription_value_usd_per_validated_fix)}</td><td class="n">${n(c.validated_with_unknown_cost)}</td></tr>`; }))
+        + (consumption.length ? `<h5>Consumo conhecido por modelo do recibo</h5>` + table([["Projeto"], ["Modelo"], ["Recibos", "n"], ["Desconhecidos", "n"], ["Pago conhecido", "n"], ["Valor subscrição conhecido", "n"]], consumption.map((r) => `<tr><td>${esc(r.repo)}</td><td>${esc(r.model)}</td><td class="n">${n(r.receipts)}</td><td class="n">${n(r.unknown_receipts)}</td><td class="n">${usd(r.known_paid_usd)}</td><td class="n">${usd(r.known_subscription_value_usd)}</td></tr>`)) : `<div class="empty">Sem recibos de consumo disponíveis.</div>`)
         + (phases.length ? table([["Projeto"], ["Fase"], ["Amostras", "n"], ["Mediana", "n"], ["Média", "n"]], phases.map((p) => `<tr><td>${esc(p.repo)}</td><td>${esc(p.phase)}</td><td class="n">${n(p.samples)}</td><td class="n">${sec(p.median_ms)}</td><td class="n">${sec(p.avg_ms)}</td></tr>`)) : '<div class="empty">Sem durações de fase registadas.</div>') + coverage;
     };
     const d = m.comparison || {};
     const diff = (v) => num(v) == null ? "amostras insuficientes" : (v >= 0 ? "+" : "") + Math.round(v * 100) + " p.p.";
-    return head + win("Baseline", m.baseline) + win("Atual", m.current) + `<div class="hint">Atual − baseline (mín. ${n(d.min_samples)} amostras por janela): 1.ª passagem ${diff(d.first_pass_rate)}, merge ${diff(d.merge_rate)}. Diferença observada, não efeito causal. A 1.ª passagem conta para o modelo da primeira tentativa; jobs, PRs e custos para o modelo cuja proposta foi aceite. PRs sem estado conhecido não contam como abertos. Histórico parcial: job anterior ao registo de fases, sem início conhecido da primeira fase. O custo por correção validada só conta PRs integrados com custo completo; os restantes são desconhecidos. Fases abertas e jobs sem histórico de fases não entram nas durações.</div></div>`;
+    return head + win("Baseline", m.baseline) + win("Atual", m.current) + `<div class="hint">Atual − baseline (mín. ${n(d.min_samples)} amostras por janela): 1.ª passagem ${diff(d.first_pass_rate)}, merge ${diff(d.merge_rate)}. Diferença observada, não efeito causal. A 1.ª passagem conta para o modelo da primeira tentativa. PRs únicas pertencem à janela do primeiro job retido; modelos candidatos distintos ficam no grupo mixed. O custo por PR inclui todas as tentativas dos jobs associados, não apenas o modelo vencedor. O consumo conhecido por modelo provém dos recibos dos jobs da janela, com desconhecidos à parte. PRs sem estado conhecido não contam como abertos. Histórico parcial: job anterior ao registo de fases, sem início conhecido da primeira fase. O custo por correção validada só conta PRs integrados com custo completo; os restantes são desconhecidos. Fases abertas e jobs sem histórico de fases não entram nas durações.</div></div>`;
   };
   const costs = async () => {
     const c = await get("/api/cost");
@@ -958,10 +953,6 @@
             <div class="hint">Prioridade P${esc(String(p.priority ?? 9))} · Estado: ${esc(p.state)} · CI: ${esc(p.checks)} · Revisão: ${esc(p.review || "não verificada")}</div>
             <div class="hint">HEAD ${esc(shortSha(p.head_sha))} · base ${esc(p.base || "?")} @ ${esc(shortSha(p.base_sha))} · atualizada: ${esc(p.updated_at ? new Date(p.updated_at).toLocaleString("pt-PT") : "n/d")}</div>
             <div class="hint">Próximo passo: ${esc(p.next_action || "Rever PR")}</div>
-            ${p.coderabbit_previous?.state === "unavailable" ? '<div class="warn">Histórico CodeRabbit indisponível — não é possível confirmar a última consulta.</div>' : p.coderabbit_previous?.observation ? `<div class="hint">Última consulta CodeRabbit (histórico, não validada agora): ${esc(new Date(p.coderabbit_previous.checked_at).toLocaleString("pt-PT"))} · HEAD ${esc(shortSha(p.coderabbit_previous.observation.head))} · ${p.coderabbit_previous.observation.head === p.head_sha ? "mesmo HEAD" : "HEAD anterior"}</div>` : ""}
-            ${p.coderabbit_request?.latest ? `<div class="hint">Pedido CodeRabbit OSS: ${esc(({sent:"enviado",sending:"em curso",uncertain:"incerto — verifique o GitHub",cancelled:"cancelado"})[p.coderabbit_request.latest.status] || "estado desconhecido")} · HEAD ${esc(shortSha(p.coderabbit_request.latest.head))} · não equivale a aprovação</div>` : ""}
-            ${p.coderabbit_findings?.summary?.length ? `<div class="hint">Findings CodeRabbit (histórico de todos os HEADs): ${p.coderabbit_findings.summary.map((item) => `${esc(String(item.n))} ${esc(item.severity)} · ${esc(item.state)}${item.job_state ? `/${esc(item.job_state)}` : ""}`).join("; ")} · sugestão consultiva</div>` : ""}
-            <div class="acts"><button type="button" data-cr-repo="${esc(repo)}" data-cr-number="${esc(p.number)}" data-cr-head="${esc(p.head_sha)}">Consultar CodeRabbit</button><span class="hint" role="status"></span></div>
             ${p.recheck ? `<div class="hint">Revalidação #${esc(String(p.recheck.id))}: ${esc(p.recheck.state)} · ${esc(elapsed(p.recheck.age_ms))} · HEAD/base: ${p.recheck.matches_head && p.recheck.matches_base ? "atuais" : "desatualizados"}${p.recheck.why ? " · " + esc(p.recheck.why) : ""}</div>` : ""}
             ${p.branch_update ? `<div class="${p.branch_update.status === "error" || p.branch_update.status === "blocked" ? "warn" : "hint"}">Atualização da branch: ${esc(p.branch_update.message || p.branch_update.error || p.branch_update.status)} · ${esc(p.branch_update.status)}</div>` : ""}
             ${p.overlaps?.length ? `<div class="hint bad2">Ficheiros em comum com: #${p.overlaps.map(Number).join(", #")}</div>` : ""}
@@ -970,33 +961,6 @@
       </div></div>`;
     }).join("") || '<div class="empty">Não existem repositórios ativos.</div>'}`;
     B.querySelector("#steRefresh").onclick = steward;
-    for (const button of B.querySelectorAll("[data-cr-repo]")) {
-      button.onclick = async () => {
-        if (button.disabled) return;
-        button.disabled = true;
-        const status = button.nextElementSibling;
-        status.textContent = "A consultar evidência no GitHub…";
-        try {
-          const head = button.dataset.crHead;
-          const result = await post({repo:button.dataset.crRepo,number:Number(button.dataset.crNumber),head}, "/api/steward/coderabbit");
-          if (!button.isConnected || cur !== "steward" || dr.hidden) return;
-          const labels = {
-            observed_current:"Evidência de revisão no HEAD indicado",
-            stale:"Evidência de revisão desatualizada",
-            not_observed:"Nenhuma evidência observada",
-            unknown:"Cobertura não confirmada",
-            pending:"Revisão em processamento",
-            skipped:"Revisão não executada",
-            rate_limited:"Limite de consultas GitHub atingido; tente mais tarde",
-            busy:"Capacidade de consulta ocupada; tente mais tarde",
-            unavailable:"Consulta indisponível ou PR alterada"
-          };
-          status.textContent = (result.head === head && Object.hasOwn(labels,result.state) ? labels[result.state] : labels.unavailable) + " · não equivale a aprovação";
-        } catch {
-          if (button.isConnected) status.textContent = "Consulta indisponível";
-        } finally { button.disabled = false; }
-      };
-    }
   };
   A.steward = steward;
 

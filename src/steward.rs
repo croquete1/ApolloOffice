@@ -1789,8 +1789,6 @@ async fn route_tracked_rebases(a: &Ax, repo: &str, listed: &[Value]) -> Result<(
 struct ScanPolicy {
     merge_enabled: bool,
     repair_enabled: bool,
-    coderabbit_request_enabled: bool,
-    coderabbit_repair_enabled: bool,
     close_enabled: bool,
     local_merge_enabled: bool,
 }
@@ -1850,8 +1848,6 @@ fn scan_report_snapshot(
         "merge_enabled": policy.merge_enabled,
         "local_merge_enabled": policy.local_merge_enabled,
         "repair_enabled": policy.repair_enabled,
-        "coderabbit_request_enabled": policy.coderabbit_request_enabled,
-        "coderabbit_repair_enabled": policy.coderabbit_repair_enabled,
         "close_enabled": policy.close_enabled
     })
 }
@@ -1859,7 +1855,7 @@ fn scan_report_snapshot(
 fn scan_policy(db: &crate::db::Db, repo: &str) -> Result<ScanPolicy, String> {
     let rows = db
         .try_all(
-            "select auto_merge,steward_repair,coderabbit_review,coderabbit_repair,local_merge,steward_close
+            "select auto_merge,steward_repair,local_merge,steward_close
              from rp where full=? and on_=1",
             pa![repo.to_string()],
         )
@@ -1877,8 +1873,6 @@ fn scan_policy(db: &crate::db::Db, repo: &str) -> Result<ScanPolicy, String> {
     Ok(ScanPolicy {
         merge_enabled,
         repair_enabled: flag("steward_repair")?,
-        coderabbit_request_enabled: flag("coderabbit_review")?,
-        coderabbit_repair_enabled: flag("coderabbit_repair")?,
         close_enabled: flag("steward_close")?,
         local_merge_enabled: merge_enabled && local_merge,
     })
@@ -2019,12 +2013,6 @@ pub async fn scan(a: &Ax, repo: &str) -> Result<(), String> {
                 &json!({"at":now(),"error":crate::sh::head(&error,500)}),
             );
         }
-    }
-    if policy.coderabbit_request_enabled {
-        crate::coderabbit::request_reviews(a, repo, &actionable_list).await;
-    }
-    if policy.coderabbit_repair_enabled {
-        crate::coderabbit::route_findings(a, repo, &actionable_list, &actionable_report).await;
     }
     // Always reconcile existing merge attempts, even in read-only mode.
     crate::steward_merge::run(
@@ -2748,33 +2736,27 @@ mod tests {
         let db = crate::db::Db::mem();
         assert!(scan_policy(&db, "o/r").is_err());
         db.run(
-            "insert into rp(full,on_,auto_merge,steward_repair,coderabbit_review,coderabbit_repair,local_merge)
-             values('o/r',1,0,0,0,0,1)",
+            "insert into rp(full,on_,auto_merge,steward_repair,local_merge)
+             values('o/r',1,0,0,1)",
             pa![],
         );
         let policy = scan_policy(&db, "o/r").unwrap();
         assert!(!policy.merge_enabled);
         assert!(!policy.repair_enabled);
-        assert!(!policy.coderabbit_request_enabled);
-        assert!(!policy.coderabbit_repair_enabled);
         assert!(!policy.close_enabled);
         assert!(!policy.local_merge_enabled);
         db.run(
-            "update rp set auto_merge=1,steward_repair=1,coderabbit_review=1,coderabbit_repair=1,steward_close=1",
+            "update rp set auto_merge=1,steward_repair=1,steward_close=1",
             pa![],
         );
         let policy = scan_policy(&db, "o/r").unwrap();
         assert!(policy.merge_enabled);
         assert!(policy.repair_enabled);
-        assert!(policy.coderabbit_request_enabled);
-        assert!(policy.coderabbit_repair_enabled);
         assert!(policy.close_enabled);
         assert!(policy.local_merge_enabled);
         for flag in [
             "auto_merge",
             "steward_repair",
-            "coderabbit_review",
-            "coderabbit_repair",
             "local_merge",
             "steward_close",
         ] {

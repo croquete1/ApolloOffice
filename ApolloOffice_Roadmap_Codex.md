@@ -8,6 +8,16 @@
 
 ## Continuidade operacional — atualizar a cada lote
 
+**Sincronização da #545 com a main atual (13/12/2026):** `main=e7e1b946148964b8893ba1e26a82f69905c821a5`; a branch `chatgpt/auditoria-integracao-2026-12-09` foi atualizada sem force-push pelo merge commit `ff254491af83b325597d930a5d4927b2da8bb7fe` (pais: o HEAD da PR e a main). Ficou `ahead_by=17, behind_by=0`, sem conflito e com os nove ficheiros funcionais/documentais da candidata. CI da PR [49159039940](https://github.com/croquete1/ApolloOffice/actions/runs/49159039940) passou no SHA `ff25449`: Ubuntu e Windows verdes; Ubuntu passou Rustfmt, cargo audit, Clippy, testes Rust, build release, Node/Python, Chromium, acceptances isoladas, Docker e SSH; Windows passou Node e Rust, com gates Linux-only omitidos pelo workflow. A revisão técnica desta sessão não encontrou finding material; não houve revisão externa independente (CodeRabbit está desativado por decisão do proprietário). A checklist oficial permanece 39/39 critérios e 16/16 fases; F11.1, F12.1, F16.1 e F16.3 são revalidações desta candidata, sem alterar contagens. A PR ainda não estava integrada nesta observação: o passo seguinte é concluir a revisão, integrar pela proteção normal e confirmar CI de push no SHA pós-merge. A #544 continua uma preparação de release separada; não foi publicada release nem usada chave de produção neste lote.
+
+**Auditoria #545 — reconciliação de 09/12/2026:** CI [48382904855](https://github.com/croquete1/ApolloOffice/actions/runs/48382904855) aprovado em Ubuntu e Windows no HEAD `d02be30`. A main avançou cinco integrações (#549–#553), incluindo remoção do CodeRabbit (#550), atualização de dependências de segurança e gate cargo audit. Checklist oficial 39/39 e 16/16; F17 retirada por decisão do proprietário, não reintroduzir. #540 obsoleta. A candidata #545 conserva recuperação de atualização, isolamento Docker, prioridades, métricas e manutenção; F11.1/F12.1/F16.1/F16.3 sob revalidação sem revogar caixas oficiais. Reconciliada com `e2bab87`, sem reverter alterações de segurança nem modificar gates. Novo CI integral obrigatório; #544 mantém bloqueio de release até validação de F16.3. Sem execução Rust/Docker local.
+
+**Checkpoint CodeRabbit eliminado (09/12/2026):** integração removida (módulo, Steward, pipeline, rota web, opções e painel UI); trabalhos CodeRabbit antigos são descartados com revisão manual; tabelas SQLite antigas ficam inertes. F17 retirada da checklist: 39/39 critérios, 16/16 fases. A app CodeRabbit no GitHub tem de ser desinstalada pelo proprietário; `.coderabbit.yaml` fica só a desligar revisões até lá.
+
+**Checkpoint F12.2 fechada (09/12/2026):** #546 integrada em `47017de`, CI do HEAD 48372859283 verde (cinco provas reais Docker/SSH), pós-merge [48375482788](https://github.com/croquete1/ApolloOffice/actions/runs/48375482788) verde. 40/44 critérios, 16/17 fases; abertas F17.1–F17.4 (F17.1/F17.2 dependem de prova no painel CodeRabbit/app GitHub pelo proprietário).
+
+**Checkpoint F12.2 transporte/migração (09/12/2026):** candidata sobre `f4e5fad` (39/44, 15/17): watchdog de transporte nos comandos de jobs (stdin retido; EOF termina o job), cliente `ssh` sem segredos de worker, provas reais SSH (perda de ligação e cancelamento), Docker (migração de imagem sem perda, credenciais sintéticas, cancelamento de `docker exec`). Fecho de F12.2 depende do CI do HEAD e do pós-merge. F17.1–F17.4 continuam abertas.
+
 **Checkpoint de 09/12/2026 — #534/#535 integradas:** main `9be287c`; CI pós-merge 48311746125 e 48317140983 verdes. Checklist reconciliada nesta candidata #533: 37/44, 14/17; F12.2, F16.3 e F17.1–F17.5 abertas. F16.3: backup pré-instalação emparelhado com cópia do executável e recuperação sem ocultar falha de arranque; CI e aceitação de instalação/rollback pendentes. #532 integrada em `2f27edf` (CI PR 48321025328 verde, push 48331765550 aprovado); sem consumo CodeRabbit ou merge por histórico consultivo.
 
 
@@ -187,24 +197,24 @@ A tabela resume a checklist oficial; os identificadores Fxx.y usados neste docum
 | F02 — Pedidos de revisão duráveis | P0 | 3/3 | Encerrada no âmbito definido |
 | F03 — Um PR Steward | P0 | 3/3 | Encerrada no âmbito definido |
 | F04 — SQLite | P0 | 3/3 | Encerrada no âmbito definido |
-| F05 — Retoma diferida e lanes | P1 | 2/2 | Fecho proposto no âmbito definido |
+| F05 — Retoma diferida e lanes | P1 | 2/2 | Encerrada no âmbito definido |
 | F06 — Independência dos fornecedores | P1 | 2/2 | Encerrada no âmbito definido |
 | F07 — Quota Codex preventiva | P1 | 2/2 | Encerrada no âmbito definido |
-| F08 — Routing adaptativo | P1 | 2/2 | Concluída |
+| F08 — Routing adaptativo | P1 | 2/2 | Encerrada no âmbito definido |
 | F09 — Sincronização integral | P1 | 2/2 | Encerrada no âmbito definido |
 | F10 — Fila inteligente | P1 | 3/3 | Encerrada no âmbito definido |
-| F11 — Recursos adaptativos | P1 | 2/2 | Concluída |
-| F12 — Isolamento | P1 | 0/2 | Pendente |
-| F13 — Aprendizagem supervisionada | P2 | 2/2 | Concluída |
+| F11 — Recursos adaptativos | P1 | 2/2 | Encerrada; sob revalidação na #545 |
+| F12 — Isolamento | P1 | 2/2 | Encerrada; sob revalidação na #545 |
+| F13 — Aprendizagem supervisionada | P2 | 2/2 | Encerrada no âmbito definido |
 | F14 — Perfis operacionais | P2 | 1/1 | Encerrada no âmbito definido |
-| F15 — Dashboard operacional | P2 | 2/3 | F15.1 aberta |
-| F16 — Métricas e validação | P2 | 0/3 | Pendente |
-| F17 — CodeRabbit OSS e revisão externa | P1 | 1/5 | F17.5 fechada (#542); F17.1–F17.4 pendentes, dependências externas |
-| **Total** | | **33/44** | **11 pendentes (25,0%)** |
+| F15 — Dashboard operacional | P2 | 3/3 | Encerrada no âmbito definido |
+| F16 — Métricas e validação | P2 | 3/3 | Encerrada; sob revalidação na #545 |
+| F17 — CodeRabbit OSS e revisão externa | P1 | — | Retirada (09/12/2026): CodeRabbit eliminado do projeto por decisão do proprietário |
+| **Total oficial na main de base** | | **39/39** | **16/16 fases; quatro critérios sob revalidação** |
 
 ## 4. Checklist integral dos 44 critérios e execução proposta
 
-Os 19 itens marcados como concluídos refletem o estado oficial observado, com o âmbito de testes declarado no repositório. Os restantes 25 são objetivos a comprovar, não funcionalidades declaradas ausentes: auditar primeiro o que já existe. As provas sugeridas abaixo são propostas de execução para Codex.
+Os 39 itens marcados refletem a checklist oficial da main de base. F17 foi retirada por decisão do proprietário; quatro critérios anteriormente fechados estão sob revalidação na #545.
 
 ### F01 / P0 — Integração seletiva upstream (4/4)
 
@@ -299,7 +309,7 @@ A4. Fechar a matriz de admissão, quota, aprovação e merge: identificar fronte
 
 **Trabalho:** recolher capacidades reais e distinguir ausência de zero; respeitar limites do host, daemon Docker e proprietário. Controlar admissão com histerese e reserva concorrente. Não matar jobs em curso para reduzir carga automaticamente. Testar pressão crescente/decrescente, métricas inválidas, hosts distintos, alteração manual e recuperação de capacidade. Preservar evidência F01 de manutenção sem recriação ativa.
 
-### F12 / P1 — Isolamento (0/2)
+### F12 / P1 — Isolamento (2/2)
 
 - [x] **F12.1** Separar workers por confiança; bloquear acesso cruzado a checkouts, segredos e caches executáveis; preservar caches de downloads seguras.
 - [ ] **F12.2** Docker real, SSH, credenciais, manutenção e migração sem perda de dados.
@@ -319,7 +329,7 @@ A4. Fechar a matriz de admissão, quota, aprovação e merge: identificar fronte
 
 Preservar política e regressões. F11/F06/F07 mantêm os seus próprios limites e não são substituídos por perfis.
 
-### F15 / P2 — Dashboard operacional (2/3)
+### F15 / P2 — Dashboard operacional (3/3)
 
 - [x] **F15.1** Preservar a interface atual visual e funcional; regressão desktop/mobile, canvas, disposição, personagens, animações, navegação e ações; não integrar #47.
 - [x] **F15.2** Mostrar próxima tarefa elegível, dependências, bloqueios, quota, cooldown, razões de seleção, histórico e tempos por fase; dados reais ou desconhecidos.
@@ -327,7 +337,7 @@ Preservar política e regressões. F11/F06/F07 mantêm os seus próprios limites
 
 **Trabalho:** auditar UI atual antes de alterar; acrescentar informação operacional apenas em superfícies compatíveis, sem redesenho. Consumir dados persistidos com estados de ausência, stale e erro distintos. Testes JS de renderização e interação, Chromium em viewports desktop/mobile, regressão visual e acessibilidade, sessão expirada/rede falhada e atualização dinâmica sem perder filtros. Não inferir autorização de estado visual.
 
-### F16 / P2 — Métricas e validação (0/3)
+### F16 / P2 — Métricas e validação (3/3)
 
 - [x] **F16.1** Produtividade por repo/modelo, primeira passagem, tempo por fase, taxa de merge e custo por correção validada; distinguir contagens/amostras; comparar baseline e medições.
 - [x] **F16.2** Gates Rustfmt, Clippy, Rust, Node, Python quality/adapters, Chromium desktop/mobile, Docker real e fornecedores autorizados.
@@ -335,13 +345,9 @@ Preservar política e regressões. F11/F06/F07 mantêm os seus próprios limites
 
 **Trabalho:** aplicar métricas de CI desde já e distinguir melhoria observada de hipótese. #400 remove processos externos `head`/`grep` redundantes nas sondagens timeout; não houve melhoria temporal significativa demonstrada no ensaio Linux e o ganho Windows está por medir. Auditar tempos por step, amostras equivalentes, falhas e reruns. Preservar watchdogs e testes; otimizar cache, concorrência e preflight somente com evidência. Para release, preparar ensaio de instalação/rollback e assinatura independente, sem publicar nem operar produção sem autorização expressa aplicável. O fecho de F16.3 pode exigir intervenção do proprietário.
 
-### F17 / P1 — CodeRabbit OSS e revisão externa (1/5)
+### F17 / P1 — CodeRabbit OSS e revisão externa — retirada
 
-- [ ] **F17.1** Confirmar plano OSS e consumo pago OFF no serviço; contexto limitado a repos públicos autorizados; sem Agent/autofix/scans faturados/subscrições; YAML não prova faturação.
-- [ ] **F17.2** Verificar configuração default branch e revisão manual de draft no HEAD exato; allowance incluída; não reenviar perante resultado incerto.
-- [ ] **F17.3** Integração opt-in por repo, fonte GitHub autenticada, identidade app/SHA, evidência, texto externo não confiável; bot não é mantenedor/aprovador.
-- [ ] **F17.4** Sinal consultivo no Watcher/Steward; dedup por repo/PR/HEAD/review; distinguir ausente/pendente/obsoleto/indisponível/revisto; correções requerem autorização, Guard, reprodução, Reviewer independente e testes; sem novas permissões de merge.
-- [x] **F17.5** Testar spoof, mudança HEAD, paginação, duplicados, falha API, quota e ausência de CodeRabbit; estados reais, defaults e canvas preservados.
+Por decisão do proprietário (09/12/2026), o CodeRabbit foi eliminado do projeto; a integração foi removida do código e os critérios F17.1–F17.5 saem da checklist (39/39, 16/16).
 
 **Trabalho:** auditar tabelas `coderabbit_requests`, `coderabbit_findings`, `coderabbit_cycles` e integração existente antes de criar código. Separar estado do serviço e do GitHub. Testar simulações e leitura autenticada sem gerar pedidos pagos. Confirmar plano/allowance real com o proprietário quando necessário; não deduzir condições comerciais de documentação antiga nem de YAML. Manter auto/incremental OFF, drafts/status ON e request_changes_workflow OFF. Se faltar comprovação do serviço, registar bloqueio e continuar frentes independentes; não fazer pedidos incertos.
 
@@ -354,10 +360,10 @@ A ordem seguinte é uma recomendação de handoff, subordinada ao estado remoto 
 | 0 | Concluir #403 e confirmar pós-merge | Auditar F07.2 sem mexer nos mesmos ficheiros | Inventariar F09.1 |
 | 1 | F04.1/F04.2: operações críticas e matriz de aceitação | F07.2: reserva concorrente | F09.1: paginação/incremental |
 | 2 | F05.1/F05.2: espera durável e replay | F06.1: breaker e limites | F10.2: agrupamento e plano |
-| 3 | F12.1/F12.2: isolamento | F08.1/F08.2 e F11: routing/recursos | F17.3–5: integração consultiva, se elegível |
-| 4 | F16.2/F16.3: matriz final e release/rollback autorizados | F13.2/F16.1: eficácia e métricas | F15.1/F15.2 e F17.1–2: validação visual e condições de serviço |
+| 3 | F12.1/F12.2: isolamento | F08.1/F08.2 e F11: routing/recursos | — (F17 retirada) |
+| 4 | F16.2/F16.3: matriz final e release/rollback autorizados | F13.2/F16.1: eficácia e métricas | F15.1/F15.2: validação visual |
 
-Começar desde já a medição F16.1 e preflight F16.2. Validar F17.1/F17.2 antes de qualquer pedido real ao CodeRabbit, independentemente da onda. A dependência externa de F16.3 ou F17 não deve bloquear código independente. Reordenar por dependências observadas; no máximo três frentes independentes, alterações a ficheiros críticos/migrações e merges serializados. Pelo menos uma frente deve estar dirigida ao encerramento de um critério, não apenas ao aumento do número de testes.
+Começar desde já a medição F16.1 e preflight F16.2. A dependência externa de F16.3 ou F17 não deve bloquear código independente. Reordenar por dependências observadas; no máximo três frentes independentes, alterações a ficheiros críticos/migrações e merges serializados. Pelo menos uma frente deve estar dirigida ao encerramento de um critério, não apenas ao aumento do número de testes.
 
 **Distribuição indicativa:** 70% entrega funcional/aceitação, 20% correções/validação, 10% investigação/aprendizagem aplicada. Medir resultados reais: critérios fechados, primeira passagem, duração mediana comparável, execuções redundantes, regressões e efeitos sem duplicação. Metas de processo (não resultados já alcançados): >95% CI à primeira, zero falhas de Rustfmt, reduzir mediana do CI em 20–30% e execuções redundantes em 50%, sem eliminar gates. Experiências sem benefício medido não contam como ganhos de desempenho.
 
@@ -573,3 +579,6 @@ Limites: não prova atomicidade entre Git/GitHub e SQLite (efeitos externos fica
 **Checkpoint #538:** integrada `4f2c62b`, CI 48342490878 verde, prova Docker real aprovada; pós-merge por confirmar. #539 CI anterior 48342624329: Windows 791/0/1 incluindo as duas regressões; Ubuntu Rustfmt (dois blocos corrigidos em `34f3e64`). Novo HEAD reconciliado exige CI próprio. Checklist 37/44, 14/17.
 
 **Checkpoint F16.3 saúde/rollback (09/12/2026):** candidata sobre #539: marcador de instalação pendente, confirmação de saúde antes de workers, rollback in-place da BD e executável com relançamento do anterior; 5 regressões unitárias e 3 de processo real verdes localmente (Linux). CI 48347697270 verde Ubuntu/Windows; #539 integrada `a974c9a`; F16.3 fechada com aprovação do proprietário: 38/44, 15/17. Abertas F12.2 e F17.
+
+
+**Estado operacional atual — #545 integrada e #544 em preparação (13/12/2026):** `main=97f6dd5e3de73663c217717e27f6ee9f5e9aa3ce` após a integração da #545; CI de push pós-merge [49162036735](https://github.com/croquete1/ApolloOffice/actions/runs/49162036735) passou em Ubuntu e Windows. A PR #544 foi sincronizada com esta base; o CI antigo da sua cabeça `37d74fe` ficou obsoleto e a nova candidata aguarda os checks do SHA exato. O proprietário autorizou a publicação fork-v0.10.16 depois da F16.3. Publicar apenas após CI da PR, merge protegido e CI de push verde; executar o script assinado na máquina Linux x86_64, com a chave local, e confirmar a tag/release. Nenhuma assinatura ou release foi criada nesta preparação.

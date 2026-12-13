@@ -134,6 +134,9 @@ pub struct Rq<'a> {
     pub keep: bool,
     pub strip_provider_secrets: bool,
     pub strip_worker_secrets: bool,
+    /// Keep stdin open after the input until the command ends, so that a
+    /// remote watchdog sees EOF only when the transport is lost.
+    pub hold_stdin: bool,
 }
 
 impl<'a> Default for Rq<'a> {
@@ -148,6 +151,7 @@ impl<'a> Default for Rq<'a> {
             keep: false,
             strip_provider_secrets: false,
             strip_worker_secrets: false,
+            hold_stdin: false,
         }
     }
 }
@@ -197,13 +201,47 @@ fn worker_secret(name: &str) -> bool {
         || name.ends_with("_PRIVATE_KEY")
 }
 
+/// F12.2: credentials the local `ssh` client must not see. A user's
+/// `SendEnv` could otherwise forward them to the worker. The agent socket is
+/// kept for authenticating to the machine itself (agent forwarding stays
+/// disabled by `ForwardAgent=no`).
+fn ssh_client_secret_removals() -> Vec<String> {
+    std::env::vars_os()
+        .map(|(k, _)| k.to_string_lossy().into_owned())
+        .filter(|k| {
+            worker_secret(k)
+                && !matches!(
+                    k.to_ascii_uppercase().as_str(),
+                    "SSH_AUTH_SOCK" | "SSH_AGENT_PID"
+                )
+        })
+        .collect()
+}
+
 pub async fn run(p: &str, a: &[String], r: Rq<'_>) -> Out {
     run_with_spawn(p, a, r).await.0
 }
 
 // The boolean is set only by a successful OS spawn, never inferred from stderr.
 pub(crate) async fn run_with_spawn(p: &str, a: &[String], r: Rq<'_>) -> (Out, bool) {
+    run_with_spawn_priority(p, a, r, false).await
+}
+
+async fn run_with_spawn_priority(
+    p: &str,
+    a: &[String],
+    r: Rq<'_>,
+    low_priority: bool,
+) -> (Out, bool) {
     let mut c = cmd(p, a);
+    #[cfg(windows)]
+    if low_priority {
+        // CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS. This applies to
+        // native local workers, not to the unrelated Docker/SSH client.
+        c.creation_flags(0x08000000 | 0x00004000);
+    }
+    #[cfg(not(windows))]
+    let _ = low_priority;
     c.stdin(if r.i.is_some() {
         Stdio::piped()
     } else {
@@ -268,10 +306,19 @@ pub(crate) async fn run_with_spawn(p: &str, a: &[String], r: Rq<'_>) -> (Out, bo
     }
     #[cfg(unix)]
     let mut process_group = ProcessGroup(pid);
+    // Dropped when this function returns (after exit or the watchdog kill),
+    // which releases a held stdin.
+    let (_release_stdin, stdin_released) = tokio::sync::oneshot::channel::<()>();
     if let (Some(i), Some(mut si)) = (r.i.clone(), ch.stdin.take()) {
+        let hold = r.hold_stdin;
         tokio::spawn(async move {
             let _ = si.write_all(i.as_bytes()).await;
-            let _ = si.shutdown().await;
+            if hold {
+                let _ = si.flush().await;
+                let _ = stdin_released.await;
+            } else {
+                let _ = si.shutdown().await;
+            }
         });
     }
     let so = ch.stdout.take().unwrap();
@@ -652,6 +699,11 @@ fn sshv(h: &Ho) -> Vec<String> {
 }
 
 fn jobs(a: &App, h: &Ho) -> String {
+    if cfg!(windows) && h.ssh.is_empty() && !h.dk {
+        // Native priority is applied at process creation; Unix shell tools
+        // do not describe the Windows priority class.
+        return String::new();
+    }
     let c =
         a.db.kg(&format!("cpu:{}", h.id))
             .as_i64()
@@ -660,10 +712,15 @@ fn jobs(a: &App, h: &Ho) -> String {
     jobs_env(c, h.ln)
 }
 
-/// Every job command runs at the lowest CPU/IO priority on every worker
-/// (Docker, local and SSH), so interactive work keeps precedence. A CPU
-/// ceiling additionally bounds build parallelism per lane.
-const LOW_PRIORITY: &str = "renice -n 19 $$ >/dev/null 2>&1; ionice -c 3 -p $$ >/dev/null 2>&1\n";
+/// Request low CPU/IO priority on Unix workers and report an unconfirmed
+/// setting without claiming that every platform supports both mechanisms.
+const LOW_PRIORITY: &str = r#"if ! renice -n 19 $$ >/dev/null 2>&1 || [ "$(ps -o ni= -p $$ 2>/dev/null | tr -d '[:space:]')" != 19 ]; then
+  echo 'Apollo Office: worker CPU priority could not be confirmed' >&2
+fi
+if ! ionice -c 3 -p $$ >/dev/null 2>&1 || [ "$(ionice -p $$ 2>/dev/null)" != idle ]; then
+  echo 'Apollo Office: worker IO priority could not be confirmed' >&2
+fi
+"#;
 
 fn jobs_env(cpu: i64, lanes: i64) -> String {
     if cpu <= 0 {
@@ -698,6 +755,7 @@ pub async fn hraw(h: &Ho, s: &str, t: u64) -> Out {
                 i: Some(i),
                 t,
                 strip_provider_secrets: true,
+                rm: ssh_client_secret_removals(),
                 ..Default::default()
             },
         )
@@ -754,9 +812,9 @@ pub fn untrusted_container(repo: &str) -> String {
 /// (mounts sorted): image, labels, privilege flags and exactly its own volumes.
 pub fn untrusted_identity(name: &str, repo: &str) -> String {
     let mut mounts = [
-        format!("{name}-work:/work"),
-        format!("{name}-cargo:/usr/local/cargo/registry"),
-        format!("{name}-npm:/var/cache/apollo-npm"),
+        format!("volume:local:{name}-work:/work:true"),
+        format!("volume:local:{name}-cargo:/usr/local/cargo/registry:true"),
+        format!("volume:local:{name}-npm:/var/cache/apollo-npm:true"),
     ];
     mounts.sort();
     format!(
@@ -767,60 +825,113 @@ pub fn untrusted_identity(name: &str, repo: &str) -> String {
     )
 }
 
-/// Creates, starts or revalidates an untrusted repository's container. It has
-/// only its own checkout, Cargo and npm volumes (no cache is shared with any
-/// other worker, so none can be poisoned for them), no capabilities and no
-/// privilege escalation, from the machine's verified image. An existing
-/// container whose identity, mounts or restrictions differ is replaced before
-/// any command runs (its volumes are kept).
+// All inspection and mutation targets after enumeration are immutable IDs.
+// Inspect the image ID behind the configured tag, not merely Config.Image.
+// A volume backed by a host bind mount is not a dedicated local volume.
+fn untrusted_inspection(name: &str, repo: &str) -> String {
+    format!(
+        r#"valid_container_id() {{
+  case "$1" in ''|*[!0-9a-f]*) return 1;; esac
+  [ "${{#1}}" -eq 64 ]
+}}
+resolve_image() {{
+  expected_image=$(docker image inspect -f '{{{{.Id}}}}' {im}) || return 1
+  case "$expected_image" in sha256:*) ;; *) return 1;; esac
+  valid_container_id "${{expected_image#sha256:}}"
+}}
+owned_container() {{
+  owner=$(docker inspect -f '{{{{.Name}}}}|{{{{index .Config.Labels "apollo-office.trust"}}}}|{{{{index .Config.Labels "apollo-office.repo"}}}}' "$1") || return 7
+  [ "$owner" = {owner} ]
+}}
+inspect_isolated() {{
+  actual=$(docker inspect -f '{{{{.Config.Image}}}}|{{{{index .Config.Labels "apollo-office.trust"}}}}|{{{{index .Config.Labels "apollo-office.repo"}}}}|{{{{.HostConfig.Privileged}}}}|{{{{json .HostConfig.CapDrop}}}}|{{{{json .HostConfig.SecurityOpt}}}}|' "$1" 2>&1) || {{ echo "cannot inspect the repository container: $actual" >&2; return 7; }}
+  mounts=$(docker inspect -f '{{{{range .Mounts}}}}{{{{.Type}}}}:{{{{.Driver}}}}:{{{{.Name}}}}:{{{{.Destination}}}}:{{{{.RW}}}}{{{{"\n"}}}}{{{{end}}}}' "$1") || return 7
+  mounts=$(printf '%s\n' "$mounts" | sed '/^$/d' | LC_ALL=C sort | paste -sd ';') || return 7
+  [ "$actual$mounts;" = {expected} ] || return 1
+  owned_container "$1" || return 7
+  actual_image=$(docker inspect -f '{{{{.Image}}}}' "$1") || return 7
+  [ "$actual_image" = "$expected_image" ] || return 1
+  isolation=$(docker inspect -f '{{{{.HostConfig.NetworkMode}}}}|{{{{.HostConfig.PidMode}}}}|{{{{.HostConfig.IpcMode}}}}|{{{{.HostConfig.UTSMode}}}}|{{{{.HostConfig.UsernsMode}}}}|{{{{.HostConfig.CgroupnsMode}}}}|{{{{.HostConfig.Init}}}}|{{{{len .HostConfig.CapAdd}}}}|{{{{len .HostConfig.Devices}}}}|{{{{len .HostConfig.DeviceRequests}}}}|{{{{len .HostConfig.DeviceCgroupRules}}}}' "$1") || return 7
+  case "$isolation" in
+    'default||private|||private|true|0|0|0|0'|'bridge||private|||private|true|0|0|0|0'|'default||shareable|||private|true|0|0|0|0'|'bridge||shareable|||private|true|0|0|0|0') ;;
+    *) return 1;;
+  esac
+  for volume in {name}-work {name}-cargo {name}-npm; do
+    identity=$(docker volume inspect -f '{{{{.Driver}}}}|{{{{len .Options}}}}|{{{{.Scope}}}}' "$volume") || return 7
+    [ "$identity" = 'local|0|local' ] || return 7
+  done
+}}
+"#,
+        im = im(),
+        owner = q(&format!("/{name}|untrusted|{}", repo.to_lowercase())),
+        expected = q(&untrusted_identity(name, repo)),
+    )
+}
+
+/// Creates, starts or revalidates a repository container and returns only
+/// the exact validated ID. Existing containers are replaced only when their
+/// ownership is proven and their identity differs; volumes are preserved.
 pub fn dkup_untrusted(name: &str, repo: &str, cpu: i64) -> String {
     let repo = repo.to_lowercase();
+    let inspection = untrusted_inspection(name, &repo);
     format!(
-        r#"command -v docker >/dev/null || {{ echo 'docker is not installed'; exit 2; }}
-docker image inspect {im} >/dev/null 2>&1 || {{ echo 'worker image missing; set up the machine first' >&2; exit 4; }}
-paused=$(docker inspect -f '{{{{.State.Paused}}}}' {name} 2>/dev/null)
-if [ "$paused" = true ]; then echo 'repository container is paused; retry after it resumes' >&2; exit 6; fi
-validated=
-# Existence is decided by an explicit listing, never by matching the text of
-# an inspection error (it differs between Docker versions).
-present=$(docker ps -aq --no-trunc --filter name='^/{name}$' 2>&1) || {{ echo "cannot list repository containers: $present" >&2; exit 7; }}
+        r#"set -o pipefail
+command -v docker >/dev/null || {{ echo 'docker is not installed'; exit 2; }}
+{inspection}
+resolve_image || {{ echo 'worker image identity unavailable; set up the machine first' >&2; exit 4; }}
+present=$(docker ps -aq --no-trunc --filter name='^/{name}$') || exit 7
 if [ -n "$present" ]; then
-  actual=$(docker inspect -f '{{{{.Config.Image}}}}|{{{{index .Config.Labels "apollo-office.trust"}}}}|{{{{index .Config.Labels "apollo-office.repo"}}}}|{{{{.HostConfig.Privileged}}}}|{{{{json .HostConfig.CapDrop}}}}|{{{{json .HostConfig.SecurityOpt}}}}|' {name} 2>&1) || {{ echo "cannot inspect the repository container: $actual" >&2; exit 7; }}
-  mounts=$(docker inspect -f '{{{{range .Mounts}}}}{{{{.Name}}}}:{{{{.Destination}}}}{{{{"\n"}}}}{{{{end}}}}' {name} 2>&1) || {{ echo "cannot inspect the repository container: $mounts" >&2; exit 7; }}
-  mounts=$(printf '%s\n' "$mounts" | sed '/^$/d' | LC_ALL=C sort | paste -sd ';')
-  if [ "$actual$mounts;" != {expected} ]; then docker rm -f {name} >/dev/null 2>&1 || {{ echo 'cannot replace a non-conforming repository container' >&2; exit 5; }}; else validated=1; fi
+  valid_container_id "$present" || exit 7
+  paused=$(docker inspect -f '{{{{.State.Paused}}}}' "$present") || exit 7
+  case "$paused" in true) echo 'repository container is paused; retry after it resumes' >&2; exit 6;; false) ;; *) exit 7;; esac
+  if inspect_isolated "$present"; then :; else
+    rc=$?
+    [ "$rc" -eq 1 ] || exit 7
+    owned_container "$present" || exit 7
+    docker rm -f "$present" >/dev/null || exit 5
+    present=
+  fi
 fi
-r=$(docker inspect -f '{{{{.State.Running}}}}' {name} 2>/dev/null)
-if [ -n "$r" ] && [ -z "$validated" ]; then echo 'repository container was not validated; refusing to reuse it' >&2; exit 7; fi
-m=$(( $(docker info --format '{{{{.MemTotal}}}}' 2>/dev/null || echo 0) / 1048576 - 3072 ))
-[ "$m" -lt 2048 ] && m=2048
-if [ -z "$r" ]; then docker run -d --init --name {name} --label apollo-office.trust=untrusted --label apollo-office.repo={qrepo} --restart unless-stopped --cap-drop ALL --security-opt no-new-privileges --cpus {cpu} --cpu-shares 128 --memory "$m"m --memory-swap "$m"m -v {name}-work:/work -v {name}-cargo:/usr/local/cargo/registry -v {name}-npm:/var/cache/apollo-npm {im} sleep infinity >/dev/null || exit 3; elif [ "$r" != true ]; then docker start {name} >/dev/null || exit 3; fi
-echo ok"#,
+if [ -z "$present" ]; then
+  m=$(( $(docker info --format '{{{{.MemTotal}}}}' 2>/dev/null || echo 0) / 1048576 - 3072 ))
+  [ "$m" -lt 2048 ] && m=2048
+  present=$(docker create --init --name {name} --label apollo-office.trust=untrusted --label apollo-office.repo={qrepo} --restart unless-stopped --cap-drop ALL --security-opt no-new-privileges --network bridge --ipc private --cgroupns private --cpus {cpu} --cpu-shares 128 --memory "$m"m --memory-swap "$m"m -v {name}-work:/work -v {name}-cargo:/usr/local/cargo/registry -v {name}-npm:/var/cache/apollo-npm {im} sleep infinity) || exit 3
+  valid_container_id "$present" || exit 7
+  inspect_isolated "$present" || exit 7
+  docker start "$present" >/dev/null || exit 3
+else
+  r=$(docker inspect -f '{{{{.State.Running}}}}' "$present") || exit 7
+  case "$r" in true) ;; false) docker start "$present" >/dev/null || exit 3;; *) exit 7;; esac
+fi
+state=$(docker inspect -f '{{{{.State.Running}}}}|{{{{.State.Paused}}}}' "$present") || exit 7
+[ "$state" = 'true|false' ] || exit 7
+printf 'container:%s\n' "$present""#,
         im = im(),
         qrepo = q(&repo),
-        expected = q(&untrusted_identity(name, &repo)),
         cpu = cpu.max(1),
     )
 }
 
-// Maintenance must not create/start/replace an isolated container. Inspect
-// the exact immutable ID and refuse unexpected mounts or security settings.
+// Maintenance never creates, starts or replaces a container. Validate exactly
+// the same isolation policy as job admission before executing maintenance.
 fn isolated_cache_maintenance_script(repo: &str, limit_kib: u64) -> String {
     let name = untrusted_container(repo);
-    let expected = q(&untrusted_identity(&name, repo));
-    let cleanup = npm_cache_cleanup_cmd_for(NPM_DOWNLOAD_CACHE_DIR, limit_kib);
+    let inspection = untrusted_inspection(&name, repo);
+    let cleanup = format!(
+        "{} || exit 1; {}",
+        npm_orphan_cleanup_cmd_for("/tmp"),
+        npm_cache_cleanup_cmd_for(NPM_DOWNLOAD_CACHE_DIR, limit_kib)
+    );
     format!(
         r#"set -o pipefail
+{inspection}
 present=$(docker ps -aq --no-trunc --filter name='^/{name}$') || exit 7
 [ -n "$present" ] || exit 0
-case "$present" in *[!0-9a-f]*) exit 7;; esac
-[ "${{#present}}" -eq 64 ] || exit 7
+valid_container_id "$present" || exit 7
 state=$(docker inspect -f '{{{{.State.Running}}}}|{{{{.State.Paused}}}}' "$present") || exit 7
 case "$state" in 'true|false') ;; 'false|false'|'true|true') exit 0;; *) exit 7;; esac
-actual=$(docker inspect -f '{{{{.Config.Image}}}}|{{{{index .Config.Labels "apollo-office.trust"}}}}|{{{{index .Config.Labels "apollo-office.repo"}}}}|{{{{.HostConfig.Privileged}}}}|{{{{json .HostConfig.CapDrop}}}}|{{{{json .HostConfig.SecurityOpt}}}}|' "$present") || exit 7
-mounts=$(docker inspect -f '{{{{range .Mounts}}}}{{{{.Name}}}}:{{{{.Destination}}}}{{{{"\n"}}}}{{{{end}}}}' "$present") || exit 7
-mounts=$(printf '%s\n' "$mounts" | sed '/^$/d' | LC_ALL=C sort | paste -sd ';') || exit 7
-[ "$actual$mounts;" = {expected} ] || exit 7
+resolve_image || exit 7
+inspect_isolated "$present" || exit 7
 docker exec -i "$present" timeout -k 5 120s bash -s <<'APOLLO_CACHE_MAINTENANCE'
 {cleanup}
 APOLLO_CACHE_MAINTENANCE
@@ -850,10 +961,7 @@ async fn maintain_isolated_npm_caches_with_limit(a: &App, h: &Ho, limit_kib: u64
     let mut repos = Vec::new();
     let mut targets = std::collections::HashSet::new();
     for row in rows {
-        let Some(repo) = row["full"]
-            .as_str()
-            .filter(|repo| crate::coderabbit::valid_repo(repo))
-        else {
+        let Some(repo) = row["full"].as_str().filter(|repo| valid_repo(repo)) else {
             return Out {
                 c: 1,
                 e: "invalid repository inventory".into(),
@@ -916,7 +1024,19 @@ async fn exec_target(a: &App, h: &Ho, repo: Option<&str>) -> Result<Option<Strin
                 .collect::<String>()
         ));
     }
-    Ok(Some(name))
+    let id =
+        r.o.trim()
+            .strip_prefix("container:")
+            .filter(|id| {
+                id.len() == 64
+                    && id
+                        .bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            })
+            .ok_or_else(|| {
+                "repository container returned no validated immutable identity".to_string()
+            })?;
+    Ok(Some(id.to_string()))
 }
 
 /// Runs a command of a repository's job on the right isolated target.
@@ -952,6 +1072,25 @@ async fn hxo(
     hxr(a, id, None, s, t, ln, keep, isolate_npm).await
 }
 
+/// F12.2: runs a job script under a transport watchdog. Bash parses the
+/// whole brace group (heredoc included) before executing it, so once the job
+/// starts nothing but the transport remains on stdin. The caller keeps stdin
+/// open for the life of the command (`Rq::hold_stdin`): EOF means the SSH
+/// channel, the `docker exec` attachment or the local supervisor is gone, and
+/// the job is terminated instead of running on as an orphan. GNU timeout leads
+/// its own process group: the whole group gets SIGTERM and, 6 s later, SIGKILL
+/// from a detached helper (the outer shell stops the watchdog once timeout
+/// exits, and timeout's own escalation does not reliably reach the group on
+/// every coreutils version). Without GNU timeout only the job shell and its
+/// direct children are signalled (best effort). Background commands of a non-interactive shell
+/// read /dev/null by default, hence the explicit `<&0`.
+fn supervised_job(s: &str, t: u64) -> String {
+    let boundary = format!("APOLLO_JOB_{}", hex::encode(rand::random::<[u8; 16]>()));
+    format!(
+        "{{\n_ao_gnu=; _ao_has_gnu_timeout && _ao_gnu=1\n( if [ -n \"$_ao_gnu\" ]; then exec timeout -k 5 {t}s bash -s; else exec bash -s; fi <<'{boundary}'\n{PRE}{NODE_PRE}{s}\n{boundary}\n) &\n_ao_job=$!\n( while IFS= read -r _ao_line; do :; done; if [ -n \"$_ao_gnu\" ]; then kill -TERM -- \"-$_ao_job\" 2>/dev/null || kill -TERM \"$_ao_job\" 2>/dev/null; ( sleep 6; kill -KILL -- \"-$_ao_job\" ) >/dev/null 2>&1 & else command -v pkill >/dev/null 2>&1 && pkill -TERM -P \"$_ao_job\" 2>/dev/null; kill -TERM \"$_ao_job\" 2>/dev/null; fi ) <&0 &\n_ao_watch=$!\nwait \"$_ao_job\"; _ao_rc=$?\nkill \"$_ao_watch\" 2>/dev/null\nexit \"$_ao_rc\"\n}}\n"
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn hxr(
     a: &App,
@@ -983,11 +1122,7 @@ async fn hxr(
     // Stream even large git bundles through stdin; never place a script in argv.
     // GNU timeout runs on compatible workers; the outer process watchdog remains
     // active everywhere, including Windows/macOS without GNU coreutils timeout.
-    let boundary = format!("APOLLO_JOB_{}", hex::encode(rand::random::<[u8; 16]>()));
-    let inner = if h.dk { "" } else { "exec " };
-    let body = format!(
-        "if _ao_has_gnu_timeout; then {inner}timeout -k 5 {t}s bash -s; else {inner}bash -s; fi <<'{boundary}'\n{PRE}{NODE_PRE}{s}\n{boundary}\n"
-    );
+    let body = supervised_job(s, t);
     // Separate npm exec/npx installations for each command. Only content-
     // addressed downloads are shared; the wrapper removes its private cache.
     let npm_env = if h.dk && isolate_npm {
@@ -995,7 +1130,12 @@ async fn hxr(
     } else {
         String::new()
     };
-    let i = format!("{PRE}{}{npm_env}{body}", jobs(a, &h));
+    let diagnostic = format!(
+        "APOLLO_PRIORITY_{}:",
+        hex::encode(rand::random::<[u8; 16]>())
+    );
+    let priority = jobs(a, &h).replace("Apollo Office: worker ", &format!("{diagnostic} "));
+    let i = format!("{PRE}{priority}{npm_env}{body}");
     let mut command: Vec<String> = if h.dk {
         vec!["docker".into(), "exec".into(), "-i".into(), container]
     } else {
@@ -1017,7 +1157,7 @@ async fn hxr(
         args.extend(command);
         (tool("ssh"), args)
     };
-    let r = run(
+    let mut r = run_with_spawn_priority(
         &p,
         &v,
         Rq {
@@ -1027,14 +1167,41 @@ async fn hxr(
             keep,
             strip_provider_secrets: true,
             strip_worker_secrets: h.ssh.is_empty(),
+            rm: if h.ssh.is_empty() {
+                vec![]
+            } else {
+                ssh_client_secret_removals()
+            },
+            hold_stdin: true,
             ..Default::default()
         },
+        h.ssh.is_empty() && !h.dk,
     )
-    .await;
+    .await
+    .0;
+    separate_priority_diagnostics(&mut r, &diagnostic, id);
     if h.dk && r.c != 0 && (r.e.contains("is not running") || r.e.contains("No such container")) {
         a.lv.lock().unwrap().o.net.insert(id.into(), false);
     }
     r
+}
+
+// Wrapper telemetry is not evidence that the actual job produced an error.
+// Match only the per-command marker and the two exact diagnostic messages.
+fn separate_priority_diagnostics(out: &mut Out, marker: &str, host: &str) {
+    let mut stderr = String::new();
+    for line in out.e.split_inclusive('\n') {
+        let diagnostic = line.trim_end_matches(['\r', '\n']).strip_prefix(marker);
+        if matches!(
+            diagnostic,
+            Some(" CPU priority could not be confirmed" | " IO priority could not be confirmed")
+        ) {
+            eprintln!("Apollo Office [{host}]:{}", diagnostic.unwrap_or_default());
+        } else {
+            stderr.push_str(line);
+        }
+    }
+    out.e = stderr;
 }
 
 pub async fn hx(a: &App, id: &str, s: &str, t: u64) -> Out {
@@ -1156,7 +1323,8 @@ fn npm_orphan_cleanup_cmd_for(tmp_dir: &str) -> String {
          while IFS= read -r -d '' candidate; do \
          lock=\"$candidate/.owner.lock\"; \
          [ -f \"$lock\" ] && [ ! -L \"$lock\" ] || continue; \
-         flock -n \"$lock\" rm -rf -- \"$candidate\" || :; \
+         if flock -n -E 75 \"$lock\" rm -rf -- \"$candidate\"; then :; \
+         else rc=$?; [ \"$rc\" -eq 75 ] || exit 1; fi; \
          done"
     )
 }
@@ -1528,6 +1696,20 @@ fn api_pages(output: &str) -> Result<Vec<Value>, String> {
     Ok(rows)
 }
 
+// owner/name with GitHub's allowed characters; rejects paths and queries.
+fn valid_repo(repo: &str) -> bool {
+    let parts: Vec<_> = repo.split('/').collect();
+    parts.len() == 2
+        && parts.iter().all(|s| {
+            !s.is_empty()
+                && *s != "."
+                && *s != ".."
+                && s.len() <= 100
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        })
+}
+
 #[cfg(test)]
 mod t {
     use super::*;
@@ -1724,6 +1906,30 @@ mod t {
         assert!(active.exists(), "a live lock must prevent cleanup");
         assert!(unmarked.exists(), "unmarked legacy roots must fail closed");
         assert!(unrelated.exists(), "unrelated /tmp entries are untouched");
+        // A deletion error is not equivalent to a live lock. Force the
+        // actual flock subprocess to invoke a failing rm executable.
+        use std::os::unix::fs::PermissionsExt;
+        let bin = root.join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        std::fs::write(bin.join("rm"), "#!/bin/sh\nexit 1\n").unwrap();
+        std::fs::set_permissions(bin.join("rm"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::create_dir(&stale).unwrap();
+        std::fs::write(stale.join(".owner.lock"), "").unwrap();
+        assert!(std::process::Command::new("touch")
+            .arg("-d")
+            .arg("10 minutes ago")
+            .arg(&stale)
+            .status()
+            .unwrap()
+            .success());
+        let output = std::process::Command::new("bash")
+            .arg("-c")
+            .arg(npm_orphan_cleanup_cmd_for(root.to_str().unwrap()))
+            .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "deletion error must be reported");
+        assert!(stale.exists() && active.exists());
         unsafe { libc::flock(held_lock.as_raw_fd(), libc::LOCK_UN) };
         drop(held_lock);
         std::fs::remove_dir_all(root).unwrap();
@@ -1777,6 +1983,15 @@ mod t {
         );
         assert!(untrusted_identity(&a_name, "O/A")
             .contains("|untrusted|o/a|false|[\"ALL\"]|[\"no-new-privileges\"]|"));
+        assert!(script.contains("docker image inspect -f"));
+        assert!(script.contains(".HostConfig.PidMode"));
+        assert!(script.contains(".HostConfig.DeviceRequests"));
+        assert!(script.contains("docker volume inspect"));
+        assert!(script.contains("docker rm -f \"$present\""));
+        assert!(script.contains("docker start \"$present\""));
+        assert!(script.contains("docker create --init"));
+        assert!(!script.contains("docker run -d --init"));
+        assert!(script.contains("printf 'container:%s"));
         assert!(
             script.contains("--cap-drop ALL")
                 && script.contains("--security-opt no-new-privileges")
@@ -1804,7 +2019,7 @@ mod t {
             &fake,
             format!(
                 "#!/bin/sh\necho \"$@\" >> {log}\n\
-                 case \"$1 $2\" in 'image inspect') exit 0;; 'ps -aq') echo abc123; exit 0;; esac\n\
+                 case \"$1 $2\" in 'image inspect') echo sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa; exit 0;; 'ps -aq') echo bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb; exit 0;; esac\n\
                  if [ \"$1\" = inspect ]; then case \"$*\" in\n\
                  *State.Paused*) echo false;;\n\
                  *Config.Image*) echo 'error during connect' >&2; exit 1;;\n\
@@ -1816,7 +2031,7 @@ mod t {
         .unwrap();
         std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
         let name = untrusted_container("o/a");
-        let out = std::process::Command::new("sh")
+        let out = std::process::Command::new("bash")
             .arg("-c")
             .arg(dkup_untrusted(&name, "o/a", 1))
             .env("PATH", format!("{}:/usr/bin:/bin", dir.display()))
@@ -1837,9 +2052,11 @@ mod t {
         );
         assert!(
             !calls.contains("State.Running")
-                && !calls.lines().any(|l| ["start", "run", "rm", "exec", "info"]
-                    .iter()
-                    .any(|op| l.starts_with(&format!("{op} ")))),
+                && !calls
+                    .lines()
+                    .any(|l| ["start", "run", "create", "rm", "exec", "info"]
+                        .iter()
+                        .any(|op| l.starts_with(&format!("{op} ")))),
             "refused at the identity inspection, before any reuse: {calls}"
         );
     }
@@ -1968,6 +2185,30 @@ mod t {
         .await;
         assert_eq!(missing.c, 0, "{}", missing.all());
         assert!(missing.o.trim().is_empty());
+        // A container with otherwise correct labels/mounts but a host PID
+        // namespace must not execute a repository command or maintenance.
+        let a_name = untrusted_container("o/a");
+        let tamper = hraw(&host, &format!(
+            "docker rm -f {a_name} >/dev/null && docker run -d --init --name {a_name} --label apollo-office.trust=untrusted --label apollo-office.repo=o/a --cap-drop ALL --security-opt no-new-privileges --pid host --network bridge --ipc private --cgroupns private -v {a_name}-work:/work -v {a_name}-cargo:/usr/local/cargo/registry -v {a_name}-npm:/var/cache/apollo-npm {} sleep infinity >/dev/null && echo tampered", im()), 120).await;
+        assert_eq!(tamper.o.trim(), "tampered", "{}", tamper.all());
+        let refused = hraw(&host, &isolated_cache_maintenance_script("o/a", 128), 180).await;
+        assert_ne!(refused.c, 0, "{}", refused.all());
+        let before = hraw(
+            &host,
+            &format!("docker inspect -f '{{{{.Id}}}}' {a_name}"),
+            30,
+        )
+        .await;
+        run("o/a", "test -f /work/o__a/mark").await;
+        let after = hraw(
+            &host,
+            &format!("docker inspect -f '{{{{.Id}}}}' {a_name}"),
+            30,
+        )
+        .await;
+        assert_eq!(before.c, 0);
+        assert_eq!(after.c, 0);
+        assert_ne!(before.o.trim(), after.o.trim());
         // A non-conforming existing container (here: the trusted checkout
         // volume mounted in) is replaced before the next command runs.
         let a_name = untrusted_container("o/a");
@@ -2098,6 +2339,439 @@ mod t {
         let failed = hx(&a, "ssh-ci", "printf '%s' fixture-error >&2; exit 23", 30).await;
         assert_eq!(failed.c, 23, "{}", failed.all());
         assert!(failed.e.contains("fixture-error"));
+        // F12.2 credentials: the fixture forwards NPM_TOKEN through SendEnv
+        // (positive control in the workflow); neither transport passes it on.
+        assert!(std::env::var_os("NPM_TOKEN").is_some());
+        let creds = "test -z \"${NPM_TOKEN:-}\" && test -z \"${SSH_AUTH_SOCK:-}\" && test -z \"${APOLLO_FIXTURE_API_KEY:-}\" && printf clean";
+        assert_eq!(hraw(&host, creds, 30).await.o, "clean");
+        assert_eq!(hx(&a, "ssh-ci", creds, 30).await.o, "clean");
+        // F12.2 transport loss: the remote job must not outlive its channel,
+        // whether the multiplexed connection drops or the local command is
+        // cancelled. The loopback server shares this filesystem and PID space.
+        let control = format!(
+            "ControlPath={}/.ssh/cm-ao-%r@%h:%p",
+            std::env::var("APOLLO_OFFICE_SSH_CONTROL_DIR").unwrap()
+        );
+        for scenario in ["connection-lost", "cancelled"] {
+            let dir = std::env::temp_dir().join(format!(
+                "apollo-ssh-transport-{scenario}-{}",
+                rand::random::<u64>()
+            ));
+            std::fs::create_dir(&dir).unwrap();
+            let script = format!(
+                "echo $$ > '{d}/job.tmp' && mv '{d}/job.tmp' '{d}/job.pid'; sleep 300 & echo $! > '{d}/child.tmp' && mv '{d}/child.tmp' '{d}/child.pid'; wait; touch '{d}/finished'",
+                d = dir.display()
+            );
+            let job = {
+                let a = a.clone();
+                tokio::spawn(async move { hx(&a, "ssh-ci", &script, 600).await })
+            };
+            let pids = wait_for_pids(&dir).await;
+            if scenario == "connection-lost" {
+                let exit = std::process::Command::new("ssh")
+                    .args(["-o", &control, "-O", "exit", "apollo-ci-ssh"])
+                    .output()
+                    .unwrap();
+                assert!(exit.status.success(), "{exit:?}");
+                let out = tokio::time::timeout(std::time::Duration::from_secs(90), job)
+                    .await
+                    .expect("local command must end when the transport is lost")
+                    .unwrap();
+                assert_ne!(out.c, 0, "{}", out.all());
+            } else {
+                job.abort();
+                assert!(job.await.unwrap_err().is_cancelled());
+            }
+            wait_until_gone(&pids, scenario).await;
+            assert!(!dir.join("finished").exists(), "{scenario}");
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+        // Positive control: a new channel works after both losses.
+        assert_eq!(
+            hx(&a, "ssh-ci", "printf '%s' reconnected", 60).await.o,
+            "reconnected"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    fn real_docker_app(repos: &str) -> std::sync::Arc<App> {
+        assert!(ct().starts_with("apollo-ci-"));
+        assert_eq!(
+            std::env::var("APOLLO_OFFICE_REAL_DOCKER").as_deref(),
+            Ok("1")
+        );
+        let db = crate::db::Db::mem();
+        db.run(
+            "insert into hs(id,dk,on_,ln,ci) values('local',1,1,1,1)",
+            pa![],
+        );
+        db.run(&format!("insert into rp(full,trust) values{repos}"), pa![]);
+        std::sync::Arc::new(App::new(
+            db,
+            std::env::temp_dir(),
+            1,
+            "apollo-office".into(),
+        ))
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn docker_field(host: &Ho, container: &str, format: &str) -> String {
+        let out = hraw(
+            host,
+            &format!("docker inspect -f {} {container}", q(format)),
+            30,
+        )
+        .await;
+        assert_eq!(out.c, 0, "{}", out.all());
+        out.o.trim().to_string()
+    }
+
+    // F12.2 migration: a worker image change (here the previous image under
+    // another tag, a container without --init and a repository container from
+    // the old image) replaces the containers and keeps every volume intact.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    #[ignore = "requires disposable real Docker daemon"]
+    async fn real_docker_image_migration_preserves_worker_data() {
+        let name = ct();
+        let a = real_docker_app("('o/trusted','trusted'),('o/a','untrusted')");
+        let host = ho(&a, "local").unwrap();
+        ensure_configured(&a, &host).await.unwrap();
+        let run = |repo: &'static str, script: String| {
+            let a = a.clone();
+            async move {
+                let out = hx_repo(&a, "local", repo, &script, 300).await;
+                assert_eq!(out.c, 0, "{repo}: {}", out.all());
+                out.o.trim().to_string()
+            }
+        };
+        let seed = |dir: &str, tag: &str| {
+            format!("set -e; mkdir -p /work/{dir}/.git /var/cache/apollo-npm/_cacache; echo {tag} > /work/{dir}/.git/state; echo {tag} > /usr/local/cargo/registry/migration-probe; echo {tag} > /var/cache/apollo-npm/_cacache/migration-probe")
+        };
+        let check = |dir: &str, tag: &str| {
+            format!("set -e; test \"$(cat /work/{dir}/.git/state)\" = {tag}; test \"$(cat /usr/local/cargo/registry/migration-probe)\" = {tag}; test \"$(cat /var/cache/apollo-npm/_cacache/migration-probe)\" = {tag}; echo intact")
+        };
+        run("o/trusted", seed("o__trusted", "trusted-v1")).await;
+        run("o/a", seed("o__a", "untrusted-v1")).await;
+        let a_name = untrusted_container("o/a");
+        let legacy = "apollo-office-build:0000000000";
+        assert_ne!(legacy, im());
+        let downgrade = hraw(&host, &format!(
+            "set -e; docker tag {im} {legacy}; \
+             docker rm -f {name} >/dev/null; \
+             docker run -d --name {name} -v {name}-work:/work -v {name}-cargo:/usr/local/cargo/registry -v {name}-npm-downloads:/var/cache/apollo-npm {legacy} sleep infinity >/dev/null; \
+             docker rm -f {a_name} >/dev/null; \
+             docker run -d --name {a_name} --label apollo-office.trust=untrusted --label apollo-office.repo=o/a --cap-drop ALL --security-opt no-new-privileges -v {a_name}-work:/work -v {a_name}-cargo:/usr/local/cargo/registry -v {a_name}-npm:/var/cache/apollo-npm {legacy} sleep infinity >/dev/null; \
+             echo legacy", im = im()), 120).await;
+        assert_eq!(downgrade.o.trim(), "legacy", "{}", downgrade.all());
+        assert_eq!(
+            docker_field(&host, &name, "{{.Config.Image}}").await,
+            legacy
+        );
+        // Docker reports an unset init flag as `<nil>`; dkup treats both
+        // `<nil>` and `false` as a legacy container.
+        assert!(matches!(
+            docker_field(&host, &name, "{{.HostConfig.Init}}")
+                .await
+                .as_str(),
+            "false" | "<nil>"
+        ));
+        let shared_before = docker_field(&host, &name, "{{.Id}}").await;
+        let isolated_before = docker_field(&host, &a_name, "{{.Id}}").await;
+        // The shared worker migrates on the next configuration.
+        ensure_configured(&a, &host).await.unwrap();
+        assert_ne!(docker_field(&host, &name, "{{.Id}}").await, shared_before);
+        assert_eq!(docker_field(&host, &name, "{{.Config.Image}}").await, im());
+        assert_eq!(
+            docker_field(&host, &name, "{{.HostConfig.Init}}").await,
+            "true"
+        );
+        let tags = hraw(
+            &host,
+            "docker images apollo-office-build --format '{{.Repository}}:{{.Tag}}'",
+            30,
+        )
+        .await;
+        assert_eq!(tags.o.trim(), im(), "previous worker image tag removed");
+        assert_eq!(
+            run("o/trusted", check("o__trusted", "trusted-v1")).await,
+            "intact"
+        );
+        // The repository container migrates before its next command runs,
+        // with its own volumes and restrictions.
+        assert_eq!(run("o/a", check("o__a", "untrusted-v1")).await, "intact");
+        assert_ne!(
+            docker_field(&host, &a_name, "{{.Id}}").await,
+            isolated_before
+        );
+        assert_eq!(
+            docker_field(&host, &a_name, "{{.Config.Image}}").await,
+            im()
+        );
+        let seen = run(
+            "o/a",
+            "grep CapEff /proc/self/status; test ! -e /work/o__trusted && echo own-checkout".into(),
+        )
+        .await;
+        assert!(
+            seen.contains("CapEff:\t0000000000000000") && seen.contains("own-checkout"),
+            "{seen}"
+        );
+        // No volume was recreated or emptied by the migration.
+        let volumes = hraw(
+            &host,
+            &format!("docker volume ls -q --filter name=^{name}"),
+            30,
+        )
+        .await;
+        for volume in [
+            format!("{name}-work"),
+            format!("{name}-cargo"),
+            format!("{name}-npm-downloads"),
+            format!("{a_name}-work"),
+            format!("{a_name}-cargo"),
+            format!("{a_name}-npm"),
+        ] {
+            assert!(
+                volumes.o.lines().any(|line| line == volume),
+                "{volume}: {}",
+                volumes.all()
+            );
+        }
+    }
+
+    // F12.2 credentials and transport: synthetic secrets exported by the CI
+    // step never reach a worker, and a job stops when its `docker exec`
+    // attachment is cancelled instead of running on inside the container.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    #[ignore = "requires disposable real Docker daemon"]
+    async fn real_docker_jobs_get_no_credentials_and_stop_with_their_transport() {
+        const SECRETS: [&str; 5] = [
+            "GH_TOKEN",
+            "NPM_TOKEN",
+            "AWS_SECRET_ACCESS_KEY",
+            "OPENAI_API_KEY",
+            "ANTHROPIC_AUTH_TOKEN",
+        ];
+        for secret in SECRETS {
+            assert!(
+                std::env::var(secret).is_ok_and(|v| v.starts_with("apollo-synthetic-")),
+                "{secret} must be a synthetic CI value"
+            );
+        }
+        let name = ct();
+        let a = real_docker_app("('o/trusted','trusted'),('o/a','untrusted')");
+        let host = ho(&a, "local").unwrap();
+        ensure_configured(&a, &host).await.unwrap();
+        let a_name = untrusted_container("o/a");
+        for repo in ["o/trusted", "o/a"] {
+            let out = hx_repo(
+                &a,
+                "local",
+                repo,
+                "env; cat /proc/1/environ | tr '\\0' '\\n'",
+                120,
+            )
+            .await;
+            assert_eq!(out.c, 0, "{repo}: {}", out.all());
+            assert!(
+                !out.o.contains("apollo-synthetic-"),
+                "{repo}: credential reached the worker"
+            );
+            for secret in SECRETS {
+                assert!(
+                    !out.o
+                        .lines()
+                        .any(|line| line.starts_with(&format!("{secret}="))),
+                    "{repo}: {secret}"
+                );
+            }
+        }
+        for container in [&name, &a_name] {
+            let env = docker_field(&host, container, "{{json .Config.Env}}").await;
+            assert!(!env.contains("apollo-synthetic-"), "{container}: {env}");
+        }
+        for repo in ["o/trusted", "o/a"] {
+            let started = hx_repo(
+                &a,
+                "local",
+                repo,
+                "rm -rf /tmp/apollo-transport && mkdir /tmp/apollo-transport && echo ready",
+                60,
+            )
+            .await;
+            assert_eq!(started.o.trim(), "ready", "{}", started.all());
+            let job = {
+                let a = a.clone();
+                tokio::spawn(async move {
+                    hx_repo(&a, "local", repo, "echo $$ > /tmp/apollo-transport/job.tmp && mv /tmp/apollo-transport/job.tmp /tmp/apollo-transport/job.pid; sleep 300 & echo $! > /tmp/apollo-transport/child.tmp && mv /tmp/apollo-transport/child.tmp /tmp/apollo-transport/child.pid; wait; touch /tmp/apollo-transport/finished", 600).await
+                })
+            };
+            let target = if repo == "o/a" {
+                a_name.clone()
+            } else {
+                name.clone()
+            };
+            let mut pids = String::new();
+            for _ in 0..300 {
+                let out = hraw(&host, &format!("docker exec {target} sh -c 'cat /tmp/apollo-transport/job.pid /tmp/apollo-transport/child.pid 2>/dev/null'"), 30).await;
+                if out.o.lines().count() == 2 {
+                    pids = out.o.split_whitespace().collect::<Vec<_>>().join(" ");
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+            assert!(!pids.is_empty(), "{repo}: job did not start");
+            job.abort();
+            assert!(job.await.unwrap_err().is_cancelled());
+            let alive = format!("for p in {pids}; do if [ -e /proc/$p ] && ! grep -q '^State:[[:space:]]*Z' /proc/$p/status 2>/dev/null; then echo $p; fi; done");
+            let mut remaining = String::from("unchecked");
+            for _ in 0..300 {
+                let out = hraw(
+                    &host,
+                    &format!("docker exec {target} sh -c {}", q(&alive)),
+                    30,
+                )
+                .await;
+                assert_eq!(out.c, 0, "{}", out.all());
+                remaining = out.o.trim().to_string();
+                if remaining.is_empty() {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+            assert!(
+                remaining.is_empty(),
+                "{repo}: {remaining} outlived the cancelled exec"
+            );
+            let finished = hraw(
+                &host,
+                &format!("docker exec {target} test -e /tmp/apollo-transport/finished"),
+                30,
+            )
+            .await;
+            assert_ne!(finished.c, 0, "{repo}: job must not have completed");
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn local_process_alive(pid: u32) -> bool {
+        match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+            // A zombie has already terminated; only its exit status remains.
+            Ok(stat) => stat
+                .rsplit_once(") ")
+                .is_some_and(|(_, rest)| !rest.starts_with('Z')),
+            Err(_) => false,
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn wait_for_pids(dir: &std::path::Path) -> Vec<u32> {
+        for _ in 0..600 {
+            let read = |name: &str| {
+                std::fs::read_to_string(dir.join(name))
+                    .ok()
+                    .and_then(|v| v.trim().parse::<u32>().ok())
+            };
+            if let (Some(job), Some(child)) = (read("job.pid"), read("child.pid")) {
+                assert!(local_process_alive(job) && local_process_alive(child));
+                return vec![job, child];
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        panic!("job did not start in {}", dir.display());
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn wait_until_gone(pids: &[u32], scenario: &str) {
+        // The watchdog signals at once; GNU timeout escalates to SIGKILL
+        // after 5 s. Allow scheduling slack, never an unbounded wait.
+        for _ in 0..300 {
+            if !pids.iter().any(|pid| local_process_alive(*pid)) {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        let states: Vec<String> = pids
+            .iter()
+            .map(|pid| std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default())
+            .collect();
+        panic!("{scenario}: job processes {pids:?} outlived their transport: {states:?}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn supervised_jobs_end_when_their_transport_closes_stdin() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+        let gnu_timeout = std::process::Command::new("timeout")
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| String::from_utf8_lossy(&o.stdout).contains("coreutils"));
+        // Positive control: with stdin held open the job's output and exit
+        // status are unchanged, and the command ends on its own.
+        let done = run(
+            &bash(),
+            &["-s".into()],
+            Rq {
+                i: Some(format!(
+                    "{PRE}{}",
+                    supervised_job("printf kept; exit 23", 30)
+                )),
+                t: 30,
+                hold_stdin: true,
+                ..Default::default()
+            },
+        )
+        .await;
+        assert_eq!((done.c, done.o.as_str()), (23, "kept"), "{}", done.all());
+        let mut cases = vec![("plain", "sleep 300 & echo $! > child; wait")];
+        if gnu_timeout {
+            // TERM ignored everywhere: only the SIGKILL escalation ends it.
+            cases.push((
+                "ignores-term",
+                "trap '' TERM; sleep 300 & echo $! > child; while :; do sleep 1; done",
+            ));
+        }
+        for (name, body) in cases {
+            let dir = std::env::temp_dir().join(format!(
+                "apollo-supervised-{name}-{}",
+                rand::random::<u64>()
+            ));
+            std::fs::create_dir(&dir).unwrap();
+            let script = format!(
+                "cd '{}' && echo $$ > job.tmp && mv job.tmp job.pid; {}",
+                dir.display(),
+                body.replace("> child;", "> child.tmp && mv child.tmp child.pid;")
+            );
+            let mut child = tokio::process::Command::new(bash())
+                .arg("-s")
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .kill_on_drop(true)
+                .spawn()
+                .unwrap();
+            let mut stdin = child.stdin.take().unwrap();
+            stdin
+                .write_all(format!("{PRE}{}", supervised_job(&script, 300)).as_bytes())
+                .await
+                .unwrap();
+            stdin.flush().await.unwrap();
+            let pids = wait_for_pids(&dir).await;
+            // Still running while the transport is open.
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            assert!(pids.iter().all(|pid| local_process_alive(*pid)), "{name}");
+            drop(stdin);
+            let status = tokio::time::timeout(std::time::Duration::from_secs(30), child.wait())
+                .await
+                .expect("the supervising shell must end after EOF")
+                .unwrap();
+            assert!(!status.success(), "{name}");
+            wait_until_gone(&pids, name).await;
+            let mut lines = tokio::io::BufReader::new(child.stdout.take().unwrap()).lines();
+            assert!(lines.next_line().await.unwrap().is_none(), "{name}");
+            std::fs::remove_dir_all(dir).unwrap();
+        }
     }
 
     #[cfg(unix)]
@@ -2133,6 +2807,63 @@ mod t {
                 );
             }
         }
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn native_worker_starts_with_below_normal_priority() {
+        let (out, started) = run_with_spawn_priority(
+            "powershell.exe",
+            &[
+                "-NoProfile".into(),
+                "-NonInteractive".into(),
+                "-Command".into(),
+                "(Get-Process -Id $PID).PriorityClass.ToString()".into(),
+            ],
+            Rq::default(),
+            true,
+        )
+        .await;
+        assert!(started);
+        assert_eq!(out.c, 0, "{}", out.all());
+        assert_eq!(out.o.trim(), "BelowNormal");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unavailable_priority_is_diagnostic_not_a_false_success() {
+        let output = std::process::Command::new("bash")
+            .arg("-c")
+            .arg(format!(
+                "renice() {{ return 1; }}; ionice() {{ return 1; }}; {}echo job",
+                jobs_env(0, 1)
+            ))
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "job");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("CPU priority could not be confirmed"));
+        assert!(stderr.contains("IO priority could not be confirmed"));
+    }
+
+    #[test]
+    fn priority_diagnostics_do_not_turn_silent_worker_failure_into_job_error() {
+        let marker = "APOLLO_PRIORITY_fixture:";
+        let mut out = Out {
+            c: 1,
+            e: format!("{marker} CPU priority could not be confirmed\n{marker} IO priority could not be confirmed\n"),
+            ..Out::default()
+        };
+        separate_priority_diagnostics(&mut out, marker, "fixture");
+        assert_eq!(out.c, 1);
+        assert!(out.all().trim().is_empty());
+        out.e = format!("{marker} IO priority could not be confirmed\nfatal: bad revision\n");
+        separate_priority_diagnostics(&mut out, marker, "fixture");
+        assert_eq!(out.e, "fatal: bad revision\n");
+        out.e = "APOLLO_PRIORITY_other: IO priority could not be confirmed\n".into();
+        separate_priority_diagnostics(&mut out, marker, "fixture");
+        assert!(!out.e.is_empty());
     }
 
     #[test]
