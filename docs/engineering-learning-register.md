@@ -1,5 +1,8 @@
 # Registo de aprendizagem de engenharia
 
+**P3 — consumidores de prova textual (#557):** [CI 49316235040](https://github.com/croquete1/ApolloOffice/actions/runs/49316235040) detetou dois testes Node ainda presos às chamadas diretas após a introdução do transporte injetável. Validar o ponto de entrada real, o adaptador e a ordem ticket → observação → persistência; não reduzir a prova ao novo nome da função. Teste Rust de continuidade multi-repo ainda pendente de execução.
+
+
 
 **Validação inicial P3 (#557):** [CI 49309738499](https://github.com/croquete1/ApolloOffice/actions/runs/49309738499) do SHA `abad5b8` falhou Rustfmt em Ubuntu; aplicados os dez hunks oficiais. Regressão transacional de admissão prova exclusão permanente, consumo do recibo transitório apenas no commit e rollback em falha; seleção CI ganha controlo de dependência com PR ainda ausente e depois merged. Testes escritos, não declarados executados. CI do novo SHA obrigatório; draft e sem merge.
 

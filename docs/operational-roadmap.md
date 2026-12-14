@@ -1,5 +1,8 @@
 # Apollo Office — Roadmap operacional
 
+**Aceitação integrada P3 (#557):** [CI 49310091269](https://github.com/croquete1/ApolloOffice/actions/runs/49310091269) verde em Ubuntu/Windows no SHA `ebd89a5`, incluindo Docker/SSH e aceitação aplicável. O novo candidato `5b6a7d7` liga a prova multi-repo ao ciclo Scout real por uma fronteira de transporte injetável: erros de referências/modelo/Guard, IDs de veredicto incorretos, pausa por drain após Guard e reavaliação de PR fechada versus aberta/merged. Recibos e admissão SQLite permanecem no caminho de produção. [CI 49316235040](https://github.com/croquete1/ApolloOffice/actions/runs/49316235040) falhou antes dos testes Rust nas duas verificações textuais Node de Scout; atualizadas para validar a ordem e a delegação ao transporte real, sem retirar as asserções de snapshot/delta. Novo CI necessário; P3 ainda não fechado. P4 continua dependente de medições; sem alteração de UI, workflows, dependências ou produção.
+
+
 
 **Validação inicial P3 (#557):** [CI 49309738499](https://github.com/croquete1/ApolloOffice/actions/runs/49309738499) do SHA `abad5b8` falhou Rustfmt em Ubuntu; aplicados os dez hunks oficiais. Regressão transacional de admissão prova exclusão permanente, consumo do recibo transitório apenas no commit e rollback em falha; seleção CI ganha controlo de dependência com PR ainda ausente e depois merged. Testes escritos, não declarados executados. CI do novo SHA obrigatório; draft e sem merge.
 
