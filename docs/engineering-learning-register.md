@@ -690,3 +690,6 @@ Lição: depois de cada merge, confirmar o run de push no SHA exato (`gh run lis
 
 
 **P4.3 — contrato produtor/consumidor de JSONL (#561):** CI 49363395290 detetou troca de campos terminal e completed_elapsed_s; evitar desempacotamento posicional dependente da ordem da lista de presença. Ler cada campo pelo nome, testar valores cruzados e passar a saída serializada real do coletor ao resumo. Quatro casos isolados locais PASS, não equivalem à suite integral. Novo CI obrigatório, sem relaxar gates.
+
+
+**P4.2 — reutilizar a linha da primeira tentativa (#562):** JOIN por PK selecionada com o mesmo predicado e ordem por id, não JOIN direto por job/attempt que multiplicaria duplicados. Preservar modelo/outcome da mesma linha e ausência. Benchmark local anterior 100 mil jobs, 128 143 tentativas, 7 repetições, paridade 5/5, até 14,0% de redução em 80 mil linhas. Sem índices novos; índice parcial ensaiado aumentava custo de escrita e espaço. Regressão Rust candidata, CI obrigatório. #561 integrada, push em curso; #562 CI anterior verde, novo HEAD precisa de prova integral.
