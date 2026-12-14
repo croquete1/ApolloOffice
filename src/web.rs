@@ -1739,7 +1739,7 @@ fn state(a: &Ax) -> Value {
         "me": a.db.kg("name"),
         "o": o, "w": wv, "fl": fl, "ln": ln, "cil": cil, "hst": hst,
         "delivery": delivery_counts(&a.db),
-        "ops": {"waiting": waiting, "blocked_hunts": blocked_hunts, "paused": paused, "resources": resources, "queue_diagnostics": queue_summary.as_ref().map(|q| json!({"unassigned_total":q["unassigned_total"],"eligible_total":q["eligible_total"],"blocked_counts":q["blocked_counts"]})), "watcher_outbox": a.db.watcher_outbox_counts().ok()},
+        "ops": {"waiting": waiting, "blocked_hunts": blocked_hunts, "paused": paused, "resources": resources, "queue_diagnostics": queue_summary.as_ref().map(|q| json!({"unassigned_total":q["unassigned_total"],"eligible_total":q["eligible_total"],"blocked_counts":q["blocked_counts"],"job_age_known":q["job_age_known"],"oldest_unassigned_job_age_ms":q["oldest_unassigned_job_age_ms"]})), "watcher_outbox": a.db.watcher_outbox_counts().ok(), "gh_cli": crate::sh::gh_observation()},
         "diag": {"hosts": hosts_diag, "hunt_off": hunt_off, "iss_off": iss_off, "hunt_enabled": hunt_enabled},
         "hs": a.db.all("select id, ln, dk, on_ from hs order by id='local' desc, id", pa![]),
         "rp": a.db.all("select full repo,on_ from rp order by full", pa![]),

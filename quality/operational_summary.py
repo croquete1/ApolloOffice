@@ -1,0 +1,281 @@
+"""Summarize sanitized operational samples offline; never infer continuous uptime."""
+import argparse
+import json
+import math
+import re
+import sys
+
+from operational_json import loads
+from operational_sample import BLOCKS, GH_COUNTERS, ROLES, gh_observation, version
+
+STATUSES = ("ok", "unavailable", "http_error", "response_too_large", "authentication_lost")
+MAX_LINE = 64 * 1024
+MAX_ROWS = 9000  # 24 h at the sampler's minimum 10 s interval, plus endpoints.
+
+
+def number(value):
+    return type(value) in (int, float) and 0 <= value <= 1e15
+
+
+def count(value):
+    return type(value) is int and value >= 0
+
+
+def observed_range(values):
+    return {"samples": len(values), "min": min(values, default=None),
+            "max": max(values, default=None)}
+
+
+def summarize(stream, interval, duration):
+    if not 10 <= interval <= 3600 or not 10 <= duration <= 86400:
+        raise ValueError("invalid observation settings")
+    counts = dict.fromkeys(STATUSES, 0)
+    role_idle = dict.fromkeys(ROLES, 0)
+    role_known = dict.fromkeys(ROLES, 0)
+    hold_known = dict.fromkeys(ROLES, 0)
+    unheld_idle = dict.fromkeys(ROLES, 0)
+    versions = {}
+    gh_previous = None
+    gh_samples = gh_intervals = gh_discontinuities = 0
+    gh_delta = dict.fromkeys(GH_COUNTERS, 0)
+    age_known, oldest_age = [], []
+    latencies, waiting, eligible = [], [], []
+    block_values = {key: [] for key in BLOCKS}
+    delivery_values = {key: [] for key in ("published_fixes", "open_fixes", "merged_fixes")}
+    hosts = {key: [] for key in ("fresh", "cpu_load_ratio_max", "memory_free_ratio_min",
+                                 "cpu_samples", "memory_samples")}
+    done_rolling = []
+    first = previous = None
+    max_gap = gaps = known_eligibility = 0
+    rows = 0
+    session_id = None
+    session_bound = None
+    sequenced = None
+    terminal = False
+    last_completed = None
+    first_ok = last_ok = None
+    successful_gaps = 0
+    largest_success_gap = None
+    generations = set()
+    generation_changes = 0
+    last_generation = None
+    while True:
+        line = stream.readline(MAX_LINE + 1)
+        if not line:
+            break
+        rows += 1
+        if len(line) > MAX_LINE or rows > MAX_ROWS:
+            raise ValueError("observation limit exceeded")
+        item = loads(line)
+        if not isinstance(item, dict):
+            raise ValueError("invalid observation")
+        identity_fields = ("session_id", "requested_duration_s", "requested_interval_s")
+        bound = any(key in item for key in identity_fields)
+        if session_bound is not None and bound != session_bound:
+            raise ValueError("mixed observation formats")
+        session_bound = bound
+        if bound:
+            identity = item.get("session_id")
+            if (not isinstance(identity, str) or not re.fullmatch(r"[0-9a-f]{32}", identity)
+                    or type(item.get("requested_duration_s")) is not int
+                    or type(item.get("requested_interval_s")) is not int
+                    or item["requested_duration_s"] != duration
+                    or item["requested_interval_s"] != interval
+                    or (session_id is not None and identity != session_id)):
+                raise ValueError("inconsistent observation session")
+            session_id = identity
+        elapsed, status = item.get("elapsed_s"), item.get("status")
+        if not number(elapsed) or not isinstance(status, str) or status not in counts:
+            raise ValueError("invalid observation envelope")
+        if terminal or counts["authentication_lost"] or (previous is not None and elapsed <= previous):
+            raise ValueError("observations must form one ordered session")
+        sequence_fields = ("sample_index", "terminal", "completed_elapsed_s")
+        current_sequenced = any(key in item for key in sequence_fields)
+        if sequenced is not None and current_sequenced != sequenced:
+            raise ValueError("mixed observation sequence formats")
+        sequenced = current_sequenced
+        if sequenced:
+            index = item.get("sample_index")
+            completed = item.get("completed_elapsed_s")
+            final = item.get("terminal")
+            if (not bound or type(index) is not int or index != rows - 1
+                    or type(final) is not bool or not number(completed)
+                    or completed < elapsed
+                    or (last_completed is not None and elapsed < last_completed)
+                    or (status == "authentication_lost" and not final)
+                    or (final and status != "authentication_lost" and completed < duration)
+                    or (not final and completed > duration)):
+                raise ValueError("invalid observation sequence")
+            last_completed = completed
+            terminal = final
+        if first is None:
+            first = elapsed
+        if previous is not None:
+            gap = elapsed - previous
+            max_gap = max(max_gap, gap)
+            gaps += gap > 2 * interval
+        previous = elapsed
+        counts[status] += 1
+        if status != "ok":
+            gh_previous = None
+            continue
+        # Successful observations are distinct from the cadence of attempts.
+        # Legacy streams retain their start-based timing, not completion proof.
+        ok_at = last_completed if sequenced else elapsed
+        if first_ok is None:
+            first_ok = ok_at
+        if last_ok is not None:
+            success_gap = ok_at - last_ok
+            largest_success_gap = max(largest_success_gap or 0, success_gap)
+            successful_gaps += success_gap > 2 * interval
+        last_ok = ok_at
+        latency = item.get("request_ms")
+        if number(latency):
+            latencies.append(latency)
+        queue, ready = item.get("waiting"), item.get("eligible_observed")
+        if count(queue):
+            waiting.append(queue)
+        if count(ready):
+            eligible.append(ready)
+        for field, targets in (("blocked", block_values), ("delivery", delivery_values),
+                               ("host_telemetry", hosts)):
+            observed = item.get(field)
+            if not isinstance(observed, dict):
+                continue
+            for key, values in targets.items():
+                value = observed.get(key)
+                if key == "memory_free_ratio_min":
+                    valid = number(value) and value <= 1
+                elif key == "cpu_load_ratio_max":
+                    valid = number(value)
+                else:
+                    valid = count(value)
+                if valid:
+                    values.append(value)
+        done = item.get("done_rolling_24h")
+        if count(done):
+            done_rolling.append(done)
+        gh = gh_observation(item.get("gh_cli"))
+        if gh is not None:
+            generation = gh["generation"]
+            generations.add(generation)
+            if last_generation is not None and last_generation != generation:
+                generation_changes += 1
+            last_generation = generation
+            gh_samples += 1
+            if gh_previous is not None:
+                if (gh["generation"] == gh_previous["generation"]
+                        and all(gh[key] >= gh_previous[key] for key in GH_COUNTERS)):
+                    gh_intervals += 1
+                    for key in GH_COUNTERS:
+                        gh_delta[key] += gh[key] - gh_previous[key]
+                else:
+                    gh_discontinuities += 1
+        gh_previous = gh
+        observed_version = version(item.get("daemon_version"))
+        if observed_version is not None:
+            versions[observed_version] = versions.get(observed_version, 0) + 1
+        age_count, age_max = item.get("job_age_known"), item.get("oldest_unassigned_job_age_ms")
+        unassigned = item.get("unassigned_observed")
+        if count(age_count) and count(unassigned) and age_count <= unassigned:
+            if age_count == 0 and age_max is None:
+                age_known.append(0)
+            elif age_count > 0 and count(age_max):
+                age_known.append(age_count)
+                oldest_age.append(age_max)
+        roles = item.get("roles")
+        holds = item.get("role_hold")
+        if count(ready) and type(item.get("paused")) is bool and isinstance(roles, dict):
+            known_eligibility += 1
+            for role in ROLES:
+                state = roles.get(role)
+                if state in ("idle", "sleep", "work"):
+                    role_known[role] += 1
+                    if ready > 0 and not item["paused"] and state in ("idle", "sleep"):
+                        role_idle[role] += 1
+                    held = holds.get(role) if isinstance(holds, dict) else None
+                    if type(held) is bool:
+                        hold_known[role] += 1
+                        if not held and ready > 0 and not item["paused"] and state in ("idle", "sleep"):
+                            unheld_idle[role] += 1
+    latencies.sort()
+    def percentile(p):
+        return latencies[math.ceil(p * len(latencies)) - 1] if latencies else None
+    return {
+        "samples": rows, "statuses": counts,
+        "successful_sample_fraction": counts["ok"] / rows if rows else None,
+        "requested_duration_s": duration, "requested_interval_s": interval,
+        "session_bound": session_bound is True,
+        "sequence_bound": sequenced is True,
+        "terminal_sample_observed": terminal if sequenced else None,
+        "duration_reached": (terminal and last_completed >= duration
+                             and not counts["authentication_lost"]) if sequenced else None,
+        "last_completed_elapsed_s": last_completed,
+        "successful_observation_coverage": {
+            "time_basis": "completion" if sequenced else "start",
+            "first_elapsed_s": first_ok,
+            "last_elapsed_s": last_ok,
+            "span_s": last_ok - first_ok if first_ok is not None else None,
+            "largest_gap_s": largest_success_gap,
+            "gaps_over_twice_interval": successful_gaps,
+            "start_gap_s": first_ok,
+            "end_gap_s": max(0, duration - last_ok) if last_ok is not None else None,
+        },
+        "daemon_generation_observations": {
+            "known_samples": gh_samples,
+            "unknown_successful_samples": counts["ok"] - gh_samples,
+            "distinct": len(generations) if gh_samples else None,
+            "observed_changes": generation_changes if gh_samples else None,
+        },
+        "end_overshoot_s": max(0, previous - duration) if rows else None,
+        "observed_span_s": previous - first if rows else None,
+        "first_elapsed_s": first, "last_elapsed_s": previous,
+        "largest_inter_sample_gap_s": max_gap if rows > 1 else None,
+        "gaps_over_twice_interval": gaps,
+        "request_latency_ms": {"samples": len(latencies), "p50": percentile(0.5), "p95": percentile(0.95)},
+        "waiting": {"samples": len(waiting), "max": max(waiting, default=None)},
+        "eligible_observed": {"samples": len(eligible), "max": max(eligible, default=None)},
+        "eligibility_and_pause_samples": known_eligibility,
+        "blocked_observations": {key: observed_range(values) for key, values in block_values.items()},
+        "delivery_observations": {key: observed_range(values) for key, values in delivery_values.items()},
+        "host_telemetry_observations": {key: observed_range(values) for key, values in hosts.items()},
+        "done_rolling_24h": observed_range(done_rolling),
+        "gh_cli_observed_intervals": {
+            "valid_samples": gh_samples,
+            "comparable_intervals": gh_intervals,
+            "discontinuities": gh_discontinuities,
+            "observed_delta": gh_delta if gh_intervals else None,
+        },
+        "daemon_versions": versions,
+        "daemon_version_unknown_samples": counts["ok"] - sum(versions.values()),
+        "job_age_known": observed_range(age_known),
+        "oldest_unassigned_job_age_ms": observed_range(oldest_age),
+        "unheld_idle_or_sleep_with_observed_eligible_queue": {
+            role: {"known_samples": hold_known[role], "matching_samples": unheld_idle[role]}
+            for role in ROLES
+        },
+        "start_gap_s": first if rows else None,
+        "end_gap_s": max(0, duration - previous) if rows else None,
+        "idle_or_sleep_with_observed_eligible_queue": {
+            role: {"known_samples": role_known[role], "matching_samples": role_idle[role]}
+            for role in ROLES
+        },
+    }
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--interval-seconds", type=int, required=True)
+    parser.add_argument("--duration-seconds", type=int, required=True)
+    args = parser.parse_args()
+    try:
+        result = summarize(sys.stdin.buffer, args.interval_seconds, args.duration_seconds)
+    except (ValueError, RecursionError, OSError):
+        print("invalid or unreadable observation stream", file=sys.stderr)
+        return 2
+    print(json.dumps(result, allow_nan=False))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

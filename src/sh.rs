@@ -1513,6 +1513,61 @@ async fn ensure_configured_inner(a: &Ax, h: &Ho, setup_authorized: bool) -> Resu
     }
 }
 
+// Process-local wrapper counters: one paginated CLI invocation may send
+// several HTTP requests. Do not equate these counters with GitHub API usage.
+#[derive(Default)]
+struct GhCounters {
+    attempts: u64,
+    api_attempts: u64,
+    paginated_api_attempts: u64,
+    completed: u64,
+    spawned: u64,
+    failed: u64,
+}
+
+impl GhCounters {
+    fn begin(&mut self, args: &[&str]) {
+        self.attempts = self.attempts.saturating_add(1);
+        if args.first() == Some(&"api") {
+            self.api_attempts = self.api_attempts.saturating_add(1);
+            if args.contains(&"--paginate") {
+                self.paginated_api_attempts = self.paginated_api_attempts.saturating_add(1);
+            }
+        }
+    }
+
+    fn finish(&mut self, spawned: bool, success: bool) {
+        self.completed = self.completed.saturating_add(1);
+        if spawned {
+            self.spawned = self.spawned.saturating_add(1);
+        }
+        if !success {
+            self.failed = self.failed.saturating_add(1);
+        }
+    }
+}
+
+fn gh_counters() -> &'static std::sync::Mutex<GhCounters> {
+    static COUNTERS: std::sync::OnceLock<std::sync::Mutex<GhCounters>> = std::sync::OnceLock::new();
+    COUNTERS.get_or_init(|| std::sync::Mutex::new(GhCounters::default()))
+}
+
+pub(crate) fn gh_observation() -> Value {
+    // Random non-secret generation, not a credential, PID or binary identity.
+    static GENERATION: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    let generation = GENERATION.get_or_init(|| hex::encode(rand::random::<[u8; 16]>()));
+    let c = gh_counters().lock().unwrap_or_else(|e| e.into_inner());
+    serde_json::json!({
+        "generation": generation,
+        "attempts": c.attempts,
+        "api_attempts": c.api_attempts,
+        "paginated_api_attempts": c.paginated_api_attempts,
+        "completed": c.completed,
+        "spawned": c.spawned,
+        "failed": c.failed,
+    })
+}
+
 pub async fn gh(a: &[&str], t: u64) -> Result<String, String> {
     gh_input(a, t, None).await
 }
@@ -1529,6 +1584,10 @@ pub async fn gh_input_with_spawn(
     t: u64,
     input: Option<String>,
 ) -> Result<String, (String, bool)> {
+    gh_counters()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .begin(a);
     let v: Vec<String> = a.iter().map(|x| x.to_string()).collect();
     let (r, started) = run_with_spawn(
         &tool("gh"),
@@ -1545,6 +1604,10 @@ pub async fn gh_input_with_spawn(
         },
     )
     .await;
+    gh_counters()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .finish(started, r.c == 0);
     if r.c != 0 {
         return Err((
             format!(
@@ -3276,6 +3339,25 @@ mod tests {
         assert!(c.ends_with("FAILED test_offset\n[exit 1]"));
         assert!(c.contains("bytes omitted"));
         assert_eq!(super::clip("short", 6000), "short");
+    }
+
+    #[test]
+    fn gh_counters_separate_attempts_completion_and_pagination() {
+        let mut c = super::GhCounters::default();
+        c.begin(&["api", "--paginate", "private"]);
+        c.begin(&["pr", "view"]);
+        c.begin(&["api", "user"]);
+        c.finish(true, true);
+        c.finish(false, false);
+        assert_eq!(c.attempts, 3);
+        assert_eq!(c.api_attempts, 2);
+        assert_eq!(c.paginated_api_attempts, 1);
+        assert_eq!(c.completed, 2);
+        assert_eq!(c.spawned, 1);
+        assert_eq!(c.failed, 1);
+        c.attempts = u64::MAX;
+        c.begin(&["pr", "view"]);
+        assert_eq!(c.attempts, u64::MAX);
     }
 
     #[tokio::test]
