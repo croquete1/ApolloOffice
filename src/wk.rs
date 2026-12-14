@@ -1002,24 +1002,25 @@ async fn scout1_with(a: &Ax, me: &str, io: &impl ScoutIo) -> R<()> {
             if a.hold("scout") || a.drain.load(std::sync::atomic::Ordering::SeqCst) {
                 break 'repository;
             }
-            let g = match io.guard(
-                a,
-                pk.iter()
-                    .map(|i| {
-                        (
-                            format!("{r}#{}", i["number"]),
-                            format!(
-                                "#{} {}\n\n{}",
-                                i["number"],
-                                i["title"].as_str().unwrap_or(""),
-                                crate::sh::head(i["body"].as_str().unwrap_or(""), 5000)
-                            ),
-                        )
-                    })
-                    .collect(),
-                &r,
-            )
-            .await
+            let g = match io
+                .guard(
+                    a,
+                    pk.iter()
+                        .map(|i| {
+                            (
+                                format!("{r}#{}", i["number"]),
+                                format!(
+                                    "#{} {}\n\n{}",
+                                    i["number"],
+                                    i["title"].as_str().unwrap_or(""),
+                                    crate::sh::head(i["body"].as_str().unwrap_or(""), 5000)
+                                ),
+                            )
+                        })
+                        .collect(),
+                    &r,
+                )
+                .await
             {
                 Ok(verdict) => verdict,
                 Err(error) => {
@@ -3888,7 +3889,11 @@ mod t {
         ));
         scout1_with(&a, "fixture", &ScoutFixtureIo).await.unwrap();
         for repo in failed {
-            assert!(a.db.try_kg(&format!("sc_attempt:{repo}")).unwrap().is_some());
+            assert!(a
+                .db
+                .try_kg(&format!("sc_attempt:{repo}"))
+                .unwrap()
+                .is_some());
             assert!(a.db.try_kg(&format!("sc:{repo}")).unwrap().is_none());
         }
         for repo in completed {
