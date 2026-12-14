@@ -9157,13 +9157,30 @@ pub enum FixQueueScope {
     VetOrReady,
 }
 
+// Share the local host-policy checks between intake and idle CI recovery.
+// This is still only an estimate: final admission revalidates the host,
+// repository, checkout, capacity and durable reservation under its gate.
+fn intake_host_allowed(a: &Ax, host: &crate::sh::Ho, repo: &str, tier: &str) -> rusqlite::Result<bool> {
+    if !host.on || !a.net(&host.id) || host.skips(repo) || !crate::sh::accepts(host, tier) {
+        return Ok(false);
+    }
+    if a.host_setup.lock().unwrap().contains(&host.id) {
+        return Ok(false);
+    }
+    Ok(a.db.try_n(
+        "select exists(select 1 from kv where k=?)",
+        pa![format!("host_setup:{}", host.id)],
+    )? == 0)
+}
+
 pub fn bl(a: &Ax, r: &str) -> rusqlite::Result<i64> {
     if ci_storage_pending(a, r) {
         return Ok(0);
     }
+    let tier = crate::sh::repo_trust(a, r).map_err(|_| rusqlite::Error::InvalidQuery)?;
     let mut lanes = 0_i64;
     for host in crate::sh::try_hosts(a)? {
-        if !host.on || !a.net(&host.id) || host.skips(r) {
+        if !intake_host_allowed(a, &host, r, &tier)? {
             continue;
         }
         let suffix = if host.dk {
@@ -9227,17 +9244,17 @@ where
     let Ok(hosts) = crate::sh::try_hosts(a) else {
         return false;
     };
-    let hosts: Vec<_> = hosts
-        .into_iter()
-        .filter(|host| {
-            host.on
-                && host.ln > 0
-                && a.net(&host.id)
-                && !host.skips(repo)
-                && crate::sh::accepts(host, &tier)
-                && crate::resources::host_capacity(a, &host.id, host.ln).0 > 0
-        })
-        .collect();
+    let mut eligible_hosts = Vec::new();
+    for host in hosts {
+        match intake_host_allowed(a, &host, repo, &tier) {
+            Ok(true) if crate::resources::host_capacity(a, &host.id, host.ln).0 > 0 => {
+                eligible_hosts.push(host);
+            }
+            Ok(_) => {}
+            Err(_) => return false,
+        }
+    }
+    let hosts = eligible_hosts;
     if hosts.is_empty() {
         return false;
     }
@@ -9523,11 +9540,14 @@ fn mk_hunt(a: &Ax) -> bool {
     // work still counts until the lane releases it.
     let locked = a.lk.lock().unwrap().clone();
     let occupying = on.iter().try_fold(0_i64, |count, job| {
-        let repo = job["repo"].as_str().unwrap_or("");
-        if job["st"] != "ready" || job["id"].as_i64().is_some_and(|id| locked.contains(&id)) {
+        let (id, repo) = hunter_fix_identity(job)?;
+        if job["st"] != "ready" || locked.contains(&id) {
             return Ok(count + 1);
         }
-        if !rs.iter().any(|r| r == repo) || crate::hunt_health::blocked(a, repo) {
+        if !rs.iter().any(|r| r == repo)
+            || crate::hunt_health::blocked(a, repo)
+            || !a.db.schedule_eligible(id, repo, now())?
+        {
             return Ok(count);
         }
         // Keep the blocked ready job for deduplication, but do not reserve

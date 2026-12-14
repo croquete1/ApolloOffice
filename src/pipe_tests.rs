@@ -4738,6 +4738,7 @@ open(os.path.join(d, "finished"), "w").write("0")
     fn repository_fix_capacity_reads_propagate_database_errors() {
         let db = crate::db::Db::mem();
         db.run("insert into hs(id,ln,dk,on_) values('local',2,0,1)", pa![]);
+        db.run("insert into rp(full,ci,on_) values('o/r','true',1)", pa![]);
         let a = std::sync::Arc::new(crate::app::App::new(
             db,
             std::path::PathBuf::from("/tmp/apollo-fix-capacity-read-errors"),
@@ -5205,6 +5206,59 @@ open(os.path.join(d, "finished"), "w").write("0")
         assert_eq!(hn(&a).unwrap(),1);
         telemetry(50.0);
         assert_eq!(hn(&a).unwrap(),4);
+    }
+
+    #[test]
+    fn intake_capacity_respects_trust_and_host_setup_reservations() {
+        let db = crate::db::Db::mem();
+        db.ks("set", &json!({"hunters": 2}));
+        db.run("insert into hs(id,ln,dk,on_,trust) values('local',2,0,1,'any'),('isolated',1,1,1,'untrusted')",pa![]);
+        db.run("insert into rp(full,ci,on_,hunt,trust) values('o/u','true',1,1,'untrusted'),('o/t','true',1,1,'trusted')",pa![]);
+        let a = std::sync::Arc::new(crate::app::App::new(db,std::env::temp_dir(),1,"x".into()));
+        assert_eq!(bl(&a,"o/u").unwrap(),1);
+        assert_eq!(bl(&a,"o/t").unwrap(),2);
+        assert!(bl(&a,"o/missing").is_err());
+        a.host_setup.lock().unwrap().insert("isolated".into());
+        assert_eq!(bl(&a,"o/u").unwrap(),0);
+        assert_eq!(bl(&a,"o/t").unwrap(),2);
+        a.host_setup.lock().unwrap().remove("isolated");
+        a.db.ks("host_setup:isolated",&json!({"pending":true}));
+        assert_eq!(fix_queue_room(&a,"o/u",4,FixQueueScope::VetOrReady).unwrap(),0);
+        assert_eq!(fix_queue_room(&a,"o/t",4,FixQueueScope::VetOrReady).unwrap(),8);
+        assert!(mk_hunt(&a),"independent trusted repository may still progress");
+        assert_eq!(a.db.n("select count(*) from jobs where repo='o/t' and kind='hunt'",pa![]),1);
+        assert_eq!(a.db.n("select count(*) from jobs where repo='o/u' and kind='hunt'",pa![]),0);
+        a.db.kd("host_setup:isolated");
+        assert_eq!(bl(&a,"o/u").unwrap(),1);
+        assert!(mk_hunt(&a),"restored compatible host allows intake");
+        assert_eq!(a.db.n("select count(*) from jobs where repo='o/u' and kind='hunt'",pa![]),1);
+        assert!(!mk_hunt(&a),"do not duplicate retained work");
+        a.db.run("update hs set trust='trusted' where id='isolated'",pa![]);
+        assert_eq!(bl(&a,"o/u").unwrap(),0);
+        assert_eq!(bl(&a,"o/t").unwrap(),3);
+    }
+
+    #[test]
+    fn deferred_ready_hunt_does_not_monopolize_creation_capacity() {
+        let db = crate::db::Db::mem();
+        db.ks("set", &json!({"hunters": 1}));
+        db.run("insert into hs(id,ln,dk,on_) values('local',1,0,1)",pa![]);
+        db.run("insert into rp(full,ci,hunt,on_) values('o/blocked','true',1,1),('o/healthy','true',1,1)",pa![]);
+        let a = std::sync::Arc::new(crate::app::App::new(db,std::env::temp_dir(),1,"x".into()));
+        let id = a.db.jnew("o/blocked",0,"hunt","waiting","","ready","",json!({}),None,0.0);
+        assert!(!mk_hunt(&a),"due hunt occupies creation capacity");
+        a.db.run("insert into job_schedule(job,retry_after) values(?,?)",pa![id,now()+60_000]);
+        a.lk.lock().unwrap().insert(id);
+        assert!(!mk_hunt(&a),"live claim survives deferred state");
+        a.lk.lock().unwrap().remove(&id);
+        assert!(mk_hunt(&a),"deferred hunt no longer starves independent work");
+        assert_eq!(a.db.n("select count(*) from jobs where kind='hunt' and repo='o/healthy'",pa![]),1);
+        assert_eq!(a.db.n("select count(*) from jobs where kind='hunt' and repo='o/blocked'",pa![]),1);
+        assert!(!mk_hunt(&a),"preserve deduplication");
+        assert!(!a.db.schedule_eligible(id,"o/blocked",now()).unwrap());
+        a.db.run("update job_schedule set retry_after=0 where job=?",pa![id]);
+        assert!(a.db.schedule_eligible(id,"o/blocked",now()).unwrap());
+        assert!(!mk_hunt(&a),"due retained hunt counts again");
     }
 
     #[test]
