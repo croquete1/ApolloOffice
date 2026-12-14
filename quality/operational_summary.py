@@ -6,7 +6,7 @@ import re
 import sys
 
 from operational_json import loads
-from operational_sample import BLOCKS, ROLES
+from operational_sample import BLOCKS, ROLES, version
 
 STATUSES = ("ok", "unavailable", "http_error", "response_too_large", "authentication_lost")
 MAX_LINE = 64 * 1024
@@ -32,6 +32,10 @@ def summarize(stream, interval, duration):
     counts = dict.fromkeys(STATUSES, 0)
     role_idle = dict.fromkeys(ROLES, 0)
     role_known = dict.fromkeys(ROLES, 0)
+    hold_known = dict.fromkeys(ROLES, 0)
+    unheld_idle = dict.fromkeys(ROLES, 0)
+    versions = {}
+    age_known, oldest_age = [], []
     latencies, waiting, eligible = [], [], []
     block_values = {key: [] for key in BLOCKS}
     delivery_values = {key: [] for key in ("published_fixes", "open_fixes", "merged_fixes")}
@@ -109,7 +113,19 @@ def summarize(stream, interval, duration):
         done = item.get("done_rolling_24h")
         if count(done):
             done_rolling.append(done)
+        observed_version = version(item.get("daemon_version"))
+        if observed_version is not None:
+            versions[observed_version] = versions.get(observed_version, 0) + 1
+        age_count, age_max = item.get("job_age_known"), item.get("oldest_unassigned_job_age_ms")
+        unassigned = item.get("unassigned_observed")
+        if count(age_count) and count(unassigned) and age_count <= unassigned:
+            if age_count == 0 and age_max is None:
+                age_known.append(0)
+            elif age_count > 0 and count(age_max):
+                age_known.append(age_count)
+                oldest_age.append(age_max)
         roles = item.get("roles")
+        holds = item.get("role_hold")
         if count(ready) and type(item.get("paused")) is bool and isinstance(roles, dict):
             known_eligibility += 1
             for role in ROLES:
@@ -118,6 +134,11 @@ def summarize(stream, interval, duration):
                     role_known[role] += 1
                     if ready > 0 and not item["paused"] and state in ("idle", "sleep"):
                         role_idle[role] += 1
+                    held = holds.get(role) if isinstance(holds, dict) else None
+                    if type(held) is bool:
+                        hold_known[role] += 1
+                        if not held and ready > 0 and not item["paused"] and state in ("idle", "sleep"):
+                            unheld_idle[role] += 1
     latencies.sort()
     def percentile(p):
         return latencies[math.ceil(p * len(latencies)) - 1] if latencies else None
@@ -139,6 +160,14 @@ def summarize(stream, interval, duration):
         "delivery_observations": {key: observed_range(values) for key, values in delivery_values.items()},
         "host_telemetry_observations": {key: observed_range(values) for key, values in hosts.items()},
         "done_rolling_24h": observed_range(done_rolling),
+        "daemon_versions": versions,
+        "daemon_version_unknown_samples": counts["ok"] - sum(versions.values()),
+        "job_age_known": observed_range(age_known),
+        "oldest_unassigned_job_age_ms": observed_range(oldest_age),
+        "unheld_idle_or_sleep_with_observed_eligible_queue": {
+            role: {"known_samples": hold_known[role], "matching_samples": unheld_idle[role]}
+            for role in ROLES
+        },
         "start_gap_s": first if rows else None,
         "end_gap_s": max(0, duration - previous) if rows else None,
         "idle_or_sleep_with_observed_eligible_queue": {

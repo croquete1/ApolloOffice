@@ -710,6 +710,32 @@ open(os.path.join(d, "finished"), "w").write("0")
         std::process::Command::new("kill").args(["-0", &pid.to_string()]).status().is_ok_and(|s| s.success())
     }
 
+    #[test]
+    fn queue_age_summary_covers_unassigned_inventory_without_listing() {
+        let db=crate::db::Db::mem();
+        db.run("insert into rp(full,ci,on_) values('o/r','true',0)",pa![]);
+        let oldest=db.jnew("o/r",1,"fix","oldest","","ready","",json!({}),None,0.0);
+        let invalid=db.jnew("o/r",2,"fix","invalid","","ready","",json!({}),None,0.0);
+        let assigned=db.jnew("o/r",3,"fix","assigned","","ready","",json!({}),None,0.0);
+        let future=db.jnew("o/r",4,"fix","future","","ready","",json!({}),None,0.0);
+        let created=now()-60_000;
+        db.run("update jobs set t0=? where id=?",pa![created,oldest]);
+        db.run("update jobs set t0=0 where id=?",pa![invalid]);
+        db.run("update jobs set t0=? where id=?",pa![created-60_000,assigned]);
+        db.run("update jobs set t0=? where id=?",pa![now()+600_000,future]);
+        let a=std::sync::Arc::new(crate::app::App::new(db,std::env::temp_dir(),1,"x".into()));
+        a.lk.lock().unwrap().insert(assigned);
+        let summary=queue_explain(&a,0).unwrap();
+        assert_eq!(summary["unassigned_total"],3);
+        assert_eq!(summary["job_age_known"],1);
+        assert_eq!(summary["oldest_unassigned_job_age_ms"],summary["generated_at"].as_i64().unwrap()-created);
+        assert!(summary["jobs"].as_array().unwrap().is_empty());
+        a.db.run("update jobs set t0=0 where id=?",pa![oldest]);
+        let unknown=queue_explain(&a,0).unwrap();
+        assert_eq!(unknown["job_age_known"],0);
+        assert!(unknown["oldest_unassigned_job_age_ms"].is_null());
+    }
+
     #[tokio::test]
     async fn queue_view_explains_each_job_in_the_real_scheduler_order() {
         let db=crate::db::Db::mem();

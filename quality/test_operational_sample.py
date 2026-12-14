@@ -38,6 +38,18 @@ class SampleTests(unittest.TestCase):
         self.assertNotIn("secret-host", json.dumps(observed))
         self.assertIsNone(project({"t": 1, "ops": {}})["host_telemetry"]["fresh"])
 
+    def test_version_age_and_hold_projection(self):
+        state = {"t": 123, "v": "0.10.16", "ops": {"queue_diagnostics": {
+            "unassigned_total": 3, "job_age_known": 2, "oldest_unassigned_job_age_ms": 50}},
+            "w": {"fixer": {"st": "idle", "hold": True}, "hunter": {"hold": "false"}}}
+        observed = project(state)
+        self.assertEqual(observed["daemon_version"], "0.10.16")
+        self.assertEqual(observed["oldest_unassigned_job_age_ms"], 50)
+        self.assertEqual(observed["job_age_known"], 2)
+        self.assertIs(observed["role_hold"]["fixer"], True)
+        self.assertIsNone(observed["role_hold"]["hunter"])
+        self.assertIsNone(project({"t": 123, "v": "private-token", "ops": {}})["daemon_version"])
+
     def test_invalid_envelope(self):
         for value in (None, [], {}, {"t": True, "ops": {}}, {"t": 1, "ops": []}):
             with self.subTest(value=value), self.assertRaises(ValueError):

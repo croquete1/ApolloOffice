@@ -672,3 +672,6 @@ Lição: depois de cada merge, confirmar o run de push no SHA exato (`gh run lis
 
 
 **P4.3 — cobertura da análise (#561):** recolher métricas não basta; o resumo deve preservar contagens de amostras conhecidas e distinguir zero/ausência, excluir valores de amostras falhadas e reportar lacunas no início/fim. Contadores móveis ou snapshots de entregas não são throughput; min/max não são duração nem prova de continuidade. Regressão candidata e novo CI obrigatório.
+
+
+**P4.3 — agregados de fila e identidade (#561):** calcular cobertura e extremos no inventário integral antes do limite visual, sem consulta por job. Data de criação não equivale a duração da espera; separar métricas, rejeitar datas inválidas e preservar NULL. Versão declarada pelo daemon não atesta SHA; não inferir elegibilidade específica quando o indicador é global. Regressões candidatas, validação integral pendente.

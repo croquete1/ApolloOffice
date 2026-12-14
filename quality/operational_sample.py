@@ -30,6 +30,12 @@ def count(value):
     return value if type(value) is int and value >= 0 else None
 
 
+def version(value):
+    # The API exposes Cargo's version, not a commit or binary attestation.
+    # Accept only bounded numeric release versions, never arbitrary strings.
+    return value if isinstance(value, str) and re.fullmatch(r"[0-9]{1,6}\.[0-9]{1,6}\.[0-9]{1,6}", value) else None
+
+
 def project(state):
     if not isinstance(state, dict) or not isinstance(state.get("ops"), dict) or count(state.get("t")) is None:
         raise ValueError("invalid state envelope")
@@ -56,12 +62,16 @@ def project(state):
     # URLs, provider account data, raw payloads or session credentials.
     return {
         "source_time_ms": state["t"],
+        "daemon_version": version(state.get("v")),
+        "job_age_known": count(queue.get("job_age_known")),
+        "oldest_unassigned_job_age_ms": count(queue.get("oldest_unassigned_job_age_ms")),
         "waiting": count(ops.get("waiting")),
         "eligible_observed": count(queue.get("eligible_total")),
         "unassigned_observed": count(queue.get("unassigned_total")),
         "paused": ops.get("paused") if type(ops.get("paused")) is bool else None,
         "blocked": {k: count(blocked[k]) for k in BLOCKS if k in blocked},
         "roles": {k: obj(workers.get(k)).get("st") if obj(workers.get(k)).get("st") in ("idle", "sleep", "work") else None for k in ROLES},
+        "role_hold": {k: obj(workers.get(k)).get("hold") if type(obj(workers.get(k)).get("hold")) is bool else None for k in ROLES},
         "delivery": {k: count(delivery.get(k)) for k in ("published_fixes", "open_fixes", "merged_fixes")},
         "done_rolling_24h": count(state.get("done24")),
         "host_telemetry": {"fresh": fresh if isinstance(state.get("hst"), dict) else None,

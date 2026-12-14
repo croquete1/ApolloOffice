@@ -101,6 +101,26 @@ class SummaryTests(unittest.TestCase):
         self.assertEqual(result["done_rolling_24h"], {"samples": 2, "min": 7, "max": 9})
         self.assertEqual((result["start_gap_s"], result["end_gap_s"]), (10, 20))
 
+    def test_version_age_and_manual_hold_observations(self):
+        fields = {"paused": False, "eligible_observed": 2, "roles": {"fixer": "idle"},
+                  "unassigned_observed": 3}
+        result = summarize(stream(
+            good(0, **fields, role_hold={"fixer": True}, daemon_version="0.10.16",
+                 job_age_known=2, oldest_unassigned_job_age_ms=100),
+            good(10, **fields, role_hold={"fixer": False}, daemon_version="0.10.17",
+                 job_age_known=3, oldest_unassigned_job_age_ms=200),
+            good(20, **fields, daemon_version="private", job_age_known=4, oldest_unassigned_job_age_ms=999),
+            good(30, **fields, role_hold={"fixer": "false"}, job_age_known=0),
+            good(40, **fields, job_age_known=0, oldest_unassigned_job_age_ms=999)
+        ), 10, 60)
+        self.assertEqual(result["daemon_versions"], {"0.10.16": 1, "0.10.17": 1})
+        self.assertEqual(result["daemon_version_unknown_samples"], 3)
+        self.assertEqual(result["job_age_known"], {"samples": 3, "min": 0, "max": 3})
+        self.assertEqual(result["oldest_unassigned_job_age_ms"], {"samples": 2, "min": 100, "max": 200})
+        self.assertEqual(result["unheld_idle_or_sleep_with_observed_eligible_queue"]["fixer"],
+                         {"known_samples": 2, "matching_samples": 1})
+        self.assertNotIn("private", json.dumps(result))
+
     def test_limits_and_no_raw_payload(self):
         with patch("operational_summary.MAX_ROWS", 1), self.assertRaises(ValueError):
             summarize(stream(good(0), good(60)), 60, 86400)
