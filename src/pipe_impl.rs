@@ -9281,19 +9281,51 @@ where
     false
 }
 
+fn idle_ci_candidates(a: &Ax) -> rusqlite::Result<Vec<String>> {
+    let rows = a.db.try_all(
+        "select full,exists(select 1 from kv where k='cired:'||rp.full
+          or (k>='cired:'||rp.full||'@' and k<'cired:'||rp.full||'A')) held
+         from rp where on_=1 and trim(ci)<>'' and not exists(
+           select 1 from jobs where repo=rp.full and st in ('ready','submit'))
+         order by full",
+        pa![],
+    )?;
+    let mut candidates = Vec::new();
+    for row in rows {
+        let repo = row["full"].as_str().filter(|repo| !repo.trim().is_empty())
+            .ok_or(rusqlite::Error::InvalidQuery)?;
+        if row["held"] == 1 || ci_storage_pending(a, repo) {
+            candidates.push(repo.to_owned());
+        }
+    }
+    Ok(candidates)
+}
+
+#[cfg(test)]
+#[test]
+fn idle_ci_inventory_omits_healthy_repositories_but_keeps_pending_holds() {
+    let db = crate::db::Db::mem();
+    db.run("insert into rp(full,ci,on_) values('o/healthy','true',1),('o/global','true',1),('o/scoped','true',1),('o/pending','true',1),('o/queued','true',1),('o/off','true',0),('o/scoped-extra','true',1)",pa![]);
+    let a = std::sync::Arc::new(crate::app::App::new(db,std::env::temp_dir(),1,"x".into()));
+    for key in ["cired:o/global","cired:o/scoped@local","cired:o/queued","cired:o/off"] {
+        a.db.ks(key,&json!({"sha":"a".repeat(40)}));
+    }
+    a.pending_ci_holds.lock().unwrap().insert(("o/pending".into(),String::new()),json!({"sha":"a".repeat(40)}));
+    a.db.jnew("o/queued",1,"fix","","","ready","",json!({}),None,0.0);
+    assert_eq!(idle_ci_candidates(&a).unwrap(),vec!["o/global","o/pending","o/scoped"]);
+    a.db.kd("cired:o/global");
+    assert_eq!(idle_ci_candidates(&a).unwrap(),vec!["o/pending","o/scoped"]);
+    a.db.run("drop table kv",pa![]);
+    assert!(idle_ci_candidates(&a).is_err());
+}
+
 async fn refresh_idle_ci_loop(a: Ax) {
     let mut pass = 0_usize;
     loop {
         if !idle_ci_paused(&a) {
-            match a.db.try_all(
-                "select full from rp where on_=1 and trim(ci)<>'' order by full",
-                pa![],
-            ) {
+            match idle_ci_candidates(&a) {
                 Ok(repos) => {
-                    for row in repos {
-                        let Some(repo) = row["full"].as_str() else {
-                            continue;
-                        };
+                    for repo in &repos {
                         if refresh_idle_ci_with(&a, repo, pass, || async {
                             ghj(
                                 &["api", &format!("repos/{repo}/commits/HEAD"), "--jq", "{s: .sha}"],

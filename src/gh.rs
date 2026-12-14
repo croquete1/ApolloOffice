@@ -811,9 +811,9 @@ pub struct Rf {
     pub by: String,
 }
 
-pub async fn refs(r: &str, n: i64) -> Result<Vec<Rf>, String> {
+fn timeline_refs(rows: Vec<Value>) -> Vec<Rf> {
     let mut o = vec![];
-    for e in apip(&format!("repos/{r}/issues/{n}/timeline?per_page=100")).await? {
+    for e in rows {
         let i = &e["source"]["issue"];
         if e["event"] == "cross-referenced" && i["pull_request"].is_object() {
             o.push(Rf {
@@ -828,6 +828,11 @@ pub async fn refs(r: &str, n: i64) -> Result<Vec<Rf>, String> {
             });
         }
     }
+    o
+}
+
+pub async fn refs(r: &str, n: i64) -> Result<Vec<Rf>, String> {
+    let mut o = timeline_refs(apip(&format!("repos/{r}/issues/{n}/timeline?per_page=100")).await?);
     // GitHub search has a bounded result set. A missing related PR must
     // not authorize duplicate work merely because the search was truncated.
     let endpoint = format!("repos/{r}/pulls?state=all&sort=created&direction=asc&per_page=100");
@@ -839,6 +844,108 @@ pub async fn refs(r: &str, n: i64) -> Result<Vec<Rf>, String> {
     o.extend(related_pr_matches(r, n, &after));
 
     Ok(o)
+}
+
+type IssueRefs = std::collections::BTreeMap<i64, Result<Vec<Rf>, String>>;
+
+// One bounded, double-observed complete PR inventory per Scout batch.
+// Bracket all individual timelines; a changed inventory invalidates the
+// entire batch. Never reuse this observation across batches or admissions.
+async fn refs_batch_with<F, Fut>(
+    repo: &str,
+    numbers: &[i64],
+    mut read: F,
+) -> Result<IssueRefs, String>
+where
+    F: FnMut(String) -> Fut,
+    Fut: std::future::Future<Output = Result<Vec<Value>, String>>,
+{
+    let unique: std::collections::BTreeSet<_> = numbers.iter().copied().collect();
+    if numbers.is_empty()
+        || numbers.len() > 15
+        || unique.len() != numbers.len()
+        || numbers.iter().any(|number| *number <= 0)
+    {
+        return Err("Invalid related PR batch".into());
+    }
+    let endpoint = format!("repos/{repo}/pulls?state=all&sort=created&direction=asc&per_page=100");
+    let before = related_pr_inventory(read(endpoint.clone()).await?)?;
+    let mut result = IssueRefs::new();
+    for &number in numbers {
+        let timeline = read(format!(
+            "repos/{repo}/issues/{number}/timeline?per_page=100"
+        ))
+        .await;
+        result.insert(number, timeline.map(timeline_refs));
+    }
+    let after = related_pr_inventory(read(endpoint).await?)?;
+    if before != after {
+        return Err("Related PR inventory changed during scan".into());
+    }
+    for (&number, refs) in &mut result {
+        if let Ok(refs) = refs {
+            refs.extend(related_pr_matches(repo, number, &after));
+        }
+    }
+    Ok(result)
+}
+
+pub(crate) async fn refs_batch(repo: &str, numbers: &[i64]) -> Result<IssueRefs, String> {
+    refs_batch_with(
+        repo,
+        numbers,
+        |endpoint| async move { apip(&endpoint).await },
+    )
+    .await
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn scout_related_pr_batch_bounds_inventory_reads_and_rejects_drift() {
+    let row = |body: &str| json!({"number":42,"state":"open","merged_at":null,"title":"Fixture","body":body,"user":{"login":"owner"}});
+    let mut calls = Vec::new();
+    let result = refs_batch_with("o/r", &[7, 8, 9], |endpoint| {
+        calls.push(endpoint.clone());
+        std::future::ready(if endpoint.contains("/pulls?") {
+            Ok(vec![row("Fixes #7")])
+        } else if endpoint.contains("/8/") {
+            Err("timeline unavailable".into())
+        } else {
+            Ok(vec![])
+        })
+    })
+    .await
+    .unwrap();
+    assert_eq!(calls.len(), 5);
+    assert!(calls.first().unwrap().contains("/pulls?"));
+    assert_eq!(calls.first(), calls.last());
+    assert_eq!(
+        calls.iter().filter(|url| url.contains("/pulls?")).count(),
+        2
+    );
+    assert_eq!(result[&7].as_ref().unwrap()[0].n, 42);
+    assert!(result[&8].is_err());
+    assert!(result[&9].as_ref().unwrap().is_empty());
+
+    let mut inventories = 0;
+    let changed = refs_batch_with("o/r", &[7, 9], |endpoint| {
+        std::future::ready(if endpoint.contains("/pulls?") {
+            inventories += 1;
+            Ok(vec![row(if inventories == 1 { "" } else { "Fixes #9" })])
+        } else {
+            Ok(vec![])
+        })
+    })
+    .await;
+    assert!(changed.is_err());
+    assert_eq!(inventories, 2);
+    assert!(refs_batch_with("o/r", &[7, 7], |_| {
+        panic!("invalid batch must not access the network");
+        #[allow(unreachable_code)]
+        std::future::ready(Ok(vec![]))
+    })
+    .await
+    .is_err());
 }
 
 // Compare only the fields consumed by reference detection, not volatile

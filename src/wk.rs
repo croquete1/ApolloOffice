@@ -479,6 +479,27 @@ fn scout_delta_since(receipt: &Value) -> Option<String> {
     Some(since.format("%Y-%m-%dT%H:%M:%SZ").to_string())
 }
 
+fn scout_local_candidate(a: &Ax, repo: &str, num: i64, updated: &str) -> rusqlite::Result<bool> {
+    let rows = a.db.try_all(
+        "select j.id,j.st,j.t0,case when j.id is null then '{}' else j.d end d,s.upd
+         from (select ?1 repo,?2 num) input
+         left join jobs j on j.id=(select id from jobs where repo=input.repo and num=input.num
+           and kind='fix' order by id desc limit 1)
+         left join seen s on s.repo=input.repo and s.num=input.num",
+        pa![repo.to_owned(), num],
+    )?;
+    let [row] = rows.as_slice() else {
+        return Err(rusqlite::Error::InvalidQuery);
+    };
+    if !row["id"].is_null()
+        && (row["st"] != "drop"
+            || !changed_since_drop(updated, row["t0"].as_i64().unwrap_or(0), &row["d"]))
+    {
+        return Ok(false);
+    }
+    Ok(row["upd"].as_str() != Some(updated))
+}
+
 async fn scout1(a: &Ax) -> R<()> {
     need(a, "scout", &["gh"]).await?;
     a.st("scout", "work", None, "");
@@ -663,37 +684,12 @@ async fn scout1(a: &Ax) -> R<()> {
                 );
                 continue;
             }
-            let previous = match a.db.try_all(
-                "select id,st,t0,d from jobs where repo=? and num=? and kind='fix' order by id desc limit 1",
-                pa![r.clone(), n],
-            ) {
-                Ok(rows) => rows.into_iter().next(),
+            match scout_local_candidate(a, &r, n, &up) {
+                Ok(true) => {}
+                Ok(false) => continue,
                 Err(error) => {
-                    // An unreadable history is not a new issue.
-                    eprintln!("Scout job history unavailable for {r}#{n}: {error}");
-                    continue;
-                }
-            };
-            if let Some(previous) = previous {
-                if previous["st"] != "drop" {
-                    continue;
-                }
-                // Db::all already decodes the job's JSON column.
-                let data = previous["d"].clone();
-                if !changed_since_drop(&up, previous["t0"].as_i64().unwrap_or(0), &data) {
-                    continue;
-                }
-            }
-            match a.db.try_all(
-                "select upd from seen where repo=? and num=?",
-                pa![r.clone(), n],
-            ) {
-                Ok(rows) if rows.first().is_some_and(|x| x["upd"].as_str() == Some(&up)) => {
-                    continue
-                }
-                Ok(_) => {}
-                Err(error) => {
-                    eprintln!("Scout seen marker unavailable for {r}#{n}: {error}");
+                    // Neither unreadable history nor seen markers authorize work.
+                    eprintln!("Scout local candidate inventory unavailable for {r}#{n}: {error}");
                     continue;
                 }
             }
@@ -719,31 +715,6 @@ async fn scout1(a: &Ax) -> R<()> {
             }
             nw.push(i);
         }
-        let mut nk = vec![];
-        for i in nw {
-            let n = i["number"].as_i64().unwrap_or(0);
-            let related = match crate::gh::refs(&r, n).await {
-                Ok(refs) => !crate::gh::live(refs).is_empty(),
-                Err(error) => {
-                    a.say(
-                        "scout",
-                        &format!(
-                            "{r}#{n}: falha ao verificar PRs relacionadas: {}",
-                            crate::sh::head(&error, 180)
-                        ),
-                        None,
-                    );
-                    continue;
-                }
-            };
-            if related {
-                let reason = "Já existe um pull request relacionado com este issue";
-                scout_skip(a, &r, scan_started, &i, reason, true);
-            } else {
-                nk.push(i);
-            }
-        }
-        let mut nw = nk;
         nw.sort_by_key(|issue| {
             (
                 issue_priority(issue),
@@ -755,7 +726,69 @@ async fn scout1(a: &Ax) -> R<()> {
             continue;
         }
         a.say("scout", &format!("{r}: {} new issues", nw.len()), None);
-        for b in nw.chunks(15) {
+        for candidates in nw.chunks(15) {
+            // Do not fetch timelines or repository-wide PR inventories for
+            // lower-priority batches after queue capacity is exhausted.
+            match fix_queue_room(a, &r, 4, FixQueueScope::VetOrReady) {
+                Ok(room) if room > 0 => {}
+                Ok(_) => break,
+                Err(error) => {
+                    eprintln!("Scout repository capacity read failed for {r}: {error}");
+                    break;
+                }
+            }
+            let numbers: Vec<i64> = candidates
+                .iter()
+                .map(|issue| issue["number"].as_i64().unwrap_or(0))
+                .collect();
+            let mut related = match crate::gh::refs_batch(&r, &numbers).await {
+                Ok(related) => related,
+                Err(error) => {
+                    a.say(
+                        "scout",
+                        &format!(
+                            "{r}: falha ao verificar lote de PRs relacionadas: {}",
+                            crate::sh::head(&error, 180)
+                        ),
+                        None,
+                    );
+                    continue;
+                }
+            };
+            let mut batch = Vec::new();
+            for issue in candidates {
+                let n = issue["number"].as_i64().unwrap_or(0);
+                match related.remove(&n) {
+                    Some(Ok(refs)) => {
+                        if crate::gh::live(refs).is_empty() {
+                            batch.push(issue.clone());
+                        } else {
+                            scout_skip(
+                                a,
+                                &r,
+                                scan_started,
+                                issue,
+                                "Já existe um pull request relacionado com este issue",
+                                true,
+                            );
+                        }
+                    }
+                    Some(Err(error)) => a.say(
+                        "scout",
+                        &format!(
+                            "{r}#{n}: falha ao verificar PRs relacionadas: {}",
+                            crate::sh::head(&error, 180)
+                        ),
+                        None,
+                    ),
+                    None => eprintln!("Scout related PR observation missing for {r}#{n}"),
+                }
+            }
+            if batch.is_empty() {
+                continue;
+            }
+            let b = batch.as_slice();
+            // The remote reads may have taken time; recheck before a model call.
             let room = match fix_queue_room(a, &r, 4, FixQueueScope::VetOrReady) {
                 Ok(room) => usize::try_from(room).unwrap_or(usize::MAX),
                 Err(error) => {
@@ -921,11 +954,13 @@ pub(crate) fn scout_cooling(interval: i64, last: Option<&Value>, at: i64) -> Res
 
 pub fn try_ivl(a: &Ax, r: &str) -> rusqlite::Result<i64> {
     let t = now() - 14 * 86_400_000;
-    let n = a.db.try_n(
-        "select count(*) from jobs where repo=? and num>0 and kind='fix' and t0>?",
-        pa![r.to_string(), t],
+    let connection = a.db.0.lock().unwrap();
+    let (n, k): (i64, i64) = connection.query_row(
+        "select count(*),count(case when st not in ('drop','vet') then 1 end)
+         from jobs where repo=? and num>0 and kind='fix' and t0>?",
+        rusqlite::params![r, t],
+        |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
-    let k = a.db.try_n("select count(*) from jobs where repo=? and num>0 and kind='fix' and t0>? and st not in ('drop','vet')", pa![r.to_string(), t])?;
     Ok(if n >= 30 && k == 0 {
         6 * 3_600_000
     } else if n >= 30 && k * 20 < n {
@@ -3585,6 +3620,43 @@ pub async fn watch(a: Ax) {
 #[cfg(test)]
 mod t {
     use super::*;
+
+    #[test]
+    fn scout_local_candidate_combines_history_and_seen_without_authorizing_errors() {
+        let a = std::sync::Arc::new(crate::app::App::new(
+            crate::db::Db::mem(),
+            std::env::temp_dir(),
+            1,
+            "x".into(),
+        ));
+        let old = "2026-01-01T00:00:00Z";
+        let new = "2026-01-02T00:00:00Z";
+        assert!(scout_local_candidate(&a, "o/r", 7, old).unwrap());
+        a.db.run("insert into seen(repo,num,upd) values('o/r',7,?)", pa![old]);
+        assert!(!scout_local_candidate(&a, "o/r", 7, old).unwrap());
+        assert!(scout_local_candidate(&a, "o/r", 7, new).unwrap());
+        let id = a.db.jnew(
+            "o/r",
+            7,
+            "fix",
+            "",
+            "",
+            "ready",
+            "",
+            json!({"source_updated_at":old}),
+            None,
+            0.0,
+        );
+        assert!(!scout_local_candidate(&a, "o/r", 7, new).unwrap());
+        a.db.run("update jobs set st='drop' where id=?", pa![id]);
+        assert!(scout_local_candidate(&a, "o/r", 7, new).unwrap());
+        assert!(!scout_local_candidate(&a, "o/r", 7, old).unwrap());
+        a.db.run("update jobs set d='{' where id=?", pa![id]);
+        assert!(scout_local_candidate(&a, "o/r", 7, new).is_err());
+        assert!(scout_local_candidate(&a, "o/r", 8, new).unwrap());
+        a.db.run("drop table seen", pa![]);
+        assert!(scout_local_candidate(&a, "o/r", 8, new).is_err());
+    }
 
     #[test]
     fn scout_cadence_distinguishes_read_failure_from_no_history() {
