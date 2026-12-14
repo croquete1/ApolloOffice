@@ -8987,6 +8987,9 @@ pub(crate) fn queue_explain(a: &Ax, limit: usize) -> rusqlite::Result<Value> {
     let mut next = Value::Null;
     let mut jobs = Vec::new();
     let mut eligible_total = 0usize;
+    let mut unassigned_total = 0usize;
+    let mut blocked_counts = std::collections::BTreeMap::<String, usize>::new();
+    let mut repo_capacity = std::collections::BTreeMap::<String, bool>::new();
     // Every row is evaluated, so "no eligible job" is never claimed from a
     // truncated page; only the listing is limited.
     for (position, j) in rows.iter().enumerate() {
@@ -9023,19 +9026,38 @@ pub(crate) fn queue_explain(a: &Ax, limit: usize) -> rusqlite::Result<Value> {
                 }
                 _ => blocked.push(json!({"reason":"repository_unknown"})),
             }
-            if j["kind"] == "fix" && !matches!(pick_quota_available(a, &repo), Ok(true)) {
-                blocked.push(json!({"reason":"repository_quota"}));
+            if j["kind"] == "fix" {
+                match pick_quota_available(a, &repo) {
+                    Ok(false) => blocked.push(json!({"reason":"repository_quota"})),
+                    Err(_) => blocked.push(json!({"reason":"repository_quota_unavailable"})),
+                    Ok(true) => {}
+                }
+            }
+            if rr.first().is_some_and(|r| r["on_"] == 1 && r["ci"].as_str().is_some_and(|ci| !ci.trim().is_empty())) {
+                let capacity = match repo_capacity.entry(repo.clone()) {
+                    std::collections::btree_map::Entry::Occupied(entry) => *entry.get(),
+                    std::collections::btree_map::Entry::Vacant(entry) => *entry.insert(bl(a, &repo)? > 0),
+                };
+                if !capacity { blocked.push(json!({"reason":"ci_or_host_capacity"})); }
             }
         }
+        let eligible = blocked.is_empty();
+        if eligible { eligible_total += 1; }
+        if eligible && next.is_null() { next = json!(id); }
+        if !assigned.contains(&id) {
+            unassigned_total += 1;
+            for reason in &blocked {
+                if let Some(reason) = reason["reason"].as_str() {
+                    *blocked_counts.entry(reason.to_owned()).or_default() += 1;
+                }
+            }
+        }
+        if position >= limit { continue; }
         let attempts = a.db.try_all(
             "select count(*) n, sum(case when finished>=started then finished-started end) fixer_ms,
              (select outcome from fix_attempts where job=? order by id desc limit 1) last_outcome
              from fix_attempts where job=?", pa![id, id])?;
         let attempts = attempts.first().cloned().unwrap_or(Value::Null);
-        let eligible = blocked.is_empty();
-        if eligible { eligible_total += 1; }
-        if eligible && next.is_null() { next = json!(id); }
-        if position >= limit { continue; }
         let t0 = j["t0"].as_i64().filter(|t| *t > 0 && *t <= at);
         jobs.push(json!({"id":id,"repo":repo,"kind":j["kind"],"st":j["st"],"title":j["title"],
             "priority":pick_rank(j, at).0,"manual_priority":j["manual_priority"],
@@ -9051,7 +9073,8 @@ pub(crate) fn queue_explain(a: &Ax, limit: usize) -> rusqlite::Result<Value> {
     }
     Ok(json!({"generated_at":at,"draining":draining,"paused":paused,"next":next,"total":rows.len(),
         "eligible_total":eligible_total,"reconciling_hunter_results":reconciling,
-        "jobs":jobs,"providers":a.provider_status(at)}))
+        "unassigned_total":unassigned_total,"blocked_counts":blocked_counts,
+        "jobs":jobs,"providers":if limit == 0 {Value::Null} else {a.provider_status(at)}}))
 }
 
 /// Selects eligible work, reserving the final admission under update_transition.
@@ -9134,31 +9157,163 @@ pub enum FixQueueScope {
     VetOrReady,
 }
 
+// Share the local host-policy checks between intake and idle CI recovery.
+// This is still only an estimate: final admission revalidates the host,
+// repository, checkout, capacity and durable reservation under its gate.
+fn intake_host_allowed(a: &Ax, host: &crate::sh::Ho, repo: &str, tier: &str) -> rusqlite::Result<bool> {
+    if !host.on || !a.net(&host.id) || host.skips(repo) || !crate::sh::accepts(host, tier) {
+        return Ok(false);
+    }
+    if a.host_setup.lock().unwrap().contains(&host.id) {
+        return Ok(false);
+    }
+    Ok(a.db.try_n(
+        "select exists(select 1 from kv where k=?)",
+        pa![format!("host_setup:{}", host.id)],
+    )? == 0)
+}
+
 pub fn bl(a: &Ax, r: &str) -> rusqlite::Result<i64> {
-    if ci_storage_pending(a, r)
-        || a.db
-            .try_kg(&format!("cired:{r}"))?
-            .is_some_and(|value| !value.is_null())
-    {
+    if ci_storage_pending(a, r) {
         return Ok(0);
     }
+    let tier = crate::sh::repo_trust(a, r).map_err(|_| rusqlite::Error::InvalidQuery)?;
     let mut lanes = 0_i64;
     for host in crate::sh::try_hosts(a)? {
-        if !host.on || !a.net(&host.id) || host.skips(r) {
+        if !intake_host_allowed(a, &host, r, &tier)? {
             continue;
         }
-        if !host.dk
-            && a.db
-                .try_kg(&format!("cired:{r}@{}", host.id))?
-                .is_some_and(|value| !value.is_null())
+        let suffix = if host.dk {
+            String::new()
+        } else {
+            format!("@{}", host.id)
+        };
+        // Use the same exact, epoch-bound proof as final admission. Do not
+        // clear a hold here: only the prepared checkout can authorize that.
+        let connection = a.db.0.lock().unwrap();
+        let rows = ci_marker_rows(&connection, r, &suffix)?;
+        let markers = parse_ci_markers(&rows)?;
+        if !markers.is_empty()
+            && !crate::gh::with_cached_ci_head(a, r, &rows, |_, head| {
+                markers.iter().all(|marker| ci_marker_superseded(head, marker))
+            })
+            .unwrap_or(false)
         {
             continue;
         }
+        // host_capacity reads settings from SQLite; do not recursively acquire
+        // the connection held for the exact marker/HEAD snapshot.
+        std::mem::drop(connection);
+        let effective = crate::resources::host_capacity(a, &host.id, host.ln).0;
         lanes = lanes
-            .checked_add(host.ln)
+            .checked_add(effective)
             .ok_or(rusqlite::Error::InvalidQuery)?;
     }
     Ok(lanes)
+}
+
+fn idle_ci_paused(a: &Ax) -> bool {
+    a.drain.load(std::sync::atomic::Ordering::SeqCst)
+        || crate::upd::manually_paused(a)
+        || ["repro", "fixer", "submit"].iter().any(|w| a.hold(w))
+}
+
+// Queue intake uses bl(), so an empty queue cannot otherwise reach red().
+// Probe at most one host scope per repository per periodic pass; existing
+// ready/submit jobs retain their normal picker-driven recovery path.
+async fn refresh_idle_ci_with<F, Fut>(a: &Ax, repo: &str, pass: usize, remote: F) -> bool
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Value>,
+{
+    if idle_ci_paused(a)
+        || !matches!(
+            a.db.try_n(
+                "select count(*) from rp where full=? and on_=1 and trim(ci)<>'' and not exists(select 1 from jobs where repo=rp.full and st in ('ready','submit'))",
+                pa![repo.to_string()],
+            ),
+            Ok(1)
+        )
+        || !matches!(bl(a, repo), Ok(0))
+    {
+        return false;
+    }
+    let Ok(tier) = crate::sh::repo_trust(a, repo) else {
+        return false;
+    };
+    let Ok(hosts) = crate::sh::try_hosts(a) else {
+        return false;
+    };
+    let mut eligible_hosts = Vec::new();
+    for host in hosts {
+        match intake_host_allowed(a, &host, repo, &tier) {
+            Ok(true) if crate::resources::host_capacity(a, &host.id, host.ln).0 > 0 => {
+                eligible_hosts.push(host);
+            }
+            Ok(_) => {}
+            Err(_) => return false,
+        }
+    }
+    let hosts = eligible_hosts;
+    if hosts.is_empty() {
+        return false;
+    }
+    for host in hosts.iter().cycle().skip(pass % hosts.len()).take(hosts.len()) {
+        let suffix = hk(a, &host.id);
+        let Ok(rows) = current_ci_marker_rows(a, repo, &suffix) else {
+            continue;
+        };
+        let Ok(markers) = parse_ci_markers(&rows) else {
+            continue;
+        };
+        if markers.is_empty()
+            || markers.iter().any(|marker| {
+                !marker["sha"].as_str().is_some_and(crate::db::valid_git_sha)
+            })
+        {
+            continue;
+        }
+        if idle_ci_paused(a) {
+            return false;
+        }
+        return !red_with(a, repo, &host.id, remote).await;
+    }
+    false
+}
+
+async fn refresh_idle_ci_loop(a: Ax) {
+    let mut pass = 0_usize;
+    loop {
+        if !idle_ci_paused(&a) {
+            match a.db.try_all(
+                "select full from rp where on_=1 and trim(ci)<>'' order by full",
+                pa![],
+            ) {
+                Ok(repos) => {
+                    for row in repos {
+                        let Some(repo) = row["full"].as_str() else {
+                            continue;
+                        };
+                        if refresh_idle_ci_with(&a, repo, pass, || async {
+                            ghj(
+                                &["api", &format!("repos/{repo}/commits/HEAD"), "--jq", "{s: .sha}"],
+                                60,
+                            )
+                            .await
+                            .unwrap_or(Value::Null)
+                        })
+                        .await
+                        {
+                            crate::app::schedule_wake();
+                        }
+                    }
+                }
+                Err(error) => eprintln!("idle CI recovery inventory unavailable: {error}"),
+            }
+        }
+        pass = pass.wrapping_add(1);
+        sl(60_000).await;
+    }
 }
 
 pub fn qn(a: &Ax, r: &str, scope: FixQueueScope) -> rusqlite::Result<i64> {
@@ -9200,6 +9355,26 @@ pub fn fix_queue_room(
     Ok(capacity.saturating_sub(qn(a, r, scope)?).max(0))
 }
 
+fn hunter_fix_identity(row: &Value) -> rusqlite::Result<(i64, &str)> {
+    let id = row["id"].as_i64().filter(|id| *id > 0).ok_or(rusqlite::Error::InvalidQuery)?;
+    let repo = row["repo"].as_str().filter(|repo| !repo.trim().is_empty()).ok_or(rusqlite::Error::InvalidQuery)?;
+    Ok((id, repo))
+}
+
+// Read-only estimate, not admission authority. Disabled repositories,
+// exhausted quotas and CI holds cannot claim speculative Hunter capacity.
+fn hunter_fix_lanes(a: &Ax, repo: &str) -> rusqlite::Result<i64> {
+    if a.db.try_n(
+        "select count(*) from rp where full=? and on_=1 and trim(ci)<>''",
+        pa![repo.to_owned()],
+    )? == 0
+        || !pick_quota_available(a, repo)?
+    {
+        return Ok(0);
+    }
+    bl(a, repo)
+}
+
 fn hn(a: &Ax) -> rusqlite::Result<i64> {
     if crate::routing::enabled(a) {
         return Ok(0);
@@ -9212,51 +9387,97 @@ fn hn(a: &Ax) -> rusqlite::Result<i64> {
             if host.ln < 0 {
                 return Err(rusqlite::Error::InvalidQuery);
             }
+            let effective = crate::resources::host_capacity(a, &host.id, host.ln).0;
             total
-                .checked_add(host.ln)
+                .checked_add(effective)
                 .ok_or(rusqlite::Error::InvalidQuery)
         })?;
     if cap == 0 || l == 0 {
         return Ok(0);
     }
+    // Waiting work cannot reserve a lane indefinitely while its scheduling
+    // prerequisites are unsatisfied. Already admitted jobs retain priority.
+    let locked = a.lk.lock().unwrap().clone();
+    let at = now();
     let ready_fixes = a.db.try_all(
-        "select repo, count(*) n from jobs
-         where kind='fix' and num=0 and st in ('vet','ready')
-           and json_extract(d,'$.ext') is null
-         group by repo",
+        "select id, repo, st,
+         (json_type(d,'$.rs')='true' or json_type(d,'$.rp')='true') pinned
+         from jobs where kind='fix' and num=0 and st in ('vet','ready')
+           and json_extract(d,'$.ext') is null",
         pa![],
     )?;
-    let mut hf = 0_i64;
+    let mut by_repo = std::collections::BTreeMap::<String, (i64, i64)>::new();
+    let mut uncovered_fixes = a.db.try_n(
+        "select count(*) from jobs where kind='fix' and st in ('repro','fix','ci','review','gate','submit')",
+        pa![],
+    )?;
     for row in ready_fixes {
-        let repo = row
-            .get("repo")
-            .and_then(Value::as_str)
-            .filter(|repo| !repo.trim().is_empty())
-            .ok_or(rusqlite::Error::InvalidQuery)?;
-        let count = row
-            .get("n")
-            .and_then(Value::as_i64)
-            .filter(|count| *count >= 0)
-            .ok_or(rusqlite::Error::InvalidQuery)?;
-        let repo_lanes = bl(a, repo)?;
-        if repo_lanes < 0 {
-            return Err(rusqlite::Error::InvalidQuery);
+        let (id, repo) = hunter_fix_identity(&row)?;
+        if locked.contains(&id) {
+            uncovered_fixes = uncovered_fixes.checked_add(1).ok_or(rusqlite::Error::InvalidQuery)?;
+            continue;
         }
-        hf = hf
-            .checked_add(count.min(repo_lanes.saturating_mul(2)))
-            .ok_or(rusqlite::Error::InvalidQuery)?;
+        if row["st"] == "ready" && !a.db.schedule_eligible(id, repo, at)? {
+            continue;
+        }
+        if row["pinned"] == 1 {
+            uncovered_fixes = uncovered_fixes.checked_add(1).ok_or(rusqlite::Error::InvalidQuery)?;
+            continue;
+        }
+        let entry = match by_repo.entry(repo.to_owned()) {
+            std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                let lanes = hunter_fix_lanes(a, repo)?;
+                entry.insert((0, lanes))
+            }
+        };
+        entry.0 = entry.0.checked_add(1).ok_or(rusqlite::Error::InvalidQuery)?;
     }
-    // hf already reserves lanes for eligible vet/ready fixes. Count only
-    // distinct work not covered by hf; otherwise a single ready fix
-    // reserves two lanes and can unnecessarily suppress Hunters.
-    let uncovered_fixes = a.db.try_n(
-        "select count(*) from jobs where kind='fix' and (st in ('repro','fix','ci','review','gate','submit') or (st='ready' and (num<>0 or json_extract(d,'$.ext') is not null)))",
+    let hf = by_repo.values().try_fold(0_i64, |total, (count, lanes)| {
+        total.checked_add((*count).min(lanes.saturating_mul(2)))
+            .ok_or(rusqlite::Error::InvalidQuery)
+    })?;
+    // Count only distinct work not covered by hf. A ready issue or external
+    // fix with no eligible host, quota or due schedule cannot monopolize it.
+    let uncovered_ready = a.db.try_all(
+        "select id, repo, (json_type(d,'$.rs')='true' or json_type(d,'$.rp')='true') pinned
+         from jobs where kind='fix' and (st='ready' and (num<>0 or json_extract(d,'$.ext') is not null))",
         pa![],
     )?;
-    let active_rechecks = a.db.try_n(
-        "select count(*) from jobs j join rp r on r.full=j.repo where j.kind='mergecheck' and j.st not in ('done','drop','park') and r.on_=1",
+    for row in uncovered_ready {
+        let (id, repo) = hunter_fix_identity(&row)?;
+        if locked.contains(&id)
+            || (a.db.schedule_eligible(id, repo, at)?
+                && (row["pinned"] == 1 || hunter_fix_lanes(a, repo)? > 0))
+        {
+            uncovered_fixes = uncovered_fixes.checked_add(1).ok_or(rusqlite::Error::InvalidQuery)?;
+        }
+    }
+    let rechecks = a.db.try_all(
+        "select j.id,j.repo,j.st,r.on_,r.ci,
+         (json_type(j.d,'$.rs')='true' or json_type(j.d,'$.rp')='true') pinned
+         from jobs j left join rp r on r.full=j.repo
+         where j.kind='mergecheck' and j.st not in ('done','drop','park')",
         pa![],
     )?;
+    let mut active_rechecks = 0_i64;
+    for row in rechecks {
+        let (id, repo) = hunter_fix_identity(&row)?;
+        let ready = row["st"] == "ready" || row["st"] == "submit";
+        if locked.contains(&id)
+            || (row["on_"] == 1
+                && (!ready
+                    || (a.db.schedule_eligible(id, repo, at)?
+                        && (row["st"] == "submit"
+                            || row["pinned"] == 1
+                            || (row["ci"].as_str().is_some_and(|ci| !ci.trim().is_empty())
+                                && bl(a, repo)? > 0)))))
+        {
+            active_rechecks = active_rechecks
+                .checked_add(1)
+                .ok_or(rusqlite::Error::InvalidQuery)?;
+        }
+    }
     if uncovered_fixes < 0 || active_rechecks < 0 {
         return Err(rusqlite::Error::InvalidQuery);
     }
@@ -9318,15 +9539,28 @@ fn mk_hunt(a: &Ax) -> bool {
     // charge them against creation capacity. Already reserved or running
     // work still counts until the lane releases it.
     let locked = a.lk.lock().unwrap().clone();
-    let occupying = on
-        .iter()
-        .filter(|j| {
-            let repo = j["repo"].as_str().unwrap_or("");
-            j["st"] != "ready"
-                || j["id"].as_i64().is_some_and(|id| locked.contains(&id))
-                || (rs.iter().any(|r| r == repo) && !crate::hunt_health::blocked(a, repo))
-        })
-        .count() as i64;
+    let occupying = on.iter().try_fold(0_i64, |count, job| {
+        let (id, repo) = hunter_fix_identity(job)?;
+        if job["st"] != "ready" || locked.contains(&id) {
+            return Ok(count + 1);
+        }
+        if !rs.iter().any(|r| r == repo)
+            || crate::hunt_health::blocked(a, repo)
+            || !a.db.schedule_eligible(id, repo, now())?
+        {
+            return Ok(count);
+        }
+        // Keep the blocked ready job for deduplication, but do not reserve
+        // capacity needed by an unrelated healthy repository.
+        bl(a, repo).map(|lanes| count + i64::from(lanes > 0))
+    });
+    let occupying = match occupying {
+        Ok(count) => count,
+        Err(error) => {
+            eprintln!("hunter repository capacity inventory unavailable: {error}");
+            return false;
+        }
+    };
     let hunter_limit = match hn(a) {
         Ok(limit) => limit,
         Err(error) => {
@@ -9374,6 +9608,162 @@ fn mk_hunt(a: &Ax) -> bool {
             false
         }
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn empty_queue_ci_recovery_reuses_only_current_scoped_head_proof() {
+    let db = crate::db::Db::mem();
+    db.ks("set", &json!({"hunters": 1}));
+    db.run("insert into hs(id,ln,dk,on_) values('local',1,0,1)", pa![]);
+    db.run(
+        "insert into rp(full,ci,hunt,on_) values('o/r','true',1,1)",
+        pa![],
+    );
+    let a = std::sync::Arc::new(crate::app::App::new(
+        db,
+        std::env::temp_dir(),
+        1,
+        "apollo-office".into(),
+    ));
+    let marker = json!({"sha":"a".repeat(40)});
+    a.db.ks("cired:o/r@local", &marker);
+    assert_eq!(bl(&a, "o/r").unwrap(), 0);
+    assert!(!mk_hunt(&a));
+    for (disable, enable) in [
+        ("update rp set on_=0", "update rp set on_=1"),
+        ("update hs set on_=0", "update hs set on_=1"),
+    ] {
+        a.db.run(disable, pa![]);
+        assert!(!refresh_idle_ci_with(&a, "o/r", 0, || {
+            panic!("disabled repository or host must not probe GitHub");
+            #[allow(unreachable_code)]
+            std::future::ready(Value::Null)
+        })
+        .await);
+        a.db.run(enable, pa![]);
+    }
+    assert!(!refresh_idle_ci_with(&a, "o/r", 0, || {
+        std::future::ready(json!({"s":"a".repeat(40)}))
+    })
+    .await);
+    assert!(!mk_hunt(&a));
+    crate::gh::begin_head_observation(&a, "o/r");
+    assert!(!refresh_idle_ci_with(&a, "o/r", 0, || {
+        std::future::ready(Value::Null)
+    })
+    .await);
+    assert!(!mk_hunt(&a));
+    let head = json!({"s":"b".repeat(40)});
+    assert!(refresh_idle_ci_with(&a, "o/r", 0, || {
+        std::future::ready(head.clone())
+    })
+    .await);
+    assert_eq!(bl(&a, "o/r").unwrap(), 1);
+    assert_eq!(a.db.kg("cired:o/r@local"), marker);
+    assert!(!refresh_idle_ci_with(&a, "o/r", 0, || {
+        panic!("current proof already allows queue intake");
+        #[allow(unreachable_code)]
+        std::future::ready(Value::Null)
+    })
+    .await);
+    // Adding a global hold invalidates the host-only proof and requires
+    // both receipts to be superseded, not merely the host-local one.
+    a.db.ks("cired:o/r", &json!({"sha":"b".repeat(40)}));
+    assert_eq!(bl(&a, "o/r").unwrap(), 0);
+    assert!(!refresh_idle_ci_with(&a, "o/r", 0, || {
+        std::future::ready(head.clone())
+    })
+    .await);
+    assert!(!mk_hunt(&a));
+    a.db.kd("cired:o/r");
+    // Replacing a receipt, even with the same SHA, invalidates the proof.
+    a.db.ks("cired:o/r@local", &json!({"sha":"a".repeat(40),"t":2}));
+    assert_eq!(bl(&a, "o/r").unwrap(), 0);
+    assert!(!mk_hunt(&a));
+    assert!(refresh_idle_ci_with(&a, "o/r", 0, || {
+        std::future::ready(head.clone())
+    })
+    .await);
+    assert!(mk_hunt(&a));
+    assert_eq!(a.db.n("select count(*) from jobs where kind='hunt'", pa![]), 1);
+    assert!(!mk_hunt(&a));
+    crate::gh::begin_head_observation(&a, "o/r");
+    assert_eq!(bl(&a, "o/r").unwrap(), 0);
+    assert!(!refresh_idle_ci_with(&a, "o/r", 0, || {
+        panic!("existing ready job must use picker recovery");
+        #[allow(unreachable_code)]
+        std::future::ready(Value::Null)
+    })
+    .await);
+    let id = a.db.n("select id from jobs where kind='hunt'", pa![]);
+    assert!(!admit(&a, "o/r", "local", id));
+    assert!(!red_with(&a, "o/r", "local", || std::future::ready(head.clone())).await);
+    assert!(admit(&a, "o/r", "local", id));
+    assert!(a.lk.lock().unwrap().contains(&id));
+    assert!(!a.db.kg("cired:o/r@local").is_null());
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn ci_held_ready_hunt_does_not_starve_a_healthy_repository() {
+    let db = crate::db::Db::mem();
+    db.ks("set", &json!({"hunters": 1}));
+    db.run("insert into hs(id,ln,dk,on_) values('local',1,0,1)", pa![]);
+    db.run(
+        "insert into rp(full,ci,hunt,on_) values('o/blocked','true',1,1),('o/healthy','true',1,1)",
+        pa![],
+    );
+    let a = std::sync::Arc::new(crate::app::App::new(
+        db,
+        std::env::temp_dir(),
+        1,
+        "apollo-office".into(),
+    ));
+    let id = a.db.jnew(
+        "o/blocked",
+        0,
+        "hunt",
+        "waiting",
+        "",
+        "ready",
+        "",
+        json!({}),
+        None,
+        99.0,
+    );
+    assert!(!mk_hunt(&a));
+    a.db.ks("cired:o/blocked", &json!({"reason": "CI unavailable"}));
+    assert_eq!(bl(&a, "o/blocked").unwrap(), 0);
+    assert_eq!(bl(&a, "o/healthy").unwrap(), 1);
+    a.lk.lock().unwrap().insert(id);
+    assert!(!mk_hunt(&a), "a reserved hunt still owns capacity");
+    a.lk.lock().unwrap().remove(&id);
+    assert!(
+        mk_hunt(&a),
+        "a CI-held ready hunt cannot occupy the healthy lane"
+    );
+    assert_eq!(
+        a.db.n(
+            "select count(*) from jobs where kind='hunt' and repo='o/healthy' and st='ready'",
+            pa![]
+        ),
+        1
+    );
+    assert_eq!(
+        a.db.n(
+            "select count(*) from jobs where kind='hunt' and repo='o/blocked' and st='ready'",
+            pa![]
+        ),
+        1
+    );
+    assert!(!mk_hunt(&a), "the healthy lane remains reserved");
+    a.db.run("delete from kv where k='cired:o/blocked'", pa![]);
+    assert_eq!(bl(&a, "o/blocked").unwrap(), 1);
+    assert!(
+        !mk_hunt(&a),
+        "recovered ready hunts count against capacity again"
+    );
 }
 
 // Never advance a persisted retry deadline. This is only an earlier
@@ -9672,6 +10062,7 @@ fn settle_hunter_results(a: &Ax) -> rusqlite::Result<usize> {
 }
 
 pub async fn lanes(a: Ax) {
+    tokio::spawn(refresh_idle_ci_loop(a.clone()));
     loop {
         let wake = crate::app::SCHEDULE_WAKE.notified();
         tokio::pin!(wake);

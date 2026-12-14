@@ -1288,6 +1288,171 @@ const WORK_CLASS_SQL: &str = r#"case
     else 'issue_bug' end
   else 'other' end"#;
 
+// Explain a lack of new intake even when there are no ready jobs. This is
+// an observation, never permission to start a provider or clear a CI hold.
+fn idle_intake_reason(a: &Ax, scout: bool) -> rusqlite::Result<&'static str> {
+    let sql = if scout {
+        "select full from rp where on_=1 and iss=1 and trim(ci)<>''"
+    } else {
+        "select full from rp where on_=1 and hunt=1 and trim(ci)<>''"
+    };
+    let repos = a.db.try_all(sql, pa![])?;
+    if repos.is_empty() {
+        return Ok("Nenhum repositório ativo com entrada e CI configurados");
+    }
+    let mut no_capacity = 0;
+    let mut full = 0;
+    let mut cooling = 0;
+    let mut breaker = 0;
+    for row in &repos {
+        let repo = row["full"]
+            .as_str()
+            .filter(|repo| !repo.trim().is_empty())
+            .ok_or(rusqlite::Error::InvalidQuery)?;
+        if crate::pipe::bl(a, repo)? == 0 {
+            no_capacity += 1;
+            continue;
+        }
+        if crate::pipe::fix_queue_room(a, repo, 4, crate::pipe::FixQueueScope::VetOrReady)? == 0 {
+            full += 1;
+            continue;
+        }
+        if scout {
+            let interval = crate::wk::try_ivl(a, repo)?;
+            let last = a.db.try_kg(&format!("sc:{repo}"))?;
+            if crate::wk::scout_cooling(interval, last.as_ref(), now())
+                .map_err(|_| rusqlite::Error::InvalidQuery)?
+            {
+                cooling += 1;
+                continue;
+            }
+        } else if crate::hunt_health::blocked(a, repo) {
+            breaker += 1;
+            continue;
+        }
+        return Ok("Sem tarefa atribuída; entrada de trabalho disponível para avaliação");
+    }
+    if no_capacity == repos.len() {
+        Ok("Entrada bloqueada: CI ou capacidade dos hosts")
+    } else if full == repos.len() {
+        Ok("Entrada em espera: fila de correções cheia")
+    } else if cooling == repos.len() {
+        Ok("Scout em espera pelo intervalo de retentativa")
+    } else if breaker == repos.len() {
+        Ok("Hunter em espera por recuperação das pesquisas")
+    } else {
+        Ok("Entrada com bloqueios distintos; consultar diagnóstico dos repositórios")
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn idle_intake_reports_ci_holds_even_with_empty_queue() {
+    let db = crate::db::Db::mem();
+    db.run("insert into hs(id,ln,dk,on_) values('local',1,0,1)", pa![]);
+    db.run(
+        "insert into rp(full,ci,on_,iss,hunt) values('o/r','true',1,1,1)",
+        pa![],
+    );
+    let a = std::sync::Arc::new(crate::app::App::new(
+        db,
+        std::env::temp_dir(),
+        1,
+        "x".into(),
+    ));
+    a.db.ks("cired:o/r", &json!({"sha":"a".repeat(40)}));
+    for scout in [true, false] {
+        assert_eq!(
+            idle_intake_reason(&a, scout).unwrap(),
+            "Entrada bloqueada: CI ou capacidade dos hosts"
+        );
+    }
+    assert_eq!(a.db.n("select count(*) from jobs", pa![]), 0);
+    a.db.kd("cired:o/r");
+    assert_eq!(
+        idle_intake_reason(&a, true).unwrap(),
+        "Sem tarefa atribuída; entrada de trabalho disponível para avaliação"
+    );
+    a.db.run("update rp set iss=0", pa![]);
+    assert_eq!(
+        idle_intake_reason(&a, true).unwrap(),
+        "Nenhum repositório ativo com entrada e CI configurados"
+    );
+}
+
+// The queue snapshot is diagnostic only. Report a common reason only when it
+// applies to every unassigned job, and distinguish missing observations.
+fn idle_queue_reason(summary: Option<&Value>) -> &'static str {
+    let Some(summary) = summary else {
+        return "Diagnóstico da fila indisponível";
+    };
+    let Some(total) = summary["unassigned_total"].as_u64() else {
+        return "Diagnóstico da fila indisponível";
+    };
+    if total == 0 {
+        return "Sem trabalho pendente de admissão";
+    }
+    if summary["eligible_total"].as_u64().unwrap_or(0) > 0 {
+        return "Fila com candidatos; a aguardar verificações de admissão";
+    }
+    for (key, message) in [
+        ("retry_cooldown", "Fila bloqueada: prazo de retentativa"),
+        (
+            "dependencies_pending",
+            "Fila bloqueada: dependências pendentes",
+        ),
+        ("repository_quota", "Fila bloqueada: limites de PRs"),
+        (
+            "repository_quota_unavailable",
+            "Fila bloqueada: quotas indisponíveis",
+        ),
+        (
+            "ci_or_host_capacity",
+            "Fila bloqueada: CI ou capacidade dos hosts",
+        ),
+        (
+            "repository_disabled",
+            "Fila bloqueada: repositórios desativados",
+        ),
+        (
+            "repository_without_ci",
+            "Fila bloqueada: CI não configurado",
+        ),
+        ("budget", "Fila bloqueada: orçamento"),
+        ("hunter_quota", "Fila bloqueada: quota do Hunter"),
+        ("paused", "Fila em pausa"),
+        ("draining", "A terminar trabalhos antes da atualização"),
+    ] {
+        if summary["blocked_counts"][key].as_u64() == Some(total) {
+            return message;
+        }
+    }
+    "Fila com bloqueios distintos; consultar diagnóstico da fila"
+}
+
+#[cfg(test)]
+#[test]
+fn idle_queue_reason_distinguishes_common_mixed_and_unknown_blocks() {
+    assert_eq!(idle_queue_reason(None), "Diagnóstico da fila indisponível");
+    let summary =
+        json!({"unassigned_total":2,"eligible_total":0,"blocked_counts":{"repository_quota":2}});
+    assert_eq!(
+        idle_queue_reason(Some(&summary)),
+        "Fila bloqueada: limites de PRs"
+    );
+    let mixed = json!({"unassigned_total":2,"eligible_total":0,"blocked_counts":{"repository_quota":1,"retry_cooldown":1}});
+    assert_eq!(
+        idle_queue_reason(Some(&mixed)),
+        "Fila com bloqueios distintos; consultar diagnóstico da fila"
+    );
+    let ready =
+        json!({"unassigned_total":2,"eligible_total":1,"blocked_counts":{"repository_quota":1}});
+    assert_eq!(
+        idle_queue_reason(Some(&ready)),
+        "Fila com candidatos; a aguardar verificações de admissão"
+    );
+}
+
 fn state(a: &Ax) -> Value {
     let d = crate::db::day();
     let mut tk = json!({});
@@ -1428,9 +1593,25 @@ fn state(a: &Ax) -> Value {
     );
     let preparing_hosts: Vec<&str> = hosts_diag
         .iter()
-        .filter(|h| h["preparing"] == true)
+        .filter(|h| h["on"] == true && h["preparing"] == true)
         .filter_map(|h| h["id"].as_str())
         .collect();
+    let resources = crate::resources::status(a);
+    let enabled_hosts = hosts_diag.iter().filter(|h| h["on"] == true).count();
+    let all_preparing = enabled_hosts > 0 && preparing_hosts.len() == enabled_hosts;
+    let all_offline = enabled_hosts > 0
+        && hosts_diag
+            .iter()
+            .filter(|h| h["on"] == true)
+            .all(|h| h["id"].as_str().is_some_and(|id| !a.net(id)));
+    let no_capacity = resources["hosts"]
+        .as_array()
+        .is_some_and(|hosts| !hosts.is_empty() && hosts.iter().all(|h| h["effective_lanes"] == 0));
+    let queue_summary = if waiting > 0 && !paused {
+        crate::pipe::queue_explain(a, 0).ok()
+    } else {
+        None
+    };
     for role in WS {
         let idle = wv[*role]["st"] != "work";
         let reason = if !idle {
@@ -1439,16 +1620,43 @@ fn state(a: &Ax) -> Value {
             "Agente pausado"
         } else if paused {
             "Escritório em pausa"
-        } else if !preparing_hosts.is_empty() {
+        } else if matches!(
+            *role,
+            "hunter" | "repro" | "fixer" | "ci" | "reviewer" | "submit"
+        ) && all_preparing
+        {
             "A preparar o ambiente de build; a aguardar que a máquina fique pronta"
+        } else if matches!(
+            *role,
+            "hunter" | "repro" | "fixer" | "ci" | "reviewer" | "submit"
+        ) && all_offline
+        {
+            "Todos os hosts ativos estão offline"
+        } else if matches!(
+            *role,
+            "hunter" | "repro" | "fixer" | "ci" | "reviewer" | "submit"
+        ) && no_capacity
+        {
+            "Sem capacidade efetiva para novos trabalhos; consultar recursos"
         } else if *role == "hunter" && hunt_enabled == 0 {
             "Caça desligada: nenhum repositório com caça ativa"
         } else if wv[*role]["st"] == "sleep" {
             "Em espera; consultar o último evento do agente"
         } else if *role == "hunter" && !blocked_hunts.is_empty() {
             "Existem pesquisas suspensas por falhas de preparação"
-        } else if waiting > 0 {
-            "Sem tarefa atribuída; existem trabalhos na fila"
+        } else if *role == "hunter" && crate::routing::enabled(a) {
+            "Hunter suspenso pela política de routing"
+        } else if *role == "hunter" && a.hunter_quota_blocked() {
+            "Hunter em espera pela quota do fornecedor"
+        } else if waiting > 0
+            && matches!(
+                *role,
+                "hunter" | "repro" | "fixer" | "ci" | "reviewer" | "submit"
+            )
+        {
+            idle_queue_reason(queue_summary.as_ref())
+        } else if *role == "scout" || *role == "hunter" {
+            idle_intake_reason(a, *role == "scout").unwrap_or("Diagnóstico da entrada indisponível")
         } else {
             "Sem tarefa atribuída"
         };
@@ -1510,7 +1718,7 @@ fn state(a: &Ax) -> Value {
             "open_fixes": a.db.n("select count(distinct p.repo || '#' || p.num) from jobs j join prs p on p.repo=j.repo and p.num=j.pr where j.kind='fix' and j.st='done' and p.st='open'", pa![]),
             "merged_fixes": a.db.n("select count(distinct p.repo || '#' || p.num) from jobs j join prs p on p.repo=j.repo and p.num=j.pr where j.kind='fix' and j.st='done' and p.st='merged' and coalesce(json_extract(p.d,'$.default_branch'),'')<>'' and json_extract(p.d,'$.base')=json_extract(p.d,'$.default_branch')", pa![])
         },
-        "ops": {"waiting": waiting, "blocked_hunts": blocked_hunts, "paused": paused, "resources": crate::resources::status(a), "watcher_outbox": a.db.watcher_outbox_counts().ok()},
+        "ops": {"waiting": waiting, "blocked_hunts": blocked_hunts, "paused": paused, "resources": resources, "queue_diagnostics": queue_summary.as_ref().map(|q| json!({"unassigned_total":q["unassigned_total"],"eligible_total":q["eligible_total"],"blocked_counts":q["blocked_counts"]})), "watcher_outbox": a.db.watcher_outbox_counts().ok()},
         "diag": {"hosts": hosts_diag, "hunt_off": hunt_off, "iss_off": iss_off, "hunt_enabled": hunt_enabled},
         "hs": a.db.all("select id, ln, dk, on_ from hs order by id='local' desc, id", pa![]),
         "rp": a.db.all("select full repo,on_ from rp order by full", pa![]),
