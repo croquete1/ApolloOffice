@@ -1453,6 +1453,31 @@ fn idle_queue_reason_distinguishes_common_mixed_and_unknown_blocks() {
     );
 }
 
+// Compute the three delivery counters against one SQLite snapshot. Keep the
+// legacy per-counter reads on errors so a malformed merged PR cannot erase
+// otherwise valid published/open counts.
+fn delivery_counts(db: &crate::db::Db) -> Value {
+    let combined = db.try_all(
+        "select count(distinct case when j.pr>0 then p.repo || '#' || p.num end) published_fixes,
+         count(distinct case when p.st='open' then p.repo || '#' || p.num end) open_fixes,
+         count(distinct case when p.st='merged' then case
+           when coalesce(json_extract(p.d,'$.default_branch'),'')<>'' and json_extract(p.d,'$.base')=json_extract(p.d,'$.default_branch')
+           then p.repo || '#' || p.num end end) merged_fixes
+         from jobs j join prs p on p.repo=j.repo and p.num=j.pr where j.kind='fix' and j.st='done'",
+        pa![],
+    );
+    if let Ok(rows) = combined {
+        if let Some(row) = rows.into_iter().next() {
+            return row;
+        }
+    }
+    json!({
+        "published_fixes": db.n("select count(distinct p.repo || '#' || p.num) from jobs j join prs p on p.repo=j.repo and p.num=j.pr where j.kind='fix' and j.st='done' and j.pr>0", pa![]),
+        "open_fixes": db.n("select count(distinct p.repo || '#' || p.num) from jobs j join prs p on p.repo=j.repo and p.num=j.pr where j.kind='fix' and j.st='done' and p.st='open'", pa![]),
+        "merged_fixes": db.n("select count(distinct p.repo || '#' || p.num) from jobs j join prs p on p.repo=j.repo and p.num=j.pr where j.kind='fix' and j.st='done' and p.st='merged' and coalesce(json_extract(p.d,'$.default_branch'),'')<>'' and json_extract(p.d,'$.base')=json_extract(p.d,'$.default_branch')", pa![])
+    })
+}
+
 fn state(a: &Ax) -> Value {
     let d = crate::db::day();
     let mut tk = json!({});
@@ -1713,11 +1738,7 @@ fn state(a: &Ax) -> Value {
         "providers": a.provider_status(at),
         "me": a.db.kg("name"),
         "o": o, "w": wv, "fl": fl, "ln": ln, "cil": cil, "hst": hst,
-        "delivery": {
-            "published_fixes": a.db.n("select count(distinct p.repo || '#' || p.num) from jobs j join prs p on p.repo=j.repo and p.num=j.pr where j.kind='fix' and j.st='done' and j.pr>0", pa![]),
-            "open_fixes": a.db.n("select count(distinct p.repo || '#' || p.num) from jobs j join prs p on p.repo=j.repo and p.num=j.pr where j.kind='fix' and j.st='done' and p.st='open'", pa![]),
-            "merged_fixes": a.db.n("select count(distinct p.repo || '#' || p.num) from jobs j join prs p on p.repo=j.repo and p.num=j.pr where j.kind='fix' and j.st='done' and p.st='merged' and coalesce(json_extract(p.d,'$.default_branch'),'')<>'' and json_extract(p.d,'$.base')=json_extract(p.d,'$.default_branch')", pa![])
-        },
+        "delivery": delivery_counts(&a.db),
         "ops": {"waiting": waiting, "blocked_hunts": blocked_hunts, "paused": paused, "resources": resources, "queue_diagnostics": queue_summary.as_ref().map(|q| json!({"unassigned_total":q["unassigned_total"],"eligible_total":q["eligible_total"],"blocked_counts":q["blocked_counts"]})), "watcher_outbox": a.db.watcher_outbox_counts().ok()},
         "diag": {"hosts": hosts_diag, "hunt_off": hunt_off, "iss_off": iss_off, "hunt_enabled": hunt_enabled},
         "hs": a.db.all("select id, ln, dk, on_ from hs order by id='local' desc, id", pa![]),
@@ -7129,6 +7150,26 @@ mod t {
         assert_eq!(observed["delivery"]["published_fixes"], 3);
         assert_eq!(observed["delivery"]["open_fixes"], 1);
         assert_eq!(observed["delivery"]["merged_fixes"], 1);
+        // Several completed jobs can refer to the same PR.
+        a.db.run(
+            "insert into jobs(repo,num,kind,st,pr) values('o/r',45,'fix','done',202),('o/r',46,'fix','ready',200),('o/r',47,'hunt','done',201)",
+            pa![],
+        );
+        assert_eq!(delivery_counts(&a.db), observed["delivery"]);
+        // Invalid metadata on an open PR is not used to evaluate a merge.
+        a.db.run("update prs set d='not-json' where repo='o/r' and num=200", pa![]);
+        assert_eq!(delivery_counts(&a.db), observed["delivery"]);
+        // Preserve the independent counters if merged metadata is corrupt.
+        a.db.run("update prs set d='not-json' where repo='o/r' and num=201", pa![]);
+        assert_eq!(
+            delivery_counts(&a.db),
+            json!({"published_fixes":3,"open_fixes":1,"merged_fixes":0})
+        );
+        a.db.run("delete from jobs", pa![]);
+        assert_eq!(
+            delivery_counts(&a.db),
+            json!({"published_fixes":0,"open_fixes":0,"merged_fixes":0})
+        );
     }
 
     #[tokio::test]
