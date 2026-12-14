@@ -427,7 +427,8 @@ fn admit_scout_issue(a: &Ax, request: ScoutAdmission<'_>) -> rusqlite::Result<Op
         return Ok(None);
     }
     let seen = {
-        let mut stmt = tx.prepare("select coalesce(why,'') from seen where repo=? and num=? and upd=?")?;
+        let mut stmt =
+            tx.prepare("select coalesce(why,'') from seen where repo=? and num=? and upd=?")?;
         let mut rows = stmt.query(rusqlite::params![repo, num, updated])?;
         match rows.next()? {
             Some(row) => Some(row.get::<_, String>(0)?),
@@ -530,15 +531,20 @@ const SCOUT_ATTEMPT_INTERVAL: i64 = 300_000;
 
 fn scout_cadence_ready(a: &Ax, repo: &str, at: i64) -> Result<bool, String> {
     let interval = try_ivl(a, repo).map_err(|error| error.to_string())?;
-    let last = a.db.try_kg(&format!("sc:{repo}")).map_err(|error| error.to_string())?;
-    let attempt = a.db.try_kg(&format!("sc_attempt:{repo}")).map_err(|error| error.to_string())?;
+    let last =
+        a.db.try_kg(&format!("sc:{repo}"))
+            .map_err(|error| error.to_string())?;
+    let attempt =
+        a.db.try_kg(&format!("sc_attempt:{repo}"))
+            .map_err(|error| error.to_string())?;
     Ok(!scout_cooling(interval, last.as_ref(), at)?
         && !scout_cooling(SCOUT_ATTEMPT_INTERVAL, attempt.as_ref(), at)?)
 }
 
 fn scout_begin_attempt(a: &Ax, repo: &str, at: i64) -> rusqlite::Result<bool> {
     let _transition = a.update_transition.lock().unwrap();
-    if a.hold("scout") || a.drain.load(std::sync::atomic::Ordering::SeqCst)
+    if a.hold("scout")
+        || a.drain.load(std::sync::atomic::Ordering::SeqCst)
         || !scout_repo_enabled(a, repo)
         || !scout_cadence_ready(a, repo, at).map_err(|_| rusqlite::Error::InvalidQuery)?
     {
@@ -824,14 +830,8 @@ async fn scout1(a: &Ax) -> R<()> {
                         if crate::gh::live(refs).is_empty() {
                             batch.push(issue.clone());
                         } else {
-                            complete &= scout_skip(
-                                a,
-                                &r,
-                                scan_started,
-                                issue,
-                                SCOUT_RELATED_PR,
-                                true,
-                            );
+                            complete &=
+                                scout_skip(a, &r, scan_started, issue, SCOUT_RELATED_PR, true);
                         }
                     }
                     Some(Err(error)) => {
@@ -903,11 +903,19 @@ async fn scout1(a: &Ax) -> R<()> {
                 }
             };
             let Some(js) = by_id(&j0, &ids) else {
-                a.say("scout", &format!("{r}: Scout gave no readable verdict"), None);
+                a.say(
+                    "scout",
+                    &format!("{r}: Scout gave no readable verdict"),
+                    None,
+                );
                 continue 'repository;
             };
             if ids.iter().any(|id| !js[id]["pick"].is_boolean()) {
-                a.say("scout", &format!("{r}: Scout verdict missing boolean pick"), None);
+                a.say(
+                    "scout",
+                    &format!("{r}: Scout verdict missing boolean pick"),
+                    None,
+                );
                 continue 'repository;
             }
             let mut pk = vec![];
@@ -954,7 +962,8 @@ async fn scout1(a: &Ax) -> R<()> {
                 "scout",
                 &r,
             )
-            .await {
+            .await
+            {
                 Ok(verdict) => verdict,
                 Err(error) => {
                     a.say("scout", &format!("{r}: {}", errm(&error)), None);
@@ -3731,7 +3740,10 @@ mod t {
             1,
             "x".into(),
         ));
-        a.db.run("insert into rp(full,ci,on_,iss) values('o/r','true',1,1),('o/other','true',1,1)",pa![]);
+        a.db.run(
+            "insert into rp(full,ci,on_,iss) values('o/r','true',1,1),('o/other','true',1,1)",
+            pa![],
+        );
         for n in 1..=30 {
             a.db.jnew("o/r", n, "fix", "", "", "drop", "", json!({}), None, 0.0);
         }
@@ -3760,12 +3772,22 @@ mod t {
         for (num, reason, expected) in [
             (1, SCOUT_RELATED_PR, true),
             (2, "Ignorado pela etiqueta ‘bug’", true),
-            (3, "Ignorado pelo formato do título de pedido de funcionalidade", true),
+            (
+                3,
+                "Ignorado pelo formato do título de pedido de funcionalidade",
+                true,
+            ),
             (4, "Guard rejected issue", false),
             (5, "Scout decided not to pick", false),
         ] {
-            a.db.run("insert into seen(repo,num,upd,why) values('o/r',?,?,?)",pa![num,updated,reason]);
-            assert_eq!(scout_local_candidate(&a, "o/r", num, updated).unwrap(), expected);
+            a.db.run(
+                "insert into seen(repo,num,upd,why) values('o/r',?,?,?)",
+                pa![num, updated, reason],
+            );
+            assert_eq!(
+                scout_local_candidate(&a, "o/r", num, updated).unwrap(),
+                expected
+            );
         }
     }
 
@@ -4122,6 +4144,9 @@ mod t {
                 },
             )
         };
+        record_scout_skip(&a, "o/r", 10, &issue, "Permanent verdict", true).unwrap();
+        assert_eq!(admit(10, 1).unwrap(), None);
+        record_scout_skip(&a, "o/r", 10, &issue, SCOUT_RELATED_PR, true).unwrap();
         assert_eq!(admit(10, 0).unwrap(), None);
         a.db.0
             .lock()
@@ -4134,12 +4159,14 @@ mod t {
             .unwrap();
         assert!(admit(10, 1).is_err());
         assert_eq!(a.db.n("select count(*) from jobs", pa![]), 0);
+        assert_eq!(a.db.n("select count(*) from seen", pa![]), 1);
         a.db.0
             .lock()
             .unwrap()
             .execute_batch("drop trigger corrupt_admission")
             .unwrap();
         assert!(admit(10, 1).unwrap().is_some());
+        assert_eq!(a.db.n("select count(*) from seen", pa![]), 0);
         assert_eq!(admit(10, 2).unwrap(), None);
         a.db.run("update jobs set st='drop'", pa![]);
         assert_eq!(admit(10, 2).unwrap(), None);

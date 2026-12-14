@@ -9322,7 +9322,14 @@ fn idle_ci_inventory_omits_healthy_repositories_but_keeps_pending_holds() {
         a.db.ks(key,&json!({"sha":"a".repeat(40)}));
     }
     a.pending_ci_holds.lock().unwrap().insert(("o/pending".into(),String::new()),json!({"sha":"a".repeat(40)}));
-    a.db.jnew("o/queued",1,"fix","","","ready","",json!({}),None,0.0);
+    let queued = a.db.jnew("o/queued",1,"fix","","","ready","",json!({}),None,0.0);
+    assert_eq!(idle_ci_candidates(&a).unwrap(),vec!["o/global","o/pending","o/scoped"]);
+    let prior = a.db.jnew("o/queued",2,"fix","","","done","",json!({}),Some(42),0.0);
+    a.db.run("insert into job_dependencies(job,prerequisite) values(?,?)",pa![queued,prior]);
+    assert!(!a.db.schedule_eligible(queued,"o/queued",now()).unwrap());
+    assert_eq!(idle_ci_candidates(&a).unwrap(),vec!["o/global","o/pending","o/queued","o/scoped"]);
+    a.db.run("insert into prs(repo,num,st) values('o/queued',42,'merged')",pa![]);
+    assert!(a.db.schedule_eligible(queued,"o/queued",now()).unwrap());
     assert_eq!(idle_ci_candidates(&a).unwrap(),vec!["o/global","o/pending","o/scoped"]);
     a.db.kd("cired:o/global");
     assert_eq!(idle_ci_candidates(&a).unwrap(),vec!["o/pending","o/scoped"]);

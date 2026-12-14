@@ -1,6 +1,9 @@
 # Apollo Office — Roadmap operacional
 
 
+**Validação inicial P3 (#557):** [CI 49309738499](https://github.com/croquete1/ApolloOffice/actions/runs/49309738499) do SHA `abad5b8` falhou Rustfmt em Ubuntu; aplicados os dez hunks oficiais. Regressão transacional de admissão prova exclusão permanente, consumo do recibo transitório apenas no commit e rollback em falha; seleção CI ganha controlo de dependência com PR ainda ausente e depois merged. Testes escritos, não declarados executados. CI do novo SHA obrigatório; draft e sem merge.
+
+
 **Lote P3 — robustez residual (14/12/2026):** base `f1f38f0`, [P2 #556](https://github.com/croquete1/ApolloOffice/pull/556) e [CI pós-merge 49301776106](https://github.com/croquete1/ApolloOffice/actions/runs/49301776106) verdes (856/766 aprovados, 0 falhas, 9/1 ignorados). P3 candidato: Scout isola falhas de refs/modelo/Guard por repositório, reserva tentativa curta durável de 5 min e só grava cadência longa após triagem completa; reavalia exclusões transitórias de PR relacionada/etiqueta/título, consome recibo exato na transação de admissão, preserva restantes seen e histórico de jobs; recuperação CI distingue ready elegível para picker de retry/dependência/pinned/resultado durável; Docker usa espera progressiva 30–300 s por host/configuração, sem segurar locks durante I/O, reset em sucesso/configuração diferente. Regressões candidatas de cadência, exclusões, recuperação CI e espera Docker; falta prova integrada Scout e verificação de CI integral. P4 a medir separadamente. Sem alteração de UI, gates, dependências ou workflows. Checklist 39/39, 16/16 inalterada; sem toolchain local, merge ou instalação. Todos os P3 permanecem pendentes de CI/revisão/push.
 
 
