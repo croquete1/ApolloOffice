@@ -9135,11 +9135,7 @@ pub enum FixQueueScope {
 }
 
 pub fn bl(a: &Ax, r: &str) -> rusqlite::Result<i64> {
-    if ci_storage_pending(a, r)
-        || a.db
-            .try_kg(&format!("cired:{r}"))?
-            .is_some_and(|value| !value.is_null())
-    {
+    if ci_storage_pending(a, r) {
         return Ok(0);
     }
     let mut lanes = 0_i64;
@@ -9147,10 +9143,21 @@ pub fn bl(a: &Ax, r: &str) -> rusqlite::Result<i64> {
         if !host.on || !a.net(&host.id) || host.skips(r) {
             continue;
         }
-        if !host.dk
-            && a.db
-                .try_kg(&format!("cired:{r}@{}", host.id))?
-                .is_some_and(|value| !value.is_null())
+        let suffix = if host.dk {
+            String::new()
+        } else {
+            format!("@{}", host.id)
+        };
+        // Use the same exact, epoch-bound proof as final admission. Do not
+        // clear a hold here: only the prepared checkout can authorize that.
+        let connection = a.db.0.lock().unwrap();
+        let rows = ci_marker_rows(&connection, r, &suffix)?;
+        let markers = parse_ci_markers(&rows)?;
+        if !markers.is_empty()
+            && !crate::gh::with_cached_ci_head(a, r, &rows, |_, head| {
+                markers.iter().all(|marker| ci_marker_superseded(head, marker))
+            })
+            .unwrap_or(false)
         {
             continue;
         }
@@ -9159,6 +9166,109 @@ pub fn bl(a: &Ax, r: &str) -> rusqlite::Result<i64> {
             .ok_or(rusqlite::Error::InvalidQuery)?;
     }
     Ok(lanes)
+}
+
+fn idle_ci_paused(a: &Ax) -> bool {
+    a.drain.load(std::sync::atomic::Ordering::SeqCst)
+        || crate::upd::manually_paused(a)
+        || ["repro", "fixer", "submit"].iter().any(|w| a.hold(w))
+}
+
+// Queue intake uses bl(), so an empty queue cannot otherwise reach red().
+// Probe at most one host scope per repository per periodic pass; existing
+// ready/submit jobs retain their normal picker-driven recovery path.
+async fn refresh_idle_ci_with<F, Fut>(a: &Ax, repo: &str, pass: usize, remote: F) -> bool
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Value>,
+{
+    if idle_ci_paused(a)
+        || !matches!(
+            a.db.try_n(
+                "select count(*) from rp where full=? and on_=1 and trim(ci)<>'' and not exists(select 1 from jobs where repo=rp.full and st in ('ready','submit'))",
+                pa![repo.to_string()],
+            ),
+            Ok(1)
+        )
+        || !matches!(bl(a, repo), Ok(0))
+    {
+        return false;
+    }
+    let Ok(tier) = crate::sh::repo_trust(a, repo) else {
+        return false;
+    };
+    let Ok(hosts) = crate::sh::try_hosts(a) else {
+        return false;
+    };
+    let hosts: Vec<_> = hosts
+        .into_iter()
+        .filter(|host| {
+            host.on
+                && host.ln > 0
+                && a.net(&host.id)
+                && !host.skips(repo)
+                && crate::sh::accepts(host, &tier)
+        })
+        .collect();
+    if hosts.is_empty() {
+        return false;
+    }
+    for host in hosts.iter().cycle().skip(pass % hosts.len()).take(hosts.len()) {
+        let suffix = hk(a, &host.id);
+        let Ok(rows) = current_ci_marker_rows(a, repo, &suffix) else {
+            continue;
+        };
+        let Ok(markers) = parse_ci_markers(&rows) else {
+            continue;
+        };
+        if markers.is_empty()
+            || markers.iter().any(|marker| {
+                !marker["sha"].as_str().is_some_and(crate::db::valid_git_sha)
+            })
+        {
+            continue;
+        }
+        if idle_ci_paused(a) {
+            return false;
+        }
+        return !red_with(a, repo, &host.id, remote).await;
+    }
+    false
+}
+
+async fn refresh_idle_ci_loop(a: Ax) {
+    let mut pass = 0_usize;
+    loop {
+        if !idle_ci_paused(&a) {
+            match a.db.try_all(
+                "select full from rp where on_=1 and trim(ci)<>'' order by full",
+                pa![],
+            ) {
+                Ok(repos) => {
+                    for row in repos {
+                        let Some(repo) = row["full"].as_str() else {
+                            continue;
+                        };
+                        if refresh_idle_ci_with(&a, repo, pass, || async {
+                            ghj(
+                                &["api", &format!("repos/{repo}/commits/HEAD"), "--jq", "{s: .sha}"],
+                                60,
+                            )
+                            .await
+                            .unwrap_or(Value::Null)
+                        })
+                        .await
+                        {
+                            crate::app::schedule_wake();
+                        }
+                    }
+                }
+                Err(error) => eprintln!("idle CI recovery inventory unavailable: {error}"),
+            }
+        }
+        pass = pass.wrapping_add(1);
+        sl(60_000).await;
+    }
 }
 
 pub fn qn(a: &Ax, r: &str, scope: FixQueueScope) -> rusqlite::Result<i64> {
@@ -9384,6 +9494,72 @@ fn mk_hunt(a: &Ax) -> bool {
             false
         }
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn empty_queue_ci_recovery_reuses_only_current_scoped_head_proof() {
+    let db = crate::db::Db::mem();
+    db.ks("set", &json!({"hunters": 1}));
+    db.run("insert into hs(id,ln,dk,on_) values('local',1,0,1)", pa![]);
+    db.run(
+        "insert into rp(full,ci,hunt,on_) values('o/r','true',1,1)",
+        pa![],
+    );
+    let a = std::sync::Arc::new(crate::app::App::new(
+        db,
+        std::env::temp_dir(),
+        1,
+        "apollo-office".into(),
+    ));
+    let marker = json!({"sha":"a".repeat(40)});
+    a.db.ks("cired:o/r@local", &marker);
+    assert_eq!(bl(&a, "o/r").unwrap(), 0);
+    assert!(!mk_hunt(&a));
+    assert!(!refresh_idle_ci_with(&a, "o/r", 0, || {
+        std::future::ready(json!({"s":"a".repeat(40)}))
+    })
+    .await);
+    assert!(!mk_hunt(&a));
+    crate::gh::begin_head_observation(&a, "o/r");
+    assert!(!refresh_idle_ci_with(&a, "o/r", 0, || {
+        std::future::ready(Value::Null)
+    })
+    .await);
+    assert!(!mk_hunt(&a));
+    let head = json!({"s":"b".repeat(40)});
+    assert!(refresh_idle_ci_with(&a, "o/r", 0, || {
+        std::future::ready(head.clone())
+    })
+    .await);
+    assert_eq!(bl(&a, "o/r").unwrap(), 1);
+    assert_eq!(a.db.kg("cired:o/r@local"), marker);
+    assert!(!refresh_idle_ci_with(&a, "o/r", 0, || {
+        panic!("current proof already allows queue intake");
+        #[allow(unreachable_code)]
+        std::future::ready(Value::Null)
+    })
+    .await);
+    // Replacing a receipt, even with the same SHA, invalidates the proof.
+    a.db.ks("cired:o/r@local", &json!({"sha":"a".repeat(40),"t":2}));
+    assert_eq!(bl(&a, "o/r").unwrap(), 0);
+    assert!(!mk_hunt(&a));
+    assert!(refresh_idle_ci_with(&a, "o/r", 0, || {
+        std::future::ready(head.clone())
+    })
+    .await);
+    assert!(mk_hunt(&a));
+    assert_eq!(a.db.n("select count(*) from jobs where kind='hunt'", pa![]), 1);
+    assert!(!mk_hunt(&a));
+    crate::gh::begin_head_observation(&a, "o/r");
+    assert_eq!(bl(&a, "o/r").unwrap(), 0);
+    assert!(!refresh_idle_ci_with(&a, "o/r", 0, || {
+        panic!("existing ready job must use picker recovery");
+        #[allow(unreachable_code)]
+        std::future::ready(Value::Null)
+    })
+    .await);
+    assert!(!a.db.kg("cired:o/r@local").is_null());
 }
 
 #[cfg(test)]
@@ -9744,6 +9920,7 @@ fn settle_hunter_results(a: &Ax) -> rusqlite::Result<usize> {
 }
 
 pub async fn lanes(a: Ax) {
+    tokio::spawn(refresh_idle_ci_loop(a.clone()));
     loop {
         let wake = crate::app::SCHEDULE_WAKE.notified();
         tokio::pin!(wake);
