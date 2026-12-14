@@ -5,6 +5,7 @@ import math
 import re
 import sys
 
+from operational_counters import comparable_delta
 from operational_json import loads
 from operational_sample import BLOCKS, GH_COUNTERS, ROLES, gh_observation, version
 
@@ -164,11 +165,11 @@ def summarize(stream, interval, duration):
             last_generation = generation
             gh_samples += 1
             if gh_previous is not None:
-                if (gh["generation"] == gh_previous["generation"]
-                        and all(gh[key] >= gh_previous[key] for key in GH_COUNTERS)):
+                delta = comparable_delta(gh_previous, gh, GH_COUNTERS)
+                if delta is not None:
                     gh_intervals += 1
                     for key in GH_COUNTERS:
-                        gh_delta[key] += gh[key] - gh_previous[key]
+                        gh_delta[key] += delta[key]
                 else:
                     gh_discontinuities += 1
         gh_previous = gh
@@ -211,6 +212,7 @@ def summarize(stream, interval, duration):
         "duration_reached": (terminal and last_completed >= duration
                              and not counts["authentication_lost"]) if sequenced else None,
         "last_completed_elapsed_s": last_completed,
+        "completion_overshoot_s": max(0, last_completed - duration) if sequenced else None,
         "successful_observation_coverage": {
             "time_basis": "completion" if sequenced else "start",
             "first_elapsed_s": first_ok,

@@ -693,3 +693,6 @@ Lição: depois de cada merge, confirmar o run de push no SHA exato (`gh run lis
 
 
 **P4.2 — reutilizar a linha da primeira tentativa (#562):** JOIN por PK selecionada com o mesmo predicado e ordem por id, não JOIN direto por job/attempt que multiplicaria duplicados. Preservar modelo/outcome da mesma linha e ausência. Benchmark local anterior 100 mil jobs, 128 143 tentativas, 7 repetições, paridade 5/5, até 14,0% de redução em 80 mil linhas. Sem índices novos; índice parcial ensaiado aumentava custo de escrita e espaço. Regressão Rust candidata, CI obrigatório. #561 integrada, push em curso; #562 CI anterior verde, novo HEAD precisa de prova integral.
+
+
+**P4.3 — coerência temporal e deltas:** não basta cada snapshot ser válido isoladamente: subconjuntos de incrementos devem respeitar o evento que os incrementa; conclusão pode ultrapassar novos inícios porque existem tentativas pendentes. Saturação impede quantificar variações exatas. Separar início de conclusão da recolha e `park` de estados desconhecidos. Testes locais do helper 3/3; demais regressões candidatas, novo CI exigido. #562 integrada, pós-merge em curso.
