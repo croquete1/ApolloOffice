@@ -4648,6 +4648,7 @@ open(os.path.join(d, "finished"), "w").write("0")
         let db = crate::db::Db::mem();
         db.ks("set", &json!({"hunters": 2}));
         db.run("insert into hs(id,ln,dk,on_) values('local',2,0,1)", pa![]);
+        db.run("insert into rp(full,ci,on_,maxo,maxd) values('o/r','true',1,0,0)", pa![]);
         let a = std::sync::Arc::new(crate::app::App::new(
             db,
             std::path::PathBuf::from("/tmp/apollo-hunter-capacity-test"),
@@ -4683,6 +4684,48 @@ open(os.path.join(d, "finished"), "w").write("0")
         assert_eq!(hn(&a).unwrap(), 0, "a ready fix excluded from hf needs another lane");
         a.db.run("update jobs set st='fix' where id=?", pa![uncovered]);
         assert_eq!(hn(&a).unwrap(), 0, "a distinct active fix still needs capacity");
+    }
+
+    #[test]
+    fn deferred_and_quota_blocked_fixes_do_not_starve_hunting() {
+        for num in [0, 7] {
+            let db = crate::db::Db::mem();
+            db.ks("set", &json!({"hunters": 1}));
+            db.run("insert into hs(id,ln,dk,on_) values('local',1,0,1)", pa![]);
+            db.run(
+                "insert into rp(full,ci,hunt,on_,maxo,maxd) values('o/fix','true',0,1,1,0),('o/hunt','true',1,1,0,0)",
+                pa![],
+            );
+            let a = std::sync::Arc::new(crate::app::App::new(
+                db,
+                std::env::temp_dir(),
+                1,
+                "apollo-office".into(),
+            ));
+            let fix = a.db.jnew("o/fix", num, "fix", "fix", "", "ready", "", json!({}), None, 0.0);
+            assert_eq!(hn(&a).unwrap(), 0, "eligible fix retains priority");
+            a.db.run("insert into job_schedule(job,retry_after) values(?,?)", pa![fix, now()+60_000]);
+            assert_eq!(hn(&a).unwrap(), 1, "future retry does not reserve a lane");
+            a.lk.lock().unwrap().insert(fix);
+            assert_eq!(hn(&a).unwrap(), 0, "an admitted job retains its reservation");
+            a.lk.lock().unwrap().remove(&fix);
+            a.db.run("update job_schedule set retry_after=0 where job=?", pa![fix]);
+            assert_eq!(hn(&a).unwrap(), 0);
+            let dependency = a.db.jnew("o/fix", 8, "fix", "prior", "", "done", "", json!({}), Some(8), 0.0);
+            a.db.run("insert into job_dependencies(job,prerequisite) values(?,?)", pa![fix,dependency]);
+            assert_eq!(hn(&a).unwrap(), 1, "unsatisfied dependency does not reserve");
+            a.db.run("insert into prs(repo,num,st) values('o/fix',8,'merged')", pa![]);
+            assert_eq!(hn(&a).unwrap(), 0, "merged prerequisite restores priority");
+            a.db.run("insert into prs(repo,num,st) values('o/fix',9,'open')", pa![]);
+            assert_eq!(hn(&a).unwrap(), 1, "saturated quota does not reserve");
+            assert!(mk_hunt(&a), "healthy independent repository can progress");
+            a.db.run("update prs set st='closed' where repo='o/fix' and num=9", pa![]);
+            assert_eq!(hn(&a).unwrap(), 0, "quota recovery restores priority");
+            a.db.ks("cired:o/fix", &json!({"sha":"a".repeat(40)}));
+            assert_eq!(hn(&a).unwrap(), 1, "CI-held fix cannot monopolize capacity");
+            a.db.kd("cired:o/fix");
+            assert_eq!(hn(&a).unwrap(), 0);
+        }
     }
 
     #[test]
@@ -5009,6 +5052,7 @@ open(os.path.join(d, "finished"), "w").write("0")
         let db = crate::db::Db::mem();
         db.ks("set", &json!({"hunters": 2}));
         db.run("insert into hs(id,ln,dk,on_) values('local',1,0,1)", pa![]);
+        db.run("insert into rp(full,ci,on_,maxo,maxd) values('o/r','true',1,0,0)", pa![]);
         let a = std::sync::Arc::new(crate::app::App::new(
             db,
             std::path::PathBuf::from("/tmp/apollo-single-lane-hunt-test"),

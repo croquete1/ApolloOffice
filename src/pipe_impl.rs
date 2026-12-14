@@ -9310,6 +9310,26 @@ pub fn fix_queue_room(
     Ok(capacity.saturating_sub(qn(a, r, scope)?).max(0))
 }
 
+fn hunter_fix_identity(row: &Value) -> rusqlite::Result<(i64, &str)> {
+    let id = row["id"].as_i64().filter(|id| *id > 0).ok_or(rusqlite::Error::InvalidQuery)?;
+    let repo = row["repo"].as_str().filter(|repo| !repo.trim().is_empty()).ok_or(rusqlite::Error::InvalidQuery)?;
+    Ok((id, repo))
+}
+
+// Read-only estimate, not admission authority. Disabled repositories,
+// exhausted quotas and CI holds cannot claim speculative Hunter capacity.
+fn hunter_fix_lanes(a: &Ax, repo: &str) -> rusqlite::Result<i64> {
+    if a.db.try_n(
+        "select count(*) from rp where full=? and on_=1 and trim(ci)<>''",
+        pa![repo.to_owned()],
+    )? == 0
+        || !pick_quota_available(a, repo)?
+    {
+        return Ok(0);
+    }
+    bl(a, repo)
+}
+
 fn hn(a: &Ax) -> rusqlite::Result<i64> {
     if crate::routing::enabled(a) {
         return Ok(0);
@@ -9329,40 +9349,60 @@ fn hn(a: &Ax) -> rusqlite::Result<i64> {
     if cap == 0 || l == 0 {
         return Ok(0);
     }
+    // Waiting work cannot reserve a lane indefinitely while its scheduling
+    // prerequisites are unsatisfied. Already admitted jobs retain priority.
+    let locked = a.lk.lock().unwrap().clone();
+    let at = now();
     let ready_fixes = a.db.try_all(
-        "select repo, count(*) n from jobs
-         where kind='fix' and num=0 and st in ('vet','ready')
-           and json_extract(d,'$.ext') is null
-         group by repo",
+        "select id, repo, st,
+         (json_type(d,'$.rs')='true' or json_type(d,'$.rp')='true') pinned
+         from jobs where kind='fix' and num=0 and st in ('vet','ready')
+           and json_extract(d,'$.ext') is null",
         pa![],
     )?;
-    let mut hf = 0_i64;
+    let mut by_repo = std::collections::BTreeMap::<String, (i64, i64)>::new();
+    let mut uncovered_fixes = a.db.try_n(
+        "select count(*) from jobs where kind='fix' and st in ('repro','fix','ci','review','gate','submit')",
+        pa![],
+    )?;
     for row in ready_fixes {
-        let repo = row
-            .get("repo")
-            .and_then(Value::as_str)
-            .filter(|repo| !repo.trim().is_empty())
-            .ok_or(rusqlite::Error::InvalidQuery)?;
-        let count = row
-            .get("n")
-            .and_then(Value::as_i64)
-            .filter(|count| *count >= 0)
-            .ok_or(rusqlite::Error::InvalidQuery)?;
-        let repo_lanes = bl(a, repo)?;
-        if repo_lanes < 0 {
-            return Err(rusqlite::Error::InvalidQuery);
+        let (id, repo) = hunter_fix_identity(&row)?;
+        if locked.contains(&id) || row["pinned"] == 1 {
+            uncovered_fixes = uncovered_fixes.checked_add(1).ok_or(rusqlite::Error::InvalidQuery)?;
+            continue;
         }
-        hf = hf
-            .checked_add(count.min(repo_lanes.saturating_mul(2)))
-            .ok_or(rusqlite::Error::InvalidQuery)?;
+        if row["st"] == "ready" && !a.db.schedule_eligible(id, repo, at)? {
+            continue;
+        }
+        let entry = match by_repo.entry(repo.to_owned()) {
+            std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                let lanes = hunter_fix_lanes(a, repo)?;
+                entry.insert((0, lanes))
+            }
+        };
+        entry.0 = entry.0.checked_add(1).ok_or(rusqlite::Error::InvalidQuery)?;
     }
-    // hf already reserves lanes for eligible vet/ready fixes. Count only
-    // distinct work not covered by hf; otherwise a single ready fix
-    // reserves two lanes and can unnecessarily suppress Hunters.
-    let uncovered_fixes = a.db.try_n(
-        "select count(*) from jobs where kind='fix' and (st in ('repro','fix','ci','review','gate','submit') or (st='ready' and (num<>0 or json_extract(d,'$.ext') is not null)))",
+    let hf = by_repo.values().try_fold(0_i64, |total, (count, lanes)| {
+        total.checked_add((*count).min(lanes.saturating_mul(2)))
+            .ok_or(rusqlite::Error::InvalidQuery)
+    })?;
+    // Count only distinct work not covered by hf. A ready issue or external
+    // fix with no eligible host, quota or due schedule cannot monopolize it.
+    let uncovered_ready = a.db.try_all(
+        "select id, repo, (json_type(d,'$.rs')='true' or json_type(d,'$.rp')='true') pinned
+         from jobs where kind='fix' and (st='ready' and (num<>0 or json_extract(d,'$.ext') is not null))",
         pa![],
     )?;
+    for row in uncovered_ready {
+        let (id, repo) = hunter_fix_identity(&row)?;
+        if locked.contains(&id)
+            || (a.db.schedule_eligible(id, repo, at)?
+                && (row["pinned"] == 1 || hunter_fix_lanes(a, repo)? > 0))
+        {
+            uncovered_fixes = uncovered_fixes.checked_add(1).ok_or(rusqlite::Error::InvalidQuery)?;
+        }
+    }
     let active_rechecks = a.db.try_n(
         "select count(*) from jobs j join rp r on r.full=j.repo where j.kind='mergecheck' and j.st not in ('done','drop','park') and r.on_=1",
         pa![],
