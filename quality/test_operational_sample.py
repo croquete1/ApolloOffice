@@ -50,6 +50,17 @@ class SampleTests(unittest.TestCase):
         self.assertIsNone(observed["role_hold"]["hunter"])
         self.assertIsNone(project({"t": 123, "v": "private-token", "ops": {}})["daemon_version"])
 
+    def test_gh_wrapper_counters_validate_generation_and_relationships(self):
+        base = {"generation": "1" * 32, "attempts": 5, "api_attempts": 3,
+                "paginated_api_attempts": 2, "completed": 4, "spawned": 3, "failed": 1}
+        def observe(value):
+            return project({"t": 123, "ops": {"gh_cli": value}})["gh_cli"]
+        self.assertEqual(observe({**base, "endpoint": "secret"}), base)
+        for bad in ({"generation": "secret"}, {"attempts": True}, {"attempts": 2**64},
+                    {"completed": 6}, {"paginated_api_attempts": 4}, {"failed": 5}):
+            self.assertIsNone(observe({**base, **bad}))
+        self.assertIsNone(observe(None))
+
     def test_invalid_envelope(self):
         for value in (None, [], {}, {"t": True, "ops": {}}, {"t": 1, "ops": []}):
             with self.subTest(value=value), self.assertRaises(ValueError):

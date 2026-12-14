@@ -6,7 +6,7 @@ import re
 import sys
 
 from operational_json import loads
-from operational_sample import BLOCKS, ROLES, version
+from operational_sample import BLOCKS, GH_COUNTERS, ROLES, gh_observation, version
 
 STATUSES = ("ok", "unavailable", "http_error", "response_too_large", "authentication_lost")
 MAX_LINE = 64 * 1024
@@ -35,6 +35,9 @@ def summarize(stream, interval, duration):
     hold_known = dict.fromkeys(ROLES, 0)
     unheld_idle = dict.fromkeys(ROLES, 0)
     versions = {}
+    gh_previous = None
+    gh_samples = gh_intervals = gh_discontinuities = 0
+    gh_delta = dict.fromkeys(GH_COUNTERS, 0)
     age_known, oldest_age = [], []
     latencies, waiting, eligible = [], [], []
     block_values = {key: [] for key in BLOCKS}
@@ -86,6 +89,7 @@ def summarize(stream, interval, duration):
         previous = elapsed
         counts[status] += 1
         if status != "ok":
+            gh_previous = None
             continue
         latency = item.get("request_ms")
         if number(latency):
@@ -113,6 +117,18 @@ def summarize(stream, interval, duration):
         done = item.get("done_rolling_24h")
         if count(done):
             done_rolling.append(done)
+        gh = gh_observation(item.get("gh_cli"))
+        if gh is not None:
+            gh_samples += 1
+            if gh_previous is not None:
+                if (gh["generation"] == gh_previous["generation"]
+                        and all(gh[key] >= gh_previous[key] for key in GH_COUNTERS)):
+                    gh_intervals += 1
+                    for key in GH_COUNTERS:
+                        gh_delta[key] += gh[key] - gh_previous[key]
+                else:
+                    gh_discontinuities += 1
+        gh_previous = gh
         observed_version = version(item.get("daemon_version"))
         if observed_version is not None:
             versions[observed_version] = versions.get(observed_version, 0) + 1
@@ -160,6 +176,12 @@ def summarize(stream, interval, duration):
         "delivery_observations": {key: observed_range(values) for key, values in delivery_values.items()},
         "host_telemetry_observations": {key: observed_range(values) for key, values in hosts.items()},
         "done_rolling_24h": observed_range(done_rolling),
+        "gh_cli_observed_intervals": {
+            "valid_samples": gh_samples,
+            "comparable_intervals": gh_intervals,
+            "discontinuities": gh_discontinuities,
+            "observed_delta": gh_delta if gh_intervals else None,
+        },
         "daemon_versions": versions,
         "daemon_version_unknown_samples": counts["ok"] - sum(versions.values()),
         "job_age_known": observed_range(age_known),

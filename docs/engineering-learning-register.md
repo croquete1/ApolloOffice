@@ -675,3 +675,6 @@ Lição: depois de cada merge, confirmar o run de push no SHA exato (`gh run lis
 
 
 **P4.3 — agregados de fila e identidade (#561):** calcular cobertura e extremos no inventário integral antes do limite visual, sem consulta por job. Data de criação não equivale a duração da espera; separar métricas, rejeitar datas inválidas e preservar NULL. Versão declarada pelo daemon não atesta SHA; não inferir elegibilidade específica quando o indicador é global. Regressões candidatas, validação integral pendente.
+
+
+**P4.3 — contadores por geração (#561):** uma invocação GitHub CLI não equivale a um pedido HTTP; paginação, chamadas externas e cancelamento limitam a cobertura. Guardar contadores coerentes, não argumentos; geração não sensível separa reinícios. Deltas apenas entre amostras adjacentes válidas e monotónicas; nunca inferir zero quando não há intervalo. CI do HEAD anterior 28d9b8c verde em Windows/Ubuntu; novo CI obrigatório.

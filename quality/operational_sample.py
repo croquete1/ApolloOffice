@@ -36,6 +36,24 @@ def version(value):
     return value if isinstance(value, str) and re.fullmatch(r"[0-9]{1,6}\.[0-9]{1,6}\.[0-9]{1,6}", value) else None
 
 
+GH_COUNTERS = ("attempts", "api_attempts", "paginated_api_attempts", "completed", "spawned", "failed")
+
+
+def gh_observation(value):
+    value = obj(value)
+    generation = value.get("generation")
+    if not isinstance(generation, str) or not re.fullmatch(r"[0-9a-f]{32}", generation):
+        return None
+    counters = {key: count(value.get(key)) for key in GH_COUNTERS}
+    if any(v is None or v > 2**64 - 1 for v in counters.values()):
+        return None
+    if not (counters["paginated_api_attempts"] <= counters["api_attempts"] <= counters["attempts"]
+            and counters["spawned"] <= counters["completed"] <= counters["attempts"]
+            and counters["failed"] <= counters["completed"]):
+        return None
+    return {"generation": generation, **counters}
+
+
 def project(state):
     if not isinstance(state, dict) or not isinstance(state.get("ops"), dict) or count(state.get("t")) is None:
         raise ValueError("invalid state envelope")
@@ -63,6 +81,7 @@ def project(state):
     return {
         "source_time_ms": state["t"],
         "daemon_version": version(state.get("v")),
+        "gh_cli": gh_observation(ops.get("gh_cli")),
         "job_age_known": count(queue.get("job_age_known")),
         "oldest_unassigned_job_age_ms": count(queue.get("oldest_unassigned_job_age_ms")),
         "waiting": count(ops.get("waiting")),

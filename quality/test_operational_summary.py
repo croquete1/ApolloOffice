@@ -121,6 +121,25 @@ class SummaryTests(unittest.TestCase):
                          {"known_samples": 2, "matching_samples": 1})
         self.assertNotIn("private", json.dumps(result))
 
+    def test_gh_deltas_do_not_bridge_failures_or_counter_resets(self):
+        def counters(n, generation="a" * 32):
+            return {"generation": generation, "attempts": n, "api_attempts": n,
+                    "paginated_api_attempts": 0, "completed": n, "spawned": n, "failed": 0}
+        result = summarize(stream(
+            good(0, gh_cli=counters(10)), good(10, gh_cli=counters(13)),
+            {"elapsed_s": 20, "status": "unavailable"}, good(30, gh_cli=counters(20)),
+            good(40, gh_cli=counters(1, "b" * 32)), good(50, gh_cli=counters(4, "b" * 32)),
+            good(60, gh_cli=counters(2, "b" * 32))
+        ), 10, 60)["gh_cli_observed_intervals"]
+        self.assertEqual(result["valid_samples"], 6)
+        self.assertEqual(result["comparable_intervals"], 2)
+        self.assertEqual(result["discontinuities"], 2)
+        self.assertEqual(result["observed_delta"]["attempts"], 6)
+        self.assertEqual(result["observed_delta"]["paginated_api_attempts"], 0)
+        self.assertNotIn("a" * 32, json.dumps(result))
+        self.assertIsNone(summarize(stream(good(0, gh_cli=counters(1))), 10, 60)
+                          ["gh_cli_observed_intervals"]["observed_delta"])
+
     def test_limits_and_no_raw_payload(self):
         with patch("operational_summary.MAX_ROWS", 1), self.assertRaises(ValueError):
             summarize(stream(good(0), good(60)), 60, 86400)
