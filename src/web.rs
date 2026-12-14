@@ -1466,10 +1466,8 @@ fn delivery_counts(db: &crate::db::Db) -> Value {
          from jobs j join prs p on p.repo=j.repo and p.num=j.pr where j.kind='fix' and j.st='done'",
         pa![],
     );
-    if let Ok(rows) = combined {
-        if let Some(row) = rows.into_iter().next() {
-            return row;
-        }
+    if let Some(row) = combined.ok().and_then(|rows| rows.into_iter().next()) {
+        return row;
     }
     json!({
         "published_fixes": db.n("select count(distinct p.repo || '#' || p.num) from jobs j join prs p on p.repo=j.repo and p.num=j.pr where j.kind='fix' and j.st='done' and j.pr>0", pa![]),
@@ -7157,10 +7155,16 @@ mod t {
         );
         assert_eq!(delivery_counts(&a.db), observed["delivery"]);
         // Invalid metadata on an open PR is not used to evaluate a merge.
-        a.db.run("update prs set d='not-json' where repo='o/r' and num=200", pa![]);
+        a.db.run(
+            "update prs set d='not-json' where repo='o/r' and num=200",
+            pa![],
+        );
         assert_eq!(delivery_counts(&a.db), observed["delivery"]);
         // Preserve the independent counters if merged metadata is corrupt.
-        a.db.run("update prs set d='not-json' where repo='o/r' and num=201", pa![]);
+        a.db.run(
+            "update prs set d='not-json' where repo='o/r' and num=201",
+            pa![],
+        );
         assert_eq!(
             delivery_counts(&a.db),
             json!({"published_fixes":3,"open_fixes":1,"merged_fixes":0})
