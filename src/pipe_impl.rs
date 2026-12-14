@@ -9184,6 +9184,9 @@ pub fn bl(a: &Ax, r: &str) -> rusqlite::Result<i64> {
         {
             continue;
         }
+        // host_capacity reads settings from SQLite; do not recursively acquire
+        // the connection held for the exact marker/HEAD snapshot.
+        std::mem::drop(connection);
         let effective = crate::resources::host_capacity(a, &host.id, host.ln).0;
         lanes = lanes
             .checked_add(effective)
