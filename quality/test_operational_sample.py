@@ -1,5 +1,6 @@
 import json
 import threading
+import time
 import unittest
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from unittest.mock import patch
@@ -66,7 +67,7 @@ class SampleTests(unittest.TestCase):
             with self.subTest(value=value), self.assertRaises(ValueError):
                 project(value)
 
-    def serve(self, status, payload, content_length=None):
+    def serve(self, status, payload, content_length=None, drip=False):
         requests = []
         class Handler(BaseHTTPRequestHandler):
             def do_GET(self):
@@ -76,7 +77,16 @@ class SampleTests(unittest.TestCase):
                 if content_length is not None:
                     self.send_header("Content-Length", str(content_length))
                 self.end_headers()
-                self.wfile.write(payload)
+                try:
+                    if drip:
+                        for byte in payload:
+                            time.sleep(0.03)
+                            self.wfile.write(bytes([byte]))
+                            self.wfile.flush()
+                    else:
+                        self.wfile.write(payload)
+                except OSError:
+                    pass  # The collector may enforce its total deadline.
             def log_message(self, *_):
                 pass
         server = HTTPServer(("127.0.0.1", 0), Handler)
@@ -133,6 +143,13 @@ class SampleTests(unittest.TestCase):
         self.assertEqual(sample(port, "fixture-token")["waiting"], 4)
         port, _ = self.serve(200, b'{"t":123,"ops":{"waiting":4,"waiting":0}}')
         self.assertEqual(sample(port, "fixture-token"), {"status": "unavailable"})
+
+    def test_total_deadline_does_not_accept_partial_or_late_payload(self):
+        payload = b'{"t":123,"ops":{"waiting":4}}'
+        port, requests = self.serve(200, payload, len(payload), drip=True)
+        with patch("operational_sample.REQUEST_TIMEOUT", 0.3):
+            self.assertEqual(sample(port, "fixture-token"), {"status": "unavailable"})
+        self.assertEqual(requests, [("/api/state", "ao=fixture-token")])
 
     def test_redirect_is_not_followed(self):
         port, requests = self.serve(302, b"redirect")

@@ -13,9 +13,11 @@ import time
 import uuid
 import warnings
 
+from operational_deadline import request_deadline
 from operational_json import loads
 
 MAX_BYTES = 8 * 1024 * 1024
+REQUEST_TIMEOUT = 10
 ROLES = ("scout", "guard", "vet", "watcher", "hunter", "repro", "fixer", "ci", "reviewer", "submit")
 BLOCKS = ("draining", "paused", "retry_cooldown", "dependencies_pending", "budget", "assigned",
           "hunter_paused", "hunt_blocked", "hunter_quota", "repository_disabled", "repository_without_ci",
@@ -107,22 +109,25 @@ def sample(port, token):
     if not 1 <= port <= 65535 or not re.fullmatch(r"[A-Za-z0-9._~-]{1,512}", token):
         raise ValueError("invalid port or session token")
     started = time.monotonic()
-    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=REQUEST_TIMEOUT)
     try:
-        conn.request("GET", "/api/state", headers={"Cookie": "ao=" + token, "Accept": "application/json"})
-        response = conn.getresponse()
-        if response.status in (401, 403) or 300 <= response.status < 400:
-            raise AuthenticationLost()
-        if response.status != 200:
-            return {"status": "http_error", "http_status": response.status}
-        raw = response.read(MAX_BYTES + 1)
-        if len(raw) > MAX_BYTES:
-            return {"status": "response_too_large"}
-        # Bounded HTTPResponse.read can return early EOF without raising.
-        if response.length not in (None, 0):
-            return {"status": "unavailable"}
-        metrics = project(loads(raw))
-        return {"status": "ok", "request_ms": round((time.monotonic() - started) * 1000, 3), **metrics}
+        with request_deadline(conn, REQUEST_TIMEOUT) as check:
+            conn.request("GET", "/api/state", headers={"Cookie": "ao=" + token, "Accept": "application/json"})
+            with conn.getresponse() as response:
+                check()
+                if response.status in (401, 403) or 300 <= response.status < 400:
+                    raise AuthenticationLost()
+                if response.status != 200:
+                    return {"status": "http_error", "http_status": response.status}
+                raw = response.read(MAX_BYTES + 1)
+                check()
+                if len(raw) > MAX_BYTES:
+                    return {"status": "response_too_large"}
+                # Bounded HTTPResponse.read can return early EOF without raising.
+                if response.length not in (None, 0):
+                    return {"status": "unavailable"}
+                metrics = project(loads(raw))
+                return {"status": "ok", "request_ms": round((time.monotonic() - started) * 1000, 3), **metrics}
     except (OSError, http.client.HTTPException, ValueError, RecursionError):
         return {"status": "unavailable"}
     finally:
