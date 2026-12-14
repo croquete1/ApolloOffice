@@ -581,7 +581,10 @@ mod t {
             ("merged", "{}"),
             ("merged", "not-json"),
             ("merged", r#"{"base":1,"default_branch":1}"#),
-            ("merged", r#"{"base":"main","base":"release","default_branch":"main"}"#),
+            (
+                "merged",
+                r#"{"base":"main","base":"release","default_branch":"main"}"#,
+            ),
             ("open", "not-json"),
             ("closed", "{}"),
             ("merged", r#"{"base":"","default_branch":""}"#),
@@ -592,8 +595,11 @@ mod t {
             let id = job(&c, "o/r", at - DAY, number);
             attempt(&c, id, 1, "m", "accepted");
             pr(&c, "o/r", number, st);
-            c.execute("update prs set d=? where repo='o/r' and num=?", params![metadata, number])
-                .unwrap();
+            c.execute(
+                "update prs set d=? where repo='o/r' and num=?",
+                params![metadata, number],
+            )
+            .unwrap();
             cost(&c, id, Some(number as f64), 0, "settled");
         }
         let duplicate = job(&c, "o/r", at - DAY, 1);
