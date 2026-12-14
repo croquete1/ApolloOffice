@@ -14,7 +14,8 @@ import unittest
 from unittest.mock import patch
 
 from operational_identity import fingerprint
-from operational_release_identity import EXPECTED_ASSETS, main, trusted_digest
+from operational_release_identity import EXPECTED_ASSETS, main, trusted_digest, trusted_reference
+from scripts.fork_release_manifest import fork_manifest
 
 
 @unittest.skipUnless(sys.platform == "linux" and shutil.which("openssl"), "requires Linux and OpenSSL")
@@ -61,6 +62,30 @@ class ReleaseIdentityTests(unittest.TestCase):
         self.assertEqual(fingerprint(os.getpid(), self.digest())["status"], "match")
         with self.assertRaises(ValueError):
             trusted_digest(self.root, self.public, "apollo-office-linux-arm64", "0.10.16")
+
+    def test_signed_publisher_commit_and_independent_expected_commit(self):
+        sha = "a" * 40
+        # Use the actual publisher's manifest constructor and a real signature.
+        (self.root / self.asset).write_bytes(Path("/proc/self/exe").read_bytes())
+        self.sign(json.dumps(fork_manifest(self.root, "0.10.16", sha)).encode())
+        def reference(expected=None):
+            return trusted_reference(self.root, self.public, self.asset, "0.10.16", expected)
+        self.assertEqual(reference(sha), (self.expected, sha))
+        self.assertEqual(reference(), (self.expected, sha))
+        with self.assertRaises(ValueError):
+            reference("b" * 40)
+        args = ["identity", "--pid", str(os.getpid()), "--metadata", str(self.root),
+                "--public-key", self.public, "--asset", self.asset, "--version", "0.10.16"]
+        for extra, verified in (([], False), (["--expected-source-commit", sha], True)):
+            output = io.StringIO()
+            with patch.object(sys, "argv", args + extra), redirect_stdout(output):
+                self.assertEqual(main(), 0)
+            result = json.loads(output.getvalue())
+            self.assertEqual(result["signed_source_commit"], sha)
+            self.assertIs(result["source_commit_verified"], verified)
+        self.sign(json.dumps(self.manifest).encode())
+        with self.assertRaises(ValueError):
+            reference(sha)
 
     def test_other_signed_partial_or_unknown_inventories_are_rejected(self):
         for files in ({}, {self.asset: self.expected, "unknown": "0" * 64},
