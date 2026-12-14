@@ -9,6 +9,7 @@ from operational_counters import comparable_delta
 from operational_json import loads
 from operational_freshness import SourceClock
 from operational_peer_evidence import PeerEvidence
+from operational_pagination import PaginationObservations
 from operational_sample import BLOCKS, GH_COUNTERS, ROLES, gh_observation, version
 
 STATUSES = ("ok", "unavailable", "http_error", "response_too_large", "authentication_lost")
@@ -35,6 +36,7 @@ def summarize(stream, interval, duration, *, expected_commit=None, expected_dige
     counts = dict.fromkeys(STATUSES, 0)
     source_clock = SourceClock(interval)
     peer_evidence = PeerEvidence(expected_commit, expected_digest)
+    pagination = PaginationObservations()
     role_idle = dict.fromkeys(ROLES, 0)
     role_known = dict.fromkeys(ROLES, 0)
     hold_known = dict.fromkeys(ROLES, 0)
@@ -125,6 +127,7 @@ def summarize(stream, interval, duration, *, expected_commit=None, expected_dige
         peer_evidence.observe(item, sequenced)
         if status != "ok":
             gh_previous = None
+            pagination.observe(None, None)
             continue
         # Successful observations are distinct from the cadence of attempts.
         # Legacy streams retain their start-based timing, not completion proof.
@@ -163,6 +166,7 @@ def summarize(stream, interval, duration, *, expected_commit=None, expected_dige
         if count(done):
             done_rolling.append(done)
         gh = gh_observation(item.get("gh_cli"))
+        pagination.observe(item.get("gh_pagination"), gh)
         if gh is not None:
             generation = gh["generation"]
             generations.add(generation)
@@ -213,6 +217,7 @@ def summarize(stream, interval, duration, *, expected_commit=None, expected_dige
         "successful_sample_fraction": counts["ok"] / rows if rows else None,
         "source_clock_observations": source_clock.report(counts["ok"]),
         "peer_evidence_observations": peer_evidence.report(),
+        "gh_pagination_observations": pagination.report(counts["ok"]),
         "requested_duration_s": duration, "requested_interval_s": interval,
         "session_bound": session_bound is True,
         "sequence_bound": sequenced is True,

@@ -245,6 +245,28 @@ class SummaryTests(unittest.TestCase):
         self.assertEqual(summarize(stream(explicit), 10, 60)["peer_evidence_observations"]
                          ["explicit_unverified_successful_samples"], 1)
 
+    def test_pagination_summary_consumes_projected_observations(self):
+        from operational_sample import project
+        def row(at, streams, documents, generation="a" * 32):
+            cli = {"generation": generation, "attempts": 20, "api_attempts": 20,
+                   "paginated_api_attempts": 20, "completed": 20, "spawned": 20, "failed": 0}
+            cli["pagination"] = {"parsed_streams": streams,
+                                 "parsed_page_documents": documents, "rejected_streams": 0}
+            metrics = project({"t": 123, "ops": {"gh_cli": cli}})
+            return good(at, **metrics)
+        result = summarize(stream(row(0, 1, 3), row(10, 2, 7),
+                                  {"elapsed_s": 20, "status": "unavailable"},
+                                  row(30, 5, 15), row(40, 1, 2, "b" * 32),
+                                  row(50, 2, 5, "b" * 32), good(60)), 10, 60)
+        evidence = result["gh_pagination_observations"]
+        self.assertEqual(evidence["valid_samples"], 5)
+        self.assertEqual(evidence["unknown_successful_samples"], 1)
+        self.assertEqual(evidence["comparable_intervals"], 2)
+        self.assertEqual(evidence["discontinuities"], 1)
+        self.assertEqual(evidence["observed_delta"], {"parsed_streams": 2,
+                         "parsed_page_documents": 7, "rejected_streams": 0})
+        self.assertFalse(evidence["counts_http_requests"])
+
     def test_limits_and_no_raw_payload(self):
         with patch("operational_summary.MAX_ROWS", 1), self.assertRaises(ValueError):
             summarize(stream(good(0), good(60)), 60, 86400)
