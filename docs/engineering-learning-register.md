@@ -681,3 +681,6 @@ Lição: depois de cada merge, confirmar o run de push no SHA exato (`gh run lis
 
 
 **P4.3 — intervalos fechados e otimização offline (#561):** selecionar fechos na janela antes de procurar predecessor por índice (job,id), preservar ordem de transições, rejeitar relógio regressivo e distinguir falta de histórico. Não contar fase terminal reaberta como trabalho. Medição isolada SQLite 3.46.1, 200 mil registos, 2 mil fechos, 9 repetições, paridade com LAG, mediana 30,221 vs 280,628 ms; não generalizar a janelas densas ou produção. Python 3/3 local. Rustfmt CI anterior falhou num hunk; correção exata do log aplicada, novo gate obrigatório. Não aumentar custo de /api/state.
+
+
+**P4.3 — identidade do binário em execução (#561):** hash do descritor /proc/PID/exe, não do caminho de instalação que pode ter sido substituído; verificar tamanho, inode, timestamps e identidade de processo. Digest isolado não atesta commit ou serviço associado; exigir referência independente e associação operacional. Python Linux 3/3 local; teste da própria fixture sem acesso ao daemon real. Sem alteração de release ou gates.
