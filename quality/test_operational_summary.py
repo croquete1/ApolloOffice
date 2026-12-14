@@ -140,6 +140,46 @@ class SummaryTests(unittest.TestCase):
         self.assertIsNone(summarize(stream(good(0, gh_cli=counters(1))), 10, 60)
                           ["gh_cli_observed_intervals"]["observed_delta"])
 
+    def test_sequence_and_successful_coverage_are_independent(self):
+        def row(index, start, end, status="ok", terminal=False, generation="a" * 32):
+            counters = {"generation": generation, **dict.fromkeys(
+                ("attempts", "api_attempts", "paginated_api_attempts", "completed", "spawned", "failed"), 0)}
+            return {"session_id": "c" * 32, "requested_duration_s": 60,
+                    "requested_interval_s": 10, "sample_index": index,
+                    "elapsed_s": start, "completed_elapsed_s": end,
+                    "status": status, "terminal": terminal, "gh_cli": counters}
+        first = row(0, 0, 1)
+        failed = row(1, 10, 11, "unavailable")
+        last = row(2, 60, 61, terminal=True, generation="b" * 32)
+        result = summarize(stream(first, failed, last), 10, 60)
+        self.assertTrue(result["duration_reached"])
+        self.assertTrue(result["sequence_bound"])
+        self.assertEqual(result["successful_observation_coverage"]["span_s"], 60)
+        self.assertEqual(result["successful_observation_coverage"]["largest_gap_s"], 60)
+        self.assertEqual(result["successful_observation_coverage"]["gaps_over_twice_interval"], 1)
+        self.assertEqual(result["daemon_generation_observations"],
+                         {"known_samples": 2, "unknown_successful_samples": 0,
+                          "distinct": 2, "observed_changes": 1})
+        self.assertNotIn("b" * 32, json.dumps(result))
+        self.assertFalse(summarize(stream(first, failed), 10, 60)["duration_reached"])
+        self.assertIsNone(summarize(stream(good(0)), 10, 60)["duration_reached"])
+        for bad in ({**failed, "sample_index": 2}, {**failed, "terminal": True},
+                    {**failed, "completed_elapsed_s": 9}, {**failed, "elapsed_s": 0.5},
+                    {**failed, "terminal": "false"}):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                summarize(stream(first, bad), 10, 60)
+        with self.assertRaises(ValueError):
+            summarize(stream(first, failed, last, row(3, 70, 71, terminal=True)), 10, 60)
+        auth = row(1, 10, 11, "authentication_lost", terminal=True)
+        self.assertFalse(summarize(stream(first, auth), 10, 60)["duration_reached"])
+
+    def test_failed_attempts_do_not_prove_successful_coverage(self):
+        result = summarize(stream({"elapsed_s": 0, "status": "unavailable"},
+                                  {"elapsed_s": 60, "status": "http_error"}), 60, 60)
+        self.assertEqual(result["observed_span_s"], 60)
+        self.assertIsNone(result["successful_observation_coverage"]["span_s"])
+        self.assertIsNone(result["daemon_generation_observations"]["distinct"])
+
     def test_limits_and_no_raw_payload(self):
         with patch("operational_summary.MAX_ROWS", 1), self.assertRaises(ValueError):
             summarize(stream(good(0), good(60)), 60, 86400)

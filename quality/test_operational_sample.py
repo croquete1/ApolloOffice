@@ -4,7 +4,7 @@ import unittest
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from unittest.mock import patch
 
-from operational_sample import AuthenticationLost, project, sample
+from operational_sample import AuthenticationLost, main, project, sample
 
 
 class SampleTests(unittest.TestCase):
@@ -86,6 +86,27 @@ class SampleTests(unittest.TestCase):
         self.addCleanup(thread.join)
         self.addCleanup(server.shutdown)
         return server.server_port, requests
+
+    def test_cli_writes_sequenced_terminal_observation(self):
+        import contextlib
+        import io
+        import sys
+
+        out = io.StringIO()
+        with (patch.object(sys, "argv", ["sampler", "--port", "1",
+                                         "--duration-seconds", "10", "--interval-seconds", "10"]),
+              patch("operational_sample.sys.stdin.isatty", return_value=True),
+              patch("operational_sample.getpass.getpass", return_value="fixture"),
+              patch("operational_sample.sample", return_value={"status": "ok"}),
+              patch("operational_sample.time.monotonic", side_effect=[100, 100, 110]),
+              contextlib.redirect_stdout(out)):
+            self.assertEqual(main(), 0)
+        row = json.loads(out.getvalue())
+        self.assertEqual(row["sample_index"], 0)
+        self.assertEqual(row["elapsed_s"], 0)
+        self.assertEqual(row["completed_elapsed_s"], 10)
+        self.assertIs(row["terminal"], True)
+        self.assertNotIn("fixture", out.getvalue())
 
     def test_real_loopback_get(self):
         port, requests = self.serve(200, b'{"t":123,"ops":{"waiting":4}}')

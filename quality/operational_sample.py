@@ -149,22 +149,28 @@ def main():
         parser.error("invalid session token")
     session_id = uuid.uuid4().hex
     start = time.monotonic()
+    sequence = 0
     while True:
         observed = time.monotonic()
         try:
             result = sample(args.port, token)
         except AuthenticationLost:
             result = {"status": "authentication_lost"}
+        completed = time.monotonic() - start
+        terminal = result["status"] == "authentication_lost" or completed >= args.duration_seconds
         print(json.dumps({"session_id": session_id, "requested_duration_s": args.duration_seconds,
                           "requested_interval_s": args.interval_seconds,
+                          "sample_index": sequence, "terminal": terminal,
                           "elapsed_s": round(observed - start, 3),
+                          "completed_elapsed_s": round(completed, 3),
                           "observed_epoch_ms": time.time_ns() // 1_000_000, **result},
                          allow_nan=False), flush=True)
         if result["status"] == "authentication_lost":
             return 2
-        remaining = args.duration_seconds - (time.monotonic() - start)
-        if remaining <= 0:
+        if terminal:
             return 0
+        sequence += 1
+        remaining = max(0, args.duration_seconds - (time.monotonic() - start))
         time.sleep(min(args.interval_seconds, remaining))
 
 

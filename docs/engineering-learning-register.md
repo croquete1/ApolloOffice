@@ -684,3 +684,6 @@ Lição: depois de cada merge, confirmar o run de push no SHA exato (`gh run lis
 
 
 **P4.3 — identidade do binário em execução (#561):** hash do descritor /proc/PID/exe, não do caminho de instalação que pode ter sido substituído; verificar tamanho, inode, timestamps e identidade de processo. Digest isolado não atesta commit ou serviço associado; exigir referência independente e associação operacional. Python Linux 3/3 local; teste da própria fixture sem acesso ao daemon real. Sem alteração de release ou gates.
+
+
+**P4.3 — cadência não é cobertura (#561):** marcar sequência e conclusão monotónica; distinguir tentativa, sucesso, lacuna e fim observado. Não inferir uptime de espaçamento de tentativas; reportar gerações distintas sem publicar IDs. Formato legado não prova conclusão. Testes candidatos, novo CI exigido.

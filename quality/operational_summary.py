@@ -50,6 +50,15 @@ def summarize(stream, interval, duration):
     rows = 0
     session_id = None
     session_bound = None
+    sequenced = None
+    terminal = False
+    last_completed = None
+    first_ok = last_ok = None
+    successful_gaps = 0
+    largest_success_gap = None
+    generations = set()
+    generation_changes = 0
+    last_generation = None
     while True:
         line = stream.readline(MAX_LINE + 1)
         if not line:
@@ -78,8 +87,25 @@ def summarize(stream, interval, duration):
         elapsed, status = item.get("elapsed_s"), item.get("status")
         if not number(elapsed) or not isinstance(status, str) or status not in counts:
             raise ValueError("invalid observation envelope")
-        if counts["authentication_lost"] or (previous is not None and elapsed <= previous):
+        if terminal or counts["authentication_lost"] or (previous is not None and elapsed <= previous):
             raise ValueError("observations must form one ordered session")
+        sequence_fields = ("sample_index", "terminal", "completed_elapsed_s")
+        current_sequenced = any(key in item for key in sequence_fields)
+        if sequenced is not None and current_sequenced != sequenced:
+            raise ValueError("mixed observation sequence formats")
+        sequenced = current_sequenced
+        if sequenced:
+            index, completed, final = (item.get(key) for key in sequence_fields)
+            if (not bound or type(index) is not int or index != rows - 1
+                    or type(final) is not bool or not number(completed)
+                    or completed < elapsed
+                    or (last_completed is not None and elapsed < last_completed)
+                    or (status == "authentication_lost" and not final)
+                    or (final and status != "authentication_lost" and completed < duration)
+                    or (not final and completed > duration)):
+                raise ValueError("invalid observation sequence")
+            last_completed = completed
+            terminal = final
         if first is None:
             first = elapsed
         if previous is not None:
@@ -91,6 +117,16 @@ def summarize(stream, interval, duration):
         if status != "ok":
             gh_previous = None
             continue
+        # Successful observations are distinct from the cadence of attempts.
+        # Legacy streams retain their start-based timing, not completion proof.
+        ok_at = last_completed if sequenced else elapsed
+        if first_ok is None:
+            first_ok = ok_at
+        if last_ok is not None:
+            success_gap = ok_at - last_ok
+            largest_success_gap = max(largest_success_gap or 0, success_gap)
+            successful_gaps += success_gap > 2 * interval
+        last_ok = ok_at
         latency = item.get("request_ms")
         if number(latency):
             latencies.append(latency)
@@ -119,6 +155,11 @@ def summarize(stream, interval, duration):
             done_rolling.append(done)
         gh = gh_observation(item.get("gh_cli"))
         if gh is not None:
+            generation = gh["generation"]
+            generations.add(generation)
+            if last_generation is not None and last_generation != generation:
+                generation_changes += 1
+            last_generation = generation
             gh_samples += 1
             if gh_previous is not None:
                 if (gh["generation"] == gh_previous["generation"]
@@ -163,6 +204,27 @@ def summarize(stream, interval, duration):
         "successful_sample_fraction": counts["ok"] / rows if rows else None,
         "requested_duration_s": duration, "requested_interval_s": interval,
         "session_bound": session_bound is True,
+        "sequence_bound": sequenced is True,
+        "terminal_sample_observed": terminal if sequenced else None,
+        "duration_reached": (terminal and last_completed >= duration
+                             and not counts["authentication_lost"]) if sequenced else None,
+        "last_completed_elapsed_s": last_completed,
+        "successful_observation_coverage": {
+            "time_basis": "completion" if sequenced else "start",
+            "first_elapsed_s": first_ok,
+            "last_elapsed_s": last_ok,
+            "span_s": last_ok - first_ok if first_ok is not None else None,
+            "largest_gap_s": largest_success_gap,
+            "gaps_over_twice_interval": successful_gaps,
+            "start_gap_s": first_ok,
+            "end_gap_s": max(0, duration - last_ok) if last_ok is not None else None,
+        },
+        "daemon_generation_observations": {
+            "known_samples": gh_samples,
+            "unknown_successful_samples": counts["ok"] - gh_samples,
+            "distinct": len(generations) if gh_samples else None,
+            "observed_changes": generation_changes if gh_samples else None,
+        },
         "end_overshoot_s": max(0, previous - duration) if rows else None,
         "observed_span_s": previous - first if rows else None,
         "first_elapsed_s": first, "last_elapsed_s": previous,
