@@ -9,6 +9,8 @@ use serde_json::{json, Value};
 use std::collections::BTreeMap;
 
 const DAY: i64 = 86_400_000;
+// UTC milliseconds through the end of year 9999, as in the offline observer.
+const MAX_PHASE_TIMESTAMP: i64 = 253_402_300_799_999;
 /// Current window: the last 30 days. Baseline: from 90 to 30 days ago.
 pub const CURRENT_DAYS: i64 = 30;
 pub const BASELINE_DAYS: i64 = 60;
@@ -75,8 +77,23 @@ fn median(v: &mut [i64]) -> Option<i64> {
     Some(if v.len() % 2 == 1 {
         v[m]
     } else {
-        (v[m - 1] + v[m]) / 2
+        ((i128::from(v[m - 1]) + i128::from(v[m])) / 2) as i64
     })
+}
+
+fn phase_duration(start: i64, end: i64) -> Option<i64> {
+    if start <= 0 || end < start || end > MAX_PHASE_TIMESTAMP {
+        return None;
+    }
+    end.checked_sub(start)
+}
+
+fn average(values: &[i64]) -> Option<i64> {
+    if values.is_empty() {
+        return None;
+    }
+    let sum: i128 = values.iter().map(|&value| i128::from(value)).sum();
+    Some((sum / values.len() as i128) as i64)
 }
 
 /// Metrics of fix jobs created in `[from, to)`.
@@ -231,6 +248,7 @@ fn window(c: &rusqlite::Connection, from: i64, to: i64) -> rusqlite::Result<Valu
     let mut phases: BTreeMap<(String, String), Vec<i64>> = BTreeMap::new();
     let mut open: BTreeMap<String, i64> = BTreeMap::new();
     let mut history: BTreeMap<String, Value> = BTreeMap::new();
+    let mut invalid_intervals: BTreeMap<String, u64> = BTreeMap::new();
     let mut log = c.prepare("select st, t, origin from job_phase_log where job=? order by id")?;
     for (id, repo) in &ids {
         let entries: Vec<(Option<String>, i64, String)> = log
@@ -252,11 +270,13 @@ fn window(c: &rusqlite::Connection, from: i64, to: i64) -> rusqlite::Result<Valu
         }
         for w in entries.windows(2) {
             let phase = w[0].0.clone().unwrap_or_default();
-            if w[1].1 >= w[0].1 {
+            if let Some(duration) = phase_duration(w[0].1, w[1].1) {
                 phases
                     .entry((repo.clone(), phase))
                     .or_default()
-                    .push(w[1].1 - w[0].1);
+                    .push(duration);
+            } else {
+                *invalid_intervals.entry(repo.clone()).or_default() += 1;
             }
         }
         let last = entries.last().and_then(|e| e.0.clone()).unwrap_or_default();
@@ -295,7 +315,7 @@ fn window(c: &rusqlite::Connection, from: i64, to: i64) -> rusqlite::Result<Valu
         .into_iter()
         .map(|((repo, phase), mut d)| {
             let n = d.len() as i64;
-            let avg = d.iter().sum::<i64>() / n.max(1);
+            let avg = average(&d);
             json!({"repo": repo, "phase": phase, "samples": n,
                    "median_ms": median(&mut d), "avg_ms": avg})
         })
@@ -310,6 +330,7 @@ fn window(c: &rusqlite::Connection, from: i64, to: i64) -> rusqlite::Result<Valu
         "phases": phase_rows,
         "jobs_in_open_phase": open,
         "phase_history": history,
+        "invalid_phase_intervals": invalid_intervals,
     }))
 }
 
@@ -418,6 +439,68 @@ mod t {
             1
         );
         assert!(result["baseline"]["total"]["cost"]["paid_usd_per_validated_fix"].is_null());
+    }
+
+    #[test]
+    fn phase_duration_rejects_invalid_timestamps_and_preserves_zero() {
+        assert_eq!(phase_duration(i64::MIN, i64::MAX), None);
+        assert_eq!(phase_duration(0, 100), None);
+        assert_eq!(phase_duration(100, 99), None);
+        assert_eq!(phase_duration(1, MAX_PHASE_TIMESTAMP + 1), None);
+        assert_eq!(phase_duration(100, 100), Some(0));
+        assert_eq!(
+            phase_duration(1, MAX_PHASE_TIMESTAMP),
+            Some(MAX_PHASE_TIMESTAMP - 1)
+        );
+    }
+
+    #[test]
+    fn phase_aggregates_do_not_overflow() {
+        let mut values = [i64::MAX - 2, i64::MAX];
+        assert_eq!(median(&mut values), Some(i64::MAX - 1));
+        assert_eq!(average(&values), Some(i64::MAX - 1));
+        assert_eq!(average(&[]), None);
+        assert_eq!(median(&mut []), None);
+    }
+
+    #[test]
+    fn malformed_phase_intervals_do_not_hide_valid_history() {
+        let db = Db::mem();
+        let at = 100 * DAY;
+        let c = db.0.lock().unwrap();
+        let bad = job(&c, "o/r", at - DAY, 0);
+        let good = job(&c, "o/r", at - DAY, 0);
+        for id in [bad, good] {
+            c.execute("delete from job_phase_log where job=?", [id])
+                .unwrap();
+        }
+        for (id, phase, t, origin) in [
+            (bad, "vet", i64::MIN, "insert"),
+            (bad, "ci", i64::MAX, "update"),
+            (bad, "review", 100, "update"),
+            (good, "vet", 100, "insert"),
+            (good, "ci", 100, "update"),
+            (good, "done", 150, "update"),
+        ] {
+            c.execute(
+                "insert into job_phase_log(job,st,t,origin) values(?,?,?,?)",
+                params![id, phase, t, origin],
+            )
+            .unwrap();
+        }
+        let m = ops_metrics(&c, at).unwrap();
+        let cur = &m["current"];
+        assert_eq!(cur["invalid_phase_intervals"]["o/r"], 2);
+        let phases = cur["phases"].as_array().unwrap();
+        assert_eq!(phases.len(), 2);
+        let vet = phases.iter().find(|row| row["phase"] == "vet").unwrap();
+        let ci = phases.iter().find(|row| row["phase"] == "ci").unwrap();
+        assert_eq!(vet["samples"], 1);
+        assert_eq!(vet["median_ms"], 0);
+        assert_eq!(vet["avg_ms"], 0);
+        assert_eq!(ci["samples"], 1);
+        assert_eq!(ci["median_ms"], 50);
+        assert_eq!(ci["avg_ms"], 50);
     }
 
     #[test]
