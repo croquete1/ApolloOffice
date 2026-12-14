@@ -352,14 +352,25 @@ fn record_scout_skip(
     Ok(())
 }
 
-fn scout_skip(a: &Ax, repo: &str, at: i64, issue: &Value, reason: &str, remember: bool) {
+fn scout_skip(a: &Ax, repo: &str, at: i64, issue: &Value, reason: &str, remember: bool) -> bool {
     if let Err(error) = record_scout_skip(a, repo, at, issue, reason, remember) {
         a.say(
             "scout",
             &format!("{repo}: falha ao guardar decisão de exclusão: {error}"),
             None,
         );
+        false
+    } else {
+        true
     }
+}
+
+const SCOUT_RELATED_PR: &str = "Já existe um pull request relacionado com este issue";
+
+fn scout_transient_seen(reason: &str) -> bool {
+    reason == SCOUT_RELATED_PR
+        || reason == "Ignorado pelo formato do título de pedido de funcionalidade"
+        || reason.starts_with("Ignorado pela etiqueta ‘") && reason.ends_with('’')
 }
 
 struct ScoutAdmission<'a> {
@@ -415,13 +426,28 @@ fn admit_scout_issue(a: &Ax, request: ScoutAdmission<'_>) -> rusqlite::Result<Op
     if !current()? || capacity <= 0 || queued()? >= capacity {
         return Ok(None);
     }
-    let seen: bool = tx.query_row(
-        "select exists(select 1 from seen where repo=? and num=? and upd=?)",
-        rusqlite::params![repo, num, updated],
-        |row| row.get(0),
-    )?;
-    if seen {
-        return Ok(None);
+    let seen = {
+        let mut stmt =
+            tx.prepare("select coalesce(why,'') from seen where repo=? and num=? and upd=?")?;
+        let mut rows = stmt.query(rusqlite::params![repo, num, updated])?;
+        match rows.next()? {
+            Some(row) => Some(row.get::<_, String>(0)?),
+            None => None,
+        }
+    };
+    if let Some(reason) = seen {
+        if !scout_transient_seen(&reason) {
+            return Ok(None);
+        }
+        // A fresh Scout decision has re-evaluated this transient exclusion.
+        // Consume only its exact receipt in the same admission transaction.
+        if tx.execute(
+            "delete from seen where repo=? and num=? and upd=? and why=?",
+            rusqlite::params![repo, num, updated, reason],
+        )? != 1
+        {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
     }
     let previous = {
         let mut stmt = tx.prepare(
@@ -481,7 +507,7 @@ fn scout_delta_since(receipt: &Value) -> Option<String> {
 
 fn scout_local_candidate(a: &Ax, repo: &str, num: i64, updated: &str) -> rusqlite::Result<bool> {
     let rows = a.db.try_all(
-        "select j.id,j.st,j.t0,case when j.id is null then '{}' else j.d end d,s.upd
+        "select j.id,j.st,j.t0,case when j.id is null then '{}' else j.d end d,s.upd,s.why
          from (select ?1 repo,?2 num) input
          left join jobs j on j.id=(select id from jobs where repo=input.repo and num=input.num
            and kind='fix' order by id desc limit 1)
@@ -497,13 +523,103 @@ fn scout_local_candidate(a: &Ax, repo: &str, num: i64, updated: &str) -> rusqlit
     {
         return Ok(false);
     }
-    Ok(row["upd"].as_str() != Some(updated))
+    Ok(row["upd"].as_str() != Some(updated)
+        || row["why"].as_str().is_some_and(scout_transient_seen))
+}
+
+const SCOUT_ATTEMPT_INTERVAL: i64 = 300_000;
+
+fn scout_cadence_ready(a: &Ax, repo: &str, at: i64) -> Result<bool, String> {
+    let interval = try_ivl(a, repo).map_err(|error| error.to_string())?;
+    let last =
+        a.db.try_kg(&format!("sc:{repo}"))
+            .map_err(|error| error.to_string())?;
+    let attempt =
+        a.db.try_kg(&format!("sc_attempt:{repo}"))
+            .map_err(|error| error.to_string())?;
+    Ok(!scout_cooling(interval, last.as_ref(), at)?
+        && !scout_cooling(SCOUT_ATTEMPT_INTERVAL, attempt.as_ref(), at)?)
+}
+
+fn scout_begin_attempt(a: &Ax, repo: &str, at: i64) -> rusqlite::Result<bool> {
+    let _transition = a.update_transition.lock().unwrap();
+    if a.hold("scout")
+        || a.drain.load(std::sync::atomic::Ordering::SeqCst)
+        || !scout_repo_enabled(a, repo)
+        || !scout_cadence_ready(a, repo, at).map_err(|_| rusqlite::Error::InvalidQuery)?
+    {
+        return Ok(false);
+    }
+    a.db.try_ks(&format!("sc_attempt:{repo}"), &json!(at))?;
+    Ok(true)
+}
+
+fn scout_finish_attempt(a: &Ax, repo: &str, complete: bool) -> rusqlite::Result<()> {
+    // Partial/failed scans retain the short attempt cooldown, not the
+    // potentially six-hour successful triage cadence.
+    if complete {
+        a.db.try_ks(&format!("sc:{repo}"), &json!(now()))?;
+    }
+    Ok(())
+}
+
+// Inject only external observations. The same Scout pass owns SQLite
+// receipts, queue capacity, pause checks and transactional admission in tests.
+type ScoutRefs = std::collections::BTreeMap<i64, Result<Vec<crate::gh::Rf>, String>>;
+
+trait ScoutIo: Sync {
+    fn issues(&self, repo: &str) -> impl Future<Output = Result<Vec<Value>, String>> + Send;
+    fn deltas(
+        &self,
+        repo: &str,
+        since: &str,
+    ) -> impl Future<Output = Result<Vec<Value>, String>> + Send;
+    fn refs(
+        &self,
+        repo: &str,
+        numbers: &[i64],
+    ) -> impl Future<Output = Result<ScoutRefs, String>> + Send;
+    fn verdict(&self, a: &Ax, request: Ask) -> impl Future<Output = R<(String, Value)>> + Send;
+    fn guard(
+        &self,
+        a: &Ax,
+        candidates: Vec<(String, String)>,
+        repo: &str,
+    ) -> impl Future<Output = R<Value>> + Send;
+}
+
+struct LiveScoutIo;
+
+impl ScoutIo for LiveScoutIo {
+    async fn issues(&self, repo: &str) -> Result<Vec<Value>, String> {
+        crate::gh::open_issues(repo).await
+    }
+
+    async fn deltas(&self, repo: &str, since: &str) -> Result<Vec<Value>, String> {
+        crate::gh::issue_deltas_since(repo, since).await
+    }
+
+    async fn refs(&self, repo: &str, numbers: &[i64]) -> Result<ScoutRefs, String> {
+        crate::gh::refs_batch(repo, numbers).await
+    }
+
+    async fn verdict(&self, a: &Ax, request: Ask) -> R<(String, Value)> {
+        ask(a, request).await
+    }
+
+    async fn guard(&self, a: &Ax, candidates: Vec<(String, String)>, repo: &str) -> R<Value> {
+        guard_repo(a, candidates, "scout", repo).await
+    }
 }
 
 async fn scout1(a: &Ax) -> R<()> {
     need(a, "scout", &["gh"]).await?;
     a.st("scout", "work", None, "");
     let me = crate::gh::login(a).await;
+    scout1_with(a, &me, &LiveScoutIo).await
+}
+
+async fn scout1_with(a: &Ax, me: &str, io: &impl ScoutIo) -> R<()> {
     let no = Regex::new(r"(?i)\b(question|wontfix|won't fix|duplicate|invalid|discussion|idea|roadmap|docs?|documentation)\b").unwrap();
     let ft = Regex::new(r"(?i)^\s*(\[?feat(ure)?\]?|\[?request\]?|idea|proposal)[:\] ]").unwrap();
     let nf = Regex::new(
@@ -514,26 +630,20 @@ async fn scout1(a: &Ax) -> R<()> {
     // An unreadable repository list is not "no repositories to scan".
     let rs =
         a.db.try_all(
-            "select full, feat, skl from rp where on_=1 and iss=1 and ci<>''",
+            "select full, feat, skl from rp where on_=1 and iss=1 and ci<>'' order by full",
             pa![],
         )
         .map_err(|error| X::E(format!("Scout repository list unavailable: {error}")))?;
-    for r in rs {
+    'repository: for r in rs {
         let fe = r["feat"].as_i64().unwrap_or(0) == 1;
         let sk = skl(r["skl"].as_str().unwrap_or(""));
         let r = r["full"].as_str().unwrap_or("").to_string();
         // A failed cadence read pauses this repository instead of removing
         // its cooldown and spending a paid scan.
-        let cooling_down = match (try_ivl(a, &r), a.db.try_kg(&format!("sc:{r}"))) {
-            (Ok(iv), Ok(last)) => match scout_cooling(iv, last.as_ref(), now()) {
-                Ok(cooling) => cooling,
-                Err(reason) => {
-                    eprintln!("Scout cadence marker for {r} is invalid: {reason}");
-                    true
-                }
-            },
-            (Err(error), _) | (_, Err(error)) => {
-                eprintln!("Scout cadence read failed for {r}: {error}");
+        let cooling_down = match scout_cadence_ready(a, &r, now()) {
+            Ok(ready) => !ready,
+            Err(error) => {
+                eprintln!("Scout cadence unavailable for {r}: {error}");
                 true
             }
         };
@@ -552,7 +662,7 @@ async fn scout1(a: &Ax) -> R<()> {
             match a.db.begin_issue_delta_scan(&r, now()) {
                 Ok(Some((ticket, baseline, scan_started))) => {
                     if let Some(since) = scout_delta_since(&baseline) {
-                        match crate::gh::issue_deltas_since(&r, &since).await {
+                        match io.deltas(&r, &since).await {
                             Ok(deltas) => {
                                 match a.db.apply_issue_delta_with_ticket(
                                     &r,
@@ -611,7 +721,7 @@ async fn scout1(a: &Ax) -> R<()> {
                 continue;
             }
         };
-        let is = match crate::gh::open_issues(&r).await {
+        let is = match io.issues(&r).await {
             Ok(items) => items,
             Err(error) => {
                 let _transition = a.update_transition.lock().unwrap();
@@ -651,18 +761,22 @@ async fn scout1(a: &Ax) -> R<()> {
         if !capacity || cooling_down {
             continue;
         }
-        if let Err(error) = a.db.try_ks(&format!("sc:{r}"), &json!(now())) {
-            // Without a durable cooldown the next cycle would rescan at once.
-            eprintln!("Scout cadence write failed for {r}: {error}");
-            continue;
+        match scout_begin_attempt(a, &r, now()) {
+            Ok(true) => {}
+            Ok(false) => continue,
+            Err(error) => {
+                eprintln!("Scout attempt reservation failed for {r}: {error}");
+                continue;
+            }
         }
+        let mut complete = true;
         let mut nw = vec![];
         for i in is {
             let n = i["number"].as_i64().unwrap_or(0);
             let up = i["updatedAt"].as_str().unwrap_or("").to_string();
             if i["assignees"]
                 .as_array()
-                .map(|x| x.iter().any(|y| y["login"].as_str() != Some(&me)))
+                .map(|x| x.iter().any(|y| y["login"].as_str() != Some(me)))
                 .unwrap_or(false)
             {
                 let assignees = i["assignees"]
@@ -670,11 +784,11 @@ async fn scout1(a: &Ax) -> R<()> {
                     .into_iter()
                     .flatten()
                     .filter_map(|x| x["login"].as_str())
-                    .filter(|login| *login != me.as_str())
+                    .filter(|login| *login != me)
                     .map(|login| format!("@{login}"))
                     .collect::<Vec<_>>()
                     .join(", ");
-                scout_skip(
+                complete &= scout_skip(
                     a,
                     &r,
                     scan_started,
@@ -690,6 +804,7 @@ async fn scout1(a: &Ax) -> R<()> {
                 Err(error) => {
                     // Neither unreadable history nor seen markers authorize work.
                     eprintln!("Scout local candidate inventory unavailable for {r}#{n}: {error}");
+                    complete = false;
                     continue;
                 }
             }
@@ -710,7 +825,7 @@ async fn scout1(a: &Ax) -> R<()> {
                     .unwrap_or_else(|| {
                         "Ignorado pelo formato do título de pedido de funcionalidade".into()
                     });
-                scout_skip(a, &r, scan_started, &i, &reason, true);
+                complete &= scout_skip(a, &r, scan_started, &i, &reason, true);
                 continue;
             }
             nw.push(i);
@@ -722,18 +837,21 @@ async fn scout1(a: &Ax) -> R<()> {
                 issue["number"].as_i64().unwrap_or(i64::MAX),
             )
         });
-        if nw.is_empty() {
-            continue;
+        if !nw.is_empty() {
+            a.say("scout", &format!("{r}: {} new issues", nw.len()), None);
         }
-        a.say("scout", &format!("{r}: {} new issues", nw.len()), None);
         for candidates in nw.chunks(15) {
             // Do not fetch timelines or repository-wide PR inventories for
             // lower-priority batches after queue capacity is exhausted.
             match fix_queue_room(a, &r, 4, FixQueueScope::VetOrReady) {
                 Ok(room) if room > 0 => {}
-                Ok(_) => break,
+                Ok(_) => {
+                    complete = false;
+                    break;
+                }
                 Err(error) => {
                     eprintln!("Scout repository capacity read failed for {r}: {error}");
+                    complete = false;
                     break;
                 }
             }
@@ -741,7 +859,7 @@ async fn scout1(a: &Ax) -> R<()> {
                 .iter()
                 .map(|issue| issue["number"].as_i64().unwrap_or(0))
                 .collect();
-            let mut related = match crate::gh::refs_batch(&r, &numbers).await {
+            let mut related = match io.refs(&r, &numbers).await {
                 Ok(related) => related,
                 Err(error) => {
                     a.say(
@@ -752,7 +870,9 @@ async fn scout1(a: &Ax) -> R<()> {
                         ),
                         None,
                     );
-                    continue;
+                    // A repository-wide inventory error invalidates this
+                    // attempt; other repositories must still be visited.
+                    continue 'repository;
                 }
             };
             let mut batch = Vec::new();
@@ -763,25 +883,25 @@ async fn scout1(a: &Ax) -> R<()> {
                         if crate::gh::live(refs).is_empty() {
                             batch.push(issue.clone());
                         } else {
-                            scout_skip(
-                                a,
-                                &r,
-                                scan_started,
-                                issue,
-                                "Já existe um pull request relacionado com este issue",
-                                true,
-                            );
+                            complete &=
+                                scout_skip(a, &r, scan_started, issue, SCOUT_RELATED_PR, true);
                         }
                     }
-                    Some(Err(error)) => a.say(
-                        "scout",
-                        &format!(
-                            "{r}#{n}: falha ao verificar PRs relacionadas: {}",
-                            crate::sh::head(&error, 180)
-                        ),
-                        None,
-                    ),
-                    None => eprintln!("Scout related PR observation missing for {r}#{n}"),
+                    Some(Err(error)) => {
+                        complete = false;
+                        a.say(
+                            "scout",
+                            &format!(
+                                "{r}#{n}: falha ao verificar PRs relacionadas: {}",
+                                crate::sh::head(&error, 180)
+                            ),
+                            None,
+                        );
+                    }
+                    None => {
+                        complete = false;
+                        eprintln!("Scout related PR observation missing for {r}#{n}");
+                    }
                 }
             }
             if batch.is_empty() {
@@ -796,8 +916,12 @@ async fn scout1(a: &Ax) -> R<()> {
                     0
                 }
             };
-            if room == 0 {
+            if room == 0 || !scout_repo_enabled(a, &r) {
+                complete = false;
                 break;
+            }
+            if a.hold("scout") || a.drain.load(std::sync::atomic::Ordering::SeqCst) {
+                break 'repository;
             }
             let ids: Vec<String> = b.iter().map(|i| format!("{r}#{}", i["number"])).collect();
             let p = format!(
@@ -824,10 +948,34 @@ async fn scout1(a: &Ax) -> R<()> {
             );
             o.ef = Some("low");
             o.repo = Some(r.clone());
-            let (_, j0) = ask(a, o).await?;
-            let Some(js) = by_id(&j0, &ids) else {
-                return Err(X::E("Scout gave no readable verdict".into()));
+            let (_, j0) = match io.verdict(a, o).await {
+                Ok(verdict) => verdict,
+                Err(error) => {
+                    a.say("scout", &format!("{r}: {}", errm(&error)), None);
+                    continue 'repository;
+                }
             };
+            // A same-sized map with different keys is not evidence about
+            // these issues. Never reassign verdicts positionally.
+            let js = &j0;
+            if js.as_object().is_none_or(|map| map.len() != ids.len())
+                || ids.iter().any(|id| js.get(id).is_none())
+            {
+                a.say(
+                    "scout",
+                    &format!("{r}: Scout gave no readable verdict for the requested IDs"),
+                    None,
+                );
+                continue 'repository;
+            }
+            if ids.iter().any(|id| !js[id]["pick"].is_boolean()) {
+                a.say(
+                    "scout",
+                    &format!("{r}: Scout verdict missing boolean pick"),
+                    None,
+                );
+                continue 'repository;
+            }
             let mut pk = vec![];
             for i in b {
                 let id = format!("{r}#{}", i["number"]);
@@ -841,39 +989,59 @@ async fn scout1(a: &Ax) -> R<()> {
                         .unwrap_or_else(|| {
                             "Scout decidiu não encaminhar este issue para correção.".into()
                         });
-                    scout_skip(a, &r, scan_started, i, &reason, true);
+                    complete &= scout_skip(a, &r, scan_started, i, &reason, true);
                 }
             }
             if pk.is_empty() {
                 continue;
             }
-            pk.truncate(room);
-            let g = guard_repo(
-                a,
-                pk.iter()
-                    .map(|i| {
-                        (
-                            format!("{r}#{}", i["number"]),
-                            format!(
-                                "#{} {}\n\n{}",
-                                i["number"],
-                                i["title"].as_str().unwrap_or(""),
-                                crate::sh::head(i["body"].as_str().unwrap_or(""), 5000)
-                            ),
-                        )
-                    })
-                    .collect(),
-                "scout",
-                &r,
-            )
-            .await?;
+            if pk.len() > room {
+                complete = false;
+                pk.truncate(room);
+            }
+            if a.hold("scout") || a.drain.load(std::sync::atomic::Ordering::SeqCst) {
+                break 'repository;
+            }
+            let g = match io
+                .guard(
+                    a,
+                    pk.iter()
+                        .map(|i| {
+                            (
+                                format!("{r}#{}", i["number"]),
+                                format!(
+                                    "#{} {}\n\n{}",
+                                    i["number"],
+                                    i["title"].as_str().unwrap_or(""),
+                                    crate::sh::head(i["body"].as_str().unwrap_or(""), 5000)
+                                ),
+                            )
+                        })
+                        .collect(),
+                    &r,
+                )
+                .await
+            {
+                Ok(verdict) => verdict,
+                Err(error) => {
+                    a.say("scout", &format!("{r}: {}", errm(&error)), None);
+                    continue 'repository;
+                }
+            };
             for i in pk {
                 let _transition = a.update_transition.lock().unwrap();
+                if a.hold("scout") || a.drain.load(std::sync::atomic::Ordering::SeqCst) {
+                    break 'repository;
+                }
                 let capacity = match fix_queue_capacity(a, &r, 4) {
                     Ok(capacity) if capacity > 0 => capacity,
-                    Ok(_) => break,
+                    Ok(_) => {
+                        complete = false;
+                        break;
+                    }
                     Err(error) => {
                         eprintln!("Scout repository capacity read failed for {r}: {error}");
+                        complete = false;
                         break;
                     }
                 };
@@ -914,12 +1082,16 @@ async fn scout1(a: &Ax) -> R<()> {
                         a.flow("scout", "vet", &id);
                         a.say("scout", &format!("{id} → Vet: {reason}"), None);
                     }
-                    Ok(None) => {}
+                    Ok(None) => complete = false,
                     Err(error) => {
+                        complete = false;
                         a.say("scout", &format!("{id}: falha de admissão: {error}"), None);
                     }
                 }
             }
+        }
+        if let Err(error) = scout_finish_attempt(a, &r, complete) {
+            eprintln!("Scout completion receipt unavailable for {r}: {error}");
         }
     }
     a.st("scout", "idle", None, "");
@@ -3621,6 +3793,189 @@ pub async fn watch(a: Ax) {
 mod t {
     use super::*;
 
+    struct ScoutFixtureIo;
+
+    impl ScoutIo for ScoutFixtureIo {
+        async fn issues(&self, repo: &str) -> Result<Vec<Value>, String> {
+            Ok(vec![json!({
+                "number": 1,
+                "updatedAt": "2026-01-01T00:00:00Z",
+                "title": "Fixture",
+                "url": format!("https://github.com/{repo}/issues/1"),
+                "labels": [],
+                "assignees": []
+            })])
+        }
+
+        async fn deltas(&self, _: &str, _: &str) -> Result<Vec<Value>, String> {
+            panic!("a first pass has no delta baseline");
+        }
+
+        async fn refs(&self, repo: &str, numbers: &[i64]) -> Result<ScoutRefs, String> {
+            assert_eq!(numbers, &[1]);
+            if repo == "o/a-refs" {
+                return Err("unavailable inventory".into());
+            }
+            let state = match repo {
+                "o/e-closed" => Some("closed"),
+                "o/f-open" => Some("open"),
+                "o/g-merged" => Some("merged"),
+                _ => None,
+            };
+            let refs = state
+                .map(|st| crate::gh::Rf {
+                    n: 42,
+                    rp: repo.into(),
+                    st: st.into(),
+                    by: "fixture".into(),
+                })
+                .into_iter()
+                .collect();
+            Ok(ScoutRefs::from([(1, Ok(refs))]))
+        }
+
+        async fn verdict(&self, _: &Ax, request: Ask) -> R<(String, Value)> {
+            let repo = request.repo.as_deref().unwrap();
+            match repo {
+                "o/b-model" => Err(X::Net("provider unavailable".into())),
+                "o/c-id" => Ok((String::new(), json!({"different#1":{"pick":true}}))),
+                "o/a-refs" | "o/f-open" | "o/g-merged" => {
+                    panic!("unavailable or live references must not reach triage");
+                }
+                _ => Ok((
+                    String::new(),
+                    json!({ (format!("{repo}#1")): {"pick":true,"why":"fixture"} }),
+                )),
+            }
+        }
+
+        async fn guard(&self, a: &Ax, candidates: Vec<(String, String)>, repo: &str) -> R<Value> {
+            assert_eq!(candidates.len(), 1);
+            assert_eq!(candidates[0].0, format!("{repo}#1"));
+            match repo {
+                "o/d-guard" => return Err(X::E("Guard unavailable".into())),
+                "o/e-closed" => {}
+                "o/z-drain" => a.drain.store(true, std::sync::atomic::Ordering::SeqCst),
+                _ => panic!("unexpected Guard admission for {repo}"),
+            }
+            Ok(json!({ (format!("{repo}#1")): {"inj":false,"why":"fixture"} }))
+        }
+    }
+
+    #[tokio::test]
+    async fn scout_pass_isolates_failed_repositories_and_preserves_admission_gates() {
+        let db = crate::db::Db::mem();
+        db.run("insert into hs(id,ln,dk,on_) values('local',1,0,1)", pa![]);
+        let failed = ["o/a-refs", "o/b-model", "o/c-id", "o/d-guard", "o/z-drain"];
+        let completed = ["o/e-closed", "o/f-open", "o/g-merged"];
+        for repo in failed.iter().chain(completed.iter()) {
+            db.run(
+                "insert into rp(full,ci,on_,iss,trust) values(?,'true',1,1,'trusted')",
+                pa![repo.to_string()],
+            );
+        }
+        let updated = "2026-01-01T00:00:00Z";
+        for repo in completed {
+            db.run(
+                "insert into seen(repo,num,upd,why) values(?,1,?,?)",
+                pa![repo.to_string(), updated, SCOUT_RELATED_PR],
+            );
+        }
+        let a = std::sync::Arc::new(crate::app::App::new(
+            db,
+            std::env::temp_dir(),
+            1,
+            "x".into(),
+        ));
+        scout1_with(&a, "fixture", &ScoutFixtureIo).await.unwrap();
+        for repo in failed {
+            assert!(a
+                .db
+                .try_kg(&format!("sc_attempt:{repo}"))
+                .unwrap()
+                .is_some());
+            assert!(a.db.try_kg(&format!("sc:{repo}")).unwrap().is_none());
+        }
+        for repo in completed {
+            assert!(a.db.try_kg(&format!("sc:{repo}")).unwrap().is_some());
+        }
+        assert_eq!(a.db.n("select count(*) from jobs", pa![]), 1);
+        assert_eq!(
+            a.db.n(
+                "select count(*) from jobs where repo='o/e-closed' and num=1 and st='vet'",
+                pa![]
+            ),
+            1
+        );
+        assert_eq!(a.db.n("select count(*) from seen", pa![]), 2);
+        assert_eq!(
+            a.db.n(
+                "select count(*) from seen where repo in ('o/f-open','o/g-merged') and why=?",
+                pa![SCOUT_RELATED_PR]
+            ),
+            2
+        );
+    }
+
+    #[test]
+    fn scout_attempt_failure_does_not_consume_success_cadence() {
+        let a = std::sync::Arc::new(crate::app::App::new(
+            crate::db::Db::mem(),
+            std::env::temp_dir(),
+            1,
+            "x".into(),
+        ));
+        a.db.run(
+            "insert into rp(full,ci,on_,iss) values('o/r','true',1,1),('o/other','true',1,1)",
+            pa![],
+        );
+        for n in 1..=30 {
+            a.db.jnew("o/r", n, "fix", "", "", "drop", "", json!({}), None, 0.0);
+        }
+        let at = now();
+        assert!(scout_begin_attempt(&a, "o/r", at).unwrap());
+        scout_finish_attempt(&a, "o/r", false).unwrap();
+        assert!(a.db.try_kg("sc:o/r").unwrap().is_none());
+        assert!(!scout_cadence_ready(&a, "o/r", at + 1).unwrap());
+        assert!(scout_cadence_ready(&a, "o/r", at + SCOUT_ATTEMPT_INTERVAL).unwrap());
+        assert!(scout_begin_attempt(&a, "o/other", at).unwrap());
+        scout_finish_attempt(&a, "o/r", true).unwrap();
+        assert!(!scout_cadence_ready(&a, "o/r", at + SCOUT_ATTEMPT_INTERVAL + 1).unwrap());
+        a.db.ks("sc_attempt:o/other", &json!("invalid"));
+        assert!(scout_cadence_ready(&a, "o/other", now()).is_err());
+    }
+
+    #[test]
+    fn scout_transient_exclusions_are_rechecked_but_permanent_receipts_are_not() {
+        let a = std::sync::Arc::new(crate::app::App::new(
+            crate::db::Db::mem(),
+            std::env::temp_dir(),
+            1,
+            "x".into(),
+        ));
+        let updated = "2026-01-01T00:00:00Z";
+        for (num, reason, expected) in [
+            (1, SCOUT_RELATED_PR, true),
+            (2, "Ignorado pela etiqueta ‘bug’", true),
+            (
+                3,
+                "Ignorado pelo formato do título de pedido de funcionalidade",
+                true,
+            ),
+            (4, "Guard rejected issue", false),
+            (5, "Scout decided not to pick", false),
+        ] {
+            a.db.run(
+                "insert into seen(repo,num,upd,why) values('o/r',?,?,?)",
+                pa![num, updated, reason],
+            );
+            assert_eq!(
+                scout_local_candidate(&a, "o/r", num, updated).unwrap(),
+                expected
+            );
+        }
+    }
+
     #[test]
     fn scout_local_candidate_combines_history_and_seen_without_authorizing_errors() {
         let a = std::sync::Arc::new(crate::app::App::new(
@@ -3974,6 +4329,9 @@ mod t {
                 },
             )
         };
+        record_scout_skip(&a, "o/r", 10, &issue, "Permanent verdict", true).unwrap();
+        assert_eq!(admit(10, 1).unwrap(), None);
+        record_scout_skip(&a, "o/r", 10, &issue, SCOUT_RELATED_PR, true).unwrap();
         assert_eq!(admit(10, 0).unwrap(), None);
         a.db.0
             .lock()
@@ -3986,12 +4344,14 @@ mod t {
             .unwrap();
         assert!(admit(10, 1).is_err());
         assert_eq!(a.db.n("select count(*) from jobs", pa![]), 0);
+        assert_eq!(a.db.n("select count(*) from seen", pa![]), 1);
         a.db.0
             .lock()
             .unwrap()
             .execute_batch("drop trigger corrupt_admission")
             .unwrap();
         assert!(admit(10, 1).unwrap().is_some());
+        assert_eq!(a.db.n("select count(*) from seen", pa![]), 0);
         assert_eq!(admit(10, 2).unwrap(), None);
         a.db.run("update jobs set st='drop'", pa![]);
         assert_eq!(admit(10, 2).unwrap(), None);
