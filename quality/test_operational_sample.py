@@ -1,0 +1,95 @@
+import json
+import threading
+import unittest
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from unittest.mock import patch
+
+from operational_sample import AuthenticationLost, project, sample
+
+
+class SampleTests(unittest.TestCase):
+    def test_projection_is_allowlisted_and_unknown_not_zero(self):
+        state = {"t": 123, "ops": {"waiting": 0, "paused": False,
+            "queue_diagnostics": {"eligible_total": True, "blocked_counts": {"retry_cooldown": 2, "private": 9}}},
+            "w": {"fixer": {"st": "idle", "say": "secret"}, "private": {"st": "work"}},
+            "delivery": {"merged_fixes": 0}, "done24": 4, "secret": "private"}
+        observed = project(state)
+        self.assertEqual(observed["waiting"], 0)
+        self.assertIsNone(observed["eligible_observed"])
+        self.assertEqual(observed["blocked"], {"retry_cooldown": 2})
+        self.assertEqual(observed["roles"]["fixer"], "idle")
+        self.assertIsNone(observed["roles"]["scout"])
+        self.assertEqual(observed["delivery"]["merged_fixes"], 0)
+        self.assertIsNone(observed["delivery"]["open_fixes"])
+        self.assertNotIn("secret", json.dumps(observed))
+        self.assertNotIn("private", json.dumps(observed))
+        self.assertIsNone(project({"t": 123, "ops": {}})["waiting"])
+
+    def test_host_metrics_exclude_stale_invalid_and_identifiers(self):
+        state = {"t": 200_000, "ops": {}, "hst": {
+            "secret-host": {"t": 199_000, "cpu": 8, "load": 4, "mem": [16, 8]},
+            "old": {"t": 1, "cpu": 8, "load": 100, "mem": [16, 0]},
+            "invalid": {"t": 199_000, "cpu": True, "load": 9, "mem": [16, 20]},
+            "future": {"t": 200_001, "cpu": 8, "load": 99, "mem": [16, 0]},
+        }}
+        observed = project(state)
+        self.assertEqual(observed["host_telemetry"], {"fresh": 2, "cpu_load_ratio_max": 0.5,
+            "memory_free_ratio_min": 0.5, "cpu_samples": 1, "memory_samples": 1})
+        self.assertNotIn("secret-host", json.dumps(observed))
+        self.assertIsNone(project({"t": 1, "ops": {}})["host_telemetry"]["fresh"])
+
+    def test_invalid_envelope(self):
+        for value in (None, [], {}, {"t": True, "ops": {}}, {"t": 1, "ops": []}):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                project(value)
+
+    def serve(self, status, payload):
+        requests = []
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                requests.append((self.path, self.headers.get("Cookie")))
+                self.send_response(status)
+                self.send_header("Location", "http://example.invalid/never")
+                self.end_headers()
+                self.wfile.write(payload)
+            def log_message(self, *_):
+                pass
+        server = HTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(thread.join)
+        self.addCleanup(server.shutdown)
+        return server.server_port, requests
+
+    def test_real_loopback_get(self):
+        port, requests = self.serve(200, b'{"t":123,"ops":{"waiting":4}}')
+        result = sample(port, "fixture-token")
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual(result["waiting"], 4)
+        self.assertGreaterEqual(result["request_ms"], 0)
+        self.assertEqual(requests, [("/api/state", "ao=fixture-token")])
+        self.assertNotIn("fixture-token", json.dumps(result))
+
+    def test_redirect_is_not_followed(self):
+        port, requests = self.serve(302, b"redirect")
+        with self.assertRaises(AuthenticationLost):
+            sample(port, "fixture-token")
+        self.assertEqual(len(requests), 1)
+
+    def test_errors_are_not_zero_or_raw(self):
+        for status, payload, expected in ((503, b"secret", "http_error"), (200, b"secret", "unavailable")):
+            port, _ = self.serve(status, payload)
+            result = sample(port, "fixture-token")
+            self.assertEqual(result["status"], expected)
+            self.assertNotIn("waiting", result)
+            self.assertNotIn("secret", json.dumps(result))
+        port, _ = self.serve(200, b"12345")
+        with patch("operational_sample.MAX_BYTES", 4):
+            self.assertEqual(sample(port, "fixture-token"), {"status": "response_too_large"})
+        with self.assertRaises(ValueError):
+            sample(port, "bad\r\nheader")
+
+
+if __name__ == "__main__":
+    unittest.main()
