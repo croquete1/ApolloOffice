@@ -1,0 +1,178 @@
+"""Read-only P4.3 observation of an explicitly selected local ApolloOffice.
+
+No installation, credentials on disk, external requests or raw state logs.
+Output is JSON Lines; a successful sample is not a production acceptance gate.
+"""
+import argparse
+import getpass
+import http.client
+import json
+import re
+import sys
+import time
+import uuid
+import warnings
+
+from operational_json import loads
+
+MAX_BYTES = 8 * 1024 * 1024
+ROLES = ("scout", "guard", "vet", "watcher", "hunter", "repro", "fixer", "ci", "reviewer", "submit")
+BLOCKS = ("draining", "paused", "retry_cooldown", "dependencies_pending", "budget", "assigned",
+          "hunter_paused", "hunt_blocked", "hunter_quota", "repository_disabled", "repository_without_ci",
+          "repository_unknown", "repository_quota", "repository_quota_unavailable", "ci_or_host_capacity")
+
+
+def obj(value):
+    return value if isinstance(value, dict) else {}
+
+
+def count(value):
+    return value if type(value) is int and value >= 0 else None
+
+
+def version(value):
+    # The API exposes Cargo's version, not a commit or binary attestation.
+    # Accept only bounded numeric release versions, never arbitrary strings.
+    return value if isinstance(value, str) and re.fullmatch(r"[0-9]{1,6}\.[0-9]{1,6}\.[0-9]{1,6}", value) else None
+
+
+GH_COUNTERS = ("attempts", "api_attempts", "paginated_api_attempts", "completed", "spawned", "failed")
+
+
+def gh_observation(value):
+    value = obj(value)
+    generation = value.get("generation")
+    if not isinstance(generation, str) or not re.fullmatch(r"[0-9a-f]{32}", generation):
+        return None
+    counters = {key: count(value.get(key)) for key in GH_COUNTERS}
+    if any(v is None or v > 2**64 - 1 for v in counters.values()):
+        return None
+    if not (counters["paginated_api_attempts"] <= counters["api_attempts"] <= counters["attempts"]
+            and counters["spawned"] <= counters["completed"] <= counters["attempts"]
+            and counters["failed"] <= counters["completed"]):
+        return None
+    return {"generation": generation, **counters}
+
+
+def project(state):
+    if not isinstance(state, dict) or not isinstance(state.get("ops"), dict) or count(state.get("t")) is None:
+        raise ValueError("invalid state envelope")
+    ops = state["ops"]
+    queue = obj(ops.get("queue_diagnostics"))
+    blocked = obj(queue.get("blocked_counts"))
+    workers = obj(state.get("w"))
+    delivery = obj(state.get("delivery"))
+    hosts = obj(state.get("hst"))
+    loads, memory = [], []
+    fresh = 0
+    for host in hosts.values():
+        host = obj(host)
+        at = count(host.get("t"))
+        if at is None or at == 0 or not 0 <= state["t"] - at <= 180_000:
+            continue
+        fresh += 1
+        cpu, load, mem = host.get("cpu"), host.get("load"), host.get("mem")
+        if type(cpu) in (int, float) and type(load) in (int, float) and 1 <= cpu <= 1e9 and 0 <= load <= 1e9:
+            loads.append(load / cpu)
+        if isinstance(mem, list) and len(mem) == 2 and all(type(v) in (int, float) and 0 <= v <= 1e15 for v in mem) and 0 < mem[0] and mem[1] <= mem[0]:
+            memory.append(mem[1] / mem[0])
+    # Only emit fixed metric names, never job/repository/host names, messages,
+    # URLs, provider account data, raw payloads or session credentials.
+    return {
+        "source_time_ms": state["t"],
+        "daemon_version": version(state.get("v")),
+        "gh_cli": gh_observation(ops.get("gh_cli")),
+        "job_age_known": count(queue.get("job_age_known")),
+        "oldest_unassigned_job_age_ms": count(queue.get("oldest_unassigned_job_age_ms")),
+        "waiting": count(ops.get("waiting")),
+        "eligible_observed": count(queue.get("eligible_total")),
+        "unassigned_observed": count(queue.get("unassigned_total")),
+        "paused": ops.get("paused") if type(ops.get("paused")) is bool else None,
+        "blocked": {k: count(blocked[k]) for k in BLOCKS if k in blocked},
+        "roles": {k: obj(workers.get(k)).get("st") if obj(workers.get(k)).get("st") in ("idle", "sleep", "work") else None for k in ROLES},
+        "role_hold": {k: obj(workers.get(k)).get("hold") if type(obj(workers.get(k)).get("hold")) is bool else None for k in ROLES},
+        "delivery": {k: count(delivery.get(k)) for k in ("published_fixes", "open_fixes", "merged_fixes")},
+        "done_rolling_24h": count(state.get("done24")),
+        "host_telemetry": {"fresh": fresh if isinstance(state.get("hst"), dict) else None,
+            "cpu_load_ratio_max": max(loads, default=None), "memory_free_ratio_min": min(memory, default=None),
+            "cpu_samples": len(loads), "memory_samples": len(memory)},
+    }
+
+
+class AuthenticationLost(Exception):
+    pass
+
+
+def sample(port, token):
+    if not 1 <= port <= 65535 or not re.fullmatch(r"[A-Za-z0-9._~-]{1,512}", token):
+        raise ValueError("invalid port or session token")
+    started = time.monotonic()
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+    try:
+        conn.request("GET", "/api/state", headers={"Cookie": "ao=" + token, "Accept": "application/json"})
+        response = conn.getresponse()
+        if response.status in (401, 403) or 300 <= response.status < 400:
+            raise AuthenticationLost()
+        if response.status != 200:
+            return {"status": "http_error", "http_status": response.status}
+        raw = response.read(MAX_BYTES + 1)
+        if len(raw) > MAX_BYTES:
+            return {"status": "response_too_large"}
+        # Bounded HTTPResponse.read can return early EOF without raising.
+        if response.length not in (None, 0):
+            return {"status": "unavailable"}
+        metrics = project(loads(raw))
+        return {"status": "ok", "request_ms": round((time.monotonic() - started) * 1000, 3), **metrics}
+    except (OSError, http.client.HTTPException, ValueError, RecursionError):
+        return {"status": "unavailable"}
+    finally:
+        conn.close()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--port", type=int, required=True)
+    parser.add_argument("--duration-seconds", type=int, required=True)
+    parser.add_argument("--interval-seconds", type=int, default=60)
+    args = parser.parse_args()
+    if not 1 <= args.port <= 65535 or not 10 <= args.duration_seconds <= 86400 or not 10 <= args.interval_seconds <= 3600:
+        parser.error("port 1..65535, duration 10..86400, interval 10..3600 required")
+    if not sys.stdin.isatty():
+        parser.error("interactive terminal required for session token")
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", getpass.GetPassWarning)
+            token = getpass.getpass("Existing local session token (ao): ")
+    except (getpass.GetPassWarning, EOFError, OSError):
+        parser.error("secure terminal input unavailable")
+    if not re.fullmatch(r"[A-Za-z0-9._~-]{1,512}", token):
+        parser.error("invalid session token")
+    session_id = uuid.uuid4().hex
+    start = time.monotonic()
+    sequence = 0
+    while True:
+        observed = time.monotonic()
+        try:
+            result = sample(args.port, token)
+        except AuthenticationLost:
+            result = {"status": "authentication_lost"}
+        completed = time.monotonic() - start
+        terminal = result["status"] == "authentication_lost" or completed >= args.duration_seconds
+        print(json.dumps({"session_id": session_id, "requested_duration_s": args.duration_seconds,
+                          "requested_interval_s": args.interval_seconds,
+                          "sample_index": sequence, "terminal": terminal,
+                          "elapsed_s": round(observed - start, 3),
+                          "completed_elapsed_s": round(completed, 3),
+                          "observed_epoch_ms": time.time_ns() // 1_000_000, **result},
+                         allow_nan=False), flush=True)
+        if result["status"] == "authentication_lost":
+            return 2
+        if terminal:
+            return 0
+        sequence += 1
+        remaining = max(0, args.duration_seconds - (time.monotonic() - start))
+        time.sleep(min(args.interval_seconds, remaining))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

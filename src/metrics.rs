@@ -104,14 +104,12 @@ fn window(c: &rusqlite::Connection, from: i64, to: i64) -> rusqlite::Result<Valu
         "select j.id, coalesce(j.repo,''),
            (select f.model from fix_attempts f where f.job=j.id
               order by (f.outcome='accepted') desc, f.id desc limit 1),
-           (select f.model from fix_attempts f where f.job=j.id and f.attempt=1
-              and f.finished is not null and f.outcome in ('accepted','rejected','failed')
-              order by f.id limit 1),
-           (select f.outcome from fix_attempts f where f.job=j.id and f.attempt=1
-              and f.finished is not null and f.outcome in ('accepted','rejected','failed')
-              order by f.id limit 1),
-           j.t0
-         from jobs j where j.kind='fix' and j.t0>=? and j.t0<?",
+           first.model, first.outcome, j.t0
+         from jobs j left join fix_attempts first on first.id=(
+           select f.id from fix_attempts f where f.job=j.id and f.attempt=1
+             and f.finished is not null and f.outcome in ('accepted','rejected','failed')
+             order by f.id limit 1)
+         where j.kind='fix' and j.t0>=? and j.t0<?",
     )?;
     let mut ids = vec![];
     let rows = st.query_map(params![from, to], |r| {
@@ -439,6 +437,39 @@ mod t {
             1
         );
         assert!(result["baseline"]["total"]["cost"]["paid_usd_per_validated_fix"].is_null());
+    }
+
+    #[test]
+    fn first_pass_uses_earliest_completed_valid_attempt_without_duplicate_jobs() {
+        let db = Db::mem();
+        let at = 100 * DAY;
+        let c = db.0.lock().unwrap();
+        let a = job(&c, "o/r", at - DAY, 0);
+        let b = job(&c, "o/r", at - DAY, 0);
+        let empty = job(&c, "o/r", at - DAY, 0);
+        c.execute(
+            "insert into fix_attempts(job,attempt,model,started) values(?,1,'unfinished',1)",
+            [a],
+        )
+        .unwrap();
+        attempt(&c, a, 1, "invalid", "unknown");
+        attempt(&c, a, 1, "first", "rejected");
+        attempt(&c, a, 1, "duplicate", "accepted");
+        attempt(&c, a, 2, "later", "accepted");
+        attempt(&c, b, 2, "later", "accepted");
+        assert_ne!(a, empty);
+        let m = ops_metrics(&c, at).unwrap();
+        let cur = &m["current"];
+        assert_eq!(cur["total"]["jobs"], 3);
+        assert_eq!(cur["total"]["first_pass"]["samples"], 1);
+        assert_eq!(cur["total"]["first_pass"]["accepted"], 0);
+        let rows = cur["by_repo_model"].as_array().unwrap();
+        let first = rows.iter().find(|row| row["model"] == "first").unwrap();
+        assert_eq!(first["first_pass"]["samples"], 1);
+        assert_eq!(first["jobs"], 0);
+        let later = rows.iter().find(|row| row["model"] == "later").unwrap();
+        assert_eq!(later["jobs"], 2);
+        assert_eq!(later["first_pass"]["samples"], 0);
     }
 
     #[test]

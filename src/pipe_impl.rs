@@ -9035,6 +9035,8 @@ pub(crate) fn queue_explain(a: &Ax, limit: usize) -> rusqlite::Result<Value> {
     let mut jobs = Vec::new();
     let mut eligible_total = 0usize;
     let mut unassigned_total = 0usize;
+    let mut age_known = 0usize;
+    let mut oldest_job_age_ms: Option<i64> = None;
     let mut blocked_counts = std::collections::BTreeMap::<String, usize>::new();
     let mut repo_capacity = std::collections::BTreeMap::<String, bool>::new();
     // Every row is evaluated, so "no eligible job" is never claimed from a
@@ -9088,8 +9090,14 @@ pub(crate) fn queue_explain(a: &Ax, limit: usize) -> rusqlite::Result<Value> {
         let eligible = blocked.is_empty();
         if eligible { eligible_total += 1; }
         if eligible && next.is_null() { next = json!(id); }
+        let t0 = j["t0"].as_i64().filter(|t| *t > 0 && *t <= at);
         if !assigned.contains(&id) {
             unassigned_total += 1;
+            if let Some(created) = t0 {
+                let age = at - created;
+                age_known += 1;
+                oldest_job_age_ms = Some(oldest_job_age_ms.map_or(age, |oldest| oldest.max(age)));
+            }
             for reason in &blocked {
                 if let Some(reason) = reason["reason"].as_str() {
                     *blocked_counts.entry(reason.to_owned()).or_default() += 1;
@@ -9102,7 +9110,6 @@ pub(crate) fn queue_explain(a: &Ax, limit: usize) -> rusqlite::Result<Value> {
              (select outcome from fix_attempts where job=? order by id desc limit 1) last_outcome
              from fix_attempts where job=?", pa![id, id])?;
         let attempts = attempts.first().cloned().unwrap_or(Value::Null);
-        let t0 = j["t0"].as_i64().filter(|t| *t > 0 && *t <= at);
         jobs.push(json!({"id":id,"repo":repo,"kind":j["kind"],"st":j["st"],"title":j["title"],
             "priority":pick_rank(j, at).0,"manual_priority":j["manual_priority"],
             "eligible":eligible,"blocked":blocked,
@@ -9118,6 +9125,7 @@ pub(crate) fn queue_explain(a: &Ax, limit: usize) -> rusqlite::Result<Value> {
     Ok(json!({"generated_at":at,"draining":draining,"paused":paused,"next":next,"total":rows.len(),
         "eligible_total":eligible_total,"reconciling_hunter_results":reconciling,
         "unassigned_total":unassigned_total,"blocked_counts":blocked_counts,
+        "job_age_known":age_known,"oldest_unassigned_job_age_ms":oldest_job_age_ms,
         "jobs":jobs,"providers":if limit == 0 {Value::Null} else {a.provider_status(at)}}))
 }
 
