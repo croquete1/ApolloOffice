@@ -19,6 +19,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from scripts.release_manifest import EXPECTED_ASSETS, verify_trusted_signature
 
 LINUX_ASSETS = ("apollo-office-linux-x64", "apollo-office-linux-arm64")
+from scripts.fork_release_manifest import FORK_ASSETS, commit_claim
 
 
 def bounded_read(path, limit):
@@ -33,7 +34,7 @@ def bounded_read(path, limit):
     return raw
 
 
-def trusted_digest(directory, key, asset, version):
+def trusted_reference(directory, key, asset, version, expected_commit=None):
     if asset not in LINUX_ASSETS or not re.fullmatch(r"[0-9]{1,6}\.[0-9]{1,6}\.[0-9]{1,6}", version):
         raise ValueError("invalid expected asset/version")
     raw = bounded_read(directory / "latest.json", 65536)
@@ -45,13 +46,18 @@ def trusted_digest(directory, key, asset, version):
         (snapshot / "latest.json.sig").write_bytes(signature)
         verify_trusted_signature(snapshot, key)
     manifest = loads(raw)
-    if (not isinstance(manifest, dict) or set(manifest) != {"v", "files"}
+    if (not isinstance(manifest, dict) or set(manifest) not in ({"v", "files"}, {"v", "files", "source_commit"})
             or manifest["v"] != version or not isinstance(manifest["files"], dict)
-            or set(manifest["files"]) != EXPECTED_ASSETS
+            or frozenset(manifest["files"]) not in (EXPECTED_ASSETS, FORK_ASSETS)
+            or asset not in manifest["files"]
             or any(not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest)
                    for digest in manifest["files"].values())):
         raise ValueError("invalid signed release manifest")
-    return manifest["files"][asset]
+    return manifest["files"][asset], commit_claim(manifest, expected_commit)
+
+
+def trusted_digest(directory, key, asset, version):
+    return trusted_reference(directory, key, asset, version)[0]
 
 
 def main():
@@ -62,16 +68,21 @@ def main():
     parser.add_argument("--asset", choices=LINUX_ASSETS, required=True)
     parser.add_argument("--version", required=True)
     parser.add_argument("--port", type=int, help="observe ownership of this IPv4 loopback listener")
+    parser.add_argument("--expected-source-commit", help="independently selected 40-character Git SHA")
     args = parser.parse_args()
     try:
-        expected = trusted_digest(args.metadata, args.public_key, args.asset, args.version)
+        expected, claim = trusted_reference(args.metadata, args.public_key, args.asset, args.version,
+                                            args.expected_source_commit)
         result = (fingerprint(args.pid, expected) if args.port is None else
                   fingerprint_listener(args.pid, args.port, expected))
     except (OSError, ValueError, subprocess.SubprocessError, RecursionError):
         print("signed executable identity unavailable", file=sys.stderr)
         return 2
     print(json.dumps({**result, "asset": args.asset, "version": args.version,
-                      "reference": "signed_release_manifest", "source_commit_verified": False,
+                      "reference": "signed_release_manifest", "signed_source_commit": claim,
+                      "source_commit_verified": (result["status"] == "match" and claim is not None
+                                                 and args.expected_source_commit is not None),
+                      "source_commit_evidence": "signed_publisher_claim" if claim else None,
                       "listener_observed": result.get("listener_observed")}, allow_nan=False))
     return 0 if result["status"] == "match" else 1
 
