@@ -7,6 +7,7 @@ import sys
 
 from operational_counters import comparable_delta
 from operational_json import loads
+from operational_freshness import SourceClock
 from operational_sample import BLOCKS, GH_COUNTERS, ROLES, gh_observation, version
 
 STATUSES = ("ok", "unavailable", "http_error", "response_too_large", "authentication_lost")
@@ -31,6 +32,7 @@ def summarize(stream, interval, duration):
     if not 10 <= interval <= 3600 or not 10 <= duration <= 86400:
         raise ValueError("invalid observation settings")
     counts = dict.fromkeys(STATUSES, 0)
+    source_clock = SourceClock(interval)
     role_idle = dict.fromkeys(ROLES, 0)
     role_known = dict.fromkeys(ROLES, 0)
     hold_known = dict.fromkeys(ROLES, 0)
@@ -117,6 +119,7 @@ def summarize(stream, interval, duration):
             gaps += gap > 2 * interval
         previous = elapsed
         counts[status] += 1
+        source_clock.observe(item)
         if status != "ok":
             gh_previous = None
             continue
@@ -205,6 +208,7 @@ def summarize(stream, interval, duration):
     return {
         "samples": rows, "statuses": counts,
         "successful_sample_fraction": counts["ok"] / rows if rows else None,
+        "source_clock_observations": source_clock.report(counts["ok"]),
         "requested_duration_s": duration, "requested_interval_s": interval,
         "session_bound": session_bound is True,
         "sequence_bound": sequenced is True,
