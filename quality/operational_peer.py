@@ -65,12 +65,30 @@ def connected_inode(proc_fd, client):
     raise ValueError("accepted connection not held by selected process")
 
 
+def process_instance(proc_fd):
+    info = os.fstat(proc_fd)
+    return (start_ticks(proc_fd), info.st_dev, info.st_ino)
+
+
+def selected_instance(pid):
+    proc_fd = os.open(f"/proc/{pid}", os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        return process_instance(proc_fd)
+    finally:
+        os.close(proc_fd)
+
+
+def require_instance(proc_fd, expected):
+    if expected is not None and process_instance(proc_fd) != expected:
+        raise ValueError("selected process instance changed")
+
+
 def observation(proc_fd, client):
-    return (start_ticks(proc_fd), file_identity(os.stat("exe", dir_fd=proc_fd)),
+    return (process_instance(proc_fd), file_identity(os.stat("exe", dir_fd=proc_fd)),
             os.fstat(client.fileno()).st_ino, connected_inode(proc_fd, client))
 
 
-def fingerprint_peer(pid, client, expected):
+def fingerprint_peer(pid, client, expected, instance=None):
     """Require matching executable and accepted connection at two observations."""
     if sys.platform != "linux" or type(pid) is not int or not 1 <= pid <= 2**31 - 1:
         raise ValueError("invalid Linux process ID")
@@ -78,7 +96,10 @@ def fingerprint_peer(pid, client, expected):
         raise ValueError("expected trusted executable digest required")
     proc_fd = os.open(f"/proc/{pid}", os.O_RDONLY | os.O_DIRECTORY)
     try:
+        require_instance(proc_fd, instance)
         before = observation(proc_fd, client)
+        if instance is not None and before[0] != instance:
+            raise ValueError("selected process instance changed")
         result = fingerprint(pid, expected)
         try:
             after = observation(proc_fd, client)
@@ -93,7 +114,7 @@ def fingerprint_peer(pid, client, expected):
         os.close(proc_fd)
 
 
-def await_fingerprint_peer(pid, client, expected, deadline):
+def await_fingerprint_peer(pid, client, expected, deadline, instance=None):
     """Retry only an unaccepted tuple, never a mismatch or ownership failure.
 
     The caller supplies its absolute monotonic request deadline. Hashing and
@@ -105,7 +126,7 @@ def await_fingerprint_peer(pid, client, expected, deadline):
         if time.monotonic() >= deadline:
             raise TimeoutError("peer verification deadline exceeded")
         try:
-            result = fingerprint_peer(pid, client, expected)
+            result = fingerprint_peer(pid, client, expected, instance)
         except PeerPending:
             remaining = deadline - time.monotonic()
             if remaining <= 0:

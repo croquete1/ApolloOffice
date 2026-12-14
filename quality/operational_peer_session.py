@@ -1,9 +1,9 @@
 """Gate authenticated HTTP writes on an explicitly selected local peer."""
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import re
 import sys
 
-from operational_peer import await_fingerprint_peer
+from operational_peer import await_fingerprint_peer, selected_instance
 
 
 @dataclass(frozen=True)
@@ -12,6 +12,7 @@ class PeerReference:
     digest: str
     version: str
     source_commit: str
+    instance: tuple = field(init=False, repr=False)
 
     def __post_init__(self):
         if (sys.platform != "linux" or type(self.pid) is not int or not 1 <= self.pid <= 2**31 - 1
@@ -19,6 +20,7 @@ class PeerReference:
                 or not isinstance(self.version, str) or not re.fullmatch(r"[0-9]{1,6}\.[0-9]{1,6}\.[0-9]{1,6}", self.version)
                 or not isinstance(self.source_commit, str) or not re.fullmatch(r"[0-9a-f]{40}", self.source_commit)):
             raise ValueError("invalid peer reference")
+        object.__setattr__(self, "instance", selected_instance(self.pid))
 
 
 def resolve_peer(pid, metadata, key, asset, version, commit):
@@ -35,7 +37,7 @@ def authorize(connection, peer, deadline, check):
         raise OSError("connection unavailable")
     check()
     if peer is not None:
-        await_fingerprint_peer(peer.pid, sock, peer.digest, deadline)
+        await_fingerprint_peer(peer.pid, sock, peer.digest, deadline, peer.instance)
     check()
     if connection.sock is not sock:
         raise OSError("connection changed before request")
