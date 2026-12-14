@@ -67,7 +67,7 @@ class SampleTests(unittest.TestCase):
             with self.subTest(value=value), self.assertRaises(ValueError):
                 project(value)
 
-    def serve(self, status, payload, content_length=None, drip=False):
+    def serve(self, status, payload, content_length=None, drip=False, headers=()):
         requests = []
         class Handler(BaseHTTPRequestHandler):
             def do_GET(self):
@@ -76,6 +76,8 @@ class SampleTests(unittest.TestCase):
                 self.send_header("Location", "http://example.invalid/never")
                 if content_length is not None:
                     self.send_header("Content-Length", str(content_length))
+                for name, value in headers:
+                    self.send_header(name, value)
                 self.end_headers()
                 try:
                     if drip:
@@ -143,6 +145,31 @@ class SampleTests(unittest.TestCase):
         self.assertEqual(sample(port, "fixture-token")["waiting"], 4)
         port, _ = self.serve(200, b'{"t":123,"ops":{"waiting":4,"waiting":0}}')
         self.assertEqual(sample(port, "fixture-token"), {"status": "unavailable"})
+
+    def test_http_framing_rejects_ambiguous_or_invalid_headers(self):
+        payload = b'{"t":123,"ops":{"waiting":4}}'
+        length = str(len(payload))
+        chunked = ("%x\r\n" % len(payload)).encode() + payload + b"\r\n0\r\n\r\n"
+        for headers, body in (
+            ((("Content-Length", length), ("Content-Length", "1")), payload),
+            ((("Content-Length", length), ("Content-Length", length)), payload),
+            ((("Content-Length", "invalid"),), payload),
+            ((("Content-Length", "+" + length),), payload),
+            ((("Transfer-Encoding", "gzip"),), payload),
+            ((("Content-Length", length), ("Transfer-Encoding", "chunked")), chunked),
+            ((("Transfer-Encoding", "chunked"), ("Transfer-Encoding", "chunked")), chunked),
+        ):
+            with self.subTest(headers=headers):
+                port, _ = self.serve(200, body, headers=headers)
+                self.assertEqual(sample(port, "fixture-token"), {"status": "unavailable"})
+        for headers, body in (
+            ((("Content-Length", length),), payload),
+            ((("Transfer-Encoding", "chunked"),), chunked),
+            ((), payload),
+        ):
+            with self.subTest(headers=headers):
+                port, _ = self.serve(200, body, headers=headers)
+                self.assertEqual(sample(port, "fixture-token")["waiting"], 4)
 
     def test_total_deadline_does_not_accept_partial_or_late_payload(self):
         payload = b'{"t":123,"ops":{"waiting":4}}'

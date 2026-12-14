@@ -105,6 +105,18 @@ class AuthenticationLost(Exception):
     pass
 
 
+def validate_response_framing(response):
+    # HTTPConnection may silently accept conflicting or invalid framing.
+    lengths = response.headers.get_all("Content-Length", [])
+    transfers = response.headers.get_all("Transfer-Encoding", [])
+    if len(lengths) > 1 or len(transfers) > 1 or (lengths and transfers):
+        raise ValueError("ambiguous HTTP response framing")
+    if lengths and not re.fullmatch(r"[0-9]{1,20}", lengths[0].strip(" \t")):
+        raise ValueError("invalid Content-Length")
+    if transfers and transfers[0].strip(" \t").lower() != "chunked":
+        raise ValueError("unsupported Transfer-Encoding")
+
+
 def sample(port, token):
     if not 1 <= port <= 65535 or not re.fullmatch(r"[A-Za-z0-9._~-]{1,512}", token):
         raise ValueError("invalid port or session token")
@@ -119,6 +131,7 @@ def sample(port, token):
                     raise AuthenticationLost()
                 if response.status != 200:
                     return {"status": "http_error", "http_status": response.status}
+                validate_response_framing(response)
                 raw = response.read(MAX_BYTES + 1)
                 check()
                 if len(raw) > MAX_BYTES:
