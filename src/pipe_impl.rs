@@ -9318,15 +9318,29 @@ fn mk_hunt(a: &Ax) -> bool {
     // charge them against creation capacity. Already reserved or running
     // work still counts until the lane releases it.
     let locked = a.lk.lock().unwrap().clone();
-    let occupying = on
-        .iter()
-        .filter(|j| {
-            let repo = j["repo"].as_str().unwrap_or("");
-            j["st"] != "ready"
-                || j["id"].as_i64().is_some_and(|id| locked.contains(&id))
-                || (rs.iter().any(|r| r == repo) && !crate::hunt_health::blocked(a, repo))
-        })
-        .count() as i64;
+    let mut occupying = 0_i64;
+    for job in &on {
+        let repo = job["repo"].as_str().unwrap_or("");
+        if job["st"] != "ready"
+            || job["id"].as_i64().is_some_and(|id| locked.contains(&id))
+        {
+            occupying += 1;
+            continue;
+        }
+        if !rs.iter().any(|r| r == repo) || crate::hunt_health::blocked(a, repo) {
+            continue;
+        }
+        // A ready hunt without an admissible host must remain in the queue,
+        // but must not occupy the capacity of an unrelated healthy repository.
+        match bl(a, repo) {
+            Ok(0) => {}
+            Ok(_) => occupying += 1,
+            Err(error) => {
+                eprintln!("hunter repository capacity read failed for {repo}: {error}");
+                return false;
+            }
+        }
+    }
     let hunter_limit = match hn(a) {
         Ok(limit) => limit,
         Err(error) => {
@@ -9374,6 +9388,62 @@ fn mk_hunt(a: &Ax) -> bool {
             false
         }
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn ci_held_ready_hunt_does_not_starve_a_healthy_repository() {
+    let db = crate::db::Db::mem();
+    db.ks("set", &json!({"hunters": 1}));
+    db.run("insert into hs(id,ln,dk,on_) values('local',1,0,1)", pa![]);
+    db.run(
+        "insert into rp(full,ci,hunt,on_) values('o/blocked','true',1,1),('o/healthy','true',1,1)",
+        pa![],
+    );
+    let a = std::sync::Arc::new(crate::app::App::new(
+        db,
+        std::env::temp_dir(),
+        1,
+        "apollo-office".into(),
+    ));
+    let id = a.db.jnew(
+        "o/blocked",
+        0,
+        "hunt",
+        "waiting",
+        "",
+        "ready",
+        "",
+        json!({}),
+        None,
+        99.0,
+    );
+    assert!(!mk_hunt(&a));
+    a.db.ks("cired:o/blocked", &json!({"reason": "CI unavailable"}));
+    assert_eq!(bl(&a, "o/blocked").unwrap(), 0);
+    assert_eq!(bl(&a, "o/healthy").unwrap(), 1);
+    a.lk.lock().unwrap().insert(id);
+    assert!(!mk_hunt(&a), "a reserved hunt still owns capacity");
+    a.lk.lock().unwrap().remove(&id);
+    assert!(mk_hunt(&a), "a CI-held ready hunt cannot occupy the healthy lane");
+    assert_eq!(
+        a.db.n(
+            "select count(*) from jobs where kind='hunt' and repo='o/healthy' and st='ready'",
+            pa![]
+        ),
+        1
+    );
+    assert_eq!(
+        a.db.n(
+            "select count(*) from jobs where kind='hunt' and repo='o/blocked' and st='ready'",
+            pa![]
+        ),
+        1
+    );
+    assert!(!mk_hunt(&a), "the healthy lane remains reserved");
+    a.db.run("delete from kv where k='cired:o/blocked'", pa![]);
+    assert_eq!(bl(&a, "o/blocked").unwrap(), 1);
+    assert!(!mk_hunt(&a), "recovered ready hunts count against capacity again");
 }
 
 // Never advance a persisted retry deadline. This is only an earlier
