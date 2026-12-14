@@ -53,6 +53,25 @@ class ReleaseIdentityTests(unittest.TestCase):
         self.sign(json.dumps(self.manifest).encode())
         self.assertEqual(fingerprint(os.getpid(), self.digest())["status"], "mismatch")
 
+    def test_signed_fork_inventory_matches_real_publisher(self):
+        # publish-signed-linux.sh signs precisely this single-asset shape.
+        self.manifest["files"] = {self.asset: self.expected}
+        self.sign(json.dumps(self.manifest).encode())
+        self.assertEqual(self.digest(), self.expected)
+        self.assertEqual(fingerprint(os.getpid(), self.digest())["status"], "match")
+        with self.assertRaises(ValueError):
+            trusted_digest(self.root, self.public, "apollo-office-linux-arm64", "0.10.16")
+
+    def test_other_signed_partial_or_unknown_inventories_are_rejected(self):
+        for files in ({}, {self.asset: self.expected, "unknown": "0" * 64},
+                      {self.asset: self.expected, "apollo-office-linux-arm64": "0" * 64},
+                      {self.asset: "invalid"}):
+            with self.subTest(files=files):
+                self.manifest["files"] = files
+                self.sign(json.dumps(self.manifest).encode())
+                with self.assertRaises(ValueError):
+                    self.digest()
+
     def test_signed_cli_observes_real_loopback_listener(self):
         self.sign(json.dumps(self.manifest).encode())
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
