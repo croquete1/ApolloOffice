@@ -196,6 +196,25 @@ class SummaryTests(unittest.TestCase):
         self.assertIsNone(result["successful_observation_coverage"]["span_s"])
         self.assertIsNone(result["daemon_generation_observations"]["distinct"])
 
+    def test_source_clock_does_not_confuse_http_success_with_freshness(self):
+        result = summarize(stream(
+            good(0, source_time_ms=100000, observed_epoch_ms=100010),
+            good(10, source_time_ms=100000, observed_epoch_ms=131000),
+            {"elapsed_s": 20, "status": "unavailable",
+             "source_time_ms": 90000, "observed_epoch_ms": 140000},
+            good(30, source_time_ms=90000, observed_epoch_ms=150000),
+            good(40)
+        ), 10, 60)
+        clock = result["source_clock_observations"]
+        self.assertEqual(result["statuses"]["ok"], 4)
+        self.assertEqual(clock["source_timestamp_samples"], 3)
+        self.assertEqual(clock["unknown_source_timestamp_samples"], 1)
+        self.assertEqual(clock["adjacent_comparable_pairs"], 1)
+        self.assertEqual(clock["repeated_source_timestamp_pairs"], 1)
+        self.assertEqual(clock["regressed_source_timestamp_pairs"], 0)
+        self.assertEqual(clock["age_over_threshold_samples"], 2)
+        self.assertNotIn("source_time_ms", json.dumps(result))
+
     def test_limits_and_no_raw_payload(self):
         with patch("operational_summary.MAX_ROWS", 1), self.assertRaises(ValueError):
             summarize(stream(good(0), good(60)), 60, 86400)
