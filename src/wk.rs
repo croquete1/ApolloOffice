@@ -908,7 +908,7 @@ pub fn ivl(a: &Ax, r: &str) -> i64 {
 /// Scout cadence for a repository, from the last 14 days of fix jobs.
 /// Absent marker means no cooldown; a present marker that is not a past
 /// integer timestamp is corruption and keeps the repository paused.
-fn scout_cooling(interval: i64, last: Option<&Value>, at: i64) -> Result<bool, String> {
+pub(crate) fn scout_cooling(interval: i64, last: Option<&Value>, at: i64) -> Result<bool, String> {
     let Some(last) = last else {
         return Ok(false);
     };
