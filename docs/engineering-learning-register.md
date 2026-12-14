@@ -1,5 +1,7 @@
 # Registo de aprendizagem de engenharia
 
+**P3 — estabilidade da aceitação térmica (#557):** [CI 49316779813](https://github.com/croquete1/ApolloOffice/actions/runs/49316779813), SHA `4d15844`: Windows verde; Ubuntu Rustfmt verde, 859 testes Rust aprovados (incluindo Scout multi-repo e backoff Docker), um teste falhou, nove ignorados. A fixture térmica publicava o nome `started` antes de escrever o PID; o consumidor observou ficheiro vazio (`ParseIntError::Empty`). Escrever/fechar um temporário na mesma pasta e publicar por `os.replace` elimina essa janela; manter as asserções de PID, pressão, continuidade e conclusão, sem alargar timeouts nem alterar código de produção. Novo CI integral obrigatório; draft, Rust local não executado. P3 não fechado; P4 separado.
+
 **P3 — consumidores de prova textual (#557):** [CI 49316235040](https://github.com/croquete1/ApolloOffice/actions/runs/49316235040) detetou dois testes Node ainda presos às chamadas diretas após a introdução do transporte injetável. Validar o ponto de entrada real, o adaptador e a ordem ticket → observação → persistência; não reduzir a prova ao novo nome da função. Teste Rust de continuidade multi-repo ainda pendente de execução.
 
 

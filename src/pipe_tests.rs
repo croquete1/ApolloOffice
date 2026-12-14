@@ -641,7 +641,9 @@ mod t {
         std::fs::write(&github, r##"#!/usr/bin/python3
 import json, os, sys, time
 d = os.environ["APOLLO_F11_DIR"]
-open(os.path.join(d, "started"), "w").write(str(os.getpid()))
+with open(os.path.join(d, "started.tmp"), "w") as marker:
+    marker.write(str(os.getpid()))
+os.replace(os.path.join(d, "started.tmp"), os.path.join(d, "started"))
 while not os.path.exists(os.path.join(d, "release")):
     time.sleep(0.02)
 print(json.dumps({"head":{"sha":"b"*40,"ref":"topic","repo":{"full_name":"o/r"}},
