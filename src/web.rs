@@ -1453,17 +1453,19 @@ fn idle_queue_reason_distinguishes_common_mixed_and_unknown_blocks() {
     );
 }
 
+// Deduplicate completed fix jobs by PR before checking target metadata.
 // Compute the three delivery counters against one SQLite snapshot. Keep the
 // independent per-counter reads for query errors. Invalid target metadata
 // is excluded per PR, without erasing confirmed merges.
 fn delivery_counts(db: &crate::db::Db) -> Value {
     let combined = db.try_all(
-        "select count(distinct case when j.pr>0 then p.repo || '#' || p.num end) published_fixes,
-         count(distinct case when p.st='open' then p.repo || '#' || p.num end) open_fixes,
-         count(distinct case when p.st='merged' and typeof(p.d)='text' and json_valid(p.d) then case
+        "with linked as (select distinct repo,pr from jobs where kind='fix' and st='done')
+         select count(case when j.pr>0 then 1 end) published_fixes,
+         count(case when p.st='open' then 1 end) open_fixes,
+         count(case when p.st='merged' and typeof(p.d)='text' and json_valid(p.d) then case
            when json_type(p.d)='object' and json_type(p.d,'$.base')='text' and json_type(p.d,'$.default_branch')='text' and trim(json_extract(p.d,'$.base'))<>'' and trim(json_extract(p.d,'$.default_branch'))<>'' and (select count(*) from json_each(p.d) where key='base')=1 and (select count(*) from json_each(p.d) where key='default_branch')=1 and json_extract(p.d,'$.base')=json_extract(p.d,'$.default_branch')
-           then p.repo || '#' || p.num end end) merged_fixes
-         from jobs j join prs p on p.repo=j.repo and p.num=j.pr where j.kind='fix' and j.st='done'",
+           then 1 end end) merged_fixes
+         from linked j join prs p on p.repo=j.repo and p.num=j.pr",
         pa![],
     );
     if let Some(row) = combined.ok().and_then(|rows| rows.into_iter().next()) {
@@ -7182,6 +7184,19 @@ mod t {
         assert_eq!(
             delivery_counts(&a.db),
             json!({"published_fixes":3,"open_fixes":1,"merged_fixes":2})
+        );
+        // PR numbers are unique per repository, not across repositories.
+        a.db.run(
+            "insert into jobs(repo,num,kind,st,pr) values('o/other',45,'fix','done',202)",
+            pa![],
+        );
+        a.db.run(
+            "insert into prs(repo,num,st,d) values('o/other',202,'merged',?)",
+            pa![r#"{"base":"main","default_branch":"main"}"#],
+        );
+        assert_eq!(
+            delivery_counts(&a.db),
+            json!({"published_fixes":4,"open_fixes":1,"merged_fixes":3})
         );
         a.db.run("delete from jobs", pa![]);
         assert_eq!(
