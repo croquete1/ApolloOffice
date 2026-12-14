@@ -9,7 +9,7 @@ assert.ok(start>=0 && end>start);
 const esc=s=>String(s??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"})[c]);
 const render=m=>runInNewContext(source.slice(start,end)+"\nopsMetricsHtml(m);",{m,esc,Number,Math,Array});
 const row={repo:"o/r",model:"m1",jobs:4,first_pass:{samples:4,accepted:2,rate:0.5},
-  prs:{merged:3,closed:1,open:0,unknown_state:2,decided:4,merge_rate:0.75},validated_per_30d:3,
+  prs:{merged:3,closed:1,open:0,unknown_state:2,decided:4,merge_rate:0.75,merged_default:1,merged_other:1,merged_target_unknown:1},validated_per_30d:1,
   cost:{validated_with_complete_cost:1,validated_with_unknown_cost:2,paid_usd_per_validated_fix:2,subscription_value_usd_per_validated_fix:1}};
 test("both windows show counts beside rates, costs and phases",()=>{
   const html=render({baseline:{days:60,by_repo_model:[],phases:[]},
@@ -34,7 +34,10 @@ test("PR cost attribution is separate from known receipt consumption",()=>{
       {repo:"o/r",model:"mA",receipts:2,unknown_receipts:1,known_paid_usd:0.8,known_subscription_value_usd:null},
       {repo:"o/r",model:"mB",receipts:1,unknown_receipts:0,known_paid_usd:0.2,known_subscription_value_usd:null}]},
     comparison:{}});
-  assert.match(html,/PRs únicas integradas\/decididas/);
+  assert.match(html,/PRs únicas com merge\/decididas/);
+  assert.match(html,/Destino merge \(default\/outro\/\?\)/);
+  assert.match(html,/<td class="n">1\/1\/1<\/td><td class="n">1\.0<\/td>/);
+  assert.match(html,/apenas a integração confirmada no ramo por defeito/);
   assert.match(html,/Consumo conhecido por modelo do recibo/);
   assert.match(html,/<td>mA<\/td><td class="n">2<\/td><td class="n">1<\/td><td class="n">\$0\.80<\/td><td class="n">–<\/td>/);
   assert.match(html,/<td>mB<\/td><td class="n">1<\/td><td class="n">0<\/td><td class="n">\$0\.20<\/td>/);
@@ -46,4 +49,5 @@ test("unavailable or malformed data never throws nor shows zero for unknown",()=
   assert.doesNotMatch(html,/<b>|NaN|undefined/);
   assert.match(html,/0\/0 · –/);
   assert.match(html,/Atual: sem jobs/);
+  assert.match(html,/<td class="n">–<\/td><td class="n">–<\/td>/,"missing branch evidence is not zero");
 });
