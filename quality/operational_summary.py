@@ -6,9 +6,9 @@ import re
 import sys
 
 from operational_json import loads
+from operational_sample import BLOCKS, ROLES
 
 STATUSES = ("ok", "unavailable", "http_error", "response_too_large", "authentication_lost")
-ROLES = ("scout", "guard", "vet", "watcher", "hunter", "repro", "fixer", "ci", "reviewer", "submit")
 MAX_LINE = 64 * 1024
 MAX_ROWS = 9000  # 24 h at the sampler's minimum 10 s interval, plus endpoints.
 
@@ -21,6 +21,11 @@ def count(value):
     return type(value) is int and value >= 0
 
 
+def observed_range(values):
+    return {"samples": len(values), "min": min(values, default=None),
+            "max": max(values, default=None)}
+
+
 def summarize(stream, interval, duration):
     if not 10 <= interval <= 3600 or not 10 <= duration <= 86400:
         raise ValueError("invalid observation settings")
@@ -28,6 +33,11 @@ def summarize(stream, interval, duration):
     role_idle = dict.fromkeys(ROLES, 0)
     role_known = dict.fromkeys(ROLES, 0)
     latencies, waiting, eligible = [], [], []
+    block_values = {key: [] for key in BLOCKS}
+    delivery_values = {key: [] for key in ("published_fixes", "open_fixes", "merged_fixes")}
+    hosts = {key: [] for key in ("fresh", "cpu_load_ratio_max", "memory_free_ratio_min",
+                                 "cpu_samples", "memory_samples")}
+    done_rolling = []
     first = previous = None
     max_gap = gaps = known_eligibility = 0
     rows = 0
@@ -81,6 +91,24 @@ def summarize(stream, interval, duration):
             waiting.append(queue)
         if count(ready):
             eligible.append(ready)
+        for field, targets in (("blocked", block_values), ("delivery", delivery_values),
+                               ("host_telemetry", hosts)):
+            observed = item.get(field)
+            if not isinstance(observed, dict):
+                continue
+            for key, values in targets.items():
+                value = observed.get(key)
+                if key == "memory_free_ratio_min":
+                    valid = number(value) and value <= 1
+                elif key == "cpu_load_ratio_max":
+                    valid = number(value)
+                else:
+                    valid = count(value)
+                if valid:
+                    values.append(value)
+        done = item.get("done_rolling_24h")
+        if count(done):
+            done_rolling.append(done)
         roles = item.get("roles")
         if count(ready) and type(item.get("paused")) is bool and isinstance(roles, dict):
             known_eligibility += 1
@@ -107,6 +135,12 @@ def summarize(stream, interval, duration):
         "waiting": {"samples": len(waiting), "max": max(waiting, default=None)},
         "eligible_observed": {"samples": len(eligible), "max": max(eligible, default=None)},
         "eligibility_and_pause_samples": known_eligibility,
+        "blocked_observations": {key: observed_range(values) for key, values in block_values.items()},
+        "delivery_observations": {key: observed_range(values) for key, values in delivery_values.items()},
+        "host_telemetry_observations": {key: observed_range(values) for key, values in hosts.items()},
+        "done_rolling_24h": observed_range(done_rolling),
+        "start_gap_s": first if rows else None,
+        "end_gap_s": max(0, duration - previous) if rows else None,
         "idle_or_sleep_with_observed_eligible_queue": {
             role: {"known_samples": role_known[role], "matching_samples": role_idle[role]}
             for role in ROLES

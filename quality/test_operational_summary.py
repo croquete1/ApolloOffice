@@ -74,6 +74,33 @@ class SummaryTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             summarize(io.BytesIO(raw), 10, 60)
 
+    def test_aggregate_allowlisted_metrics_without_fabricating_zeros(self):
+        result = summarize(stream(
+            good(10, blocked={"budget": 0, "private": 999},
+                 delivery={"merged_fixes": 5}, done_rolling_24h=9,
+                 host_telemetry={"cpu_load_ratio_max": 1.5, "memory_free_ratio_min": 0.4,
+                                 "fresh": 2, "cpu_samples": 2, "memory_samples": 1}),
+            good(20, blocked={"budget": 3}, delivery={"merged_fixes": 4},
+                 done_rolling_24h=7, host_telemetry={"memory_free_ratio_min": 2,
+                                                    "cpu_load_ratio_max": True}),
+            {"elapsed_s": 30, "status": "unavailable", "done_rolling_24h": 999},
+            good(40, blocked={"budget": True}, host_telemetry={"fresh": 0})
+        ), 10, 60)
+        self.assertEqual(result["blocked_observations"]["budget"],
+                         {"samples": 2, "min": 0, "max": 3})
+        self.assertNotIn("private", result["blocked_observations"])
+        self.assertEqual(result["delivery_observations"]["merged_fixes"],
+                         {"samples": 2, "min": 4, "max": 5})
+        self.assertEqual(result["delivery_observations"]["open_fixes"],
+                         {"samples": 0, "min": None, "max": None})
+        self.assertEqual(result["host_telemetry_observations"]["fresh"],
+                         {"samples": 2, "min": 0, "max": 2})
+        self.assertEqual(result["host_telemetry_observations"]["cpu_load_ratio_max"]["max"], 1.5)
+        self.assertEqual(result["host_telemetry_observations"]["memory_free_ratio_min"],
+                         {"samples": 1, "min": 0.4, "max": 0.4})
+        self.assertEqual(result["done_rolling_24h"], {"samples": 2, "min": 7, "max": 9})
+        self.assertEqual((result["start_gap_s"], result["end_gap_s"]), (10, 20))
+
     def test_limits_and_no_raw_payload(self):
         with patch("operational_summary.MAX_ROWS", 1), self.assertRaises(ValueError):
             summarize(stream(good(0), good(60)), 60, 86400)

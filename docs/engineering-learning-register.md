@@ -669,3 +669,6 @@ Lição: depois de cada merge, confirmar o run de push no SHA exato (`gh run lis
 
 
 **P4.3 — evidência de observação (14/12/2026, #561):** uma sequência crescente não identifica uma execução; ligar parâmetros e identificador aleatório não sensível a cada observação e rejeitar discrepâncias. HTTP bounded read pode terminar antes de Content-Length; verificar bytes restantes antes de aceitar JSON. Rejeitar chaves duplicadas antes da projeção; impedir getpass com eco. Regressões candidatas, CI pendente; não confundir coerência com autenticidade ou execução operacional.
+
+
+**P4.3 — cobertura da análise (#561):** recolher métricas não basta; o resumo deve preservar contagens de amostras conhecidas e distinguir zero/ausência, excluir valores de amostras falhadas e reportar lacunas no início/fim. Contadores móveis ou snapshots de entregas não são throughput; min/max não são duração nem prova de continuidade. Regressão candidata e novo CI obrigatório.
