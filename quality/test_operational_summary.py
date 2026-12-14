@@ -53,6 +53,27 @@ class SummaryTests(unittest.TestCase):
             with self.subTest(items=items), self.assertRaises(ValueError):
                 summarize(stream(*items), 60, 86400)
 
+    def test_session_binding_and_duration_discrepancy(self):
+        metadata = {"session_id": "a" * 32, "requested_duration_s": 60,
+                    "requested_interval_s": 10}
+        first = good(0, **metadata)
+        last = good(60.25, **metadata)
+        result = summarize(stream(first, last), 10, 60)
+        self.assertTrue(result["session_bound"])
+        self.assertEqual(result["end_overshoot_s"], 0.25)
+        self.assertNotIn(metadata["session_id"], json.dumps(result))
+        self.assertFalse(summarize(stream(good(0)), 10, 60)["session_bound"])
+        for bad in (good(10), {**last, "session_id": "b" * 32},
+                    {**last, "requested_duration_s": 120},
+                    {**last, "requested_interval_s": True}):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                summarize(stream(first, bad), 10, 60)
+
+    def test_duplicate_keys_are_rejected(self):
+        raw = b'{"elapsed_s":0,"status":"ok","roles":{"fixer":"work","fixer":"idle"}}\n'
+        with self.assertRaises(ValueError):
+            summarize(io.BytesIO(raw), 10, 60)
+
     def test_limits_and_no_raw_payload(self):
         with patch("operational_summary.MAX_ROWS", 1), self.assertRaises(ValueError):
             summarize(stream(good(0), good(60)), 60, 86400)

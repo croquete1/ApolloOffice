@@ -43,13 +43,15 @@ class SampleTests(unittest.TestCase):
             with self.subTest(value=value), self.assertRaises(ValueError):
                 project(value)
 
-    def serve(self, status, payload):
+    def serve(self, status, payload, content_length=None):
         requests = []
         class Handler(BaseHTTPRequestHandler):
             def do_GET(self):
                 requests.append((self.path, self.headers.get("Cookie")))
                 self.send_response(status)
                 self.send_header("Location", "http://example.invalid/never")
+                if content_length is not None:
+                    self.send_header("Content-Length", str(content_length))
                 self.end_headers()
                 self.wfile.write(payload)
             def log_message(self, *_):
@@ -70,6 +72,15 @@ class SampleTests(unittest.TestCase):
         self.assertGreaterEqual(result["request_ms"], 0)
         self.assertEqual(requests, [("/api/state", "ao=fixture-token")])
         self.assertNotIn("fixture-token", json.dumps(result))
+
+    def test_truncated_and_ambiguous_responses_are_unavailable(self):
+        payload = b'{"t":123,"ops":{"waiting":4}}'
+        port, _ = self.serve(200, payload, len(payload) + 10)
+        self.assertEqual(sample(port, "fixture-token"), {"status": "unavailable"})
+        port, _ = self.serve(200, payload, len(payload))
+        self.assertEqual(sample(port, "fixture-token")["waiting"], 4)
+        port, _ = self.serve(200, b'{"t":123,"ops":{"waiting":4,"waiting":0}}')
+        self.assertEqual(sample(port, "fixture-token"), {"status": "unavailable"})
 
     def test_redirect_is_not_followed(self):
         port, requests = self.serve(302, b"redirect")

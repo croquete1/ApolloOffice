@@ -10,6 +10,10 @@ import json
 import re
 import sys
 import time
+import uuid
+import warnings
+
+from operational_json import loads
 
 MAX_BYTES = 8 * 1024 * 1024
 ROLES = ("scout", "guard", "vet", "watcher", "hunter", "repro", "fixer", "ci", "reviewer", "submit")
@@ -85,7 +89,10 @@ def sample(port, token):
         raw = response.read(MAX_BYTES + 1)
         if len(raw) > MAX_BYTES:
             return {"status": "response_too_large"}
-        metrics = project(json.loads(raw))
+        # Bounded HTTPResponse.read can return early EOF without raising.
+        if response.length not in (None, 0):
+            return {"status": "unavailable"}
+        metrics = project(loads(raw))
         return {"status": "ok", "request_ms": round((time.monotonic() - started) * 1000, 3), **metrics}
     except (OSError, http.client.HTTPException, ValueError, RecursionError):
         return {"status": "unavailable"}
@@ -103,9 +110,15 @@ def main():
         parser.error("port 1..65535, duration 10..86400, interval 10..3600 required")
     if not sys.stdin.isatty():
         parser.error("interactive terminal required for session token")
-    token = getpass.getpass("Existing local session token (ao): ")
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", getpass.GetPassWarning)
+            token = getpass.getpass("Existing local session token (ao): ")
+    except (getpass.GetPassWarning, EOFError, OSError):
+        parser.error("secure terminal input unavailable")
     if not re.fullmatch(r"[A-Za-z0-9._~-]{1,512}", token):
         parser.error("invalid session token")
+    session_id = uuid.uuid4().hex
     start = time.monotonic()
     while True:
         observed = time.monotonic()
@@ -113,7 +126,11 @@ def main():
             result = sample(args.port, token)
         except AuthenticationLost:
             result = {"status": "authentication_lost"}
-        print(json.dumps({"elapsed_s": round(observed - start, 3), "observed_epoch_ms": time.time_ns() // 1_000_000, **result}, allow_nan=False), flush=True)
+        print(json.dumps({"session_id": session_id, "requested_duration_s": args.duration_seconds,
+                          "requested_interval_s": args.interval_seconds,
+                          "elapsed_s": round(observed - start, 3),
+                          "observed_epoch_ms": time.time_ns() // 1_000_000, **result},
+                         allow_nan=False), flush=True)
         if result["status"] == "authentication_lost":
             return 2
         remaining = args.duration_seconds - (time.monotonic() - start)

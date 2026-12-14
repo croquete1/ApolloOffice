@@ -666,3 +666,6 @@ Lição: depois de cada merge, confirmar o run de push no SHA exato (`gh run lis
 
 
 **Sincronização #558 após integração P3 (14/12/2026):** #557 integrada em `8996f696639f9b65d27ebc089d0ebb63844d8080`, [CI PR 49320875709](https://github.com/croquete1/ApolloOffice/actions/runs/49320875709) integral verde no HEAD `d05c888`; pós-merge ainda não confirmado. #558 CI [49319735300](https://github.com/croquete1/ApolloOffice/actions/runs/49319735300) verde no HEAD anterior `44c2f4b`. Preservado conteúdo integral da main e sufixos documentais P4.2; fontes web/Node sem alterações concorrentes. Novo HEAD exige CI integral; integração #558 apenas após CI pós-merge P3 verde. Sem Rust local ou instalação.
+
+
+**P4.3 — evidência de observação (14/12/2026, #561):** uma sequência crescente não identifica uma execução; ligar parâmetros e identificador aleatório não sensível a cada observação e rejeitar discrepâncias. HTTP bounded read pode terminar antes de Content-Length; verificar bytes restantes antes de aceitar JSON. Rejeitar chaves duplicadas antes da projeção; impedir getpass com eco. Regressões candidatas, CI pendente; não confundir coerência com autenticidade ou execução operacional.

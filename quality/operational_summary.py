@@ -2,7 +2,10 @@
 import argparse
 import json
 import math
+import re
 import sys
+
+from operational_json import loads
 
 STATUSES = ("ok", "unavailable", "http_error", "response_too_large", "authentication_lost")
 ROLES = ("scout", "guard", "vet", "watcher", "hunter", "repro", "fixer", "ci", "reviewer", "submit")
@@ -28,6 +31,8 @@ def summarize(stream, interval, duration):
     first = previous = None
     max_gap = gaps = known_eligibility = 0
     rows = 0
+    session_id = None
+    session_bound = None
     while True:
         line = stream.readline(MAX_LINE + 1)
         if not line:
@@ -35,9 +40,24 @@ def summarize(stream, interval, duration):
         rows += 1
         if len(line) > MAX_LINE or rows > MAX_ROWS:
             raise ValueError("observation limit exceeded")
-        item = json.loads(line)
+        item = loads(line)
         if not isinstance(item, dict):
             raise ValueError("invalid observation")
+        identity_fields = ("session_id", "requested_duration_s", "requested_interval_s")
+        bound = any(key in item for key in identity_fields)
+        if session_bound is not None and bound != session_bound:
+            raise ValueError("mixed observation formats")
+        session_bound = bound
+        if bound:
+            identity = item.get("session_id")
+            if (not isinstance(identity, str) or not re.fullmatch(r"[0-9a-f]{32}", identity)
+                    or type(item.get("requested_duration_s")) is not int
+                    or type(item.get("requested_interval_s")) is not int
+                    or item["requested_duration_s"] != duration
+                    or item["requested_interval_s"] != interval
+                    or (session_id is not None and identity != session_id)):
+                raise ValueError("inconsistent observation session")
+            session_id = identity
         elapsed, status = item.get("elapsed_s"), item.get("status")
         if not number(elapsed) or not isinstance(status, str) or status not in counts:
             raise ValueError("invalid observation envelope")
@@ -77,6 +97,8 @@ def summarize(stream, interval, duration):
         "samples": rows, "statuses": counts,
         "successful_sample_fraction": counts["ok"] / rows if rows else None,
         "requested_duration_s": duration, "requested_interval_s": interval,
+        "session_bound": session_bound is True,
+        "end_overshoot_s": max(0, previous - duration) if rows else None,
         "observed_span_s": previous - first if rows else None,
         "first_elapsed_s": first, "last_elapsed_s": previous,
         "largest_inter_sample_gap_s": max_gap if rows > 1 else None,
