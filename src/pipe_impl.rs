@@ -8975,6 +8975,27 @@ fn pick_order(a: &Ax, c: &mut [Value], at: i64) {
     });
 }
 
+// Read dependency observations in one statement for the exact displayed
+// inventory, not a second selection of ready jobs. This is diagnostic only;
+// the picker still checks the live dependencies at admission.
+fn queue_dependencies(a: &Ax, rows: &[Value]) -> rusqlite::Result<std::collections::BTreeMap<i64, Vec<Value>>> {
+    let mut by_job = std::collections::BTreeMap::<i64, Vec<Value>>::new();
+    if rows.is_empty() {
+        return Ok(by_job);
+    }
+    let ids = rows.iter().map(|row| row["id"].as_i64().ok_or(rusqlite::Error::InvalidQuery)).collect::<rusqlite::Result<Vec<_>>>()?;
+    let dependencies = a.db.try_all(
+        "select d.job,d.prerequisite,coalesce(p.st='merged' and prior.st='done',0) satisfied from json_each(?) ids
+         join job_dependencies d on d.job=ids.value
+         left join jobs prior on prior.id=d.prerequisite left join prs p on p.repo=prior.repo and p.num=prior.pr
+         order by d.job,d.prerequisite", pa![json!(ids).to_string()])?;
+    for row in dependencies {
+        let id = row["job"].as_i64().ok_or(rusqlite::Error::InvalidQuery)?;
+        by_job.entry(id).or_default().push(json!({"prerequisite":row["prerequisite"],"satisfied":row["satisfied"]}));
+    }
+    Ok(by_job)
+}
+
 /// F15.2: read-only explanation of the queue in the scheduler's own order.
 /// Remote checks (worker CI state, host skips) are decided at admission and
 /// are reported as such, never guessed.
@@ -8989,6 +9010,7 @@ pub(crate) fn queue_explain(a: &Ax, limit: usize) -> rusqlite::Result<Value> {
     // Durable Hunter results are reconciled locally, never new work (as pick).
     let reconciling = rows.iter().filter(|j| j["kind"] == "hunt" && j["d"].get("hunter_result").is_some()).count();
     rows.retain(|j| !(j["kind"] == "hunt" && j["d"].get("hunter_result").is_some()));
+    let mut dependencies_by_job = queue_dependencies(a, &rows)?;
     let mut next = Value::Null;
     let mut jobs = Vec::new();
     let mut eligible_total = 0usize;
@@ -9009,10 +9031,7 @@ pub(crate) fn queue_explain(a: &Ax, limit: usize) -> rusqlite::Result<Value> {
         if retry_after > at {
             blocked.push(json!({"reason":"retry_cooldown","until":retry_after,"detail":j["retry_reason"]}));
         }
-        let dependencies = a.db.try_all(
-            "select d.prerequisite,coalesce(p.st='merged' and prior.st='done',0) satisfied from job_dependencies d
-             left join jobs prior on prior.id=d.prerequisite left join prs p on p.repo=prior.repo and p.num=prior.pr
-             where d.job=? order by d.prerequisite", pa![id])?;
+        let dependencies = dependencies_by_job.remove(&id).unwrap_or_default();
         let pending: Vec<Value> = dependencies.iter().filter(|x| x["satisfied"] != 1).map(|x| x["prerequisite"].clone()).collect();
         if !pending.is_empty() { blocked.push(json!({"reason":"dependencies_pending","jobs":pending})); }
         if let Some(reason) = crate::ai::rbud(a, Some(id)) { blocked.push(json!({"reason":"budget","detail":reason})); }

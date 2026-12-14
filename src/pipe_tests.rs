@@ -757,6 +757,22 @@ open(os.path.join(d, "finished"), "w").write("0")
         assert_eq!(summary["blocked_counts"]["dependencies_pending"],1);
         assert_eq!(summary["blocked_counts"]["repository_disabled"],1);
         assert!(summary["jobs"].as_array().unwrap().is_empty());
+        // Batch observations preserve the original dependency ordering and
+        // reject missing prerequisites or PRs even with the same PR number
+        // merged in another repository.
+        let merged=a.db.jnew("o/a",100,"fix","prerequisite","","done","",json!({}),Some(900),0.0);
+        let other=a.db.jnew("o/b",101,"fix","prerequisite","","done","",json!({}),Some(900),0.0);
+        let missing=999_999_i64;
+        a.db.run("insert into prs(repo,num,st) values('o/a',900,'merged'),('o/b',900,'open')",pa![]);
+        a.db.run("insert into job_dependencies(job,prerequisite) values(?,?),(?,?),(?,?)",pa![waiting,missing,waiting,other,waiting,merged]);
+        let read_dependencies=|| {
+            let view=queue_explain(&a,50).unwrap();
+            view["jobs"].as_array().unwrap().iter().find(|job|job["id"]==waiting).unwrap()["dependencies"].clone()
+        };
+        assert_eq!(read_dependencies(),json!([{"prerequisite":low,"satisfied":0},{"prerequisite":merged,"satisfied":1},{"prerequisite":other,"satisfied":0},{"prerequisite":missing,"satisfied":0}]));
+        a.db.run("update prs set st='merged' where repo='o/b' and num=900",pa![]);
+        assert_eq!(read_dependencies()[2]["satisfied"],1);
+        assert_eq!(queue_explain(&a,0).unwrap()["blocked_counts"]["dependencies_pending"],1);
         // A Hunter result already persisted is reconciliation, not new work.
         a.db.run("insert into rp(full,ci,on_,hunt) values('o/h','true',1,1)",pa![]);
         let settled=a.db.jnew("o/h",0,"hunt","settled","","ready","",json!({"hunter_result":{"count":1}}),None,0.0);
