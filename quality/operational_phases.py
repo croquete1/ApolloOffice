@@ -7,7 +7,8 @@ import sys
 
 DAY_MS = 86_400_000
 MAX_MS = 253_402_300_799_999
-PHASES = ("vet", "approve", "hunt", "ready", "repro", "fix", "ci", "review", "gate", "submit")
+# Parked jobs are a known non-executing state, not an unknown or terminal phase.
+PHASES = ("vet", "approve", "park", "hunt", "ready", "repro", "fix", "ci", "review", "gate", "submit")
 TERMINAL = ("done", "drop", "x")
 
 # Seek the preceding row by job and id, not by timestamp: clock rollback

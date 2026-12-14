@@ -11,6 +11,7 @@ import tempfile
 
 from operational_identity import fingerprint
 from operational_json import loads
+from operational_listener import fingerprint_listener
 
 # Reuse the repository's existing Ed25519 verifier; never import a release key
 # from the manifest or contact a release server.
@@ -60,15 +61,18 @@ def main():
     parser.add_argument("--public-key", required=True, help="independently trusted raw Ed25519 public key (hex)")
     parser.add_argument("--asset", choices=LINUX_ASSETS, required=True)
     parser.add_argument("--version", required=True)
+    parser.add_argument("--port", type=int, help="observe ownership of this IPv4 loopback listener")
     args = parser.parse_args()
     try:
         expected = trusted_digest(args.metadata, args.public_key, args.asset, args.version)
-        result = fingerprint(args.pid, expected)
+        result = (fingerprint(args.pid, expected) if args.port is None else
+                  fingerprint_listener(args.pid, args.port, expected))
     except (OSError, ValueError, subprocess.SubprocessError, RecursionError):
         print("signed executable identity unavailable", file=sys.stderr)
         return 2
     print(json.dumps({**result, "asset": args.asset, "version": args.version,
-                      "reference": "signed_release_manifest", "source_commit_verified": False}, allow_nan=False))
+                      "reference": "signed_release_manifest", "source_commit_verified": False,
+                      "listener_observed": result.get("listener_observed")}, allow_nan=False))
     return 0 if result["status"] == "match" else 1
 
 

@@ -140,6 +140,19 @@ class SummaryTests(unittest.TestCase):
         self.assertIsNone(summarize(stream(good(0, gh_cli=counters(1))), 10, 60)
                           ["gh_cli_observed_intervals"]["observed_delta"])
 
+    def test_gh_impossible_interval_is_not_aggregated(self):
+        before = {"generation": "a" * 32, "attempts": 10, "api_attempts": 5,
+                  "paginated_api_attempts": 2, "completed": 6, "spawned": 5, "failed": 1}
+        impossible = {**before, "api_attempts": 6}
+        after = {**impossible, "completed": 8, "spawned": 7}
+        result = summarize(stream(good(0, gh_cli=before), good(10, gh_cli=impossible),
+                                  good(20, gh_cli=after)), 10, 60)["gh_cli_observed_intervals"]
+        self.assertEqual(result["valid_samples"], 3)
+        self.assertEqual(result["discontinuities"], 1)
+        self.assertEqual(result["comparable_intervals"], 1)
+        self.assertEqual(result["observed_delta"]["api_attempts"], 0)
+        self.assertEqual(result["observed_delta"]["completed"], 2)
+
     def test_sequence_and_successful_coverage_are_independent(self):
         def row(index, start, end, status="ok", terminal=False, generation="a" * 32):
             counters = {"generation": generation, **dict.fromkeys(
@@ -154,6 +167,8 @@ class SummaryTests(unittest.TestCase):
         result = summarize(stream(first, failed, last), 10, 60)
         self.assertTrue(result["duration_reached"])
         self.assertTrue(result["sequence_bound"])
+        self.assertEqual(result["completion_overshoot_s"], 1)
+        self.assertEqual(result["end_overshoot_s"], 0)
         self.assertEqual(result["successful_observation_coverage"]["span_s"], 60)
         self.assertEqual(result["successful_observation_coverage"]["largest_gap_s"], 60)
         self.assertEqual(result["successful_observation_coverage"]["gaps_over_twice_interval"], 1)

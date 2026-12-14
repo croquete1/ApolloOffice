@@ -1,16 +1,20 @@
 import base64
+from contextlib import redirect_stdout
+import io
 import hashlib
 import json
 import os
 from pathlib import Path
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from operational_identity import fingerprint
-from operational_release_identity import EXPECTED_ASSETS, trusted_digest
+from operational_release_identity import EXPECTED_ASSETS, main, trusted_digest
 
 
 @unittest.skipUnless(sys.platform == "linux" and shutil.which("openssl"), "requires Linux and OpenSSL")
@@ -48,6 +52,22 @@ class ReleaseIdentityTests(unittest.TestCase):
         self.manifest["files"][self.asset] = "1" * 64
         self.sign(json.dumps(self.manifest).encode())
         self.assertEqual(fingerprint(os.getpid(), self.digest())["status"], "mismatch")
+
+    def test_signed_cli_observes_real_loopback_listener(self):
+        self.sign(json.dumps(self.manifest).encode())
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
+            listener.bind(("127.0.0.1", 0))
+            listener.listen()
+            args = ["identity", "--pid", str(os.getpid()), "--metadata", str(self.root),
+                    "--public-key", self.public, "--asset", self.asset, "--version", "0.10.16",
+                    "--port", str(listener.getsockname()[1])]
+            output = io.StringIO()
+            with patch.object(sys, "argv", args), redirect_stdout(output):
+                self.assertEqual(main(), 0)
+            result = json.loads(output.getvalue())
+            self.assertEqual(result["status"], "match")
+            self.assertTrue(result["listener_observed"])
+            self.assertFalse(result["source_commit_verified"])
 
     def test_tampering_and_wrong_key_rejected(self):
         self.sign(json.dumps(self.manifest).encode())
