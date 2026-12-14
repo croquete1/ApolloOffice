@@ -563,10 +563,63 @@ fn scout_finish_attempt(a: &Ax, repo: &str, complete: bool) -> rusqlite::Result<
     Ok(())
 }
 
+// Inject only external observations. The same Scout pass owns SQLite
+// receipts, queue capacity, pause checks and transactional admission in tests.
+type ScoutRefs = std::collections::BTreeMap<i64, Result<Vec<crate::gh::Rf>, String>>;
+
+trait ScoutIo: Sync {
+    fn issues(&self, repo: &str) -> impl Future<Output = Result<Vec<Value>, String>> + Send;
+    fn deltas(
+        &self,
+        repo: &str,
+        since: &str,
+    ) -> impl Future<Output = Result<Vec<Value>, String>> + Send;
+    fn refs(
+        &self,
+        repo: &str,
+        numbers: &[i64],
+    ) -> impl Future<Output = Result<ScoutRefs, String>> + Send;
+    fn verdict(&self, a: &Ax, request: Ask) -> impl Future<Output = R<(String, Value)>> + Send;
+    fn guard(
+        &self,
+        a: &Ax,
+        candidates: Vec<(String, String)>,
+        repo: &str,
+    ) -> impl Future<Output = R<Value>> + Send;
+}
+
+struct LiveScoutIo;
+
+impl ScoutIo for LiveScoutIo {
+    async fn issues(&self, repo: &str) -> Result<Vec<Value>, String> {
+        crate::gh::open_issues(repo).await
+    }
+
+    async fn deltas(&self, repo: &str, since: &str) -> Result<Vec<Value>, String> {
+        crate::gh::issue_deltas_since(repo, since).await
+    }
+
+    async fn refs(&self, repo: &str, numbers: &[i64]) -> Result<ScoutRefs, String> {
+        crate::gh::refs_batch(repo, numbers).await
+    }
+
+    async fn verdict(&self, a: &Ax, request: Ask) -> R<(String, Value)> {
+        ask(a, request).await
+    }
+
+    async fn guard(&self, a: &Ax, candidates: Vec<(String, String)>, repo: &str) -> R<Value> {
+        guard_repo(a, candidates, "scout", repo).await
+    }
+}
+
 async fn scout1(a: &Ax) -> R<()> {
     need(a, "scout", &["gh"]).await?;
     a.st("scout", "work", None, "");
     let me = crate::gh::login(a).await;
+    scout1_with(a, &me, &LiveScoutIo).await
+}
+
+async fn scout1_with(a: &Ax, me: &str, io: &impl ScoutIo) -> R<()> {
     let no = Regex::new(r"(?i)\b(question|wontfix|won't fix|duplicate|invalid|discussion|idea|roadmap|docs?|documentation)\b").unwrap();
     let ft = Regex::new(r"(?i)^\s*(\[?feat(ure)?\]?|\[?request\]?|idea|proposal)[:\] ]").unwrap();
     let nf = Regex::new(
@@ -577,7 +630,7 @@ async fn scout1(a: &Ax) -> R<()> {
     // An unreadable repository list is not "no repositories to scan".
     let rs =
         a.db.try_all(
-            "select full, feat, skl from rp where on_=1 and iss=1 and ci<>''",
+            "select full, feat, skl from rp where on_=1 and iss=1 and ci<>'' order by full",
             pa![],
         )
         .map_err(|error| X::E(format!("Scout repository list unavailable: {error}")))?;
@@ -609,7 +662,7 @@ async fn scout1(a: &Ax) -> R<()> {
             match a.db.begin_issue_delta_scan(&r, now()) {
                 Ok(Some((ticket, baseline, scan_started))) => {
                     if let Some(since) = scout_delta_since(&baseline) {
-                        match crate::gh::issue_deltas_since(&r, &since).await {
+                        match io.deltas(&r, &since).await {
                             Ok(deltas) => {
                                 match a.db.apply_issue_delta_with_ticket(
                                     &r,
@@ -668,7 +721,7 @@ async fn scout1(a: &Ax) -> R<()> {
                 continue;
             }
         };
-        let is = match crate::gh::open_issues(&r).await {
+        let is = match io.issues(&r).await {
             Ok(items) => items,
             Err(error) => {
                 let _transition = a.update_transition.lock().unwrap();
@@ -723,7 +776,7 @@ async fn scout1(a: &Ax) -> R<()> {
             let up = i["updatedAt"].as_str().unwrap_or("").to_string();
             if i["assignees"]
                 .as_array()
-                .map(|x| x.iter().any(|y| y["login"].as_str() != Some(&me)))
+                .map(|x| x.iter().any(|y| y["login"].as_str() != Some(me)))
                 .unwrap_or(false)
             {
                 let assignees = i["assignees"]
@@ -731,7 +784,7 @@ async fn scout1(a: &Ax) -> R<()> {
                     .into_iter()
                     .flatten()
                     .filter_map(|x| x["login"].as_str())
-                    .filter(|login| *login != me.as_str())
+                    .filter(|login| *login != me)
                     .map(|login| format!("@{login}"))
                     .collect::<Vec<_>>()
                     .join(", ");
@@ -806,7 +859,7 @@ async fn scout1(a: &Ax) -> R<()> {
                 .iter()
                 .map(|issue| issue["number"].as_i64().unwrap_or(0))
                 .collect();
-            let mut related = match crate::gh::refs_batch(&r, &numbers).await {
+            let mut related = match io.refs(&r, &numbers).await {
                 Ok(related) => related,
                 Err(error) => {
                     a.say(
@@ -895,21 +948,26 @@ async fn scout1(a: &Ax) -> R<()> {
             );
             o.ef = Some("low");
             o.repo = Some(r.clone());
-            let (_, j0) = match ask(a, o).await {
+            let (_, j0) = match io.verdict(a, o).await {
                 Ok(verdict) => verdict,
                 Err(error) => {
                     a.say("scout", &format!("{r}: {}", errm(&error)), None);
                     continue 'repository;
                 }
             };
-            let Some(js) = by_id(&j0, &ids) else {
+            // A same-sized map with different keys is not evidence about
+            // these issues. Never reassign verdicts positionally.
+            let js = &j0;
+            if js.as_object().is_none_or(|map| map.len() != ids.len())
+                || ids.iter().any(|id| js.get(id).is_none())
+            {
                 a.say(
                     "scout",
-                    &format!("{r}: Scout gave no readable verdict"),
+                    &format!("{r}: Scout gave no readable verdict for the requested IDs"),
                     None,
                 );
                 continue 'repository;
-            };
+            }
             if ids.iter().any(|id| !js[id]["pick"].is_boolean()) {
                 a.say(
                     "scout",
@@ -944,7 +1002,7 @@ async fn scout1(a: &Ax) -> R<()> {
             if a.hold("scout") || a.drain.load(std::sync::atomic::Ordering::SeqCst) {
                 break 'repository;
             }
-            let g = match guard_repo(
+            let g = match io.guard(
                 a,
                 pk.iter()
                     .map(|i| {
@@ -959,7 +1017,6 @@ async fn scout1(a: &Ax) -> R<()> {
                         )
                     })
                     .collect(),
-                "scout",
                 &r,
             )
             .await
@@ -972,6 +1029,9 @@ async fn scout1(a: &Ax) -> R<()> {
             };
             for i in pk {
                 let _transition = a.update_transition.lock().unwrap();
+                if a.hold("scout") || a.drain.load(std::sync::atomic::Ordering::SeqCst) {
+                    break 'repository;
+                }
                 let capacity = match fix_queue_capacity(a, &r, 4) {
                     Ok(capacity) if capacity > 0 => capacity,
                     Ok(_) => {
@@ -3731,6 +3791,126 @@ pub async fn watch(a: Ax) {
 #[cfg(test)]
 mod t {
     use super::*;
+
+    struct ScoutFixtureIo;
+
+    impl ScoutIo for ScoutFixtureIo {
+        async fn issues(&self, repo: &str) -> Result<Vec<Value>, String> {
+            Ok(vec![json!({
+                "number": 1,
+                "updatedAt": "2026-01-01T00:00:00Z",
+                "title": "Fixture",
+                "url": format!("https://github.com/{repo}/issues/1"),
+                "labels": [],
+                "assignees": []
+            })])
+        }
+
+        async fn deltas(&self, _: &str, _: &str) -> Result<Vec<Value>, String> {
+            panic!("a first pass has no delta baseline");
+        }
+
+        async fn refs(&self, repo: &str, numbers: &[i64]) -> Result<ScoutRefs, String> {
+            assert_eq!(numbers, &[1]);
+            if repo == "o/a-refs" {
+                return Err("unavailable inventory".into());
+            }
+            let state = match repo {
+                "o/e-closed" => Some("closed"),
+                "o/f-open" => Some("open"),
+                "o/g-merged" => Some("merged"),
+                _ => None,
+            };
+            let refs = state
+                .map(|st| crate::gh::Rf {
+                    n: 42,
+                    rp: repo.into(),
+                    st: st.into(),
+                    by: "fixture".into(),
+                })
+                .into_iter()
+                .collect();
+            Ok(ScoutRefs::from([(1, Ok(refs))]))
+        }
+
+        async fn verdict(&self, _: &Ax, request: Ask) -> R<(String, Value)> {
+            let repo = request.repo.as_deref().unwrap();
+            match repo {
+                "o/b-model" => Err(X::Net("provider unavailable".into())),
+                "o/c-id" => Ok((String::new(), json!({"different#1":{"pick":true}}))),
+                "o/a-refs" | "o/f-open" | "o/g-merged" => {
+                    panic!("unavailable or live references must not reach triage");
+                }
+                _ => Ok((
+                    String::new(),
+                    json!({ (format!("{repo}#1")): {"pick":true,"why":"fixture"} }),
+                )),
+            }
+        }
+
+        async fn guard(&self, a: &Ax, candidates: Vec<(String, String)>, repo: &str) -> R<Value> {
+            assert_eq!(candidates.len(), 1);
+            assert_eq!(candidates[0].0, format!("{repo}#1"));
+            match repo {
+                "o/d-guard" => return Err(X::E("Guard unavailable".into())),
+                "o/e-closed" => {}
+                "o/z-drain" => a.drain.store(true, std::sync::atomic::Ordering::SeqCst),
+                _ => panic!("unexpected Guard admission for {repo}"),
+            }
+            Ok(json!({ (format!("{repo}#1")): {"inj":false,"why":"fixture"} }))
+        }
+    }
+
+    #[tokio::test]
+    async fn scout_pass_isolates_failed_repositories_and_preserves_admission_gates() {
+        let db = crate::db::Db::mem();
+        db.run("insert into hs(id,ln,dk,on_) values('local',1,0,1)", pa![]);
+        let failed = ["o/a-refs", "o/b-model", "o/c-id", "o/d-guard", "o/z-drain"];
+        let completed = ["o/e-closed", "o/f-open", "o/g-merged"];
+        for repo in failed.iter().chain(completed.iter()) {
+            db.run(
+                "insert into rp(full,ci,on_,iss,trust) values(?,'true',1,1,'trusted')",
+                pa![repo.to_string()],
+            );
+        }
+        let updated = "2026-01-01T00:00:00Z";
+        for repo in completed {
+            db.run(
+                "insert into seen(repo,num,upd,why) values(?,1,?,?)",
+                pa![repo.to_string(), updated, SCOUT_RELATED_PR],
+            );
+        }
+        let a = std::sync::Arc::new(crate::app::App::new(
+            db,
+            std::env::temp_dir(),
+            1,
+            "x".into(),
+        ));
+        scout1_with(&a, "fixture", &ScoutFixtureIo).await.unwrap();
+        for repo in failed {
+            assert!(a.db.try_kg(&format!("sc_attempt:{repo}")).unwrap().is_some());
+            assert!(a.db.try_kg(&format!("sc:{repo}")).unwrap().is_none());
+        }
+        for repo in completed {
+            assert!(a.db.try_kg(&format!("sc:{repo}")).unwrap().is_some());
+        }
+        assert_eq!(a.db.n("select count(*) from jobs", pa![]), 1);
+        assert_eq!(
+            a.db.n(
+                "select count(*) from jobs where repo='o/e-closed' and num=1 and st='vet'",
+                pa![]
+            ),
+            1
+        );
+        assert_eq!(a.db.n("select count(*) from seen", pa![]), 2);
+        assert_eq!(
+            a.db.n(
+                "select count(*) from seen where repo in ('o/f-open','o/g-merged') and why=?",
+                pa![SCOUT_RELATED_PR]
+            ),
+            2
+        );
+    }
 
     #[test]
     fn scout_attempt_failure_does_not_consume_success_cadence() {
