@@ -43,6 +43,15 @@ class PhaseTests(unittest.TestCase):
         self.assertEqual(out["phases"]["fix"]["total_ms"], 0)
         self.assertNotIn("private", json.dumps(out))
 
+    def test_parked_state_is_measured_separately_from_execution(self):
+        self.insert([(1, 1, "ready", 90, "insert"), (2, 1, "park", 120, "update"),
+                     (3, 1, "drop", 180, "update")])
+        out = summarize(self.conn, 100, 200)
+        self.assertEqual(out["closing_transitions"], 2)
+        self.assertEqual(out["phases"]["ready"]["total_ms"], 30)
+        self.assertEqual(out["phases"]["park"]["total_ms"], 60)
+        self.assertEqual(out["excluded"]["unknown_phase"], 0)
+
     def test_empty_invalid_window_and_missing_schema(self):
         self.assertIsNone(summarize(self.conn, 100, 200)["phases"]["fix"]["min_ms"])
         for start, end in ((0, 100), (100, 100), (1, DAY_MS + 2), (True, 100)):
