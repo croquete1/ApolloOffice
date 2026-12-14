@@ -8945,9 +8945,14 @@ fn pick_rank(j: &Value, at: i64) -> (i32, i32, i32, f64, i64, i64) {
     )
 }
 
-const PICK_INVENTORY: &str = "select j.*,s.manual_priority,coalesce(s.retry_after,0) retry_after,coalesce(s.retry_reason,'') retry_reason,
-        coalesce((select max(hist.admitted_at) from job_schedule hist join jobs previous on previous.id=hist.job where previous.repo=j.repo),0) repo_last_admitted
-        from jobs j left join job_schedule s on s.job=j.id where j.st in ('ready','submit') order by j.id";
+// Compute historical fairness once per active repository in the current
+// SQLite snapshot. Admission still revalidates the live job and its gates.
+const PICK_INVENTORY: &str = "with active_repos as (select distinct repo from jobs where st in ('ready','submit')),
+        repo_history as materialized (select active.repo,(select max(hist.admitted_at) from job_schedule hist join jobs previous on previous.id=hist.job where previous.repo=active.repo) last_admitted from active_repos active)
+        select j.*,s.manual_priority,coalesce(s.retry_after,0) retry_after,coalesce(s.retry_reason,'') retry_reason,
+        coalesce(h.last_admitted,0) repo_last_admitted
+        from jobs j left join job_schedule s on s.job=j.id left join repo_history h on h.repo=j.repo
+        where j.st in ('ready','submit') order by j.id";
 
 fn pick_inventory(a: &Ax) -> rusqlite::Result<Vec<Value>> {
     a.db.try_all(PICK_INVENTORY, pa![])

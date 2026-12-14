@@ -3633,6 +3633,49 @@ open(os.path.join(d, "finished"), "w").write("0")
         assert!(a.lk.lock().unwrap().contains(&second));
     }
 
+    #[test]
+    fn picker_inventory_preserves_historical_fairness_and_schedule_fields() {
+        let db = crate::db::Db::mem();
+        db.run(
+            "insert into jobs(id,repo,num,st) values(1,'o/a',1,'done'),(2,'o/a',2,'ready'),(3,'o/a',3,'submit'),(4,'o/b',1,'ready'),(5,'o/c',1,'done'),(6,NULL,1,'ready'),(7,'o/a',4,'drop'),(8,'o/d',1,'ready')",
+            pa![],
+        );
+        db.run(
+            "insert into job_schedule(job,manual_priority,retry_after,retry_reason,admitted_at) values(1,NULL,0,'',30),(2,0,50,'wait',10),(3,2,0,'',20),(5,NULL,0,'',900),(6,3,0,'',100),(7,NULL,0,'',40)",
+            pa![],
+        );
+        let a = std::sync::Arc::new(crate::app::App::new(
+            db,
+            std::env::temp_dir(),
+            1,
+            "x".into(),
+        ));
+        let expected = a.db.try_all(
+            "select j.*,s.manual_priority,coalesce(s.retry_after,0) retry_after,coalesce(s.retry_reason,'') retry_reason,
+        coalesce((select max(hist.admitted_at) from job_schedule hist join jobs previous on previous.id=hist.job where previous.repo=j.repo),0) repo_last_admitted
+        from jobs j left join job_schedule s on s.job=j.id where j.st in ('ready','submit') order by j.id",
+            pa![],
+        ).unwrap();
+        let rows = pick_inventory(&a).unwrap();
+        assert_eq!(rows, expected);
+        assert_eq!(rows.len(), 5);
+        for (row, (id, admitted)) in rows.iter().zip([(2, 40), (3, 40), (4, 0), (6, 0), (8, 0)]) {
+            assert_eq!(row["id"], id);
+            assert_eq!(row["repo_last_admitted"], admitted);
+        }
+        assert_eq!(rows[0]["manual_priority"], 0);
+        assert_eq!(rows[0]["retry_after"], 50);
+        assert_eq!(rows[0]["retry_reason"], "wait");
+        assert!(rows[2]["manual_priority"].is_null());
+        // Changes to a completed job's receipt must affect the next snapshot.
+        a.db.run("update job_schedule set admitted_at=60 where job=1", pa![]);
+        let refreshed = pick_inventory(&a).unwrap();
+        assert_eq!(refreshed[0]["repo_last_admitted"], 60);
+        assert_eq!(refreshed[1]["repo_last_admitted"], 60);
+        a.db.run("update jobs set st='done' where st in ('ready','submit')", pa![]);
+        assert!(pick_inventory(&a).unwrap().is_empty());
+    }
+
     #[tokio::test]
     async fn picker_balances_repositories_without_overriding_manual_p0() {
         let db=crate::db::Db::mem();
