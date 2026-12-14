@@ -678,3 +678,6 @@ Lição: depois de cada merge, confirmar o run de push no SHA exato (`gh run lis
 
 
 **P4.3 — contadores por geração (#561):** uma invocação GitHub CLI não equivale a um pedido HTTP; paginação, chamadas externas e cancelamento limitam a cobertura. Guardar contadores coerentes, não argumentos; geração não sensível separa reinícios. Deltas apenas entre amostras adjacentes válidas e monotónicas; nunca inferir zero quando não há intervalo. CI do HEAD anterior 28d9b8c verde em Windows/Ubuntu; novo CI obrigatório.
+
+
+**P4.3 — intervalos fechados e otimização offline (#561):** selecionar fechos na janela antes de procurar predecessor por índice (job,id), preservar ordem de transições, rejeitar relógio regressivo e distinguir falta de histórico. Não contar fase terminal reaberta como trabalho. Medição isolada SQLite 3.46.1, 200 mil registos, 2 mil fechos, 9 repetições, paridade com LAG, mediana 30,221 vs 280,628 ms; não generalizar a janelas densas ou produção. Python 3/3 local. Rustfmt CI anterior falhou num hunk; correção exata do log aplicada, novo gate obrigatório. Não aumentar custo de /api/state.

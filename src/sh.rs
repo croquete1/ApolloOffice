@@ -1548,8 +1548,7 @@ impl GhCounters {
 }
 
 fn gh_counters() -> &'static std::sync::Mutex<GhCounters> {
-    static COUNTERS: std::sync::OnceLock<std::sync::Mutex<GhCounters>> =
-        std::sync::OnceLock::new();
+    static COUNTERS: std::sync::OnceLock<std::sync::Mutex<GhCounters>> = std::sync::OnceLock::new();
     COUNTERS.get_or_init(|| std::sync::Mutex::new(GhCounters::default()))
 }
 
