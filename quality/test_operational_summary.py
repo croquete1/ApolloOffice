@@ -215,6 +215,36 @@ class SummaryTests(unittest.TestCase):
         self.assertEqual(clock["age_over_threshold_samples"], 2)
         self.assertNotIn("source_time_ms", json.dumps(result))
 
+    def test_peer_evidence_is_consumed_from_sequenced_rows(self):
+        reference = {"configured_source_commit": "a" * 40, "configured_binary_sha256": "b" * 64}
+        def row(index, start, end, status, terminal=False, **fields):
+            return {"session_id": "c" * 32, "requested_duration_s": 60,
+                    "requested_interval_s": 10, "sample_index": index,
+                    "elapsed_s": start, "completed_elapsed_s": end,
+                    "status": status, "terminal": terminal, **fields}
+        first = row(0, 0, 1, "ok", peer_evidence="accepted_socket_before_request", **reference)
+        failed = row(1, 10, 11, "unavailable", **reference)
+        last = row(2, 60, 61, "ok", terminal=True, peer_evidence="accepted_socket_before_request", **reference)
+        result = summarize(stream(first, failed, last), 10, 60,
+                           expected_commit="a" * 40, expected_digest="b" * 64)
+        evidence = result["peer_evidence_observations"]
+        self.assertEqual(evidence["accepted_socket_before_request_samples"], 2)
+        self.assertTrue(evidence["configured_reference_matches_expected"])
+        self.assertFalse(evidence["offline_authenticity_verified"])
+        self.assertNotIn("a" * 40, json.dumps(result))
+        self.assertNotIn("b" * 64, json.dumps(result))
+        with self.assertRaises(ValueError):
+            summarize(stream(first, {**failed, "configured_binary_sha256": "d" * 64}, last), 10, 60)
+        with self.assertRaises(ValueError):
+            summarize(stream(first, failed, last), 10, 60,
+                      expected_commit="d" * 40, expected_digest="b" * 64)
+        legacy = summarize(stream(good(0)), 10, 60)["peer_evidence_observations"]
+        self.assertEqual(legacy["legacy_unknown_successful_samples"], 1)
+        self.assertEqual(legacy["accepted_socket_before_request_samples"], 0)
+        explicit = row(0, 0, 1, "ok", peer_evidence="unverified")
+        self.assertEqual(summarize(stream(explicit), 10, 60)["peer_evidence_observations"]
+                         ["explicit_unverified_successful_samples"], 1)
+
     def test_limits_and_no_raw_payload(self):
         with patch("operational_summary.MAX_ROWS", 1), self.assertRaises(ValueError):
             summarize(stream(good(0), good(60)), 60, 86400)

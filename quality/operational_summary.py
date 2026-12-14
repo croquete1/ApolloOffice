@@ -8,6 +8,7 @@ import sys
 from operational_counters import comparable_delta
 from operational_json import loads
 from operational_freshness import SourceClock
+from operational_peer_evidence import PeerEvidence
 from operational_sample import BLOCKS, GH_COUNTERS, ROLES, gh_observation, version
 
 STATUSES = ("ok", "unavailable", "http_error", "response_too_large", "authentication_lost")
@@ -28,11 +29,12 @@ def observed_range(values):
             "max": max(values, default=None)}
 
 
-def summarize(stream, interval, duration):
+def summarize(stream, interval, duration, *, expected_commit=None, expected_digest=None):
     if not 10 <= interval <= 3600 or not 10 <= duration <= 86400:
         raise ValueError("invalid observation settings")
     counts = dict.fromkeys(STATUSES, 0)
     source_clock = SourceClock(interval)
+    peer_evidence = PeerEvidence(expected_commit, expected_digest)
     role_idle = dict.fromkeys(ROLES, 0)
     role_known = dict.fromkeys(ROLES, 0)
     hold_known = dict.fromkeys(ROLES, 0)
@@ -120,6 +122,7 @@ def summarize(stream, interval, duration):
         previous = elapsed
         counts[status] += 1
         source_clock.observe(item)
+        peer_evidence.observe(item, sequenced)
         if status != "ok":
             gh_previous = None
             continue
@@ -209,6 +212,7 @@ def summarize(stream, interval, duration):
         "samples": rows, "statuses": counts,
         "successful_sample_fraction": counts["ok"] / rows if rows else None,
         "source_clock_observations": source_clock.report(counts["ok"]),
+        "peer_evidence_observations": peer_evidence.report(),
         "requested_duration_s": duration, "requested_interval_s": interval,
         "session_bound": session_bound is True,
         "sequence_bound": sequenced is True,
@@ -273,9 +277,12 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--interval-seconds", type=int, required=True)
     parser.add_argument("--duration-seconds", type=int, required=True)
+    parser.add_argument("--expected-source-commit", help="independent expected Git SHA")
+    parser.add_argument("--expected-binary-sha256", help="independent expected executable digest")
     args = parser.parse_args()
     try:
-        result = summarize(sys.stdin.buffer, args.interval_seconds, args.duration_seconds)
+        result = summarize(sys.stdin.buffer, args.interval_seconds, args.duration_seconds,
+                           expected_commit=args.expected_source_commit, expected_digest=args.expected_binary_sha256)
     except (ValueError, RecursionError, OSError):
         print("invalid or unreadable observation stream", file=sys.stderr)
         return 2

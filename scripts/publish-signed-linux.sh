@@ -52,21 +52,26 @@ cargo build --release --locked
 out="$(mktemp -d)"
 trap 'rm -rf "$out"' EXIT
 install -m 755 target/release/apollo-office "$out/apollo-office-linux-x64"
-python3 - "$out" "$version" <<'PY'
-import hashlib, json, pathlib, sys
+python3 - "$out" "$version" "$sha" <<'PY'
+import json, pathlib, sys
+from scripts.fork_release_manifest import fork_manifest
 dest = pathlib.Path(sys.argv[1])
-file = dest / 'apollo-office-linux-x64'
-m = {'v':sys.argv[2],'files':{file.name:hashlib.sha256(file.read_bytes()).hexdigest()}}
+m = fork_manifest(dest, sys.argv[2], sys.argv[3])
 (dest/'latest.json').write_bytes(json.dumps(m,sort_keys=True,separators=(',',':')).encode())
 PY
 openssl pkeyutl -sign -inkey "$key" -rawin -in "$out/latest.json" -out "$out/latest.sig.bin"
 base64 -w0 "$out/latest.sig.bin" > "$out/latest.json.sig"
 # Recheck the actual signed bytes against the independent trust key before GitHub writes.
-python3 - "$out" "$trusted_key" <<'PYVERIFY'
+python3 - "$out" "$trusted_key" "$version" "$sha" <<'PYVERIFY'
 from pathlib import Path
+import json
 import sys
+from scripts.fork_release_manifest import fork_manifest
 from scripts.release_manifest import verify_trusted_signature
-verify_trusted_signature(Path(sys.argv[1]), sys.argv[2])
+dest = Path(sys.argv[1])
+verify_trusted_signature(dest, sys.argv[2])
+if json.loads((dest / "latest.json").read_bytes()) != fork_manifest(dest, sys.argv[3], sys.argv[4]):
+    raise SystemExit("Manifesto assinado não corresponde ao binário/commit preparado")
 PYVERIFY
 gh release create "$tag" -R "$repo" --target "$sha" --title "Apollo Office fork $version" --latest \
   --notes "Compilação Linux x64 da main $sha. Manifesto Ed25519 próprio do fork." \
