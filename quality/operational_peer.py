@@ -3,16 +3,22 @@
 This is point-in-time Linux evidence, not exclusive ownership or proof of
 which process ultimately writes the HTTP response. No network data is sent.
 """
+import math
 import os
 import re
 import socket
 import struct
 import sys
+import time
 
 from operational_identity import file_identity, fingerprint, start_ticks
 
 MAX_TCP_BYTES = 8 * 1024 * 1024
 MAX_FDS = 65536
+
+
+class PeerPending(ValueError):
+    """TCP is established but the server has not obtained a descriptor."""
 
 
 def endpoint(address):
@@ -38,8 +44,10 @@ def connected_inode(proc_fd, client):
     rows = (line.split() for line in raw.splitlines()[1:])
     inodes = [row[9] for row in rows if len(row) >= 10 and row[1] == local
               and row[2] == remote and row[3] == b"01"]
-    if len(inodes) != 1 or not inodes[0].isdigit() or int(inodes[0]) == 0:
+    if len(inodes) != 1 or not inodes[0].isdigit():
         raise ValueError("accepted connection absent or ambiguous")
+    if int(inodes[0]) == 0:
+        raise PeerPending("connection not yet accepted")
     target = b"socket:[" + inodes[0] + b"]"
     fd_dir = os.open("fd", os.O_RDONLY | os.O_DIRECTORY, dir_fd=proc_fd)
     try:
@@ -72,10 +80,38 @@ def fingerprint_peer(pid, client, expected):
     try:
         before = observation(proc_fd, client)
         result = fingerprint(pid, expected)
-        if before != observation(proc_fd, client):
+        try:
+            after = observation(proc_fd, client)
+        except PeerPending as exc:
+            raise ValueError("connection changed during fingerprint") from exc
+        if before != after:
             raise ValueError("process or connection changed during fingerprint")
         if result["status"] != "match":
             raise ValueError("connected process executable mismatch")
         return {**result, "accepted_peer_observed": True}
     finally:
         os.close(proc_fd)
+
+
+def await_fingerprint_peer(pid, client, expected, deadline):
+    """Retry only an unaccepted tuple, never a mismatch or ownership failure.
+
+    The caller supplies its absolute monotonic request deadline. Hashing and
+    procfs reads cannot be preempted here; late evidence is rejected.
+    """
+    if type(deadline) not in (int, float) or not math.isfinite(deadline):
+        raise ValueError("invalid request deadline")
+    while True:
+        if time.monotonic() >= deadline:
+            raise TimeoutError("peer verification deadline exceeded")
+        try:
+            result = fingerprint_peer(pid, client, expected)
+        except PeerPending:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("peer verification deadline exceeded") from None
+            time.sleep(min(0.02, remaining))
+            continue
+        if time.monotonic() >= deadline:
+            raise TimeoutError("peer verification deadline exceeded")
+        return result
