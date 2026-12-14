@@ -9516,6 +9516,19 @@ async fn empty_queue_ci_recovery_reuses_only_current_scoped_head_proof() {
     a.db.ks("cired:o/r@local", &marker);
     assert_eq!(bl(&a, "o/r").unwrap(), 0);
     assert!(!mk_hunt(&a));
+    for (disable, enable) in [
+        ("update rp set on_=0", "update rp set on_=1"),
+        ("update hs set on_=0", "update hs set on_=1"),
+    ] {
+        a.db.run(disable, pa![]);
+        assert!(!refresh_idle_ci_with(&a, "o/r", 0, || {
+            panic!("disabled repository or host must not probe GitHub");
+            #[allow(unreachable_code)]
+            std::future::ready(Value::Null)
+        })
+        .await);
+        a.db.run(enable, pa![]);
+    }
     assert!(!refresh_idle_ci_with(&a, "o/r", 0, || {
         std::future::ready(json!({"s":"a".repeat(40)}))
     })
@@ -9540,6 +9553,16 @@ async fn empty_queue_ci_recovery_reuses_only_current_scoped_head_proof() {
         std::future::ready(Value::Null)
     })
     .await);
+    // Adding a global hold invalidates the host-only proof and requires
+    // both receipts to be superseded, not merely the host-local one.
+    a.db.ks("cired:o/r", &json!({"sha":"b".repeat(40)}));
+    assert_eq!(bl(&a, "o/r").unwrap(), 0);
+    assert!(!refresh_idle_ci_with(&a, "o/r", 0, || {
+        std::future::ready(head.clone())
+    })
+    .await);
+    assert!(!mk_hunt(&a));
+    a.db.kd("cired:o/r");
     // Replacing a receipt, even with the same SHA, invalidates the proof.
     a.db.ks("cired:o/r@local", &json!({"sha":"a".repeat(40),"t":2}));
     assert_eq!(bl(&a, "o/r").unwrap(), 0);
@@ -9559,6 +9582,11 @@ async fn empty_queue_ci_recovery_reuses_only_current_scoped_head_proof() {
         std::future::ready(Value::Null)
     })
     .await);
+    let id = a.db.n("select id from jobs where kind='hunt'", pa![]);
+    assert!(!admit(&a, "o/r", "local", id));
+    assert!(!red_with(&a, "o/r", "local", || std::future::ready(head.clone())).await);
+    assert!(admit(&a, "o/r", "local", id));
+    assert!(a.lk.lock().unwrap().contains(&id));
     assert!(!a.db.kg("cired:o/r@local").is_null());
 }
 
