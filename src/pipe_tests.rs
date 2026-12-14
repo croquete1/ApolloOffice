@@ -773,6 +773,23 @@ open(os.path.join(d, "finished"), "w").write("0")
         a.db.run("update prs set st='merged' where repo='o/b' and num=900",pa![]);
         assert_eq!(read_dependencies()[2]["satisfied"],1);
         assert_eq!(queue_explain(&a,0).unwrap()["blocked_counts"]["dependencies_pending"],1);
+        // The configuration snapshot must preserve unknown, disabled and
+        // missing-CI repositories, without imposing these gates on pinned jobs.
+        let unknown=a.db.jnew("o/missing",1,"fix","unknown","","ready","",json!({}),None,0.0);
+        let no_ci=a.db.jnew("o/no-ci",1,"fix","no ci","","ready","",json!({}),None,0.0);
+        let pinned=a.db.jnew("o/pinned",1,"fix","pinned","","submit","",json!({}),None,0.0);
+        a.db.run("insert into rp(full,ci,on_,maxo,maxd) values('o/no-ci',' ',1,0,0)",pa![]);
+        let configured=queue_explain(&a,50).unwrap();
+        let reasons=|id:i64| configured["jobs"].as_array().unwrap().iter().find(|job|job["id"]==id).unwrap()["blocked"].as_array().unwrap().iter().map(|b| b["reason"].clone()).collect::<Vec<_>>();
+        assert!(reasons(unknown).contains(&json!("repository_unknown")));
+        assert!(reasons(no_ci).contains(&json!("repository_without_ci")));
+        assert!(reasons(disabled).contains(&json!("repository_disabled")));
+        assert!(!reasons(pinned).contains(&json!("repository_unknown")));
+        a.db.run("update rp set ci='true' where full='o/no-ci'",pa![]);
+        let refreshed=queue_explain(&a,50).unwrap();
+        assert!(!refreshed["jobs"].as_array().unwrap().iter().find(|job|job["id"]==no_ci).unwrap()["blocked"].as_array().unwrap().iter().any(|b|b["reason"]=="repository_without_ci"));
+        // Keep the remaining original assertions on the original inventory.
+        a.db.run("update jobs set st='done' where id in (?,?,?)",pa![unknown,no_ci,pinned]);
         // A Hunter result already persisted is reconciliation, not new work.
         a.db.run("insert into rp(full,ci,on_,hunt) values('o/h','true',1,1)",pa![]);
         let settled=a.db.jnew("o/h",0,"hunt","settled","","ready","",json!({"hunter_result":{"count":1}}),None,0.0);

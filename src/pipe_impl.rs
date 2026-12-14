@@ -8996,6 +8996,25 @@ fn queue_dependencies(a: &Ax, rows: &[Value]) -> rusqlite::Result<std::collectio
     Ok(by_job)
 }
 
+// Read only the repositories needed by non-pinned jobs. A missing row
+// remains unknown, and database errors remain errors, not an empty config.
+fn queue_repo_configs(a: &Ax, rows: &[Value]) -> rusqlite::Result<std::collections::BTreeMap<String, Vec<Value>>> {
+    let repos = rows.iter().filter(|j| !(j["st"] == "submit" || j["d"]["rs"] == true || j["d"]["rp"] == true))
+        .map(|j| j["repo"].as_str().unwrap_or("")).collect::<BTreeSet<_>>();
+    let mut configs = std::collections::BTreeMap::<String, Vec<Value>>::new();
+    if repos.is_empty() {
+        return Ok(configs);
+    }
+    let found = a.db.try_all(
+        "select rp.full,rp.on_,rp.ci from json_each(?) ids join rp on rp.full=ids.value",
+        pa![json!(repos).to_string()])?;
+    for row in found {
+        let repo = row["full"].as_str().ok_or(rusqlite::Error::InvalidQuery)?.to_owned();
+        configs.entry(repo).or_default().push(json!({"on_":row["on_"],"ci":row["ci"]}));
+    }
+    Ok(configs)
+}
+
 /// F15.2: read-only explanation of the queue in the scheduler's own order.
 /// Remote checks (worker CI state, host skips) are decided at admission and
 /// are reported as such, never guessed.
@@ -9011,6 +9030,7 @@ pub(crate) fn queue_explain(a: &Ax, limit: usize) -> rusqlite::Result<Value> {
     let reconciling = rows.iter().filter(|j| j["kind"] == "hunt" && j["d"].get("hunter_result").is_some()).count();
     rows.retain(|j| !(j["kind"] == "hunt" && j["d"].get("hunter_result").is_some()));
     let mut dependencies_by_job = queue_dependencies(a, &rows)?;
+    let repo_configs = queue_repo_configs(a, &rows)?;
     let mut next = Value::Null;
     let mut jobs = Vec::new();
     let mut eligible_total = 0usize;
@@ -9042,8 +9062,8 @@ pub(crate) fn queue_explain(a: &Ax, limit: usize) -> rusqlite::Result<Value> {
             if a.hunter_quota_blocked() { blocked.push(json!({"reason":"hunter_quota"})); }
         }
         if !pin {
-            let rr = a.db.try_all("select on_,ci from rp where full=?", pa![repo.clone()])?;
-            match rr.as_slice() {
+            let rr = repo_configs.get(&repo).map(Vec::as_slice).unwrap_or_default();
+            match rr {
                 [r] => {
                     if r["on_"] != 1 { blocked.push(json!({"reason":"repository_disabled"})); }
                     if r["ci"].as_str().unwrap_or("").trim().is_empty() { blocked.push(json!({"reason":"repository_without_ci"})); }
