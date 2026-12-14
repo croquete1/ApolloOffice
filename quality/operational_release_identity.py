@@ -19,6 +19,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from scripts.release_manifest import EXPECTED_ASSETS, verify_trusted_signature
 
 LINUX_ASSETS = ("apollo-office-linux-x64", "apollo-office-linux-arm64")
+# The fork publishes a Linux x64-only manifest via publish-signed-linux.sh.
+FORK_ASSETS = frozenset({"apollo-office-linux-x64"})
 
 
 def bounded_read(path, limit):
@@ -47,7 +49,8 @@ def trusted_digest(directory, key, asset, version):
     manifest = loads(raw)
     if (not isinstance(manifest, dict) or set(manifest) != {"v", "files"}
             or manifest["v"] != version or not isinstance(manifest["files"], dict)
-            or set(manifest["files"]) != EXPECTED_ASSETS
+            or frozenset(manifest["files"]) not in (EXPECTED_ASSETS, FORK_ASSETS)
+            or asset not in manifest["files"]
             or any(not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest)
                    for digest in manifest["files"].values())):
         raise ValueError("invalid signed release manifest")
