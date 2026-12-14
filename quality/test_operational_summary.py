@@ -1,0 +1,67 @@
+import io
+import json
+import unittest
+from unittest.mock import patch
+
+from operational_summary import summarize
+
+
+def stream(*items):
+    return io.BytesIO(b"".join(json.dumps(item).encode() + b"\n" for item in items))
+
+
+def good(t, **fields):
+    return {"elapsed_s": t, "status": "ok", **fields}
+
+
+class SummaryTests(unittest.TestCase):
+    def test_empty_and_unknown_are_not_zero(self):
+        result = summarize(stream(), 60, 86400)
+        self.assertIsNone(result["successful_sample_fraction"])
+        self.assertIsNone(result["observed_span_s"])
+        self.assertIsNone(result["request_latency_ms"]["p95"])
+        result = summarize(stream(good(0, waiting=True)), 60, 86400)
+        self.assertEqual(result["waiting"], {"samples": 0, "max": None})
+        self.assertIsNone(result["largest_inter_sample_gap_s"])
+
+    def test_gaps_errors_and_percentiles(self):
+        result = summarize(stream(good(0, request_ms=4, waiting=0),
+                                  {"elapsed_s": 60, "status": "unavailable", "waiting": 999},
+                                  good(240, request_ms=10, waiting=5)), 60, 86400)
+        self.assertEqual(result["statuses"]["unavailable"], 1)
+        self.assertAlmostEqual(result["successful_sample_fraction"], 2 / 3)
+        self.assertEqual(result["observed_span_s"], 240)
+        self.assertEqual(result["largest_inter_sample_gap_s"], 180)
+        self.assertEqual(result["gaps_over_twice_interval"], 1)
+        self.assertEqual(result["request_latency_ms"], {"samples": 2, "p50": 4, "p95": 10})
+        self.assertEqual(result["waiting"], {"samples": 2, "max": 5})
+
+    def test_idle_uses_known_eligibility_pause_and_role(self):
+        result = summarize(stream(good(0, eligible_observed=2, paused=False, roles={"fixer": "idle"}),
+                                  good(60, eligible_observed=2, paused=True, roles={"fixer": "idle"}),
+                                  good(120, eligible_observed=2, roles={"fixer": "idle"}),
+                                  good(180, eligible_observed=0, paused=False, roles={"fixer": "sleep"}),
+                                  good(240, eligible_observed=2, paused=False, roles={"fixer": "work"})), 60, 86400)
+        self.assertEqual(result["idle_or_sleep_with_observed_eligible_queue"]["fixer"],
+                         {"known_samples": 4, "matching_samples": 1})
+        self.assertEqual(result["idle_or_sleep_with_observed_eligible_queue"]["scout"]["known_samples"], 0)
+
+    def test_rejects_mixed_sessions_and_invalid_status(self):
+        for items in ((good(5), good(5)), (good(5), good(0)),
+                      ({"elapsed_s": 0, "status": "authentication_lost"}, good(60)),
+                      ({"elapsed_s": 0, "status": ["ok"]},), (good(True),), (good(float("nan")),)):
+            with self.subTest(items=items), self.assertRaises(ValueError):
+                summarize(stream(*items), 60, 86400)
+
+    def test_limits_and_no_raw_payload(self):
+        with patch("operational_summary.MAX_ROWS", 1), self.assertRaises(ValueError):
+            summarize(stream(good(0), good(60)), 60, 86400)
+        with patch("operational_summary.MAX_LINE", 5), self.assertRaises(ValueError):
+            summarize(stream(good(0)), 60, 86400)
+        result = summarize(stream(good(0, private="secret-token", request_ms=float("inf"))), 60, 86400)
+        self.assertNotIn("secret-token", json.dumps(result))
+        self.assertIsNone(result["request_latency_ms"]["p95"])
+
+
+if __name__ == "__main__":
+    unittest.main()
