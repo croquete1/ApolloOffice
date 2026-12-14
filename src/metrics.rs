@@ -22,6 +22,9 @@ struct Group {
     first_accepted: i64,
     prs: i64,
     merged: i64,
+    merged_default: i64,
+    merged_other: i64,
+    merged_target_unknown: i64,
     closed: i64,
     open: i64,
     pr_unknown: i64,
@@ -47,10 +50,12 @@ impl Group {
                            "rate": ratio(self.first_accepted, self.first_samples)},
             "prs": {"opened": self.prs, "merged": self.merged, "closed": self.closed, "open": self.open,
                     "unknown_state": self.pr_unknown,
+                    "merged_default": self.merged_default, "merged_other": self.merged_other,
+                    "merged_target_unknown": self.merged_target_unknown,
                     "decided": self.merged + self.closed,
                     "merge_rate": ratio(self.merged, self.merged + self.closed)},
-            "validated_fixes": self.merged,
-            "validated_per_30d": json!(self.merged as f64 * 30.0 / days as f64),
+            "validated_fixes": self.merged_default,
+            "validated_per_30d": json!(self.merged_default as f64 * 30.0 / days as f64),
             "cost": {"validated_with_complete_cost": self.cost_known,
                      "validated_with_unknown_cost": self.cost_unknown,
                      "paid_usd_per_validated_fix":
@@ -136,7 +141,14 @@ fn window(c: &rusqlite::Connection, from: i64, to: i64) -> rusqlite::Result<Valu
          )
          select coalesce(l.repo,''), case when min(l.model)=max(l.model)
              then min(l.model) else 'mixed' end,
-           p.st, sum(case when l.cost_rows=0 or l.cost_bad<>0 then 1 else 0 end),
+           p.st, case when p.st='merged' and typeof(p.d)='text' and json_valid(p.d) then case
+             when json_type(p.d)='object' and json_type(p.d,'$.base')='text' and json_type(p.d,'$.default_branch')='text'
+             and trim(json_extract(p.d,'$.base'))<>'' and trim(json_extract(p.d,'$.default_branch'))<>''
+             and (select count(*) from json_each(p.d) where key='base')=1
+             and (select count(*) from json_each(p.d) where key='default_branch')=1
+             then case when json_extract(p.d,'$.base')=json_extract(p.d,'$.default_branch') then 1 else 2 end
+             else 0 end else 0 end target,
+           sum(case when l.cost_rows=0 or l.cost_bad<>0 then 1 else 0 end),
            sum(l.paid), sum(l.sub)
          from linked l left join prs p on p.repo=l.repo and p.num=l.pr
          group by l.repo,l.pr,p.st having min(l.t0)>=? and min(l.t0)<?",
@@ -147,17 +159,31 @@ fn window(c: &rusqlite::Connection, from: i64, to: i64) -> rusqlite::Result<Valu
             r.get::<_, String>(1)?,
             r.get::<_, Option<String>>(2)?,
             r.get::<_, i64>(3)?,
-            r.get::<_, f64>(4)?,
+            r.get::<_, i64>(4)?,
             r.get::<_, f64>(5)?,
+            r.get::<_, f64>(6)?,
         ))
     })?;
     for row in prs {
-        let (repo, model, pr_st, incomplete_jobs, paid, sub) = row?;
+        let (repo, model, pr_st, target, incomplete_jobs, paid, sub) = row?;
         let g = groups.entry((repo, model)).or_default();
         g.prs += 1;
         match pr_st.as_deref() {
             Some("merged") => {
                 g.merged += 1;
+                // Merge rate covers every merged PR, but only confirmed
+                // default-branch integration validates a correction.
+                match target {
+                    1 => g.merged_default += 1,
+                    2 => {
+                        g.merged_other += 1;
+                        continue;
+                    }
+                    _ => {
+                        g.merged_target_unknown += 1;
+                        continue;
+                    }
+                }
                 // Every associated job must have complete observed costs.
                 if incomplete_jobs == 0 && paid.is_finite() && sub.is_finite() {
                     g.cost_known += 1;
@@ -254,6 +280,9 @@ fn window(c: &rusqlite::Connection, from: i64, to: i64) -> rusqlite::Result<Valu
         total.first_accepted += g.first_accepted;
         total.prs += g.prs;
         total.merged += g.merged;
+        total.merged_default += g.merged_default;
+        total.merged_other += g.merged_other;
+        total.merged_target_unknown += g.merged_target_unknown;
         total.closed += g.closed;
         total.open += g.open;
         total.pr_unknown += g.pr_unknown;
@@ -334,8 +363,8 @@ mod t {
 
     fn pr(c: &rusqlite::Connection, repo: &str, num: i64, st: &str) {
         c.execute(
-            "insert into prs(repo,num,st) values(?,?,?)",
-            params![repo, num, st],
+            "insert into prs(repo,num,st,d) values(?,?,?,?)",
+            params![repo, num, st, r#"{"base":"main","default_branch":"main"}"#],
         )
         .unwrap();
     }
@@ -539,6 +568,59 @@ mod t {
         // Below the minimum samples, windows are shown but not compared.
         assert!(m["comparison"]["first_pass_rate"].is_null());
         assert!(m["comparison"]["merge_rate"].is_null());
+    }
+
+    #[test]
+    fn merged_target_requires_unambiguous_default_branch_evidence() {
+        let db = Db::mem();
+        let at = 100 * DAY;
+        let c = db.0.lock().unwrap();
+        let fixtures = [
+            ("merged", r#"{"base":"main","default_branch":"main"}"#),
+            ("merged", r#"{"base":"release/1","default_branch":"main"}"#),
+            ("merged", "{}"),
+            ("merged", "not-json"),
+            ("merged", r#"{"base":1,"default_branch":1}"#),
+            (
+                "merged",
+                r#"{"base":"main","base":"release","default_branch":"main"}"#,
+            ),
+            ("open", "not-json"),
+            ("closed", "{}"),
+            ("merged", r#"{"base":"","default_branch":""}"#),
+            ("merged", r#"{"base":"main","default_branch":"main"}"#),
+        ];
+        for (i, (st, metadata)) in fixtures.into_iter().enumerate() {
+            let number = i as i64 + 1;
+            let id = job(&c, "o/r", at - DAY, number);
+            attempt(&c, id, 1, "m", "accepted");
+            pr(&c, "o/r", number, st);
+            c.execute(
+                "update prs set d=? where repo='o/r' and num=?",
+                params![metadata, number],
+            )
+            .unwrap();
+            cost(&c, id, Some(number as f64), 0, "settled");
+        }
+        let duplicate = job(&c, "o/r", at - DAY, 1);
+        attempt(&c, duplicate, 1, "m", "accepted");
+        cost(&c, duplicate, Some(1.0), 0, "settled");
+        job(&c, "o/r", at - DAY, 99);
+        let m = ops_metrics(&c, at).unwrap();
+        let total = &m["current"]["total"];
+        assert_eq!(total["prs"]["merged"], 8);
+        assert_eq!(total["prs"]["merged_default"], 2);
+        assert_eq!(total["prs"]["merged_other"], 1);
+        assert_eq!(total["prs"]["merged_target_unknown"], 5);
+        assert_eq!(total["prs"]["decided"], 9);
+        assert_eq!(total["prs"]["merge_rate"], json!(8.0 / 9.0));
+        assert_eq!(total["prs"]["unknown_state"], 1);
+        assert_eq!(total["prs"]["open"], 1);
+        assert_eq!(total["validated_fixes"], 2);
+        assert_eq!(total["validated_per_30d"], 2.0);
+        assert_eq!(total["cost"]["validated_with_complete_cost"], 2);
+        assert_eq!(total["cost"]["validated_with_unknown_cost"], 0);
+        assert_eq!(total["cost"]["paid_usd_per_validated_fix"], 6.0);
     }
 
     #[test]
