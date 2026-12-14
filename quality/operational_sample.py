@@ -8,13 +8,16 @@ import getpass
 import http.client
 import json
 import re
+import subprocess
 import sys
 import time
 import uuid
 import warnings
+from pathlib import Path
 
 from operational_deadline import request_deadline
 from operational_json import loads
+from operational_peer_session import PeerReference, authorize, resolve_peer
 
 MAX_BYTES = 8 * 1024 * 1024
 REQUEST_TIMEOUT = 10
@@ -117,13 +120,17 @@ def validate_response_framing(response):
         raise ValueError("unsupported Transfer-Encoding")
 
 
-def sample(port, token):
+def sample(port, token, *, peer=None, allow_unverified=False):
+    if (type(allow_unverified) is not bool or (peer is None) != allow_unverified
+            or (peer is not None and not isinstance(peer, PeerReference))):
+        raise ValueError("verified peer or explicit unverified mode required")
     if not 1 <= port <= 65535 or not re.fullmatch(r"[A-Za-z0-9._~-]{1,512}", token):
         raise ValueError("invalid port or session token")
     started = time.monotonic()
     conn = http.client.HTTPConnection("127.0.0.1", port, timeout=REQUEST_TIMEOUT)
     try:
         with request_deadline(conn, REQUEST_TIMEOUT) as check:
+            evidence = authorize(conn, peer, started + REQUEST_TIMEOUT, check)
             conn.request("GET", "/api/state", headers={"Cookie": "ao=" + token, "Accept": "application/json"})
             with conn.getresponse() as response:
                 check()
@@ -140,7 +147,10 @@ def sample(port, token):
                 if response.length not in (None, 0):
                     return {"status": "unavailable"}
                 metrics = project(loads(raw))
-                return {"status": "ok", "request_ms": round((time.monotonic() - started) * 1000, 3), **metrics}
+                if peer is not None and metrics["daemon_version"] != peer.version:
+                    return {"status": "unavailable"}
+                return {"status": "ok", "peer_evidence": evidence,
+                        "request_ms": round((time.monotonic() - started) * 1000, 3), **metrics}
     except (OSError, http.client.HTTPException, ValueError, RecursionError):
         return {"status": "unavailable"}
     finally:
@@ -152,9 +162,32 @@ def main():
     parser.add_argument("--port", type=int, required=True)
     parser.add_argument("--duration-seconds", type=int, required=True)
     parser.add_argument("--interval-seconds", type=int, default=60)
+    parser.add_argument("--peer-pid", type=int)
+    parser.add_argument("--peer-metadata", type=Path)
+    parser.add_argument("--peer-public-key", help="independently trusted Ed25519 public key (hex)")
+    parser.add_argument("--peer-asset", choices=("apollo-office-linux-x64", "apollo-office-linux-arm64"))
+    parser.add_argument("--peer-version")
+    parser.add_argument("--peer-source-commit", help="independently selected Git SHA")
+    parser.add_argument("--allow-unverified-peer", action="store_true",
+                        help="explicit legacy mode without process identity proof")
     args = parser.parse_args()
     if not 1 <= args.port <= 65535 or not 10 <= args.duration_seconds <= 86400 or not 10 <= args.interval_seconds <= 3600:
         parser.error("port 1..65535, duration 10..86400, interval 10..3600 required")
+    selection = (args.peer_pid, args.peer_metadata, args.peer_public_key,
+                 args.peer_asset, args.peer_version, args.peer_source_commit)
+    peer = None
+    if args.allow_unverified_peer:
+        if any(value is not None for value in selection):
+            parser.error("unverified mode cannot be combined with peer identity")
+    else:
+        if any(value is None for value in selection):
+            parser.error("all six peer identity options required, or explicit --allow-unverified-peer")
+        try:
+            peer = resolve_peer(*selection)
+        except (OSError, ValueError, subprocess.SubprocessError, RecursionError):
+            parser.error("signed peer reference unavailable")
+    configured = ({"configured_source_commit": peer.source_commit,
+                   "configured_binary_sha256": peer.digest} if peer is not None else {})
     if not sys.stdin.isatty():
         parser.error("interactive terminal required for session token")
     try:
@@ -171,7 +204,7 @@ def main():
     while True:
         observed = time.monotonic()
         try:
-            result = sample(args.port, token)
+            result = sample(args.port, token, peer=peer, allow_unverified=args.allow_unverified_peer)
         except AuthenticationLost:
             result = {"status": "authentication_lost"}
         completed = time.monotonic() - start
@@ -181,7 +214,7 @@ def main():
                           "sample_index": sequence, "terminal": terminal,
                           "elapsed_s": round(observed - start, 3),
                           "completed_elapsed_s": round(completed, 3),
-                          "observed_epoch_ms": time.time_ns() // 1_000_000, **result},
+                          "observed_epoch_ms": time.time_ns() // 1_000_000, **configured, **result},
                          allow_nan=False), flush=True)
         if result["status"] == "authentication_lost":
             return 2

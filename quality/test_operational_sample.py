@@ -105,7 +105,7 @@ class SampleTests(unittest.TestCase):
         import sys
 
         out = io.StringIO()
-        with (patch.object(sys, "argv", ["sampler", "--port", "1",
+        with (patch.object(sys, "argv", ["sampler", "--allow-unverified-peer", "--port", "1",
                                          "--duration-seconds", "10", "--interval-seconds", "10"]),
               patch("operational_sample.sys.stdin.isatty", return_value=True),
               patch("operational_sample.getpass.getpass", return_value="fixture"),
@@ -130,9 +130,10 @@ class SampleTests(unittest.TestCase):
 
     def test_real_loopback_get(self):
         port, requests = self.serve(200, b'{"t":123,"ops":{"waiting":4}}')
-        result = sample(port, "fixture-token")
+        result = sample(port, "fixture-token", allow_unverified=True)
         self.assertEqual(result["status"], "ok")
         self.assertEqual(result["waiting"], 4)
+        self.assertEqual(result["peer_evidence"], "unverified")
         self.assertGreaterEqual(result["request_ms"], 0)
         self.assertEqual(requests, [("/api/state", "ao=fixture-token")])
         self.assertNotIn("fixture-token", json.dumps(result))
@@ -140,11 +141,11 @@ class SampleTests(unittest.TestCase):
     def test_truncated_and_ambiguous_responses_are_unavailable(self):
         payload = b'{"t":123,"ops":{"waiting":4}}'
         port, _ = self.serve(200, payload, len(payload) + 10)
-        self.assertEqual(sample(port, "fixture-token"), {"status": "unavailable"})
+        self.assertEqual(sample(port, "fixture-token", allow_unverified=True), {"status": "unavailable"})
         port, _ = self.serve(200, payload, len(payload))
-        self.assertEqual(sample(port, "fixture-token")["waiting"], 4)
+        self.assertEqual(sample(port, "fixture-token", allow_unverified=True)["waiting"], 4)
         port, _ = self.serve(200, b'{"t":123,"ops":{"waiting":4,"waiting":0}}')
-        self.assertEqual(sample(port, "fixture-token"), {"status": "unavailable"})
+        self.assertEqual(sample(port, "fixture-token", allow_unverified=True), {"status": "unavailable"})
 
     def test_http_framing_rejects_ambiguous_or_invalid_headers(self):
         payload = b'{"t":123,"ops":{"waiting":4}}'
@@ -161,7 +162,7 @@ class SampleTests(unittest.TestCase):
         ):
             with self.subTest(headers=headers):
                 port, _ = self.serve(200, body, headers=headers)
-                self.assertEqual(sample(port, "fixture-token"), {"status": "unavailable"})
+                self.assertEqual(sample(port, "fixture-token", allow_unverified=True), {"status": "unavailable"})
         for headers, body in (
             ((("Content-Length", length),), payload),
             ((("Transfer-Encoding", "chunked"),), chunked),
@@ -169,33 +170,33 @@ class SampleTests(unittest.TestCase):
         ):
             with self.subTest(headers=headers):
                 port, _ = self.serve(200, body, headers=headers)
-                self.assertEqual(sample(port, "fixture-token")["waiting"], 4)
+                self.assertEqual(sample(port, "fixture-token", allow_unverified=True)["waiting"], 4)
 
     def test_total_deadline_does_not_accept_partial_or_late_payload(self):
         payload = b'{"t":123,"ops":{"waiting":4}}'
         port, requests = self.serve(200, payload, len(payload), drip=True)
         with patch("operational_sample.REQUEST_TIMEOUT", 0.3):
-            self.assertEqual(sample(port, "fixture-token"), {"status": "unavailable"})
+            self.assertEqual(sample(port, "fixture-token", allow_unverified=True), {"status": "unavailable"})
         self.assertEqual(requests, [("/api/state", "ao=fixture-token")])
 
     def test_redirect_is_not_followed(self):
         port, requests = self.serve(302, b"redirect")
         with self.assertRaises(AuthenticationLost):
-            sample(port, "fixture-token")
+            sample(port, "fixture-token", allow_unverified=True)
         self.assertEqual(len(requests), 1)
 
     def test_errors_are_not_zero_or_raw(self):
         for status, payload, expected in ((503, b"secret", "http_error"), (200, b"secret", "unavailable")):
             port, _ = self.serve(status, payload)
-            result = sample(port, "fixture-token")
+            result = sample(port, "fixture-token", allow_unverified=True)
             self.assertEqual(result["status"], expected)
             self.assertNotIn("waiting", result)
             self.assertNotIn("secret", json.dumps(result))
         port, _ = self.serve(200, b"12345")
         with patch("operational_sample.MAX_BYTES", 4):
-            self.assertEqual(sample(port, "fixture-token"), {"status": "response_too_large"})
+            self.assertEqual(sample(port, "fixture-token", allow_unverified=True), {"status": "response_too_large"})
         with self.assertRaises(ValueError):
-            sample(port, "bad\r\nheader")
+            sample(port, "bad\r\nheader", allow_unverified=True)
 
 
 if __name__ == "__main__":
