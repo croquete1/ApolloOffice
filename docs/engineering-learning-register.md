@@ -687,3 +687,6 @@ Lição: depois de cada merge, confirmar o run de push no SHA exato (`gh run lis
 
 
 **P4.3 — cadência não é cobertura (#561):** marcar sequência e conclusão monotónica; distinguir tentativa, sucesso, lacuna e fim observado. Não inferir uptime de espaçamento de tentativas; reportar gerações distintas sem publicar IDs. Formato legado não prova conclusão. Testes candidatos, novo CI exigido.
+
+
+**P4.3 — contrato produtor/consumidor de JSONL (#561):** CI 49363395290 detetou troca de campos terminal e completed_elapsed_s; evitar desempacotamento posicional dependente da ordem da lista de presença. Ler cada campo pelo nome, testar valores cruzados e passar a saída serializada real do coletor ao resumo. Quatro casos isolados locais PASS, não equivalem à suite integral. Novo CI obrigatório, sem relaxar gates.

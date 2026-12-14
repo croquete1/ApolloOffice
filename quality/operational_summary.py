@@ -95,7 +95,9 @@ def summarize(stream, interval, duration):
             raise ValueError("mixed observation sequence formats")
         sequenced = current_sequenced
         if sequenced:
-            index, completed, final = (item.get(key) for key in sequence_fields)
+            index = item.get("sample_index")
+            completed = item.get("completed_elapsed_s")
+            final = item.get("terminal")
             if (not bound or type(index) is not int or index != rows - 1
                     or type(final) is not bool or not number(completed)
                     or completed < elapsed

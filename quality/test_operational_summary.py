@@ -165,7 +165,8 @@ class SummaryTests(unittest.TestCase):
         self.assertIsNone(summarize(stream(good(0)), 10, 60)["duration_reached"])
         for bad in ({**failed, "sample_index": 2}, {**failed, "terminal": True},
                     {**failed, "completed_elapsed_s": 9}, {**failed, "elapsed_s": 0.5},
-                    {**failed, "terminal": "false"}):
+                    {**failed, "terminal": "false"},
+                    {**failed, "terminal": 11, "completed_elapsed_s": False}):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 summarize(stream(first, bad), 10, 60)
         with self.assertRaises(ValueError):

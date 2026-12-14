@@ -107,6 +107,14 @@ class SampleTests(unittest.TestCase):
         self.assertEqual(row["completed_elapsed_s"], 10)
         self.assertIs(row["terminal"], True)
         self.assertNotIn("fixture", out.getvalue())
+        # Exercise the actual serialized collector output, not a separately
+        # maintained hand-written row, through the offline consumer.
+        from operational_summary import summarize
+        summary = summarize(io.BytesIO(out.getvalue().encode()), 10, 10)
+        self.assertTrue(summary["sequence_bound"])
+        self.assertTrue(summary["duration_reached"])
+        self.assertEqual(summary["successful_observation_coverage"]["span_s"], 0)
+        self.assertEqual(summary["last_completed_elapsed_s"], 10)
 
     def test_real_loopback_get(self):
         port, requests = self.serve(200, b'{"t":123,"ops":{"waiting":4}}')
