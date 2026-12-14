@@ -175,6 +175,34 @@ class VerifiedSamplerTests(unittest.TestCase):
         self.assertIn(b"Cookie: ao=fixture-token\r\n", received[0])
         self.assertNotIn("fixture-token", output.getvalue())
 
+        # Consume the exact serialized observation emitted by the real CLI.
+        # Only the fixture's duration clock was simulated; signature, procfs,
+        # socket, HTTP and JSONL serialization were exercised above.
+        from operational_summary import summarize
+
+        raw = output.getvalue().encode()
+        summary = summarize(io.BytesIO(raw), 60, 10,
+                            expected_commit="a" * 40, expected_digest=self.digest)
+        evidence = summary["peer_evidence_observations"]
+        self.assertTrue(summary["sequence_bound"])
+        self.assertTrue(summary["duration_reached"])
+        self.assertEqual(summary["statuses"]["ok"], 1)
+        self.assertEqual(summary["successful_observation_coverage"]["span_s"], 0)
+        self.assertEqual(evidence["accepted_socket_before_request_samples"], 1)
+        self.assertEqual(evidence["explicit_unverified_successful_samples"], 0)
+        self.assertEqual(evidence["legacy_unknown_successful_samples"], 0)
+        self.assertTrue(evidence["configured_reference_matches_expected"])
+        self.assertFalse(evidence["offline_authenticity_verified"])
+        self.assertNotIn(self.digest, json.dumps(summary))
+        self.assertNotIn("a" * 40, json.dumps(summary))
+        self.assertNotIn("fixture-token", json.dumps(summary))
+        with self.assertRaises(ValueError):
+            summarize(io.BytesIO(raw), 60, 10,
+                      expected_commit="b" * 40, expected_digest=self.digest)
+        row["peer_evidence"] = "unverified"
+        with self.assertRaises(ValueError):
+            summarize(io.BytesIO(json.dumps(row).encode() + b"\n"), 60, 10)
+
     @unittest.skipUnless(shutil.which("openssl"), "requires OpenSSL")
     def test_wrong_commit_and_tampered_signature_stop_before_prompt(self):
         root, public = self.signed_metadata()
