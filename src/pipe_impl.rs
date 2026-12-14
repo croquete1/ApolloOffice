@@ -9318,29 +9318,25 @@ fn mk_hunt(a: &Ax) -> bool {
     // charge them against creation capacity. Already reserved or running
     // work still counts until the lane releases it.
     let locked = a.lk.lock().unwrap().clone();
-    let mut occupying = 0_i64;
-    for job in &on {
+    let occupying = on.iter().try_fold(0_i64, |count, job| {
         let repo = job["repo"].as_str().unwrap_or("");
-        if job["st"] != "ready"
-            || job["id"].as_i64().is_some_and(|id| locked.contains(&id))
-        {
-            occupying += 1;
-            continue;
+        if job["st"] != "ready" || job["id"].as_i64().is_some_and(|id| locked.contains(&id)) {
+            return Ok(count + 1);
         }
         if !rs.iter().any(|r| r == repo) || crate::hunt_health::blocked(a, repo) {
-            continue;
+            return Ok(count);
         }
-        // A ready hunt without an admissible host must remain in the queue,
-        // but must not occupy the capacity of an unrelated healthy repository.
-        match bl(a, repo) {
-            Ok(0) => {}
-            Ok(_) => occupying += 1,
-            Err(error) => {
-                eprintln!("hunter repository capacity read failed for {repo}: {error}");
-                return false;
-            }
+        // Keep the blocked ready job for deduplication, but do not reserve
+        // capacity needed by an unrelated healthy repository.
+        bl(a, repo).map(|lanes| count + i64::from(lanes > 0))
+    });
+    let occupying = match occupying {
+        Ok(count) => count,
+        Err(error) => {
+            eprintln!("hunter repository capacity inventory unavailable: {error}");
+            return false;
         }
-    }
+    };
     let hunter_limit = match hn(a) {
         Ok(limit) => limit,
         Err(error) => {
@@ -9425,7 +9421,10 @@ async fn ci_held_ready_hunt_does_not_starve_a_healthy_repository() {
     a.lk.lock().unwrap().insert(id);
     assert!(!mk_hunt(&a), "a reserved hunt still owns capacity");
     a.lk.lock().unwrap().remove(&id);
-    assert!(mk_hunt(&a), "a CI-held ready hunt cannot occupy the healthy lane");
+    assert!(
+        mk_hunt(&a),
+        "a CI-held ready hunt cannot occupy the healthy lane"
+    );
     assert_eq!(
         a.db.n(
             "select count(*) from jobs where kind='hunt' and repo='o/healthy' and st='ready'",
@@ -9443,7 +9442,10 @@ async fn ci_held_ready_hunt_does_not_starve_a_healthy_repository() {
     assert!(!mk_hunt(&a), "the healthy lane remains reserved");
     a.db.run("delete from kv where k='cired:o/blocked'", pa![]);
     assert_eq!(bl(&a, "o/blocked").unwrap(), 1);
-    assert!(!mk_hunt(&a), "recovered ready hunts count against capacity again");
+    assert!(
+        !mk_hunt(&a),
+        "recovered ready hunts count against capacity again"
+    );
 }
 
 // Never advance a persisted retry deadline. This is only an earlier
