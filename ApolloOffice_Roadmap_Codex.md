@@ -1,6 +1,9 @@
 # Apollo Office — Roadmap de continuidade e handoff para Codex
 
 
+**Lote P1 — F05/F09/F11/F15 (14/12/2026, #555):** CI integral anterior [49250558614](https://github.com/croquete1/ApolloOffice/actions/runs/49250558614) aprovado em Ubuntu/Windows no SHA `edc19aeb`, sem integrar. Candidata: Mergechecks em espera só reservam capacidade se elegíveis, conservando claims em execução inclusive após revogação; capacidade Hunter/intake usa lanes efetivas por perfil/telemetria, mantém lane prioritária e não cancela trabalho ativo; diagnóstico agrega motivos de todos os jobs não atribuídos, distingue erro de quota, CI/capacidade, dependências, cooldown, hosts offline/pressão e routing. Reutiliza snapshot read-only; resumo sem queries de histórico por job, sem alteração visual ou gates. Regressões candidatas de rechecks, pressão térmica, resumo limitado e estados mistos. Sem execução local; novo CI integral no SHA exato e pós-merge obrigatórios; checklist 39/39, 16/16 inalterada. Diagnóstico de instalação FixFlow continua por provar; nenhum deploy.
+
+
 **Revalidação F05/F09 — reservas de fixes em espera (#555, 14/12/2026):** `hn` reservava capacidade para fixes ready mesmo durante cooldown/dependência ou sem quota/CI disponível; distingue agora reservas admitidas, checkpoints protegidos e trabalhos em execução de espera especulativa. Usa `schedule_eligible`, política repo, quota e `bl` para estimar prioridade; não altera admissão nem liberta checkouts. Regressão candidata cobre fix interno/issue, cooldown, dependência merge, quota, CI hold, reserva ativa e progresso de repo independente. A validação anterior `ff04532a` (CI 49249083639) já tinha Windows verde e Rust Ubuntu aprovado na observação; não é prova do novo SHA. Sem toolchain local; novo CI integral obrigatório, mantém draft, sem alteração das caixas 39/39. Próximo: validar regressões, rever reservas mergecheck e diagnóstico de inatividade.
 
 

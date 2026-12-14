@@ -749,6 +749,12 @@ open(os.path.join(d, "finished"), "w").write("0")
         assert_eq!(one["jobs"][0]["eligible"],false);
         assert_eq!(one["next"],low);
         assert_eq!(one["eligible_total"],1);
+        let summary=queue_explain(&a,0).unwrap();
+        assert_eq!(summary["unassigned_total"],4);
+        assert_eq!(summary["blocked_counts"]["retry_cooldown"],1);
+        assert_eq!(summary["blocked_counts"]["dependencies_pending"],1);
+        assert_eq!(summary["blocked_counts"]["repository_disabled"],1);
+        assert!(summary["jobs"].as_array().unwrap().is_empty());
         // A Hunter result already persisted is reconciliation, not new work.
         a.db.run("insert into rp(full,ci,on_,hunt) values('o/h','true',1,1)",pa![]);
         let settled=a.db.jnew("o/h",0,"hunt","settled","","ready","",json!({"hunter_result":{"count":1}}),None,0.0);
@@ -5092,7 +5098,7 @@ open(os.path.join(d, "finished"), "w").write("0")
         db.ks("set", &json!({"hunters": 2}));
         db.run("insert into hs(id,ln,dk,on_) values('local',2,0,1)", pa![]);
         db.run(
-            "insert into rp(full,on_) values('o/enabled',1),('o/disabled',0)",
+            "insert into rp(full,on_,ci) values('o/enabled',1,'true'),('o/disabled',0,'true')",
             pa![],
         );
         let a = std::sync::Arc::new(crate::app::App::new(
@@ -5143,6 +5149,62 @@ open(os.path.join(d, "finished"), "w").write("0")
             pa![],
         );
         assert_eq!(hn(&a).unwrap(), 2, "a disabled recheck must not suppress hunting");
+    }
+
+    #[test]
+    fn deferred_mergechecks_release_speculative_capacity_but_keep_claims() {
+        let db = crate::db::Db::mem();
+        db.ks("set", &json!({"hunters": 1}));
+        db.run("insert into hs(id,ln,dk,on_) values('local',1,0,1)", pa![]);
+        db.run(
+            "insert into rp(full,ci,on_,hunt) values('o/recheck','true',1,0),('o/hunt','true',1,1)",
+            pa![],
+        );
+        let a = std::sync::Arc::new(crate::app::App::new(db,std::env::temp_dir(),1,"x".into()));
+        let id = a.db.jnew("o/recheck",1,"mergecheck","check","","ready","",json!({}),Some(1),0.0);
+        assert_eq!(hn(&a).unwrap(),0);
+        a.db.run("insert into job_schedule(job,retry_after) values(?,?)",pa![id,now()+60_000]);
+        assert_eq!(hn(&a).unwrap(),1);
+        a.lk.lock().unwrap().insert(id);
+        assert_eq!(hn(&a).unwrap(),0);
+        a.db.run("update rp set on_=0 where full='o/recheck'",pa![]);
+        assert_eq!(hn(&a).unwrap(),0,"revocation does not release a live claim");
+        a.lk.lock().unwrap().remove(&id);
+        assert_eq!(hn(&a).unwrap(),1);
+        a.db.run("update rp set on_=1 where full='o/recheck'",pa![]);
+        a.db.run("update job_schedule set retry_after=0 where job=?",pa![id]);
+        assert_eq!(hn(&a).unwrap(),0);
+        a.db.ks("cired:o/recheck",&json!({"sha":"a".repeat(40)}));
+        assert_eq!(hn(&a).unwrap(),1);
+        assert!(mk_hunt(&a));
+        a.db.kd("cired:o/recheck");
+        assert_eq!(hn(&a).unwrap(),0);
+    }
+
+    #[test]
+    fn hunter_capacity_uses_effective_host_lanes_without_cancelling_work() {
+        let db = crate::db::Db::mem();
+        db.ks("set", &json!({"hunters": 4,"resource_profile":"performance"}));
+        db.run("insert into hs(id,ln,dk,on_) values('local',4,0,1)",pa![]);
+        db.run("insert into rp(full,ci,on_,hunt) values('o/r','true',1,1)",pa![]);
+        let a = std::sync::Arc::new(crate::app::App::new(db,std::env::temp_dir(),1,"x".into()));
+        let telemetry = |temp| {
+            a.lv.lock().unwrap().hst.insert("local".into(),
+                json!({"t":now(),"mem":[16000.0,12000.0],"cpu":8.0,"load":1.0,"temp":temp}));
+        };
+        telemetry(50.0);
+        assert_eq!(hn(&a).unwrap(),4);
+        assert_eq!(bl(&a,"o/r").unwrap(),4);
+        let id = a.db.jnew("o/r",0,"hunt","hunt","","ready","",json!({}),None,0.0);
+        a.lk.lock().unwrap().insert(id);
+        telemetry(96.0);
+        assert_eq!(hn(&a).unwrap(),0);
+        assert_eq!(bl(&a,"o/r").unwrap(),0);
+        assert!(a.lk.lock().unwrap().contains(&id));
+        telemetry(88.0);
+        assert_eq!(hn(&a).unwrap(),1);
+        telemetry(50.0);
+        assert_eq!(hn(&a).unwrap(),4);
     }
 
     #[test]

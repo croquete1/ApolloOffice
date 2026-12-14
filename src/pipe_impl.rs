@@ -8987,6 +8987,9 @@ pub(crate) fn queue_explain(a: &Ax, limit: usize) -> rusqlite::Result<Value> {
     let mut next = Value::Null;
     let mut jobs = Vec::new();
     let mut eligible_total = 0usize;
+    let mut unassigned_total = 0usize;
+    let mut blocked_counts = std::collections::BTreeMap::<String, usize>::new();
+    let mut repo_capacity = std::collections::BTreeMap::<String, bool>::new();
     // Every row is evaluated, so "no eligible job" is never claimed from a
     // truncated page; only the listing is limited.
     for (position, j) in rows.iter().enumerate() {
@@ -9023,19 +9026,38 @@ pub(crate) fn queue_explain(a: &Ax, limit: usize) -> rusqlite::Result<Value> {
                 }
                 _ => blocked.push(json!({"reason":"repository_unknown"})),
             }
-            if j["kind"] == "fix" && !matches!(pick_quota_available(a, &repo), Ok(true)) {
-                blocked.push(json!({"reason":"repository_quota"}));
+            if j["kind"] == "fix" {
+                match pick_quota_available(a, &repo) {
+                    Ok(false) => blocked.push(json!({"reason":"repository_quota"})),
+                    Err(_) => blocked.push(json!({"reason":"repository_quota_unavailable"})),
+                    Ok(true) => {}
+                }
+            }
+            if rr.first().is_some_and(|r| r["on_"] == 1 && r["ci"].as_str().is_some_and(|ci| !ci.trim().is_empty())) {
+                let capacity = match repo_capacity.entry(repo.clone()) {
+                    std::collections::btree_map::Entry::Occupied(entry) => *entry.get(),
+                    std::collections::btree_map::Entry::Vacant(entry) => *entry.insert(bl(a, &repo)? > 0),
+                };
+                if !capacity { blocked.push(json!({"reason":"ci_or_host_capacity"})); }
             }
         }
+        let eligible = blocked.is_empty();
+        if eligible { eligible_total += 1; }
+        if eligible && next.is_null() { next = json!(id); }
+        if !assigned.contains(&id) {
+            unassigned_total += 1;
+            for reason in &blocked {
+                if let Some(reason) = reason["reason"].as_str() {
+                    *blocked_counts.entry(reason.to_owned()).or_default() += 1;
+                }
+            }
+        }
+        if position >= limit { continue; }
         let attempts = a.db.try_all(
             "select count(*) n, sum(case when finished>=started then finished-started end) fixer_ms,
              (select outcome from fix_attempts where job=? order by id desc limit 1) last_outcome
              from fix_attempts where job=?", pa![id, id])?;
         let attempts = attempts.first().cloned().unwrap_or(Value::Null);
-        let eligible = blocked.is_empty();
-        if eligible { eligible_total += 1; }
-        if eligible && next.is_null() { next = json!(id); }
-        if position >= limit { continue; }
         let t0 = j["t0"].as_i64().filter(|t| *t > 0 && *t <= at);
         jobs.push(json!({"id":id,"repo":repo,"kind":j["kind"],"st":j["st"],"title":j["title"],
             "priority":pick_rank(j, at).0,"manual_priority":j["manual_priority"],
@@ -9051,7 +9073,8 @@ pub(crate) fn queue_explain(a: &Ax, limit: usize) -> rusqlite::Result<Value> {
     }
     Ok(json!({"generated_at":at,"draining":draining,"paused":paused,"next":next,"total":rows.len(),
         "eligible_total":eligible_total,"reconciling_hunter_results":reconciling,
-        "jobs":jobs,"providers":a.provider_status(at)}))
+        "unassigned_total":unassigned_total,"blocked_counts":blocked_counts,
+        "jobs":jobs,"providers":if limit == 0 {Value::Null} else {a.provider_status(at)}}))
 }
 
 /// Selects eligible work, reserving the final admission under update_transition.
@@ -9161,8 +9184,9 @@ pub fn bl(a: &Ax, r: &str) -> rusqlite::Result<i64> {
         {
             continue;
         }
+        let effective = crate::resources::host_capacity(a, &host.id, host.ln).0;
         lanes = lanes
-            .checked_add(host.ln)
+            .checked_add(effective)
             .ok_or(rusqlite::Error::InvalidQuery)?;
     }
     Ok(lanes)
@@ -9208,6 +9232,7 @@ where
                 && a.net(&host.id)
                 && !host.skips(repo)
                 && crate::sh::accepts(host, &tier)
+                && crate::resources::host_capacity(a, &host.id, host.ln).0 > 0
         })
         .collect();
     if hosts.is_empty() {
@@ -9342,8 +9367,9 @@ fn hn(a: &Ax) -> rusqlite::Result<i64> {
             if host.ln < 0 {
                 return Err(rusqlite::Error::InvalidQuery);
             }
+            let effective = crate::resources::host_capacity(a, &host.id, host.ln).0;
             total
-                .checked_add(host.ln)
+                .checked_add(effective)
                 .ok_or(rusqlite::Error::InvalidQuery)
         })?;
     if cap == 0 || l == 0 {
@@ -9367,11 +9393,15 @@ fn hn(a: &Ax) -> rusqlite::Result<i64> {
     )?;
     for row in ready_fixes {
         let (id, repo) = hunter_fix_identity(&row)?;
-        if locked.contains(&id) || row["pinned"] == 1 {
+        if locked.contains(&id) {
             uncovered_fixes = uncovered_fixes.checked_add(1).ok_or(rusqlite::Error::InvalidQuery)?;
             continue;
         }
         if row["st"] == "ready" && !a.db.schedule_eligible(id, repo, at)? {
+            continue;
+        }
+        if row["pinned"] == 1 {
+            uncovered_fixes = uncovered_fixes.checked_add(1).ok_or(rusqlite::Error::InvalidQuery)?;
             continue;
         }
         let entry = match by_repo.entry(repo.to_owned()) {
@@ -9403,10 +9433,31 @@ fn hn(a: &Ax) -> rusqlite::Result<i64> {
             uncovered_fixes = uncovered_fixes.checked_add(1).ok_or(rusqlite::Error::InvalidQuery)?;
         }
     }
-    let active_rechecks = a.db.try_n(
-        "select count(*) from jobs j join rp r on r.full=j.repo where j.kind='mergecheck' and j.st not in ('done','drop','park') and r.on_=1",
+    let rechecks = a.db.try_all(
+        "select j.id,j.repo,j.st,r.on_,r.ci,
+         (json_type(j.d,'$.rs')='true' or json_type(j.d,'$.rp')='true') pinned
+         from jobs j left join rp r on r.full=j.repo
+         where j.kind='mergecheck' and j.st not in ('done','drop','park')",
         pa![],
     )?;
+    let mut active_rechecks = 0_i64;
+    for row in rechecks {
+        let (id, repo) = hunter_fix_identity(&row)?;
+        let ready = row["st"] == "ready" || row["st"] == "submit";
+        if locked.contains(&id)
+            || (row["on_"] == 1
+                && (!ready
+                    || (a.db.schedule_eligible(id, repo, at)?
+                        && (row["st"] == "submit"
+                            || row["pinned"] == 1
+                            || (row["ci"].as_str().is_some_and(|ci| !ci.trim().is_empty())
+                                && bl(a, repo)? > 0)))))
+        {
+            active_rechecks = active_rechecks
+                .checked_add(1)
+                .ok_or(rusqlite::Error::InvalidQuery)?;
+        }
+    }
     if uncovered_fixes < 0 || active_rechecks < 0 {
         return Err(rusqlite::Error::InvalidQuery);
     }
