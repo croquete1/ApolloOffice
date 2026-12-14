@@ -1,6 +1,7 @@
 """Compare validated process-local counters without inventing exact deltas."""
 
 MAX_U64 = 2**64 - 1
+GH_COUNTERS = ("attempts", "api_attempts", "paginated_api_attempts", "completed", "spawned", "failed")
 
 
 def comparable_delta(previous, current, keys):

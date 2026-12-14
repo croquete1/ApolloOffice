@@ -5,8 +5,8 @@ from operational_pagination import PaginationObservations, page_delta, project_p
 
 
 def cli(generation="a" * 32):
-    return {"generation": generation, "paginated_api_attempts": 20,
-            "spawned": 20, "completed": 20, "failed": 2}
+    return {"generation": generation, "attempts": 20, "api_attempts": 20,
+            "paginated_api_attempts": 20, "spawned": 20, "completed": 20, "failed": 2}
 
 
 def pages(streams=2, documents=5, rejected=1):
@@ -48,6 +48,26 @@ class PaginationTests(unittest.TestCase):
         self.assertEqual(result["observed_delta"], pages(2, 6, 1))
         self.assertFalse(result["counts_http_requests"])
         self.assertNotIn("a" * 32, json.dumps(result))
+
+    def test_cli_authority_discontinuity_rejects_page_delta(self):
+        for before, after in ((cli(), {**cli(), "failed": 1}),
+                              (cli(), {**cli(), "attempts": 2**64 - 1}),
+                              ({**cli(), "attempts": 21},
+                               {**cli(), "attempts": 21, "api_attempts": 21})):
+            with self.subTest(before=before, after=after):
+                tracker = PaginationObservations()
+                tracker.observe(pages(), before)
+                tracker.observe(pages(3, 8, 2), after)
+                result = tracker.report(2)
+                self.assertEqual(result["valid_samples"], 2)
+                self.assertEqual(result["discontinuities"], 1)
+                self.assertIsNone(result["observed_delta"])
+
+    def test_late_parser_completion_does_not_require_new_cli_attempt(self):
+        tracker = PaginationObservations()
+        tracker.observe(pages(), cli())
+        tracker.observe(pages(3, 8, 2), cli())
+        self.assertEqual(tracker.report(2)["observed_delta"], pages(1, 3, 1))
 
     def test_absence_is_not_zero_requests(self):
         tracker = PaginationObservations()

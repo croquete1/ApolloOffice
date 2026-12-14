@@ -1,7 +1,8 @@
 """Count parsed CLI page documents, not HTTP requests or complete inventories."""
 
+from operational_counters import GH_COUNTERS, MAX_U64, comparable_delta
+
 KEYS = ("parsed_streams", "parsed_page_documents", "rejected_streams")
-MAX_U64 = 2**64 - 1
 
 
 def project_pagination(value, cli):
@@ -36,6 +37,7 @@ def page_delta(previous, current):
 class PaginationObservations:
     def __init__(self):
         self.previous = None
+        self.previous_cli = None
         self.samples = self.intervals = self.discontinuities = 0
         self.total = dict.fromkeys(KEYS, 0)
 
@@ -43,11 +45,13 @@ class PaginationObservations:
         projected = project_pagination(value, cli)
         if projected is None:
             self.previous = None
+            self.previous_cli = None
             return
         self.samples += 1
         current = (cli["generation"], projected)
         if self.previous is not None:
-            delta = page_delta(self.previous, current)
+            authority = comparable_delta(self.previous_cli, cli, GH_COUNTERS)
+            delta = page_delta(self.previous, current) if authority is not None else None
             if delta is None:
                 self.discontinuities += 1
             else:
@@ -55,6 +59,7 @@ class PaginationObservations:
                 for key in KEYS:
                     self.total[key] += delta[key]
         self.previous = current
+        self.previous_cli = dict(cli)
 
     def report(self, successful):
         return {"valid_samples": self.samples,

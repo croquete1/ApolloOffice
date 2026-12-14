@@ -15,6 +15,7 @@ import uuid
 import warnings
 from pathlib import Path
 
+from operational_counters import GH_COUNTERS
 from operational_deadline import request_deadline
 from operational_json import loads
 from operational_pagination import project_pagination
@@ -41,8 +42,6 @@ def version(value):
     # Accept only bounded numeric release versions, never arbitrary strings.
     return value if isinstance(value, str) and re.fullmatch(r"[0-9]{1,6}\.[0-9]{1,6}\.[0-9]{1,6}", value) else None
 
-
-GH_COUNTERS = ("attempts", "api_attempts", "paginated_api_attempts", "completed", "spawned", "failed")
 
 
 def gh_observation(value):

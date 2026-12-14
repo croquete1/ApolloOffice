@@ -3405,7 +3405,8 @@ mod tests {
             let result = super::api_pages(output);
             counters.record_pagination(result.as_ref().ok().map(|(_, pages)| *pages));
         }
-        let result = super::counted_pages(r#"{"total_count":0,"check_runs":[]}"#, "check_runs", None);
+        let result =
+            super::counted_pages(r#"{"total_count":0,"check_runs":[]}"#, "check_runs", None);
         counters.record_pagination(result.as_ref().ok().map(|(_, pages)| *pages));
         assert_eq!(counters.parsed_streams, 3);
         assert_eq!(counters.parsed_page_documents, 4);
