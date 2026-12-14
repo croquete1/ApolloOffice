@@ -9221,17 +9221,38 @@ fn idle_ci_paused(a: &Ax) -> bool {
 // Queue intake uses bl(), so an empty queue cannot otherwise reach red().
 // Probe at most one host scope per repository per periodic pass; existing
 // ready/submit jobs retain their normal picker-driven recovery path.
-const IDLE_CI_NO_PICKER: &str = "not exists(
-    select 1 from jobs j left join job_schedule s on s.job=j.id
-    where j.repo=rp.full and j.st='ready'
-      and json_type(j.d,'$.rs') is not 'true'
-      and json_type(j.d,'$.rp') is not 'true'
-      and (j.kind<>'hunt' or json_type(j.d,'$.hunter_result') is null)
-      and coalesce(s.retry_after,0)<=?1
-      and not exists(select 1 from job_dependencies dep
-        where dep.job=j.id and not exists(select 1 from jobs prior join prs p
-          on p.repo=prior.repo and p.num=prior.pr
-          where prior.id=dep.prerequisite and prior.st='done' and p.st='merged')))";
+// A ready row is not necessarily a job that can reach red() in pick().
+// Check durable scheduling and the repo-wide live gates without dispatching
+// a provider or reserving a lane. A malformed inventory is a repo-local error.
+fn idle_ci_has_picker_candidate(a: &Ax, repo: &str, at: i64) -> rusqlite::Result<bool> {
+    let rows = a.db.try_all(
+        "select j.id,j.kind,j.d from jobs j left join job_schedule s on s.job=j.id
+         where j.repo=?1 and j.st='ready' and coalesce(s.retry_after,0)<=?2
+         and not exists(select 1 from job_dependencies dep
+           where dep.job=j.id and not exists(select 1 from jobs prior join prs p
+             on p.repo=prior.repo and p.num=prior.pr
+             where prior.id=dep.prerequisite and prior.st='done' and p.st='merged'))",
+        pa![repo.to_string(),at],
+    )?;
+    let assigned = a.lk.lock().unwrap().clone();
+    for row in rows {
+        let id = row["id"].as_i64().ok_or(rusqlite::Error::InvalidQuery)?;
+        let d = &row["d"];
+        if d["rs"] == true || d["rp"] == true || assigned.contains(&id) {
+            continue;
+        }
+        if row["kind"] == "hunt"
+            && (d.get("hunter_result").is_some() || a.hold("hunter")
+                || crate::hunt_health::blocked(a, repo) || a.hunter_quota_blocked())
+        {
+            continue;
+        }
+        if crate::ai::rbud(a, Some(id)).is_none() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
 
 async fn refresh_idle_ci_with<F, Fut>(a: &Ax, repo: &str, pass: usize, remote: F) -> bool
 where
@@ -9241,11 +9262,12 @@ where
     if idle_ci_paused(a)
         || !matches!(
             a.db.try_n(
-                &format!("select count(*) from rp where full=?2 and on_=1 and trim(ci)<>'' and {IDLE_CI_NO_PICKER}"),
-                pa![now(), repo.to_string()],
+                "select count(*) from rp where full=? and on_=1 and trim(ci)<>''",
+                pa![repo.to_string()],
             ),
             Ok(1)
         )
+        || !matches!(idle_ci_has_picker_candidate(a, repo, now()), Ok(false))
         || !matches!(bl(a, repo), Ok(0))
     {
         return false;
@@ -9295,18 +9317,22 @@ where
 
 fn idle_ci_candidates(a: &Ax) -> rusqlite::Result<Vec<String>> {
     let rows = a.db.try_all(
-        &format!("select full,exists(select 1 from kv where k='cired:'||rp.full
+        "select full,exists(select 1 from kv where k='cired:'||rp.full
           or (k>='cired:'||rp.full||'@' and k<'cired:'||rp.full||'A')) held
-         from rp where on_=1 and trim(ci)<>'' and {IDLE_CI_NO_PICKER}
-         order by full"),
-        pa![now()],
+         from rp where on_=1 and trim(ci)<>'' order by full",
+        pa![],
     )?;
     let mut candidates = Vec::new();
     for row in rows {
         let repo = row["full"].as_str().filter(|repo| !repo.trim().is_empty())
             .ok_or(rusqlite::Error::InvalidQuery)?;
-        if row["held"] == 1 || ci_storage_pending(a, repo) {
-            candidates.push(repo.to_owned());
+        if row["held"] != 1 && !ci_storage_pending(a, repo) {
+            continue;
+        }
+        match idle_ci_has_picker_candidate(a, repo, now()) {
+            Ok(false) => candidates.push(repo.to_owned()),
+            Ok(true) => {}
+            Err(error) => eprintln!("idle CI picker inventory unavailable for {repo}: {error}"),
         }
     }
     Ok(candidates)
@@ -9330,6 +9356,20 @@ fn idle_ci_inventory_omits_healthy_repositories_but_keeps_pending_holds() {
     assert_eq!(idle_ci_candidates(&a).unwrap(),vec!["o/global","o/pending","o/queued","o/scoped"]);
     a.db.run("insert into prs(repo,num,st) values('o/queued',42,'merged')",pa![]);
     assert!(a.db.schedule_eligible(queued,"o/queued",now()).unwrap());
+    assert_eq!(idle_ci_candidates(&a).unwrap(),vec!["o/global","o/pending","o/scoped"]);
+    // A scheduled ready job with no provider budget cannot reach red().
+    a.db.run("update rp set bud=1 where full='o/queued'",pa![]);
+    a.db.run("insert into cost(day,repo,sub,usd) values(?,'o/queued',0,1.0)",pa![crate::db::day()]);
+    assert!(crate::ai::rbud(&a,Some(queued)).is_some());
+    assert!(idle_ci_candidates(&a).unwrap().contains(&"o/queued".to_owned()));
+    a.db.run("update rp set bud=0 where full='o/queued'",pa![]);
+    a.lk.lock().unwrap().insert(queued);
+    assert!(idle_ci_candidates(&a).unwrap().contains(&"o/queued".to_owned()));
+    a.lk.lock().unwrap().remove(&queued);
+    assert!(!idle_ci_candidates(&a).unwrap().contains(&"o/queued".to_owned()));
+    // A malformed ready job in one held repo must not abort the others.
+    a.db.run("update jobs set d='not-json' where id=?",pa![queued]);
+    assert!(idle_ci_has_picker_candidate(&a,"o/queued",now()).is_err());
     assert_eq!(idle_ci_candidates(&a).unwrap(),vec!["o/global","o/pending","o/scoped"]);
     a.db.kd("cired:o/global");
     assert_eq!(idle_ci_candidates(&a).unwrap(),vec!["o/pending","o/scoped"]);
@@ -9747,6 +9787,14 @@ async fn empty_queue_ci_recovery_reuses_only_current_scoped_head_proof() {
     })
     .await);
     let id = a.db.n("select id from jobs where kind='hunt'", pa![]);
+    // Hunter-only pause does not forbid a read-only CI HEAD observation.
+    a.lv.lock().unwrap().w.get_mut("hunter").unwrap().hold = true;
+    assert!(idle_ci_candidates(&a).unwrap().contains(&"o/r".to_owned()));
+    assert!(refresh_idle_ci_with(&a, "o/r", 0, || std::future::ready(head.clone())).await);
+    assert!(!a.lk.lock().unwrap().contains(&id));
+    assert_eq!(a.db.jg(id).unwrap().st, "ready");
+    a.lv.lock().unwrap().w.get_mut("hunter").unwrap().hold = false;
+    crate::gh::begin_head_observation(&a, "o/r");
     // A ready job in cooldown cannot reach red() in pick. Recovery must
     // still observe the new HEAD without admitting or changing that job.
     a.db.run("insert into job_schedule(job,retry_after) values(?,?) on conflict(job) do update set retry_after=excluded.retry_after",pa![id,now()+60_000]);
