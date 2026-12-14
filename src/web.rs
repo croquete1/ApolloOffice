@@ -1454,14 +1454,14 @@ fn idle_queue_reason_distinguishes_common_mixed_and_unknown_blocks() {
 }
 
 // Compute the three delivery counters against one SQLite snapshot. Keep the
-// legacy per-counter reads on errors so a malformed merged PR cannot erase
-// otherwise valid published/open counts.
+// independent per-counter reads for query errors. Invalid target metadata
+// is excluded per PR, without erasing confirmed merges.
 fn delivery_counts(db: &crate::db::Db) -> Value {
     let combined = db.try_all(
         "select count(distinct case when j.pr>0 then p.repo || '#' || p.num end) published_fixes,
          count(distinct case when p.st='open' then p.repo || '#' || p.num end) open_fixes,
-         count(distinct case when p.st='merged' then case
-           when coalesce(json_extract(p.d,'$.default_branch'),'')<>'' and json_extract(p.d,'$.base')=json_extract(p.d,'$.default_branch')
+         count(distinct case when p.st='merged' and typeof(p.d)='text' and json_valid(p.d) then case
+           when json_type(p.d)='object' and json_type(p.d,'$.base')='text' and json_type(p.d,'$.default_branch')='text' and trim(json_extract(p.d,'$.base'))<>'' and trim(json_extract(p.d,'$.default_branch'))<>'' and (select count(*) from json_each(p.d) where key='base')=1 and (select count(*) from json_each(p.d) where key='default_branch')=1 and json_extract(p.d,'$.base')=json_extract(p.d,'$.default_branch')
            then p.repo || '#' || p.num end end) merged_fixes
          from jobs j join prs p on p.repo=j.repo and p.num=j.pr where j.kind='fix' and j.st='done'",
         pa![],
@@ -1472,7 +1472,7 @@ fn delivery_counts(db: &crate::db::Db) -> Value {
     json!({
         "published_fixes": db.n("select count(distinct p.repo || '#' || p.num) from jobs j join prs p on p.repo=j.repo and p.num=j.pr where j.kind='fix' and j.st='done' and j.pr>0", pa![]),
         "open_fixes": db.n("select count(distinct p.repo || '#' || p.num) from jobs j join prs p on p.repo=j.repo and p.num=j.pr where j.kind='fix' and j.st='done' and p.st='open'", pa![]),
-        "merged_fixes": db.n("select count(distinct p.repo || '#' || p.num) from jobs j join prs p on p.repo=j.repo and p.num=j.pr where j.kind='fix' and j.st='done' and p.st='merged' and coalesce(json_extract(p.d,'$.default_branch'),'')<>'' and json_extract(p.d,'$.base')=json_extract(p.d,'$.default_branch')", pa![])
+        "merged_fixes": db.n("select count(distinct p.repo || '#' || p.num) from jobs j join prs p on p.repo=j.repo and p.num=j.pr where j.kind='fix' and j.st='done' and p.st='merged' and case when typeof(p.d)='text' and json_valid(p.d) then json_type(p.d)='object' and json_type(p.d,'$.base')='text' and json_type(p.d,'$.default_branch')='text' and trim(json_extract(p.d,'$.base'))<>'' and trim(json_extract(p.d,'$.default_branch'))<>'' and (select count(*) from json_each(p.d) where key='base')=1 and (select count(*) from json_each(p.d) where key='default_branch')=1 and json_extract(p.d,'$.base')=json_extract(p.d,'$.default_branch') else 0 end", pa![])
     })
 }
 
@@ -7160,14 +7160,28 @@ mod t {
             pa![],
         );
         assert_eq!(delivery_counts(&a.db), observed["delivery"]);
-        // Preserve the independent counters if merged metadata is corrupt.
+        // An invalid target must not erase a separate confirmed merge or
+        // inflate it through SQLite's permissive JSON extraction.
+        for metadata in [
+            "not-json",
+            r#"{"base":1,"default_branch":1}"#,
+            r#"{"base":"main","base":"release","default_branch":"main"}"#,
+            r#"{"base":"main","default_branch":"main","default_branch":"release"}"#,
+            r#"{"base":" ","default_branch":" "}"#,
+        ] {
+            a.db.run(
+                "update prs set d=? where repo='o/r' and num=201",
+                pa![metadata],
+            );
+            assert_eq!(delivery_counts(&a.db), observed["delivery"]);
+        }
         a.db.run(
-            "update prs set d='not-json' where repo='o/r' and num=201",
-            pa![],
+            "update prs set d=? where repo='o/r' and num=201",
+            pa![r#"{"base":"main","default_branch":"main"}"#],
         );
         assert_eq!(
             delivery_counts(&a.db),
-            json!({"published_fixes":3,"open_fixes":1,"merged_fixes":0})
+            json!({"published_fixes":3,"open_fixes":1,"merged_fixes":2})
         );
         a.db.run("delete from jobs", pa![]);
         assert_eq!(

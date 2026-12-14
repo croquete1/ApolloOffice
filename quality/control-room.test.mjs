@@ -41,7 +41,7 @@ test("integrated fixes count merged PRs on the tracked default branch", () => {
   const backend = read("src/web.rs");
   const watcher = read("src/wk.rs");
   assert.match(backend, /"delivery": delivery_counts\(&a\.db\)/);
-  assert.match(backend, /count\(distinct case when p\.st=\x27merged\x27 then case[\s\S]*?end end\) merged_fixes/);
+  assert.match(backend, /count\(distinct case when p\.st=\x27merged\x27 and typeof\(p\.d\)=\x27text\x27 and json_valid\(p\.d\) then case[\s\S]*?end end\) merged_fixes/);
   assert.match(backend, /json_extract\(p\.d,'\$\.base'\)=json_extract\(p\.d,'\$\.default_branch'\)/);
   assert.match(watcher, /repo_default_branch/);
   assert.match(watcher, /crate::gh::meta/);
