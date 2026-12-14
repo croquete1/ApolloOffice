@@ -9221,6 +9221,39 @@ fn idle_ci_paused(a: &Ax) -> bool {
 // Queue intake uses bl(), so an empty queue cannot otherwise reach red().
 // Probe at most one host scope per repository per periodic pass; existing
 // ready/submit jobs retain their normal picker-driven recovery path.
+// A ready row is not necessarily a job that can reach red() in pick().
+// Check durable scheduling and the repo-wide live gates without dispatching
+// a provider or reserving a lane. A malformed inventory is a repo-local error.
+fn idle_ci_has_picker_candidate(a: &Ax, repo: &str, at: i64) -> rusqlite::Result<bool> {
+    let rows = a.db.try_all(
+        "select j.id,j.kind,j.d from jobs j left join job_schedule s on s.job=j.id
+         where j.repo=?1 and j.st='ready' and coalesce(s.retry_after,0)<=?2
+         and not exists(select 1 from job_dependencies dep
+           where dep.job=j.id and not exists(select 1 from jobs prior join prs p
+             on p.repo=prior.repo and p.num=prior.pr
+             where prior.id=dep.prerequisite and prior.st='done' and p.st='merged'))",
+        pa![repo.to_string(),at],
+    )?;
+    let assigned = a.lk.lock().unwrap().clone();
+    for row in rows {
+        let id = row["id"].as_i64().ok_or(rusqlite::Error::InvalidQuery)?;
+        let d = &row["d"];
+        if d["rs"] == true || d["rp"] == true || assigned.contains(&id) {
+            continue;
+        }
+        if row["kind"] == "hunt"
+            && (d.get("hunter_result").is_some() || a.hold("hunter")
+                || crate::hunt_health::blocked(a, repo) || a.hunter_quota_blocked())
+        {
+            continue;
+        }
+        if crate::ai::rbud(a, Some(id)).is_none() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 async fn refresh_idle_ci_with<F, Fut>(a: &Ax, repo: &str, pass: usize, remote: F) -> bool
 where
     F: FnOnce() -> Fut,
@@ -9229,11 +9262,12 @@ where
     if idle_ci_paused(a)
         || !matches!(
             a.db.try_n(
-                "select count(*) from rp where full=? and on_=1 and trim(ci)<>'' and not exists(select 1 from jobs where repo=rp.full and st in ('ready','submit'))",
+                "select count(*) from rp where full=? and on_=1 and trim(ci)<>''",
                 pa![repo.to_string()],
             ),
             Ok(1)
         )
+        || !matches!(idle_ci_has_picker_candidate(a, repo, now()), Ok(false))
         || !matches!(bl(a, repo), Ok(0))
     {
         return false;
@@ -9285,17 +9319,20 @@ fn idle_ci_candidates(a: &Ax) -> rusqlite::Result<Vec<String>> {
     let rows = a.db.try_all(
         "select full,exists(select 1 from kv where k='cired:'||rp.full
           or (k>='cired:'||rp.full||'@' and k<'cired:'||rp.full||'A')) held
-         from rp where on_=1 and trim(ci)<>'' and not exists(
-           select 1 from jobs where repo=rp.full and st in ('ready','submit'))
-         order by full",
+         from rp where on_=1 and trim(ci)<>'' order by full",
         pa![],
     )?;
     let mut candidates = Vec::new();
     for row in rows {
         let repo = row["full"].as_str().filter(|repo| !repo.trim().is_empty())
             .ok_or(rusqlite::Error::InvalidQuery)?;
-        if row["held"] == 1 || ci_storage_pending(a, repo) {
-            candidates.push(repo.to_owned());
+        if row["held"] != 1 && !ci_storage_pending(a, repo) {
+            continue;
+        }
+        match idle_ci_has_picker_candidate(a, repo, now()) {
+            Ok(false) => candidates.push(repo.to_owned()),
+            Ok(true) => {}
+            Err(error) => eprintln!("idle CI picker inventory unavailable for {repo}: {error}"),
         }
     }
     Ok(candidates)
@@ -9311,7 +9348,28 @@ fn idle_ci_inventory_omits_healthy_repositories_but_keeps_pending_holds() {
         a.db.ks(key,&json!({"sha":"a".repeat(40)}));
     }
     a.pending_ci_holds.lock().unwrap().insert(("o/pending".into(),String::new()),json!({"sha":"a".repeat(40)}));
-    a.db.jnew("o/queued",1,"fix","","","ready","",json!({}),None,0.0);
+    let queued = a.db.jnew("o/queued",1,"fix","","","ready","",json!({}),None,0.0);
+    assert_eq!(idle_ci_candidates(&a).unwrap(),vec!["o/global","o/pending","o/scoped"]);
+    let prior = a.db.jnew("o/queued",2,"fix","","","done","",json!({}),Some(42),0.0);
+    a.db.run("insert into job_dependencies(job,prerequisite) values(?,?)",pa![queued,prior]);
+    assert!(!a.db.schedule_eligible(queued,"o/queued",now()).unwrap());
+    assert_eq!(idle_ci_candidates(&a).unwrap(),vec!["o/global","o/pending","o/queued","o/scoped"]);
+    a.db.run("insert into prs(repo,num,st) values('o/queued',42,'merged')",pa![]);
+    assert!(a.db.schedule_eligible(queued,"o/queued",now()).unwrap());
+    assert_eq!(idle_ci_candidates(&a).unwrap(),vec!["o/global","o/pending","o/scoped"]);
+    // A scheduled ready job with no provider budget cannot reach red().
+    a.db.run("update rp set bud=1 where full='o/queued'",pa![]);
+    a.db.run("insert into cost(day,repo,sub,usd) values(?,'o/queued',0,1.0)",pa![crate::db::day()]);
+    assert!(crate::ai::rbud(&a,Some(queued)).is_some());
+    assert!(idle_ci_candidates(&a).unwrap().contains(&"o/queued".to_owned()));
+    a.db.run("update rp set bud=0 where full='o/queued'",pa![]);
+    a.lk.lock().unwrap().insert(queued);
+    assert!(idle_ci_candidates(&a).unwrap().contains(&"o/queued".to_owned()));
+    a.lk.lock().unwrap().remove(&queued);
+    assert!(!idle_ci_candidates(&a).unwrap().contains(&"o/queued".to_owned()));
+    // A malformed ready job in one held repo must not abort the others.
+    a.db.run("update jobs set d='not-json' where id=?",pa![queued]);
+    assert!(idle_ci_has_picker_candidate(&a,"o/queued",now()).is_err());
     assert_eq!(idle_ci_candidates(&a).unwrap(),vec!["o/global","o/pending","o/scoped"]);
     a.db.kd("cired:o/global");
     assert_eq!(idle_ci_candidates(&a).unwrap(),vec!["o/pending","o/scoped"]);
@@ -9729,6 +9787,22 @@ async fn empty_queue_ci_recovery_reuses_only_current_scoped_head_proof() {
     })
     .await);
     let id = a.db.n("select id from jobs where kind='hunt'", pa![]);
+    // Hunter-only pause does not forbid a read-only CI HEAD observation.
+    a.lv.lock().unwrap().w.get_mut("hunter").unwrap().hold = true;
+    assert!(idle_ci_candidates(&a).unwrap().contains(&"o/r".to_owned()));
+    assert!(refresh_idle_ci_with(&a, "o/r", 0, || std::future::ready(head.clone())).await);
+    assert!(!a.lk.lock().unwrap().contains(&id));
+    assert_eq!(a.db.jg(id).unwrap().st, "ready");
+    a.lv.lock().unwrap().w.get_mut("hunter").unwrap().hold = false;
+    crate::gh::begin_head_observation(&a, "o/r");
+    // A ready job in cooldown cannot reach red() in pick. Recovery must
+    // still observe the new HEAD without admitting or changing that job.
+    a.db.run("insert into job_schedule(job,retry_after) values(?,?) on conflict(job) do update set retry_after=excluded.retry_after",pa![id,now()+60_000]);
+    assert!(idle_ci_candidates(&a).unwrap().contains(&"o/r".to_owned()));
+    assert!(refresh_idle_ci_with(&a, "o/r", 0, || std::future::ready(head.clone())).await);
+    assert!(!admit(&a, "o/r", "local", id));
+    a.db.run("update job_schedule set retry_after=0 where job=?",pa![id]);
+    crate::gh::begin_head_observation(&a, "o/r");
     assert!(!admit(&a, "o/r", "local", id));
     assert!(!red_with(&a, "o/r", "local", || std::future::ready(head.clone())).await);
     assert!(admit(&a, "o/r", "local", id));
@@ -10093,8 +10167,56 @@ fn settle_hunter_results(a: &Ax) -> rusqlite::Result<usize> {
     Ok(settled)
 }
 
+struct DockerEnsureRetry {
+    host: crate::sh::Ho,
+    failures: u32,
+    until: std::time::Instant,
+}
+
+type DockerEnsureRetries = std::collections::HashMap<String, DockerEnsureRetry>;
+
+fn docker_retry_ready(retries: &DockerEnsureRetries, host: &crate::sh::Ho, at: std::time::Instant) -> bool {
+    retries.get(&host.id).is_none_or(|retry| retry.host != *host || retry.until <= at)
+}
+
+fn docker_retry_failed(retries: &mut DockerEnsureRetries, host: &crate::sh::Ho, at: std::time::Instant) {
+    let failures = retries.get(&host.id).filter(|retry| retry.host == *host)
+        .map_or(1, |retry| retry.failures.saturating_add(1));
+    let seconds = (30_u64 << failures.saturating_sub(1).min(4)).min(300);
+    retries.insert(host.id.clone(), DockerEnsureRetry {
+        host: host.clone(), failures, until: at + std::time::Duration::from_secs(seconds),
+    });
+}
+
+#[cfg(test)]
+#[test]
+fn docker_ensure_backoff_is_bounded_and_isolated_by_configuration() {
+    let db = crate::db::Db::mem();
+    db.run("insert into hs(id,ln,dk,on_) values('local',1,1,1),('other',1,1,1)",pa![]);
+    let a = std::sync::Arc::new(crate::app::App::new(db,std::env::temp_dir(),1,"x".into()));
+    let host = ho(&a,"local").unwrap();
+    let mut other = host.clone();
+    other.id = "other".into();
+    let mut retries = DockerEnsureRetries::new();
+    let at = std::time::Instant::now();
+    for seconds in [30,60,120,240,300,300] {
+        docker_retry_failed(&mut retries,&host,at);
+        assert!(!docker_retry_ready(&retries,&host,at+std::time::Duration::from_secs(seconds-1)));
+        assert!(docker_retry_ready(&retries,&host,at+std::time::Duration::from_secs(seconds)));
+        assert!(docker_retry_ready(&retries,&other,at));
+    }
+    let mut changed = host.clone();
+    changed.ln += 1;
+    assert!(docker_retry_ready(&retries,&changed,at));
+    docker_retry_failed(&mut retries,&changed,at);
+    assert!(docker_retry_ready(&retries,&changed,at+std::time::Duration::from_secs(30)));
+    retries.remove(&host.id);
+    assert!(docker_retry_ready(&retries,&host,at));
+}
+
 pub async fn lanes(a: Ax) {
     tokio::spawn(refresh_idle_ci_loop(a.clone()));
+    let docker_retries = std::sync::Arc::new(std::sync::Mutex::new(DockerEnsureRetries::new()));
     loop {
         let wake = crate::app::SCHEDULE_WAKE.notified();
         tokio::pin!(wake);
@@ -10110,6 +10232,9 @@ pub async fn lanes(a: Ax) {
                 continue;
             }
             if x.dk && !docker_host_ensured(&a, &x) {
+                if !docker_retry_ready(&docker_retries.lock().unwrap(), &x, std::time::Instant::now()) {
+                    continue;
+                }
                 let preparing = {
                     let _transition = a.update_transition.lock().unwrap();
                     let current = ho(&a, &x.id);
@@ -10133,15 +10258,24 @@ pub async fn lanes(a: Ax) {
                     }
                 };
                 if preparing {
-                    let (a2, expected) = (a.clone(), x.clone());
+                    let (a2, expected, retries) = (a.clone(), x.clone(), docker_retries.clone());
                     tokio::spawn(async move {
                         let id = expected.id.clone();
                         a2.say("ci", &format!("[{id}] preparing the build container"), None);
-                        match crate::sh::ensure_configured(&a2, &expected).await {
-                            Ok(()) => {
-                                record_docker_host_ensured(&a2, &expected);
+                        let success = match crate::sh::ensure_configured(&a2, &expected).await {
+                            Ok(()) => record_docker_host_ensured(&a2, &expected),
+                            Err(m) => {
+                                a2.say("ci", &format!("[{id}] machine not ready: {m}"), None);
+                                false
                             }
-                            Err(m) => a2.say("ci", &format!("[{id}] machine not ready: {m}"), None),
+                        };
+                        {
+                            let mut retries = retries.lock().unwrap();
+                            if success {
+                                retries.remove(&id);
+                            } else {
+                                docker_retry_failed(&mut retries, &expected, std::time::Instant::now());
+                            }
                         }
                         let mut in_progress = a2.host_ing.lock().unwrap();
                         if in_progress.get(&id) == Some(&expected) {

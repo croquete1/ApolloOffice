@@ -82,7 +82,12 @@ test("fix jobs outrank hunts and capacity is reserved for pending fixes", () => 
 test("GitHub issue intake uses full paginated listing and atomic snapshot", () => {
   const scout = workers.slice(workers.indexOf("async fn scout1("), workers.indexOf("pub async fn scout("));
   assert.match(scout, /let scan_started = now\(\);\s*let ticket = match a\.db\.begin_issue_scan\(&r\)/);
-  assert.ok(scout.indexOf("begin_issue_scan(&r)") < scout.indexOf("crate::gh::open_issues(&r).await"));
+  assert.match(scout, /scout1_with\(a, &me, &LiveScoutIo\)\.await/);
+  const transport = workers.slice(workers.indexOf("impl ScoutIo for LiveScoutIo"), workers.indexOf("async fn scout1("));
+  assert.match(transport, /async fn issues\(&self, repo: &str\)[\s\S]*?crate::gh::open_issues\(repo\)\.await/);
+  assert.match(scout, /let is = match io\.issues\(&r\)\.await/);
+  assert.ok(scout.indexOf("begin_issue_scan(&r)") < scout.indexOf("io.issues(&r).await"));
+  assert.ok(scout.indexOf("io.issues(&r).await") < scout.indexOf("replace_issue_snapshot_with_ticket("));
   assert.match(scout, /replace_issue_snapshot_with_ticket\(\s*&r,\s*&is,\s*scan_started,\s*Some\(&ticket\)\s*,?\s*\)/);
   assert.match(scout, /record_issue_scan_failure_with_ticket\(\s*&r,\s*&error,\s*scan_started,\s*Some\(&ticket\)\s*,?\s*\)/);
   assert.doesNotMatch(workers, /const ISSUE_SCAN_LIMIT/);
@@ -93,7 +98,11 @@ test("GitHub issue intake uses full paginated listing and atomic snapshot", () =
 test("idle Scout applies fingerprinted issue deltas and keeps full reconciliation due", () => {
   const scout = workers.slice(workers.indexOf("async fn scout1("), workers.indexOf("pub async fn scout("));
   assert.match(scout, /begin_issue_delta_scan\(&r, now\(\)\)/);
-  assert.match(scout, /crate::gh::issue_deltas_since\(&r, &since\)\.await/);
+  const transport = workers.slice(workers.indexOf("impl ScoutIo for LiveScoutIo"), workers.indexOf("async fn scout1("));
+  assert.match(transport, /async fn deltas\(&self, repo: &str, since: &str\)[\s\S]*?crate::gh::issue_deltas_since\(repo, since\)\.await/);
+  assert.match(scout, /io\.deltas\(&r, &since\)\.await/);
+  assert.ok(scout.indexOf("begin_issue_delta_scan") < scout.indexOf("io.deltas(&r, &since).await"));
+  assert.ok(scout.indexOf("io.deltas(&r, &since).await") < scout.indexOf("apply_issue_delta_with_ticket"));
   assert.match(scout, /apply_issue_delta_with_ticket\(/);
   assert.ok(scout.indexOf("apply_issue_delta_with_ticket") < scout.indexOf("begin_issue_scan(&r)"));
   assert.match(workers, /fn scout_delta_since\(receipt: &Value\)/);

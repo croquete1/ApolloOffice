@@ -40,7 +40,9 @@ test("integrated fixes count merged PRs on the tracked default branch", () => {
   assert.doesNotMatch(modern, /byId\("aoMetricDone"\)\.textContent = formatNum\(totals\.done\)/);
   const backend = read("src/web.rs");
   const watcher = read("src/wk.rs");
-  assert.match(backend, /"merged_fixes": a\.db\.n/);
+  assert.match(backend, /"delivery": delivery_counts\(&a\.db\)/);
+  assert.match(backend, /with linked as \(select distinct repo,pr from jobs where kind='fix' and st='done'\)/);
+  assert.match(backend, /count\(case when p\.st=\x27merged\x27 and typeof\(p\.d\)=\x27text\x27 and json_valid\(p\.d\) then case[\s\S]*?end end\) merged_fixes/);
   assert.match(backend, /json_extract\(p\.d,'\$\.base'\)=json_extract\(p\.d,'\$\.default_branch'\)/);
   assert.match(watcher, /repo_default_branch/);
   assert.match(watcher, /crate::gh::meta/);
