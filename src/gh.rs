@@ -861,7 +861,9 @@ where
     Fut: std::future::Future<Output = Result<Vec<Value>, String>>,
 {
     let unique: std::collections::BTreeSet<_> = numbers.iter().copied().collect();
-    if numbers.is_empty() || numbers.len() > 15 || unique.len() != numbers.len()
+    if numbers.is_empty()
+        || numbers.len() > 15
+        || unique.len() != numbers.len()
         || numbers.iter().any(|number| *number <= 0)
     {
         return Err("Invalid related PR batch".into());
@@ -870,7 +872,10 @@ where
     let before = related_pr_inventory(read(endpoint.clone()).await?)?;
     let mut result = IssueRefs::new();
     for &number in numbers {
-        let timeline = read(format!("repos/{repo}/issues/{number}/timeline?per_page=100")).await;
+        let timeline = read(format!(
+            "repos/{repo}/issues/{number}/timeline?per_page=100"
+        ))
+        .await;
         result.insert(number, timeline.map(timeline_refs));
     }
     let after = related_pr_inventory(read(endpoint).await?)?;
@@ -886,15 +891,18 @@ where
 }
 
 pub(crate) async fn refs_batch(repo: &str, numbers: &[i64]) -> Result<IssueRefs, String> {
-    refs_batch_with(repo, numbers, |endpoint| async move { apip(&endpoint).await }).await
+    refs_batch_with(
+        repo,
+        numbers,
+        |endpoint| async move { apip(&endpoint).await },
+    )
+    .await
 }
 
 #[cfg(test)]
 #[tokio::test]
 async fn scout_related_pr_batch_bounds_inventory_reads_and_rejects_drift() {
-    let row = |body: &str| {
-        json!({"number":42,"state":"open","merged_at":null,"title":"Fixture","body":body,"user":{"login":"owner"}})
-    };
+    let row = |body: &str| json!({"number":42,"state":"open","merged_at":null,"title":"Fixture","body":body,"user":{"login":"owner"}});
     let mut calls = Vec::new();
     let result = refs_batch_with("o/r", &[7, 8, 9], |endpoint| {
         calls.push(endpoint.clone());
@@ -911,7 +919,10 @@ async fn scout_related_pr_batch_bounds_inventory_reads_and_rejects_drift() {
     assert_eq!(calls.len(), 5);
     assert!(calls.first().unwrap().contains("/pulls?"));
     assert_eq!(calls.first(), calls.last());
-    assert_eq!(calls.iter().filter(|url| url.contains("/pulls?")).count(), 2);
+    assert_eq!(
+        calls.iter().filter(|url| url.contains("/pulls?")).count(),
+        2
+    );
     assert_eq!(result[&7].as_ref().unwrap()[0].n, 42);
     assert!(result[&8].is_err());
     assert!(result[&9].as_ref().unwrap().is_empty());

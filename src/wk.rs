@@ -737,11 +737,21 @@ async fn scout1(a: &Ax) -> R<()> {
                     break;
                 }
             }
-            let numbers: Vec<i64> = candidates.iter().map(|issue| issue["number"].as_i64().unwrap_or(0)).collect();
+            let numbers: Vec<i64> = candidates
+                .iter()
+                .map(|issue| issue["number"].as_i64().unwrap_or(0))
+                .collect();
             let mut related = match crate::gh::refs_batch(&r, &numbers).await {
                 Ok(related) => related,
                 Err(error) => {
-                    a.say("scout", &format!("{r}: falha ao verificar lote de PRs relacionadas: {}", crate::sh::head(&error, 180)), None);
+                    a.say(
+                        "scout",
+                        &format!(
+                            "{r}: falha ao verificar lote de PRs relacionadas: {}",
+                            crate::sh::head(&error, 180)
+                        ),
+                        None,
+                    );
                     continue;
                 }
             };
@@ -753,10 +763,24 @@ async fn scout1(a: &Ax) -> R<()> {
                         if crate::gh::live(refs).is_empty() {
                             batch.push(issue.clone());
                         } else {
-                            scout_skip(a, &r, scan_started, issue, "Já existe um pull request relacionado com este issue", true);
+                            scout_skip(
+                                a,
+                                &r,
+                                scan_started,
+                                issue,
+                                "Já existe um pull request relacionado com este issue",
+                                true,
+                            );
                         }
                     }
-                    Some(Err(error)) => a.say("scout", &format!("{r}#{n}: falha ao verificar PRs relacionadas: {}", crate::sh::head(&error, 180)), None),
+                    Some(Err(error)) => a.say(
+                        "scout",
+                        &format!(
+                            "{r}#{n}: falha ao verificar PRs relacionadas: {}",
+                            crate::sh::head(&error, 180)
+                        ),
+                        None,
+                    ),
                     None => eprintln!("Scout related PR observation missing for {r}#{n}"),
                 }
             }
@@ -3600,24 +3624,38 @@ mod t {
     #[test]
     fn scout_local_candidate_combines_history_and_seen_without_authorizing_errors() {
         let a = std::sync::Arc::new(crate::app::App::new(
-            crate::db::Db::mem(), std::env::temp_dir(), 1, "x".into(),
+            crate::db::Db::mem(),
+            std::env::temp_dir(),
+            1,
+            "x".into(),
         ));
         let old = "2026-01-01T00:00:00Z";
         let new = "2026-01-02T00:00:00Z";
-        assert!(scout_local_candidate(&a,"o/r",7,old).unwrap());
-        a.db.run("insert into seen(repo,num,upd) values('o/r',7,?)",pa![old]);
-        assert!(!scout_local_candidate(&a,"o/r",7,old).unwrap());
-        assert!(scout_local_candidate(&a,"o/r",7,new).unwrap());
-        let id = a.db.jnew("o/r",7,"fix","","","ready","",json!({"source_updated_at":old}),None,0.0);
-        assert!(!scout_local_candidate(&a,"o/r",7,new).unwrap());
-        a.db.run("update jobs set st='drop' where id=?",pa![id]);
-        assert!(scout_local_candidate(&a,"o/r",7,new).unwrap());
-        assert!(!scout_local_candidate(&a,"o/r",7,old).unwrap());
-        a.db.run("update jobs set d='{' where id=?",pa![id]);
-        assert!(scout_local_candidate(&a,"o/r",7,new).is_err());
-        assert!(scout_local_candidate(&a,"o/r",8,new).unwrap());
-        a.db.run("drop table seen",pa![]);
-        assert!(scout_local_candidate(&a,"o/r",8,new).is_err());
+        assert!(scout_local_candidate(&a, "o/r", 7, old).unwrap());
+        a.db.run("insert into seen(repo,num,upd) values('o/r',7,?)", pa![old]);
+        assert!(!scout_local_candidate(&a, "o/r", 7, old).unwrap());
+        assert!(scout_local_candidate(&a, "o/r", 7, new).unwrap());
+        let id = a.db.jnew(
+            "o/r",
+            7,
+            "fix",
+            "",
+            "",
+            "ready",
+            "",
+            json!({"source_updated_at":old}),
+            None,
+            0.0,
+        );
+        assert!(!scout_local_candidate(&a, "o/r", 7, new).unwrap());
+        a.db.run("update jobs set st='drop' where id=?", pa![id]);
+        assert!(scout_local_candidate(&a, "o/r", 7, new).unwrap());
+        assert!(!scout_local_candidate(&a, "o/r", 7, old).unwrap());
+        a.db.run("update jobs set d='{' where id=?", pa![id]);
+        assert!(scout_local_candidate(&a, "o/r", 7, new).is_err());
+        assert!(scout_local_candidate(&a, "o/r", 8, new).unwrap());
+        a.db.run("drop table seen", pa![]);
+        assert!(scout_local_candidate(&a, "o/r", 8, new).is_err());
     }
 
     #[test]

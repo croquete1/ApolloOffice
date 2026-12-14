@@ -1,6 +1,9 @@
 # Apollo Office — Roadmap operacional
 
 
+**Validação inicial P2 — #556 (14/12/2026):** consultas SQL de história/seen e seleção de CI verificadas em SQLite isolado (Python standard library): resultados corretos, `EXPLAIN QUERY PLAN` usa `jobs_issue_latest`, chave primária de `seen`, índices de `rp` e `kv` (igualdade/range). Não é benchmark de produção nem execução dos testes Rust. [CI 49298034806](https://github.com/croquete1/ApolloOffice/actions/runs/49298034806) em `2b40e97` encontrou dez hunks de Rustfmt em `gh.rs`/`wk.rs`, aplicados diretamente a partir da saída oficial sem alterar lógica. Novo CI integral exigido; sem toolchain local. #556 em draft, sem merge ou release.
+
+
 **Lote P2 — triagem e I/O (14/12/2026):** P1 #555 integrado `38156f7`, [CI PR 49254475316](https://github.com/croquete1/ApolloOffice/actions/runs/49254475316) e [push 49257646392](https://github.com/croquete1/ApolloOffice/actions/runs/49257646392) verdes, Rust 853/763 aprovados, zero falhas, 9/1 ignorados, Docker/SSH aplicáveis verdes. P2 candidato em branch própria: Scout ordena antes de consultar referências, observa dois inventários completos de PR por lote até 15 em vez de dois por issue, timelines individuais e rejeição de drift/erro mantidas, revalida capacidade antes de referências e modelo. Limite teórico 30→2 inventários completos por lote de 15 (não latência medida), 45→17 operações lógicas com timelines; paginação integral permanece. História/seen em consulta indexada única por issue, cadência em agregado único; recuperação CI filtra candidatos por hold durável ou memória/journal, preservando recuperação picker e sem ignorar falhas de leitura. Testes candidatos de contagem, drift, erro, cooldown/candidatos e falha de SQLite. Sem cache entre lotes ou alteração de gates, sem toolchain local, novo CI integral e pós-merge exigidos; checklist 39/39, 16/16 inalterada. Medir efeitos reais antes de afirmar desempenho local.
 
 
