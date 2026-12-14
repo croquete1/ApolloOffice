@@ -8945,9 +8945,14 @@ fn pick_rank(j: &Value, at: i64) -> (i32, i32, i32, f64, i64, i64) {
     )
 }
 
-const PICK_INVENTORY: &str = "select j.*,s.manual_priority,coalesce(s.retry_after,0) retry_after,coalesce(s.retry_reason,'') retry_reason,
-        coalesce((select max(hist.admitted_at) from job_schedule hist join jobs previous on previous.id=hist.job where previous.repo=j.repo),0) repo_last_admitted
-        from jobs j left join job_schedule s on s.job=j.id where j.st in ('ready','submit') order by j.id";
+// Compute historical fairness once per active repository in the current
+// SQLite snapshot. Admission still revalidates the live job and its gates.
+const PICK_INVENTORY: &str = "with active_repos as (select distinct repo from jobs where st in ('ready','submit')),
+        repo_history as materialized (select active.repo,(select max(hist.admitted_at) from job_schedule hist join jobs previous on previous.id=hist.job where previous.repo=active.repo) last_admitted from active_repos active)
+        select j.*,s.manual_priority,coalesce(s.retry_after,0) retry_after,coalesce(s.retry_reason,'') retry_reason,
+        coalesce(h.last_admitted,0) repo_last_admitted
+        from jobs j left join job_schedule s on s.job=j.id left join repo_history h on h.repo=j.repo
+        where j.st in ('ready','submit') order by j.id";
 
 fn pick_inventory(a: &Ax) -> rusqlite::Result<Vec<Value>> {
     a.db.try_all(PICK_INVENTORY, pa![])
@@ -8970,6 +8975,46 @@ fn pick_order(a: &Ax, c: &mut [Value], at: i64) {
     });
 }
 
+// Read dependency observations in one statement for the exact displayed
+// inventory, not a second selection of ready jobs. This is diagnostic only;
+// the picker still checks the live dependencies at admission.
+fn queue_dependencies(a: &Ax, rows: &[Value]) -> rusqlite::Result<std::collections::BTreeMap<i64, Vec<Value>>> {
+    let mut by_job = std::collections::BTreeMap::<i64, Vec<Value>>::new();
+    if rows.is_empty() {
+        return Ok(by_job);
+    }
+    let ids = rows.iter().map(|row| row["id"].as_i64().ok_or(rusqlite::Error::InvalidQuery)).collect::<rusqlite::Result<Vec<_>>>()?;
+    let dependencies = a.db.try_all(
+        "select d.job,d.prerequisite,coalesce(p.st='merged' and prior.st='done',0) satisfied from json_each(?) ids
+         join job_dependencies d on d.job=ids.value
+         left join jobs prior on prior.id=d.prerequisite left join prs p on p.repo=prior.repo and p.num=prior.pr
+         order by d.job,d.prerequisite", pa![json!(ids).to_string()])?;
+    for row in dependencies {
+        let id = row["job"].as_i64().ok_or(rusqlite::Error::InvalidQuery)?;
+        by_job.entry(id).or_default().push(json!({"prerequisite":row["prerequisite"],"satisfied":row["satisfied"]}));
+    }
+    Ok(by_job)
+}
+
+// Read only the repositories needed by non-pinned jobs. A missing row
+// remains unknown, and database errors remain errors, not an empty config.
+fn queue_repo_configs(a: &Ax, rows: &[Value]) -> rusqlite::Result<std::collections::BTreeMap<String, Vec<Value>>> {
+    let repos = rows.iter().filter(|j| !(j["st"] == "submit" || j["d"]["rs"] == true || j["d"]["rp"] == true))
+        .map(|j| j["repo"].as_str().unwrap_or("")).collect::<BTreeSet<_>>();
+    let mut configs = std::collections::BTreeMap::<String, Vec<Value>>::new();
+    if repos.is_empty() {
+        return Ok(configs);
+    }
+    let found = a.db.try_all(
+        "select rp.full,rp.on_,rp.ci from json_each(?) ids join rp on rp.full=ids.value",
+        pa![json!(repos).to_string()])?;
+    for row in found {
+        let repo = row["full"].as_str().ok_or(rusqlite::Error::InvalidQuery)?.to_owned();
+        configs.entry(repo).or_default().push(json!({"on_":row["on_"],"ci":row["ci"]}));
+    }
+    Ok(configs)
+}
+
 /// F15.2: read-only explanation of the queue in the scheduler's own order.
 /// Remote checks (worker CI state, host skips) are decided at admission and
 /// are reported as such, never guessed.
@@ -8984,6 +9029,8 @@ pub(crate) fn queue_explain(a: &Ax, limit: usize) -> rusqlite::Result<Value> {
     // Durable Hunter results are reconciled locally, never new work (as pick).
     let reconciling = rows.iter().filter(|j| j["kind"] == "hunt" && j["d"].get("hunter_result").is_some()).count();
     rows.retain(|j| !(j["kind"] == "hunt" && j["d"].get("hunter_result").is_some()));
+    let mut dependencies_by_job = queue_dependencies(a, &rows)?;
+    let repo_configs = queue_repo_configs(a, &rows)?;
     let mut next = Value::Null;
     let mut jobs = Vec::new();
     let mut eligible_total = 0usize;
@@ -9004,10 +9051,7 @@ pub(crate) fn queue_explain(a: &Ax, limit: usize) -> rusqlite::Result<Value> {
         if retry_after > at {
             blocked.push(json!({"reason":"retry_cooldown","until":retry_after,"detail":j["retry_reason"]}));
         }
-        let dependencies = a.db.try_all(
-            "select d.prerequisite,coalesce(p.st='merged' and prior.st='done',0) satisfied from job_dependencies d
-             left join jobs prior on prior.id=d.prerequisite left join prs p on p.repo=prior.repo and p.num=prior.pr
-             where d.job=? order by d.prerequisite", pa![id])?;
+        let dependencies = dependencies_by_job.remove(&id).unwrap_or_default();
         let pending: Vec<Value> = dependencies.iter().filter(|x| x["satisfied"] != 1).map(|x| x["prerequisite"].clone()).collect();
         if !pending.is_empty() { blocked.push(json!({"reason":"dependencies_pending","jobs":pending})); }
         if let Some(reason) = crate::ai::rbud(a, Some(id)) { blocked.push(json!({"reason":"budget","detail":reason})); }
@@ -9018,8 +9062,8 @@ pub(crate) fn queue_explain(a: &Ax, limit: usize) -> rusqlite::Result<Value> {
             if a.hunter_quota_blocked() { blocked.push(json!({"reason":"hunter_quota"})); }
         }
         if !pin {
-            let rr = a.db.try_all("select on_,ci from rp where full=?", pa![repo.clone()])?;
-            match rr.as_slice() {
+            let rr = repo_configs.get(&repo).map(Vec::as_slice).unwrap_or_default();
+            match rr {
                 [r] => {
                     if r["on_"] != 1 { blocked.push(json!({"reason":"repository_disabled"})); }
                     if r["ci"].as_str().unwrap_or("").trim().is_empty() { blocked.push(json!({"reason":"repository_without_ci"})); }
