@@ -861,3 +861,10 @@ if __name__ == "__main__":
     profile_scenario(binary)
     quota_policy_scenario(binary)
     report_admission_scenario(binary)
+
+    # Measure real HTTP paths in the same isolated acceptance infrastructure.
+    # No timing threshold: correctness/coverage is mandatory, speed is reported.
+    from benchmark_queue import benchmark
+    measured = benchmark(binary, jobs=100, history=1000, cost_rows=1000,
+                         repos=10, samples=3, rounds=1)
+    print("Queue HTTP benchmark: " + json.dumps(measured, allow_nan=False), flush=True)
