@@ -1280,7 +1280,7 @@ fn timeline_refs(rows: Vec<Value>) -> Result<Vec<Rf>, String> {
 }
 
 pub async fn refs(r: &str, n: i64) -> Result<Vec<Rf>, String> {
-    refs_with(r, n, |endpoint| async move { apip(&endpoint).await }).await
+    refs_with(r, n, |endpoint| async move { observed_api(&endpoint).await }).await
 }
 
 async fn refs_with<F, Fut>(repo: &str, number: i64, mut read: F) -> Result<Vec<Rf>, String>
@@ -1312,6 +1312,32 @@ type IssueRefs = std::collections::BTreeMap<i64, Result<Vec<Rf>, String>>;
 // Wait for each group to finish; never detach work or overlap a group's
 // final inventory observation with the reads it is supposed to bracket.
 const GH_READ_BATCH: usize = 4;
+
+// The Scout and Guard may run simultaneously for several repositories.
+// Share a budget at the transport boundary, not just within each batch.
+// Other gh callers retain their existing policy; this is not a global
+// GitHub rate limiter, nor a count of the HTTP requests inside gh.
+static GH_OBSERVATION_SLOTS: tokio::sync::Semaphore =
+    tokio::sync::Semaphore::const_new(GH_READ_BATCH);
+
+async fn with_observation_slot<T>(
+    slots: &tokio::sync::Semaphore,
+    read: impl std::future::Future<Output = Result<T, String>>,
+) -> Result<T, String> {
+    let _permit = slots
+        .acquire()
+        .await
+        .map_err(|_| "GitHub observation budget closed")?;
+    read.await
+}
+
+async fn observed_api(endpoint: &str) -> Result<Vec<Value>, String> {
+    with_observation_slot(&GH_OBSERVATION_SLOTS, apip(endpoint)).await
+}
+
+async fn observed_detail(endpoint: &str) -> Result<Value, String> {
+    with_observation_slot(&GH_OBSERVATION_SLOTS, ghj(&["api", endpoint], 60)).await
+}
 
 // One bounded, double-observed complete PR inventory per Scout batch.
 // Bracket all individual timelines; a changed inventory invalidates the
@@ -1362,11 +1388,9 @@ where
 }
 
 pub(crate) async fn refs_batch(repo: &str, numbers: &[i64]) -> Result<IssueRefs, String> {
-    refs_batch_with(
-        repo,
-        numbers,
-        |endpoint| async move { apip(&endpoint).await },
-    )
+    refs_batch_with(repo, numbers, |endpoint| async move {
+        observed_api(&endpoint).await
+    })
     .await
 }
 
@@ -1461,6 +1485,61 @@ async fn scout_related_reads_overlap_but_finish_before_inventory_recheck() {
     assert_eq!(timelines.get(), numbers.len());
     assert!(result[&8].is_err());
     assert!(result[&13].as_ref().unwrap().is_empty());
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn shared_observation_budget_limits_concurrent_scout_and_guard_and_recovers() {
+    use std::cell::Cell;
+
+    let slots = tokio::sync::Semaphore::new(GH_READ_BATCH);
+    let active = Cell::new(0);
+    let peak = Cell::new(0);
+    let requests = Cell::new(0);
+    let probe = || async {
+        with_observation_slot(&slots, async {
+            active.set(active.get() + 1);
+            peak.set(peak.get().max(active.get()));
+            requests.set(requests.get() + 1);
+            tokio::task::yield_now().await;
+            active.set(active.get() - 1);
+            Ok(vec![])
+        })
+        .await
+    };
+    let before: std::collections::BTreeMap<i64, Value> =
+        (1..=8).map(|n| (n, json!({"number":n}))).collect();
+    let prior = Value::Null;
+    let (scout, guard) = tokio::join!(
+        refs_batch_with("o/r", &[1, 2, 3, 4, 5, 6, 7, 8], |_| probe()),
+        resolve_overlap_paths_with(&before, &prior, |_| probe())
+    );
+    assert_eq!(scout.unwrap().len(), 8);
+    assert_eq!(guard.unwrap().len(), 8);
+    assert_eq!(requests.get(), 18);
+    assert_eq!(peak.get(), GH_READ_BATCH);
+    assert_eq!(active.get(), 0);
+    assert_eq!(slots.available_permits(), GH_READ_BATCH);
+
+    let held = slots.acquire_many((GH_READ_BATCH - 1) as u32).await.unwrap();
+    let mut running = Box::pin(with_observation_slot(
+        &slots,
+        std::future::pending::<Result<(), String>>(),
+    ));
+    assert!(futures::poll!(&mut running).is_pending());
+    assert_eq!(slots.available_permits(), 0);
+    let invoked = Cell::new(false);
+    let mut waiting = Box::pin(with_observation_slot(&slots, async {
+        invoked.set(true);
+        Ok(())
+    }));
+    assert!(futures::poll!(&mut waiting).is_pending());
+    assert!(!invoked.get());
+    drop(running);
+    waiting.await.unwrap();
+    assert!(invoked.get());
+    drop(held);
+    assert_eq!(slots.available_permits(), GH_READ_BATCH);
 }
 
 #[cfg(test)]
@@ -1634,10 +1713,8 @@ fn related_pr_matches_batch(
     numbers: &[i64],
     inventory: &RelatedPrInventory,
 ) -> std::collections::BTreeMap<i64, Vec<Rf>> {
-    let mut result: std::collections::BTreeMap<i64, Vec<Rf>> = numbers
-        .iter()
-        .map(|&number| (number, Vec::new()))
-        .collect();
+    let mut result: std::collections::BTreeMap<i64, Vec<Rf>> =
+        numbers.iter().map(|&number| (number, Vec::new())).collect();
     if numbers.is_empty() {
         return result;
     }
@@ -1830,7 +1907,7 @@ fn cached_overlap_paths(entry: &Value, identity: &Value, at: i64) -> Option<Vec<
 async fn fetch_overlap_paths(r: &str, p: &Value) -> Result<Vec<Value>, String> {
     let number = p["number"].as_i64().ok_or("Invalid PR number")?;
     let endpoint = format!("repos/{r}/pulls/{number}");
-    let detail = ghj(&["api", &endpoint], 60).await?;
+    let detail = observed_detail(&endpoint).await?;
     let count = detail["changed_files"]
         .as_u64()
         .ok_or("Missing PR file count")?;
@@ -1849,9 +1926,9 @@ async fn fetch_overlap_paths(r: &str, p: &Value) -> Result<Vec<Value>, String> {
     {
         return Err("PR changed before overlap scan".into());
     }
-    let rows = apip(&format!("{endpoint}/files?per_page=100")).await?;
+    let rows = observed_api(&format!("{endpoint}/files?per_page=100")).await?;
     let paths = overlap_paths(rows, count)?;
-    let after = ghj(&["api", &endpoint], 60).await?;
+    let after = observed_detail(&endpoint).await?;
     if after["number"] != number
         || after["state"] != "open"
         || after["head"]["sha"] != head
@@ -1968,6 +2045,29 @@ async fn overlap_reads_bound_fanout_preserve_cache_age_and_stop_after_failure() 
 }
 
 pub async fn twins(a: &App, r: &str, w: &str) -> Result<(Vec<Value>, Vec<Value>), String> {
+    twins_with(
+        a,
+        r,
+        w,
+        |endpoint| async move { observed_api(&endpoint).await },
+        |identity| async move { fetch_overlap_paths(r, &identity).await },
+    )
+    .await
+}
+
+async fn twins_with<R, RF, F, FF>(
+    a: &App,
+    r: &str,
+    w: &str,
+    mut read: R,
+    mut fetch: F,
+) -> Result<(Vec<Value>, Vec<Value>), String>
+where
+    R: FnMut(String) -> RF,
+    RF: std::future::Future<Output = Result<Vec<Value>, String>>,
+    F: FnMut(Value) -> FF,
+    FF: std::future::Future<Output = Result<Vec<Value>, String>>,
+{
     let re = regex::Regex::new(r"[\w./-]+\.\w+").unwrap();
     let fs: Vec<String> = re.find_iter(w).map(|m| m.as_str().to_string()).collect();
     let endpoint = format!("repos/{r}/pulls?state=open&sort=created&direction=asc&per_page=100");
@@ -1977,12 +2077,10 @@ pub async fn twins(a: &App, r: &str, w: &str) -> Result<(Vec<Value>, Vec<Value>)
     // with fresh complete inventories and validates cache identities.
     let lock = a.metadata_flights.lock(&key);
     let _guard = lock.lock().await;
-    let before = overlap_snapshot(apip(&endpoint).await?)?;
+    let before = overlap_snapshot(read(endpoint.clone()).await?)?;
     let prior = cg(a, &key, OVERLAP_CACHE_MS).unwrap_or(Value::Null);
-    let mut resolved = resolve_overlap_paths_with(&before, &prior, |identity| {
-        fetch_overlap_paths(r, identity)
-    })
-    .await?;
+    let mut resolved =
+        resolve_overlap_paths_with(&before, &prior, |identity| fetch(identity.clone())).await?;
     let mut next = serde_json::Map::new();
     let mut h = Vec::new();
     let mut o = Vec::new();
@@ -2011,13 +2109,86 @@ pub async fn twins(a: &App, r: &str, w: &str) -> Result<(Vec<Value>, Vec<Value>)
             o.push(p);
         }
     }
-    if overlap_snapshot(apip(&endpoint).await?)? != before {
+    if overlap_snapshot(read(endpoint).await?)? != before {
         return Err("Open PR inventory changed during overlap scan".into());
     }
     // Publish only a complete, revalidated inventory. Cache hits do not renew
     // the original file verification time; removed PRs disappear from the cache.
     cs(a, &key, &Value::Object(next));
     Ok((h, o))
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn guard_concurrent_scans_coalesce_files_but_recheck_each_inventory() {
+    use std::cell::Cell;
+
+    let a = App::new(
+        crate::db::Db::mem(),
+        std::env::temp_dir(),
+        47306,
+        "apollo-office".into(),
+    );
+    let row = json!({"number":1,"state":"open","title":"Fix","body":null,
+        "head":{"sha":"a".repeat(40)},"base":{"sha":"b".repeat(40)},
+        "updated_at":"2026-01-01T00:00:00Z"});
+    let inventory_calls = Cell::new(0);
+    let file_calls = Cell::new(0);
+    let release = tokio::sync::Notify::new();
+    let read = |_| {
+        inventory_calls.set(inventory_calls.get() + 1);
+        std::future::ready(Ok(vec![row.clone()]))
+    };
+    let fetch = |_| async {
+        file_calls.set(file_calls.get() + 1);
+        release.notified().await;
+        Ok(vec![json!({"path":"src/a.rs"})])
+    };
+    let mut first = Box::pin(twins_with(&a, "o/r", "src/a.rs", read, fetch));
+    assert!(futures::poll!(&mut first).is_pending());
+    let mut second = Box::pin(twins_with(&a, "o/r", "src/b.rs", read, fetch));
+    assert!(futures::poll!(&mut second).is_pending());
+    assert_eq!(inventory_calls.get(), 1);
+    assert_eq!(file_calls.get(), 1);
+    assert!(cg(&a, "overlap_inventory:o/r", OVERLAP_CACHE_MS).is_none());
+    release.notify_one();
+    let (first, second) = tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::join!(first, second)
+    })
+    .await
+    .unwrap();
+    let (hit, miss) = first.unwrap();
+    assert_eq!(hit.len(), 1);
+    assert!(miss.is_empty());
+    let (hit, miss) = second.unwrap();
+    assert!(hit.is_empty());
+    assert_eq!(miss.len(), 1);
+    assert_eq!(inventory_calls.get(), 4);
+    assert_eq!(file_calls.get(), 1);
+    let saved = cg(&a, "overlap_inventory:o/r", OVERLAP_CACHE_MS).unwrap();
+
+    let attempts = Cell::new(0);
+    let drift = twins_with(
+        &a,
+        "o/r",
+        "src/a.rs",
+        |_| {
+            let mut observed = row.clone();
+            attempts.set(attempts.get() + 1);
+            if attempts.get() == 2 {
+                observed["head"]["sha"] = json!("c".repeat(40));
+            }
+            std::future::ready(Ok(vec![observed]))
+        },
+        |_| async { Err("warm cache must avoid another file read".into()) },
+    )
+    .await;
+    assert!(drift.is_err());
+    assert_eq!(attempts.get(), 2);
+    assert_eq!(
+        cg(&a, "overlap_inventory:o/r", OVERLAP_CACHE_MS).unwrap(),
+        saved
+    );
 }
 
 pub async fn files(r: &str, p: &str) -> Vec<Value> {
