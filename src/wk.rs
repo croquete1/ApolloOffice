@@ -696,6 +696,9 @@ async fn scout1(a: &Ax) -> R<()> {
 }
 
 async fn scout1_with(a: &Ax, me: &str, io: &impl ScoutIo) -> R<()> {
+    if me.trim().is_empty() {
+        return Err(X::E("GitHub identity unavailable".into()));
+    }
     let no = Regex::new(r"(?i)\b(question|wontfix|won't fix|duplicate|invalid|discussion|idea|roadmap|docs?|documentation)\b").unwrap();
     let ft = Regex::new(r"(?i)^\s*(\[?feat(ure)?\]?|\[?request\]?|idea|proposal)[:\] ]").unwrap();
     let nf = Regex::new(
@@ -2352,12 +2355,15 @@ async fn vet1(a: &Ax, observed: &VetJobObservation) -> R<()> {
         return Ok(());
     }
     a.say("vet", &format!("checking {}", j.tag()), Some(id));
+    let me = crate::gh::login(a).await;
+    if me.trim().is_empty() {
+        return Err(X::E("GitHub identity unavailable".into()));
+    }
     let i = thread(&j.repo, j.num).await?;
     if i["state"] != "OPEN" {
         persist_vet_outcome(a, observed, Some("issue closed"), None)?;
         return Ok(());
     }
-    let me = crate::gh::login(a).await;
     let oa: Vec<String> = i["assignees"]
         .as_array()
         .cloned()
@@ -3975,6 +3981,12 @@ mod t {
             1,
             "x".into(),
         ));
+        for identity in ["", " "] {
+            assert!(scout1_with(&a, identity, &ScoutFixtureIo).await.is_err());
+            assert_eq!(a.db.n("select count(*) from jobs", pa![]), 0);
+            assert_eq!(a.db.n("select count(*) from github_issues", pa![]), 0);
+            assert_eq!(a.db.n("select count(*) from kv where k like 'sc_attempt:%'", pa![]), 0);
+        }
         scout1_with(&a, "fixture", &ScoutFixtureIo).await.unwrap();
         for repo in failed {
             assert!(a
