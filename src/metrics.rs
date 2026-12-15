@@ -141,18 +141,27 @@ fn window(c: &rusqlite::Connection, from: i64, to: i64) -> rusqlite::Result<Valu
     // Assign each PR to the cohort of its earliest retained fix job, even if
     // subsequent jobs are in another window. Distinct models are not credited
     // to an arbitrary winner; the PR is attributed to the mixed bucket.
+    // Select cohorts before computing models and costs, but keep every fix
+    // linked to an eligible PR, including jobs outside this window. Aggregate
+    // receipts in one indexed pass per job before grouping the whole PR.
     let mut pr_query = c.prepare(
-        "with linked as (
-           select j.id, j.repo, j.pr, j.t0,
+        "with cohort as materialized (
+           select repo, pr from jobs where kind='fix' and pr>0
+           group by repo,pr having min(t0)>=? and min(t0)<?
+         ), linked as (
+           select j.id, j.repo, j.pr,
              coalesce((select f.model from fix_attempts f where f.job=j.id
                order by (f.outcome='accepted') desc, f.id desc limit 1),'unknown') model,
-             (select count(*) from cost x where x.job=j.id) cost_rows,
-             (select count(*) from cost x where x.job=j.id and not coalesce(
+             count(x.id) cost_rows,
+             sum(case when x.id is not null and not coalesce(
                typeof(x.usd) in ('integer','real') and x.usd>=0 and x.usd<1e308
-               and x.state='settled' and x.usage_complete=1 and x.sub in (0,1),0)) cost_bad,
-             (select coalesce(sum(x.usd),0) from cost x where x.job=j.id and x.sub=0) paid,
-             (select coalesce(sum(x.usd),0) from cost x where x.job=j.id and x.sub=1) sub
-           from jobs j where j.kind='fix' and j.pr>0
+               and x.state='settled' and x.usage_complete=1 and x.sub in (0,1),0)
+               then 1 else 0 end) cost_bad,
+             coalesce(sum(case when x.sub=0 then x.usd end),0) paid,
+             coalesce(sum(case when x.sub=1 then x.usd end),0) sub
+           from jobs j cross join cohort q on q.repo is j.repo and q.pr=j.pr
+           left join cost x on x.job=j.id
+           where j.kind='fix' and j.pr>0 group by j.id
          )
          select coalesce(l.repo,''), case when min(l.model)=max(l.model)
              then min(l.model) else 'mixed' end,
@@ -166,7 +175,7 @@ fn window(c: &rusqlite::Connection, from: i64, to: i64) -> rusqlite::Result<Valu
            sum(case when l.cost_rows=0 or l.cost_bad<>0 then 1 else 0 end),
            sum(l.paid), sum(l.sub)
          from linked l left join prs p on p.repo=l.repo and p.num=l.pr
-         group by l.repo,l.pr,p.st having min(l.t0)>=? and min(l.t0)<?",
+         group by l.repo,l.pr,p.st",
     )?;
     let prs = pr_query.query_map(params![from, to], |r| {
         Ok((
@@ -247,39 +256,75 @@ fn window(c: &rusqlite::Connection, from: i64, to: i64) -> rusqlite::Result<Valu
     let mut open: BTreeMap<String, i64> = BTreeMap::new();
     let mut history: BTreeMap<String, Value> = BTreeMap::new();
     let mut invalid_intervals: BTreeMap<String, u64> = BTreeMap::new();
-    let mut log = c.prepare("select st, t, origin from job_phase_log where job=? order by id")?;
-    for (id, repo) in &ids {
-        let entries: Vec<(Option<String>, i64, String)> = log
-            .query_map([id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
-            .collect::<rusqlite::Result<_>>()?;
-        // Complete: starts at creation. Partial: the job predates the log, so
-        // its first phase has no known start. None: no entry at all.
-        let kind = match entries.first() {
-            None => "none",
-            Some(e) if e.2 == "insert" => "complete",
-            Some(_) => "partial",
-        };
-        let h = history
-            .entry(repo.clone())
-            .or_insert_with(|| json!({"complete": 0, "partial": 0, "none": 0}));
-        h[kind] = json!(h[kind].as_i64().unwrap_or(0) + 1);
-        if entries.is_empty() {
-            continue;
-        }
-        for w in entries.windows(2) {
-            let phase = w[0].0.clone().unwrap_or_default();
-            if let Some(duration) = phase_duration(w[0].1, w[1].1) {
-                phases
-                    .entry((repo.clone(), phase))
-                    .or_default()
-                    .push(duration);
-            } else {
-                *invalid_intervals.entry(repo.clone()).or_default() += 1;
+    // Read a bounded number of job histories per statement. The existing
+    // (job,id) index supplies the same per-job ordering, including equal or
+    // invalid timestamps. Keep only the current job's history in memory.
+    const PHASE_BATCH: usize = 128;
+    ids.sort_unstable_by_key(|(id, _)| *id);
+    for chunk in ids.chunks(PHASE_BATCH) {
+        let placeholders = std::iter::repeat_n("?", chunk.len())
+            .collect::<Vec<_>>()
+            .join(",");
+        let mut log = c.prepare_cached(&format!(
+            "select job, st, t, origin from job_phase_log
+             where job in ({placeholders}) order by job,id"
+        ))?;
+        let mut rows = log
+            .query_map(
+                rusqlite::params_from_iter(chunk.iter().map(|(id, _)| id)),
+                |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, Option<String>>(1)?,
+                        r.get::<_, i64>(2)?,
+                        r.get::<_, String>(3)?,
+                    ))
+                },
+            )?
+            .peekable();
+        for (id, repo) in chunk {
+            let mut entries = Vec::new();
+            while let Some(next) = rows.peek() {
+                if matches!(next, Ok((job, _, _, _)) if job != id) {
+                    break;
+                }
+                let (_, st, t, origin) = rows.next().expect("peeked phase row")?;
+                entries.push((st, t, origin));
+            }
+            // Complete: starts at creation. Partial: the job predates the log, so
+            // its first phase has no known start. None: no entry at all.
+            let kind = match entries.first() {
+                None => "none",
+                Some(e) if e.2 == "insert" => "complete",
+                Some(_) => "partial",
+            };
+            let h = history
+                .entry(repo.clone())
+                .or_insert_with(|| json!({"complete": 0, "partial": 0, "none": 0}));
+            h[kind] = json!(h[kind].as_i64().unwrap_or(0) + 1);
+            if entries.is_empty() {
+                continue;
+            }
+            for w in entries.windows(2) {
+                let phase = w[0].0.clone().unwrap_or_default();
+                if let Some(duration) = phase_duration(w[0].1, w[1].1) {
+                    phases
+                        .entry((repo.clone(), phase))
+                        .or_default()
+                        .push(duration);
+                } else {
+                    *invalid_intervals.entry(repo.clone()).or_default() += 1;
+                }
+            }
+            let last = entries.last().and_then(|e| e.0.clone()).unwrap_or_default();
+            if !matches!(last.as_str(), "done" | "drop" | "x") {
+                *open.entry(repo.clone()).or_default() += 1;
             }
         }
-        let last = entries.last().and_then(|e| e.0.clone()).unwrap_or_default();
-        if !matches!(last.as_str(), "done" | "drop" | "x") {
-            *open.entry(repo.clone()).or_default() += 1;
+        // Every returned row must belong to a requested job. Do not silently
+        // discard unexpected rows or a late SQLite error.
+        if rows.next().is_some() {
+            return Err(rusqlite::Error::InvalidQuery);
         }
     }
     let by_model: Vec<Value> = groups
@@ -440,6 +485,103 @@ mod t {
     }
 
     #[test]
+    fn pr_cohort_prefilter_preserves_cross_window_jobs_and_null_keys() {
+        let db = Db::mem();
+        let at = 100 * DAY;
+        let c = db.0.lock().unwrap();
+        let current = job(&c, "o/r", at - DAY, 1);
+        let future = job(&c, "o/r", at + DAY, 1);
+        let no_time = job(&c, "o/r", at - DAY, 1);
+        c.execute("update jobs set t0=null where id=?", [no_time])
+            .unwrap();
+        for (id, model, usd) in [
+            (current, "m1", 1.0),
+            (future, "m2", 2.0),
+            (no_time, "m1", 4.0),
+        ] {
+            attempt(&c, id, 1, model, "accepted");
+            cost(&c, id, Some(usd), 0, "settled");
+        }
+        pr(&c, "o/r", 1, "merged");
+
+        // A PR whose earliest job predates both windows stays excluded,
+        // even if a later job would otherwise belong to the current window.
+        job(&c, "o/r", at - 95 * DAY, 2);
+        job(&c, "o/r", at - DAY, 2);
+        pr(&c, "o/r", 2, "merged");
+
+        // The same PR number in another repository is a different cohort.
+        job(&c, "other/r", at - 40 * DAY, 1);
+        pr(&c, "other/r", 1, "open");
+
+        // Legacy null repo keys group together but cannot match a tracked PR.
+        let null_repo = job(&c, "o/r", at - DAY, 3);
+        c.execute("update jobs set repo=null where id=?", [null_repo])
+            .unwrap();
+        let empty_repo = job(&c, "", at - DAY, 3);
+        assert_ne!(null_repo, empty_repo);
+
+        let result = ops_metrics(&c, at).unwrap();
+        let cur = &result["current"];
+        assert_eq!(cur["total"]["prs"]["opened"], 3);
+        assert_eq!(cur["total"]["prs"]["unknown_state"], 2);
+        assert_eq!(cur["total"]["validated_fixes"], 1);
+        assert_eq!(cur["total"]["cost"]["paid_usd_per_validated_fix"], 7.0);
+        let mixed = cur["by_repo_model"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["model"] == "mixed")
+            .unwrap();
+        assert_eq!(mixed["validated_fixes"], 1);
+        assert_eq!(result["baseline"]["total"]["prs"]["opened"], 1);
+        assert_eq!(result["baseline"]["total"]["prs"]["open"], 1);
+    }
+
+    #[test]
+    fn pr_cost_aggregation_preserves_missing_and_invalid_receipts() {
+        let db = Db::mem();
+        let at = 100 * DAY;
+        let c = db.0.lock().unwrap();
+        for number in 1..=5 {
+            let id = job(&c, "o/r", at - DAY, number);
+            attempt(&c, id, 1, "m", "accepted");
+            pr(&c, "o/r", number, "merged");
+            match number {
+                1 => {
+                    cost(&c, id, Some(0.0), 0, "settled");
+                    cost(&c, id, Some(2.0), 0, "settled");
+                    cost(&c, id, Some(3.0), 1, "settled");
+                }
+                2 => {
+                    cost(&c, id, Some(10.0), 0, "settled");
+                    cost(&c, id, None, 1, "settled");
+                }
+                3 => {
+                    cost(&c, id, Some(10.0), 0, "settled");
+                    cost(&c, id, Some(0.0), 1, "uncertain");
+                }
+                4 => {
+                    cost(&c, id, Some(0.0), 0, "settled");
+                    c.execute("update cost set usage_complete=0 where job=?", [id])
+                        .unwrap();
+                }
+                _ => {} // No receipt: unknown, not zero.
+            }
+        }
+        let m = ops_metrics(&c, at).unwrap();
+        let total = &m["current"]["total"];
+        assert_eq!(total["validated_fixes"], 5);
+        assert_eq!(total["cost"]["validated_with_complete_cost"], 1);
+        assert_eq!(total["cost"]["validated_with_unknown_cost"], 4);
+        assert_eq!(total["cost"]["paid_usd_per_validated_fix"], 2.0);
+        assert_eq!(
+            total["cost"]["subscription_value_usd_per_validated_fix"],
+            3.0
+        );
+    }
+
+    #[test]
     fn first_pass_uses_earliest_completed_valid_attempt_without_duplicate_jobs() {
         let db = Db::mem();
         let at = 100 * DAY;
@@ -532,6 +674,57 @@ mod t {
         assert_eq!(ci["samples"], 1);
         assert_eq!(ci["median_ms"], 50);
         assert_eq!(ci["avg_ms"], 50);
+    }
+
+    #[test]
+    fn batched_phase_history_preserves_missing_partial_and_invalid_rows() {
+        let db = Db::mem();
+        let at = 100 * DAY;
+        let c = db.0.lock().unwrap();
+        let mut invalid_job = 0;
+        for n in 1..=260 {
+            let repo = if n % 2 == 0 { "o/a" } else { "o/b" };
+            let id = job(&c, repo, at - DAY, 0);
+            c.execute("delete from job_phase_log where job=?", [id])
+                .unwrap();
+            let entries = match n % 4 {
+                0 => vec![],
+                1 => vec![(None, 100, "update")],
+                2 => vec![(Some("vet"), 100, "insert"), (Some("done"), 150, "update")],
+                _ => {
+                    invalid_job = id;
+                    vec![(Some("vet"), 100, "insert"), (Some("fix"), 99, "update")]
+                }
+            };
+            for (st, t, origin) in entries {
+                c.execute(
+                    "insert into job_phase_log(job,st,t,origin) values(?,?,?,?)",
+                    params![id, st, t, origin],
+                )
+                .unwrap();
+            }
+        }
+        let m = ops_metrics(&c, at).unwrap();
+        let current = &m["current"];
+        assert_eq!(
+            current["phase_history"],
+            json!({"o/a":{"complete":65,"partial":0,"none":65},
+                   "o/b":{"complete":65,"partial":65,"none":0}})
+        );
+        assert_eq!(current["jobs_in_open_phase"], json!({"o/b":130}));
+        assert_eq!(current["invalid_phase_intervals"], json!({"o/b":65}));
+        assert_eq!(
+            current["phases"],
+            json!([{"repo":"o/a","phase":"vet","samples":65,
+                    "median_ms":50,"avg_ms":50}])
+        );
+        assert_eq!(m["baseline"]["phases"], json!([]));
+        c.execute(
+            "update job_phase_log set t='invalid' where job=?",
+            [invalid_job],
+        )
+        .unwrap();
+        assert!(ops_metrics(&c, at).is_err());
     }
 
     #[test]
