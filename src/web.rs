@@ -4357,7 +4357,13 @@ mod t {
         // was long enough. A new subscriber must build from current state.
         tokio::time::timeout(std::time::Duration::from_secs(10), async {
             loop {
-                if a.dashboard_stream.sender.lock().unwrap().upgrade().is_none() {
+                if a.dashboard_stream
+                    .sender
+                    .lock()
+                    .unwrap()
+                    .upgrade()
+                    .is_none()
+                {
                     break;
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(10)).await;
