@@ -1647,12 +1647,98 @@ pub async fn gh_input_with_spawn(
     Ok(r.o)
 }
 
-pub async fn ghj(a: &[&str], t: u64) -> Result<Value, String> {
-    let o = gh(a, t).await?;
-    if o.trim().is_empty() {
+// Remote observations must not silently let the last duplicate object key
+// decide a claim, check result or inventory. Preserve ordinary JSON values
+// and the parser's nesting limit while rejecting ambiguity at every depth.
+struct UniqueGhJson(Value);
+
+impl<'de> serde::Deserialize<'de> for UniqueGhJson {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        use serde::de::{Error, MapAccess, SeqAccess, Visitor};
+
+        struct UniqueVisitor;
+        impl<'de> Visitor<'de> for UniqueVisitor {
+            type Value = UniqueGhJson;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("JSON without duplicate object keys")
+            }
+
+            fn visit_bool<E: Error>(self, value: bool) -> Result<Self::Value, E> {
+                Ok(UniqueGhJson(Value::Bool(value)))
+            }
+
+            fn visit_i64<E: Error>(self, value: i64) -> Result<Self::Value, E> {
+                Ok(UniqueGhJson(Value::from(value)))
+            }
+
+            fn visit_u64<E: Error>(self, value: u64) -> Result<Self::Value, E> {
+                Ok(UniqueGhJson(Value::from(value)))
+            }
+
+            fn visit_f64<E: Error>(self, value: f64) -> Result<Self::Value, E> {
+                serde_json::Number::from_f64(value)
+                    .map(Value::Number)
+                    .map(UniqueGhJson)
+                    .ok_or_else(|| E::custom("invalid JSON number"))
+            }
+
+            fn visit_str<E: Error>(self, value: &str) -> Result<Self::Value, E> {
+                Ok(UniqueGhJson(Value::String(value.to_owned())))
+            }
+
+            fn visit_string<E: Error>(self, value: String) -> Result<Self::Value, E> {
+                Ok(UniqueGhJson(Value::String(value)))
+            }
+
+            fn visit_unit<E: Error>(self) -> Result<Self::Value, E> {
+                Ok(UniqueGhJson(Value::Null))
+            }
+
+            fn visit_none<E: Error>(self) -> Result<Self::Value, E> {
+                Ok(UniqueGhJson(Value::Null))
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let mut values = Vec::new();
+                while let Some(UniqueGhJson(value)) = seq.next_element()? {
+                    values.push(value);
+                }
+                Ok(UniqueGhJson(Value::Array(values)))
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut values = serde_json::Map::new();
+                while let Some(key) = map.next_key::<String>()? {
+                    if values.contains_key(&key) {
+                        return Err(A::Error::custom("duplicate GitHub JSON object key"));
+                    }
+                    let UniqueGhJson(value) = map.next_value()?;
+                    values.insert(key, value);
+                }
+                Ok(UniqueGhJson(Value::Object(values)))
+            }
+        }
+
+        deserializer.deserialize_any(UniqueVisitor)
+    }
+}
+
+fn parse_gh_json(output: &str) -> Result<Value, String> {
+    if output.trim().is_empty() {
         return Ok(Value::Null);
     }
-    serde_json::from_str(&o).map_err(|e| format!("gh json: {e}"))
+    serde_json::from_str::<UniqueGhJson>(output)
+        .map(|value| value.0)
+        .map_err(|e| format!("gh json: {e}"))
+}
+
+pub async fn ghj(a: &[&str], t: u64) -> Result<Value, String> {
+    let o = gh(a, t).await?;
+    parse_gh_json(&o)
 }
 
 fn record_pagination<T>(result: Result<(T, u64), String>) -> Result<T, String> {
@@ -1713,10 +1799,10 @@ fn counted_pages(
     let mut total = None;
     let mut state = None;
     for (pages, page) in serde_json::Deserializer::from_str(output)
-        .into_iter::<Value>()
+        .into_iter::<UniqueGhJson>()
         .enumerate()
     {
-        let page = page.map_err(|e| format!("gh counted page JSON: {e}"))?;
+        let UniqueGhJson(page) = page.map_err(|e| format!("gh counted page JSON: {e}"))?;
         page_count = page_count.saturating_add(1);
         let count = page["total_count"].as_u64().ok_or("missing total_count")?;
         if total.is_some_and(|prior| prior != count) {
@@ -1783,8 +1869,8 @@ fn api_pages(output: &str) -> Result<(Vec<Value>, u64), String> {
     }
     let mut rows = Vec::new();
     let mut page_count = 0u64;
-    for page in serde_json::Deserializer::from_str(output).into_iter::<Value>() {
-        let page = page.map_err(|e| format!("gh paginated json: {e}"))?;
+    for page in serde_json::Deserializer::from_str(output).into_iter::<UniqueGhJson>() {
+        let UniqueGhJson(page) = page.map_err(|e| format!("gh paginated json: {e}"))?;
         let Value::Array(items) = page else {
             return Err("gh paginated response must contain arrays".into());
         };
@@ -3209,6 +3295,47 @@ mod t {
         .await;
         assert_eq!(result.c, 0);
         assert_eq!(result.o, ":allowed");
+    }
+
+    #[test]
+    fn github_json_rejects_duplicate_keys_in_all_observation_parsers() {
+        let ordinary = r#"{"state":"CLOSED","state":"OPEN"}"#;
+        assert_eq!(
+            serde_json::from_str::<Value>(ordinary).unwrap()["state"],
+            "OPEN"
+        );
+        for output in [
+            ordinary,
+            r#"{"comments":[{"author":{"login":"other","login":"me"}}]}"#,
+            r#"{"id":1,"\u0069d":2}"#,
+            r#"{"nested":{"a":1,"a":1}}"#,
+        ] {
+            assert!(parse_gh_json(output).is_err(), "{output}");
+            assert!(api_pages(&format!("[{output}]")).is_err(), "{output}");
+        }
+        let valid = r#"{"null":null,"bool":true,"int":-3,"uint":18446744073709551615,"float":1.5,"text":"ok","array":[{"a":1},{"a":2}]}"#;
+        assert_eq!(
+            parse_gh_json(valid).unwrap(),
+            serde_json::from_str::<Value>(valid).unwrap()
+        );
+        assert_eq!(parse_gh_json(" ").unwrap(), Value::Null);
+        assert!(parse_gh_json("{} {}").is_err());
+        assert!(api_pages("[{\"id\":1}]\n[{\"id\":2,\"id\":3}]").is_err());
+        let checks = r#"{"total_count":1,"check_runs":[{"id":1,"conclusion":"success"}]}"#;
+        assert!(counted_pages(checks, "check_runs", None).is_ok());
+        for output in [
+            r#"{"total_count":2,"total_count":1,"check_runs":[{"id":1}]}"#,
+            r#"{"total_count":1,"check_runs":[{"id":1,"conclusion":"failure","conclusion":"success"}]}"#,
+            r#"{"total_count":1,"check_runs":[],"check_runs":[{"id":1}]}"#,
+        ] {
+            assert!(counted_pages(output, "check_runs", None).is_err(), "{output}");
+        }
+        assert!(counted_pages(
+            r#"{"total_count":1,"sha":"old","sha":"wanted","state":"success","statuses":[{"id":1}]}"#,
+            "statuses",
+            Some("wanted")
+        )
+        .is_err());
     }
 
     #[test]
