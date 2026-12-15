@@ -173,12 +173,20 @@ fn fresh(key: &str) -> bool {
     PROBES.lock().unwrap().fresh(key, now())
 }
 
+fn valid_github_rate_response(output: &str) -> bool {
+    let value = output.trim();
+    !value.is_empty()
+        && value.len() <= 20
+        && value.bytes().all(|b| b.is_ascii_digit())
+        && value.parse::<u64>().is_ok()
+}
+
 async fn ck(a: &Ax, k: &str) -> (bool, Option<serde_json::Value>) {
     match k {
         "gh" => (
             gh(&["api", "rate_limit", "--jq", ".rate.remaining"], 30)
                 .await
-                .is_ok(),
+                .is_ok_and(|output| valid_github_rate_response(&output)),
             None,
         ),
         "an" if crate::routing::enabled(a) => (true, None),
@@ -511,6 +519,16 @@ pub async fn watch(a: Ax) {
 #[cfg(test)]
 mod gpu_telemetry_tests {
     use super::*;
+
+    #[test]
+    fn github_probe_requires_valid_scalar_even_after_cli_success() {
+        for valid in ["0", "5000\n", " 42\r\n", "18446744073709551615"] {
+            assert!(valid_github_rate_response(valid), "{valid:?}");
+        }
+        for invalid in ["", "null", "-1", "+1", "1.5", "1\n2", "18446744073709551616", "{}", "true"] {
+            assert!(!valid_github_rate_response(invalid), "{invalid:?}");
+        }
+    }
 
     #[test]
     fn worker_down_invalidates_only_its_telemetry() {
