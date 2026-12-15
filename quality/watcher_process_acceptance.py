@@ -37,9 +37,13 @@ def fake_gh():
     args = sys.argv[2:]
     fixture = json.loads((root / "fixture.json").read_text())
     if args[:2] == ["api", "rate_limit"]:
+        if os.environ.get("WATCHER_BATCH_PHASE") == "bounded":
+            (root / f"batch-probe-{uuid.uuid4().hex}").touch()
         print(5000)
         return 0
     if args[:2] == ["api", "user"]:
+        if os.environ.get("WATCHER_BATCH_PHASE") == "bounded":
+            (root / f"batch-login-{uuid.uuid4().hex}").touch()
         print(json.dumps({"login": "tester", "id": 1, "name": "Tester"}))
         return 0
     # A cooldown-only repository sorts before o/r, whose completed receipt
@@ -56,6 +60,33 @@ def fake_gh():
     if args == ["api", "repos/o/r"]:
         print(json.dumps({"full_name": "o/r", "default_branch": "main", "private": False, "fork": False, "archived": False, "permissions": {"push": True}}))
         return 0
+    if os.environ.get("WATCHER_BATCH_PHASE") == "bounded":
+        if (len(args) == 7 and args[:2] == ["pr", "view"]
+                and args[3:6] == ["-R", "o/r", "--json"]
+                and args[2].isdigit() and 1 <= int(args[2]) <= 8
+                and "baseRefOid" in args[6].split(",")):
+            number = int(args[2])
+            batch = (number - 1) // 4
+            # The parent observes real child processes blocked on a barrier,
+            # not sleeps or the number of futures created by a helper.
+            (root / f"batch-start-{number}-{uuid.uuid4().hex}").touch()
+            deadline = time.monotonic() + 20
+            while not (root / f"batch-release-{batch}").exists():
+                if time.monotonic() >= deadline:
+                    (root / f"batch-timeout-{number}").touch()
+                    return 97
+                time.sleep(0.02)
+            if number == 3:
+                print("fixture: isolated observation failed", file=sys.stderr)
+                return 1
+            pr = dict(fixture["pr"], number=number, title=f"Observed {number}",
+                      url=f"https://github.com/o/r/pull/{number}")
+            print(json.dumps(pr))
+            return 0
+        # The normal metadata and authentication routes above are allowed.
+        # All other GitHub operations in this scenario are observable.
+        (root / f"batch-unexpected-{uuid.uuid4().hex}").write_text(json.dumps(args))
+        return 99
     scout_phase = os.environ.get("SCOUT_PAGINATION_PHASE")
     if scout_phase:
         delta = "repos/o/r/issues?state=all&sort=created&direction=asc&per_page=100&since="
@@ -629,6 +660,95 @@ def pagination_scenario(source_binary):
             print(f"Watcher pagination: {phase}, PR 1001/1002 handled; cooldown-only repo: 0 metadata/view CLI calls", flush=True)
 
 
+def watcher_batch_scenario(source_binary):
+    """Prove bounded fan-out at the actual CLI boundary and sequential effects."""
+    with acceptance_directory(prefix="apollo-watcher-batch-") as directory:
+        root = Path(directory)
+        binary = root / "apollo-office"
+        stage_binary(source_binary, binary)
+        (root / "home").mkdir()
+        gh = root / "gh"
+        gh.write_text(f"#!{sys.executable}\nimport runpy,sys\nsys.argv.insert(1, '--fake-gh')\nrunpy.run_path({str(Path(__file__).resolve())!r}, run_name='__main__')\n")
+        gh.chmod(0o700)
+        env = {"PATH": "/usr/bin:/bin", "HOME": str(root / "home"),
+               "WATCHER_FIXTURE": str(root), "APOLLO_OFFICE_GH": str(gh),
+               "APOLLO_OFFICE_CLAUDE": "/bin/false", "APOLLO_OFFICE_CODEX": "/bin/false",
+               "APOLLO_OFFICE_OPENCODE": "/bin/false", "WATCHER_BATCH_PHASE": "bounded",
+               "APOLLO_OFFICE_FAST": "1"}
+        stamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        base = "b" * 40
+        pr = {"number": 1, "state": "OPEN", "mergedAt": None, "updatedAt": stamp,
+              "title": "Fixture", "url": "https://github.com/o/r/pull/1",
+              "mergeable": "MERGEABLE", "headRefName": "fix",
+              "headRepositoryOwner": {"login": "tester"}, "headRepository": {"name": "r"},
+              "baseRefName": "main", "baseRefOid": base, "headRefOid": HEAD,
+              "reviewDecision": "APPROVED"}
+        (root / "fixture.json").write_text(json.dumps({"pr": pr}))
+        subprocess.run([str(binary), "--data", str(root / "data"), "status"],
+                       env=env, cwd=root, check=True, capture_output=True, timeout=20)
+        with closing(db_connection(root)) as db, db:
+            roles = ("scout", "guard", "vet", "hunter", "repro", "fixer", "ci",
+                     "reviewer", "submit")
+            db.execute("insert into kv(k,v) values('hold',?)",
+                       (json.dumps(dict.fromkeys(roles, True)),))
+            db.execute("update hs set on_=0")
+            db.execute("insert into rp(full,on_,hunt,iss,auto_merge) values('o/r',0,0,0,0)")
+            db.executemany("insert into prs(repo,num,st,upd,d) values('o/r',?,'open',?,?)",
+                           [(n, stamp, json.dumps({"seen": True, "comment_seen_at": stamp,
+                                                   "watcher_head": HEAD,
+                                                   "watcher_base_sha": base}))
+                            for n in range(1, 9)])
+
+        def receipts():
+            with closing(db_connection(root)) as db:
+                return {int(key.rsplit("#", 1)[1]) for (key,) in db.execute(
+                    "select k from kv where k like 'ws:o/r#%'")}
+
+        def starts():
+            return [int(path.name.split("-")[2]) for path in root.glob("batch-start-*")]
+
+        def await_condition(process, predicate, label):
+            deadline = time.monotonic() + 15
+            while time.monotonic() < deadline:
+                assert process.poll() is None, f"Watcher exited: {label}"
+                assert not list(root.glob("batch-timeout-*")), label
+                assert not list(root.glob("batch-unexpected-*")), label
+                if predicate():
+                    return
+                time.sleep(0.02)
+            with closing(db_connection(root)) as db:
+                events = db.execute(
+                    "select w,m from ev order by id desc limit 20").fetchall()
+            probes = len(list(root.glob("batch-probe-*")))
+            logins = len(list(root.glob("batch-login-*")))
+            log = (root / "process.log").read_text(errors="replace")[-3000:]
+            raise AssertionError(
+                f"{label}: starts={starts()}, receipts={receipts()}, "
+                f"probes={probes}, logins={logins}, events={events}, log={log}")
+
+        with running(binary, root, env) as process:
+            await_condition(process, lambda: len(starts()) >= 4, "first batch barrier")
+            assert sorted(starts()) == [1, 2, 3, 4], starts()
+            assert receipts() == set(), "persistence before observation finished"
+            (root / "batch-release-0").touch()
+            await_condition(process, lambda: len(starts()) >= 8, "second batch barrier")
+            assert sorted(starts()) == list(range(1, 9)), starts()
+            assert receipts() == {1, 2, 4}, "effects must finish before next batch"
+            (root / "batch-release-1").touch()
+            expected = {1, 2, 4, 5, 6, 7, 8}
+            await_condition(process, lambda: receipts() == expected, "all successful PRs")
+            assert sorted(starts()) == list(range(1, 9)), starts()
+            with closing(db_connection(root)) as db:
+                assert db.execute("select num,st from prs order by num").fetchall() == [
+                    (n, "open") for n in range(1, 9)]
+                assert db.execute("select count(*) from jobs").fetchone() == (0,)
+                assert db.execute("select count(*) from watcher_outbox").fetchone() == (0,)
+            assert not list(root.glob("batch-unexpected-*"))
+            assert not list(root.glob("batch-timeout-*"))
+        print("P4 Watcher: two real CLI batches of four; isolated failure; "
+              "seven receipts; zero external mutations or jobs", flush=True)
+
+
 def scout_pagination_scenario(source_binary):
     """Actual Scout scan, atomic SQLite snapshot, no available worker lanes."""
     with acceptance_directory(prefix="apollo-scout-pagination-") as directory:
@@ -810,6 +930,7 @@ if __name__ == "__main__":
             pool.submit(scenario, binary, False),
             pool.submit(scenario, binary, True, cursor_restart=True),
             pool.submit(pagination_scenario, binary),
+            pool.submit(watcher_batch_scenario, binary),
             pool.submit(scout_pagination_scenario, binary),
         ]
         for future in futures:
