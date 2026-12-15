@@ -120,6 +120,25 @@ def seed(db, jobs, history, cost_rows, repos, day, at):
                    ((day, names[i % repos]) for i in range(cost_rows)))
 
 
+def ledger_fingerprint(db):
+    """Hash every persisted job and cost row, not just row counts.
+
+    Stream in primary-key order so large fixtures need no additional inventory
+    in memory. Compare within each binary's own schema, outside timed requests.
+    """
+    fingerprint = hashlib.sha256()
+    for table in ("jobs", "cost"):
+        cursor = db.execute(f"select * from {table} order by id")
+        fingerprint.update(json.dumps([table, [col[0] for col in cursor.description]],
+                                      separators=(",", ":")).encode())
+        fingerprint.update(b"\n")
+        for row in cursor:
+            fingerprint.update(json.dumps(row, separators=(",", ":"),
+                                          allow_nan=False).encode())
+            fingerprint.update(b"\n")
+    return fingerprint.hexdigest()
+
+
 def run_fixture(source, *, jobs, history, cost_rows, repos, samples, day, at):
     # Reuse the repository's isolated process and child-cleanup harness.
     from watcher_process_acceptance import (
@@ -145,6 +164,7 @@ def run_fixture(source, *, jobs, history, cost_rows, repos, samples, day, at):
                        env=env, cwd=root, check=True, capture_output=True, timeout=30)
         with closing(db_connection(root)) as db, db:
             seed(db, jobs, history, cost_rows, repos, day, at)
+            before_ledger = ledger_fingerprint(db)
         with socket.socket() as sock:
             sock.bind(("127.0.0.1", 0))
             port = sock.getsockname()[1]
@@ -183,6 +203,8 @@ def run_fixture(source, *, jobs, history, cost_rows, repos, samples, day, at):
             expected = {"ready": jobs, **({"done": history} if history else {})}
             if counts != expected or db.execute("select count(*) from cost").fetchone() != (cost_rows,):
                 raise RuntimeError("fixture jobs or cost ledger changed")
+            if ledger_fingerprint(db) != before_ledger:
+                raise RuntimeError("fixture job or cost row contents changed")
         return {"sha256": binary_hash, "observations": observations,
                 "fingerprints": fingerprints, "memory": memory}
 
