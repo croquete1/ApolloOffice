@@ -1055,39 +1055,94 @@ pub struct Rf {
     pub by: String,
 }
 
-fn timeline_refs(rows: Vec<Value>) -> Vec<Rf> {
-    let mut o = vec![];
-    for e in rows {
-        let i = &e["source"]["issue"];
-        if e["event"] == "cross-referenced" && i["pull_request"].is_object() {
-            o.push(Rf {
-                n: i["number"].as_i64().unwrap_or(0),
-                rp: i["repository"]["full_name"].as_str().unwrap_or("").into(),
-                st: if i["pull_request"]["merged_at"].is_string() {
-                    "merged".into()
-                } else {
-                    i["state"].as_str().unwrap_or("").into()
-                },
-                by: i["user"]["login"].as_str().unwrap_or("").into(),
-            });
+// An incomplete cross-reference must not become evidence of absence. The
+// source may be inaccessible (deleted or private), in which case defer this
+// issue rather than authorize work from an incomplete timeline.
+fn timeline_refs(rows: Vec<Value>) -> Result<Vec<Rf>, String> {
+    let mut out = Vec::new();
+    for event in rows {
+        let kind = event["event"]
+            .as_str()
+            .filter(|kind| !kind.is_empty())
+            .ok_or("Invalid GitHub timeline event")?;
+        if kind != "cross-referenced" {
+            continue;
         }
+        let issue = event["source"]["issue"]
+            .as_object()
+            .ok_or("Cross-reference source issue unavailable")?;
+        let Some(pr) = issue.get("pull_request") else {
+            // Ordinary issue references have no pull_request field.
+            if issue.get("number").and_then(Value::as_i64).is_some_and(|n| n > 0) {
+                continue;
+            }
+            return Err("Cross-reference source has invalid issue number".into());
+        };
+        let number = issue.get("number")
+            .and_then(Value::as_i64)
+            .filter(|number| *number > 0)
+            .ok_or("Cross-reference has invalid PR number")?;
+        let repo = issue.get("repository")
+            .and_then(|repo| repo["full_name"].as_str())
+            .filter(|name| {
+                name.split_once('/').is_some_and(|(owner, repo)| {
+                    [owner, repo].iter().all(|part| {
+                        !part.is_empty()
+                            && *part != "."
+                            && *part != ".."
+                            && part.bytes().all(|b| {
+                                b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.')
+                            })
+                    })
+                })
+            })
+            .ok_or("Cross-reference has invalid PR repository")?;
+        let merge = pr.as_object().ok_or("Invalid cross-reference PR metadata")?;
+        let state = match (issue.get("state").and_then(Value::as_str), merge.get("merged_at")) {
+            (Some("open"), None | Some(Value::Null)) => "open",
+            (Some("closed"), Some(Value::Null)) => "closed",
+            (Some("closed"), Some(Value::String(at)))
+                if chrono::DateTime::parse_from_rfc3339(at).is_ok() => "merged",
+            _ => return Err(format!("Cross-reference PR {repo}#{number} has ambiguous state or merge metadata")),
+        };
+        let author = match issue.get("user") {
+            None | Some(Value::Null) => "",
+            Some(user) => user["login"].as_str()
+                .filter(|login| !login.is_empty())
+                .ok_or("Cross-reference has invalid PR author")?,
+        };
+        out.push(Rf {
+            n: number,
+            rp: repo.into(),
+            st: state.into(),
+            by: author.into(),
+        });
     }
-    o
+    Ok(out)
 }
 
 pub async fn refs(r: &str, n: i64) -> Result<Vec<Rf>, String> {
-    let mut o = timeline_refs(apip(&format!("repos/{r}/issues/{n}/timeline?per_page=100")).await?);
+    refs_with(r, n, |endpoint| async move { apip(&endpoint).await }).await
+}
+
+async fn refs_with<F, Fut>(repo: &str, number: i64, mut read: F) -> Result<Vec<Rf>, String>
+where
+    F: FnMut(String) -> Fut,
+    Fut: std::future::Future<Output = Result<Vec<Value>, String>>,
+{
+    let mut out = timeline_refs(
+        read(format!("repos/{repo}/issues/{number}/timeline?per_page=100")).await?,
+    )?;
     // GitHub search has a bounded result set. A missing related PR must
     // not authorize duplicate work merely because the search was truncated.
-    let endpoint = format!("repos/{r}/pulls?state=all&sort=created&direction=asc&per_page=100");
-    let before = related_pr_inventory(apip(&endpoint).await?)?;
-    let after = related_pr_inventory(apip(&endpoint).await?)?;
+    let endpoint = format!("repos/{repo}/pulls?state=all&sort=created&direction=asc&per_page=100");
+    let before = related_pr_inventory(read(endpoint.clone()).await?)?;
+    let after = related_pr_inventory(read(endpoint).await?)?;
     if before != after {
         return Err("Related PR inventory changed during scan".into());
     }
-    o.extend(related_pr_matches(r, n, &after));
-
-    Ok(o)
+    out.extend(related_pr_matches(repo, number, &after));
+    Ok(out)
 }
 
 type IssueRefs = std::collections::BTreeMap<i64, Result<Vec<Rf>, String>>;
@@ -1120,7 +1175,7 @@ where
             "repos/{repo}/issues/{number}/timeline?per_page=100"
         ))
         .await;
-        result.insert(number, timeline.map(timeline_refs));
+        result.insert(number, timeline.and_then(timeline_refs));
     }
     let after = related_pr_inventory(read(endpoint).await?)?;
     if before != after {
@@ -1192,6 +1247,90 @@ async fn scout_related_pr_batch_bounds_inventory_reads_and_rejects_drift() {
     .is_err());
 }
 
+#[cfg(test)]
+fn timeline_pr_fixture() -> Value {
+    json!({
+        "event":"cross-referenced",
+        "source":{"issue":{
+            "number":42, "state":"open", "repository":{"full_name":"other/repo"},
+            "pull_request":{"merged_at":null}, "user":{"login":"owner"}
+        }}
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn timeline_cross_references_distinguish_absence_and_uncertainty() {
+    let open = timeline_pr_fixture();
+    let mut merged = open.clone();
+    merged["source"]["issue"]["state"] = json!("closed");
+    merged["source"]["issue"]["pull_request"]["merged_at"] = json!("2026-01-02T00:00:00Z");
+    let mut closed = merged.clone();
+    closed["source"]["issue"]["pull_request"]["merged_at"] = Value::Null;
+    let mut ordinary = open.clone();
+    ordinary["source"]["issue"].as_object_mut().unwrap().remove("pull_request");
+    let mut deleted_author = open.clone();
+    deleted_author["source"]["issue"]["user"] = Value::Null;
+    let refs = timeline_refs(vec![json!({"event":"commented"}), ordinary, closed, merged, deleted_author]).unwrap();
+    assert_eq!(refs.len(), 3);
+    assert_eq!(refs[0].st, "closed");
+    assert_eq!(refs[1].st, "merged");
+    assert!(refs[2].by.is_empty());
+    assert_eq!(live(refs).len(), 1);
+    let mut missing_merge = open.clone();
+    missing_merge["source"]["issue"]["pull_request"] = json!({});
+    assert_eq!(timeline_refs(vec![missing_merge.clone()]).unwrap()[0].st, "open");
+    missing_merge["source"]["issue"]["state"] = json!("closed");
+    for invalid in [
+        json!({}),
+        json!({"event":"cross-referenced"}),
+        missing_merge,
+        json!({"event":"cross-referenced","source":{"issue":{"number":0}}}),
+    ] {
+        assert!(timeline_refs(vec![invalid]).is_err());
+    }
+    for (field, value) in [
+        ("number", json!(0)),
+        ("state", json!("unknown")),
+        ("repository", json!({"full_name":"other/repo/extra"})),
+        ("pull_request", Value::Null),
+        ("pull_request", json!({"merged_at":"invalid"})),
+        ("user", json!({"login":17})),
+    ] {
+        let mut invalid = open.clone();
+        invalid["source"]["issue"][field] = value;
+        assert!(timeline_refs(vec![invalid]).is_err(), "{field}");
+    }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn related_pr_reads_fail_closed_per_issue_without_spending_extra_requests() {
+    let mut calls = Vec::new();
+    let single = refs_with("o/r", 7, |endpoint| {
+        calls.push(endpoint);
+        std::future::ready(Ok(vec![json!({"event":"cross-referenced"})]))
+    }).await;
+    assert!(single.is_err());
+    assert_eq!(calls.len(), 1, "invalid timeline must stop before inventory reads");
+    let mut calls = Vec::new();
+    let batch = refs_batch_with("o/r", &[7, 8, 9], |endpoint| {
+        calls.push(endpoint.clone());
+        std::future::ready(Ok(if endpoint.contains("/7/") {
+            vec![json!({"event":"cross-referenced"})]
+        } else if endpoint.contains("/8/") {
+            vec![timeline_pr_fixture()]
+        } else {
+            vec![]
+        }))
+    }).await.unwrap();
+    assert_eq!(calls.len(), 5);
+    assert_eq!(calls.first(), calls.last());
+    assert!(batch[&7].is_err());
+    assert_eq!(batch[&8].as_ref().unwrap()[0].rp, "other/repo");
+    assert!(batch[&9].as_ref().unwrap().is_empty());
+}
+
 // Compare only the fields consumed by reference detection, not volatile
 // metadata unrelated to the decision. Reject duplicate numbers and malformed
 // rows even when they do not match the requested issue.
@@ -1242,7 +1381,7 @@ fn related_pr_matches(repo: &str, issue: i64, inventory: &RelatedPrInventory) ->
     let re = regex::Regex::new(&format!(r"#{issue}(\D|$)|issues/{issue}(\D|$)")).unwrap();
     inventory
         .iter()
-        .filter(|(_, (_, title, body, _))| re.is_match(&format!("{title} {body}")))
+        .filter(|(_, (_, title, body, _))| re.is_match(title) || re.is_match(body))
         .map(|(&number, (state, _, _, author))| Rf {
             n: number,
             rp: repo.into(),
