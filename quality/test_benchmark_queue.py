@@ -1,3 +1,4 @@
+import copy
 import http.client
 import socketserver
 import sqlite3
@@ -5,7 +6,10 @@ import threading
 import unittest
 from contextlib import closing
 
-from benchmark_queue import PATHS, compare, cpu_ticks, ledger_fingerprint, request, semantic_queue, summarize
+from benchmark_queue import (
+    DAY, PATHS, benchmark, compare, cpu_ticks, ledger_fingerprint, request,
+    seed_cost_history, semantic_cost, semantic_queue, summarize,
+)
 
 
 class QueueBenchmarkTests(unittest.TestCase):
@@ -165,6 +169,67 @@ class QueueBenchmarkTests(unittest.TestCase):
                           "candidate": [run("b", 10, ledger="new-schema")]})
         self.assertEqual(result["candidate"]["seed_sha256"], "seed")
         self.assertEqual(result["candidate"]["ledger_sha256"], "new-schema")
+
+    def test_cost_history_fixture_links_every_job_and_preserves_cohorts(self):
+        with closing(sqlite3.connect(":memory:")) as db:
+            db.executescript(
+                "create table jobs(id integer primary key,repo text,pr int,t0 int,t1 int);"
+                "create table prs(repo text,num int,st text,d text,t0 int,primary key(repo,num));"
+                "create table fix_attempts(job int,attempt int,model text,started int,"
+                "finished int,elapsed_ms int,outcome text);"
+                "create table cost(id integer primary key,job int,repo text,t int,day text,sub int,usd real);"
+                "create table job_phase_log(job int,t int);"
+            )
+            at = 1000 * DAY
+            db.executemany("insert into jobs values(?,'fixture/r000',null,?,?)",
+                           ((i, at - 60000, at - 60000) for i in range(1, 10)))
+            db.executemany("insert into cost(id) values(?)", ((i,) for i in range(1, 16)))
+            db.execute("insert into job_phase_log select id,t0 from jobs")
+            seed_cost_history(db, jobs=2, history=7, repos=2, at=at)
+            self.assertEqual(db.execute("select count(*) from prs").fetchone(), (4,))
+            self.assertEqual(db.execute("select count(distinct job) from cost").fetchone(), (7,))
+            self.assertEqual(db.execute("select count(*) from fix_attempts").fetchone(), (7,))
+            self.assertEqual(db.execute(
+                "select count(*) from cost c join jobs j on c.job=j.id where c.repo<>j.repo"
+            ).fetchone(), (0,))
+            self.assertEqual(db.execute(
+                "select count(*) from job_phase_log l join jobs j on l.job=j.id where l.t<>j.t0"
+            ).fetchone(), (0,))
+
+    def test_cost_semantics_require_both_cohorts_and_full_cost(self):
+        at = 1000 * DAY
+
+        def window(start, end, days, jobs, prs, samples):
+            return {"from": start, "to": end, "days": days,
+                    "total": {"jobs": jobs, "prs": {"opened": prs}, "validated_fixes": prs,
+                              "first_pass": {"samples": samples},
+                              "cost": {"validated_with_complete_cost": prs,
+                                       "validated_with_unknown_cost": 0}}}
+
+        payload = {"ops_metrics": {"generated_at": at,
+                                  "current": window(at - 30 * DAY, at + 1, 30, 5, 2, 3),
+                                  "baseline": window(at - 90 * DAY, at - 30 * DAY, 60, 2, 1, 2)}}
+        before = semantic_cost(payload, 2, 7)
+        shifted = copy.deepcopy(payload)
+        shifted["ops_metrics"]["generated_at"] += 17
+        for name in ("current", "baseline"):
+            shifted["ops_metrics"][name]["from"] += 17
+            shifted["ops_metrics"][name]["to"] += 17
+        self.assertEqual(semantic_cost(shifted, 2, 7), before)
+        shifted["ops_metrics"]["current"]["total"]["cost"]["validated_with_unknown_cost"] = 1
+        with self.assertRaises(ValueError):
+            semantic_cost(shifted, 2, 7)
+        shifted = copy.deepcopy(payload)
+        shifted["ops_metrics"]["baseline"]["from"] += 1
+        with self.assertRaises(ValueError):
+            semantic_cost(shifted, 2, 7)
+        shifted = copy.deepcopy(payload)
+        shifted["ops_metrics"]["current"]["total"]["extra_metric"] = 1
+        self.assertNotEqual(semantic_cost(shifted, 2, 7), before)
+        with self.assertRaisesRegex(ValueError, "cost history requires"):
+            benchmark(None, history=5, include_cost=True)
+        with self.assertRaisesRegex(ValueError, "cost history requires"):
+            benchmark(None, history=10, cost_rows=9, include_cost=True)
 
     def test_seed_fingerprint_matches_across_schema_extensions(self):
         with closing(sqlite3.connect(":memory:")) as db:
