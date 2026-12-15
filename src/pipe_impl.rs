@@ -1513,7 +1513,7 @@ pub fn fails(o: &str) -> Vec<String> {
         r"(?m)^test (\S+) \.\.\. FAILED\s*$",
         r"(?m)^FAILED (\S+?)(?: - .*)?\s*$",
         r"(?m)^\s*--- FAIL: (\S+)",
-        r"(?m)^\s*(?:✕|×)\s+(.+?)(?:\s+\(\d+(?:\.\d+)? ?m?s\))?\s*$",
+        r"(?m)^\s*(?:✕|✖|×)\s+(.+?)(?:\s+\(\d+(?:\.\d+)? ?m?s\))?\s*$",
         r"(?m)^not ok \d+ - (.+?)\s*$",
     ];
     let mut v = BTreeSet::new();
@@ -1523,14 +1523,6 @@ pub fn fails(o: &str) -> Vec<String> {
         }
     }
     v.into_iter().collect()
-}
-
-pub fn bare(t: &str) -> String {
-    t.rsplit([':', '.', '/', '>', ' '])
-        .find(|x| !x.trim().is_empty())
-        .unwrap_or(t)
-        .trim()
-        .to_string()
 }
 
 pub const CE: &str = r"error\[E\d+\]|could not compile|error: no test target|no such command|SyntaxError|ReferenceError|ModuleNotFoundError|ImportError while|cannot find module|Cannot find module|ERROR collecting|error TS\d{4}|no tests ran|No tests found|build failed|\[setup failed\]|undefined: |command not found|(?m:^[^\n]*\.java:\d+: error:)|ClassNotFoundException|NoClassDefFoundError";
@@ -1551,8 +1543,8 @@ pub fn judge(ts: &[String], a_e: i32, a_o: &str, b_e: i32, b_o: &str) -> String 
     if Regex::new(CE).unwrap().is_match(a_o) {
         return format!("Test commit does not compile or load; a compile or import error does not count as a failing test. Output:\n{}", crate::sh::last(a_o, 3000));
     }
-    if !ts.iter().any(|t| named_check_present(a_o, t)) {
-        return format!("No failure of the named tests on the test commit (none of the test names appears in the output). Output:\n{}", crate::sh::last(a_o, 3000));
+    if !ts.iter().any(|t| named_check_failed(a_o, t)) {
+        return format!("No failure of the named tests on the test commit (no exact named failing result in the output). Output:\n{}", crate::sh::last(a_o, 3000));
     }
     if b_e != 0 {
         return format!(
@@ -1681,13 +1673,6 @@ fn missing_named_checks(ts: &[String], output: &str) -> Vec<String> {
         .collect()
 }
 
-fn named_check_present(output: &str, name: &str) -> bool {
-    !name.is_empty()
-        && output
-            .lines()
-            .any(|line| named_occurrences(line, name).next().is_some())
-}
-
 fn named_occurrences<'a>(
     line: &'a str,
     name: &'a str,
@@ -1706,7 +1691,11 @@ fn named_occurrences<'a>(
     })
 }
 
-fn passing_check_line(line: &str, name: &str) -> bool {
+// Remove the exact test name before interpreting the runner's status words.
+fn named_check_status(line: &str, name: &str) -> Option<String> {
+    if name.is_empty() {
+        return None;
+    }
     let mut status = String::with_capacity(line.len());
     let mut copied = 0;
     let mut found = false;
@@ -1717,22 +1706,60 @@ fn passing_check_line(line: &str, name: &str) -> bool {
         copied = end;
     }
     if !found {
-        return false;
+        return None;
     }
     status.push_str(&line[copied..]);
-    let lower = status.to_ascii_lowercase();
-    let words: Vec<_> = lower
+    Some(status)
+}
+
+fn check_words(status: &str) -> Vec<&str> {
+    status
         .split_whitespace()
         .map(|token| token.trim_matches(|c: char| !c.is_ascii_alphanumeric()))
-        .collect();
-    let negative = words.iter().any(|word| {
-        matches!(
-            *word,
-            "fail" | "failed" | "failure" | "ignored" | "skipped" | "xfail" | "error"
-        )
+        .collect()
+}
+
+fn nonexecuted_check(line: &str, words: &[&str]) -> bool {
+    // TAP directives belong to the result, even if a test name is itself
+    // "skip" or "todo" and removing the name hides that word.
+    let lower = line.trim_start().to_ascii_lowercase();
+    let tap_directive = (lower.starts_with("ok ") || lower.starts_with("not ok "))
+        && lower.split('#').skip(1).any(|part| {
+            matches!(part.split_whitespace().next(), Some("skip" | "todo"))
+        });
+    tap_directive
+        || words.iter().any(|word| {
+            matches!(
+                *word,
+                "skip" | "skipped" | "ignored" | "todo" | "pending" | "disabled"
+                    | "xfail" | "xfailed" | "xpass" | "xpassed" | "cancelled" | "canceled"
+                    | "inconclusive"
+            )
+        })
+}
+
+fn failure_status(status: &str, words: &[&str]) -> bool {
+    words.iter().any(|word| {
+        matches!(*word, "fail" | "failed" | "failure" | "panicked")
+            || word.ends_with("assertionerror")
     }) || words.windows(2).any(|pair| pair == ["not", "ok"])
-        || lower.contains('✕')
-        || lower.contains('×');
+        || status.contains('✕')
+        || status.contains('✖')
+        || status.contains('×')
+}
+
+fn passing_check_line(line: &str, name: &str) -> bool {
+    let Some(status) = named_check_status(line, name) else {
+        return false;
+    };
+    let lower = status.to_ascii_lowercase();
+    let words = check_words(&lower);
+    let negative = nonexecuted_check(line, &words)
+        || failure_status(&lower, &words)
+        || words.contains(&"error")
+        || words.windows(2).any(|pair| {
+            pair[0] == "not" && matches!(pair[1], "ok" | "pass" | "passed" | "success")
+        });
     if negative {
         return false;
     }
@@ -1743,6 +1770,21 @@ fn passing_check_line(line: &str, name: &str) -> bool {
             .any(|word| matches!(*word, "ok" | "pass" | "passed" | "success"))
 }
 
+fn named_check_failed(output: &str, name: &str) -> bool {
+    output.lines().any(|line| {
+        let Some(status) = named_check_status(line, name) else {
+            return false;
+        };
+        let lower = status.to_ascii_lowercase();
+        let words = check_words(&lower);
+        !nonexecuted_check(line, &words)
+            && !words.windows(2).any(|pair| {
+                matches!(pair[0], "no" | "not")
+                    && matches!(pair[1], "fail" | "failed" | "failure")
+            })
+            && failure_status(&lower, &words)
+    })
+}
 
 async fn verify(a: &Ax, j: &mut Job, f: &Value) -> R<String> {
     let ts: Vec<String> = f["tests"]
@@ -3479,7 +3521,7 @@ async fn red_commit(a: &Ax, j: &mut Job, tc: &str, ts: &[String], title: &str) -
     if Regex::new(r"Cannot read properties of undefined|Cannot read property '[^']*' of undefined|\bis not a function\b").unwrap().is_match(&o) {
         return Ok(Some(format!("The regression test fails because a test helper (e.g. assert/test/expect) is undefined or misimported, not because of a behavioural assertion — it throws a TypeError before any assertion runs. Import the helpers exactly as the existing tests do (e.g. `const assert = require('node:assert')`, `const {{ test }} = require('node:test')`), keep every existing test, and make the failure a real AssertionError. Output:\n{}", crate::sh::last(&o, 3000))));
     }
-    if !ts.iter().any(|t| o.contains(&bare(t))) {
+    if !ts.iter().any(|t| named_check_failed(&o, t)) {
         return Ok(Some(format!("None of the named tests appears failing in the output. Output:\n{}", crate::sh::last(&o, 3000))));
     }
     persist_red_precommit(&a.db, j, "red_output", json!(crate::sh::last(&o, 2000)))
@@ -3750,7 +3792,7 @@ async fn staged_resume(a: &Ax, j: &mut Job, base: &str, br: &str) -> R<Resume> {
                 return drop("staged resume: the frozen test command is no longer permitted; manual inspection required".to_string());
             }
             let (e, o) = run_wt(a, j, &tc).await?;
-            if e == 0 || Regex::new(CE).unwrap().is_match(&o) || !ts.iter().any(|t| o.contains(&bare(t))) {
+            if e == 0 || Regex::new(CE).unwrap().is_match(&o) || !ts.iter().any(|t| named_check_failed(&o, t)) {
                 return drop(format!("staged resume: the RED commit {} no longer fails its frozen test legitimately; refusing to reset, manual inspection required", crate::sh::head(&red, 12)));
             }
             if red_files.is_empty() {
