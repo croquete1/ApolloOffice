@@ -199,9 +199,8 @@ pub(crate) fn queue_budgets(
         return BTreeMap::new();
     }
     let ids: Vec<_> = jobs.iter().map(|&(id, _)| id).collect();
-    let contexts = a
-        .db
-        .try_all(
+    let contexts =
+        a.db.try_all(
             "select j.id,j.repo from json_each(?) ids join jobs j on j.id=ids.value order by j.id",
             crate::pa![json!(ids).to_string()],
         )
@@ -232,7 +231,10 @@ pub(crate) fn queue_budgets(
                     "provider job context read failed; waiting for database recovery: {error}"
                 )),
             };
-            (id, queue_budget_from_context(a, repo, current, &mut budgets))
+            (
+                id,
+                queue_budget_from_context(a, repo, current, &mut budgets),
+            )
         })
         .collect()
 }
@@ -1766,13 +1768,9 @@ mod t {
         assert!(owner_admission(&a, Some(id), Some("o/a")).is_err());
         let mut observed = std::collections::BTreeMap::new();
         assert!(queue_budgets(&a, &[(id, "o/a")])[&id].is_some());
-        assert!(
-            queue_budget_from_context(&a, "o/a", job_repo(&a, id), &mut observed).is_some()
-        );
+        assert!(queue_budget_from_context(&a, "o/a", job_repo(&a, id), &mut observed).is_some());
         a.db.run("update rp set bud=0 where full='o/a'", crate::pa![]);
-        assert!(
-            queue_budget_from_context(&a, "o/a", job_repo(&a, id), &mut observed).is_some()
-        );
+        assert!(queue_budget_from_context(&a, "o/a", job_repo(&a, id), &mut observed).is_some());
         assert!(rbud(&a, Some(id)).is_none());
         assert!(queue_budgets(&a, &[(id, "o/a")])[&id].is_none());
         a.db.run("update jobs set repo='o/b' where id=?", crate::pa![id]);
@@ -1802,7 +1800,16 @@ mod t {
         );
         let make = |number| {
             a.db.jnew(
-                "o/a", number, "fix", "fixture", "", "ready", "", json!({}), None, 0.0,
+                "o/a",
+                number,
+                "fix",
+                "fixture",
+                "",
+                "ready",
+                "",
+                json!({}),
+                None,
+                0.0,
             )
         };
         let good = make(1);
@@ -1810,7 +1817,10 @@ mod t {
         let malformed = make(3);
         let missing = make(4);
         a.db.run("update jobs set repo='o/b' where id=?", crate::pa![changed]);
-        a.db.run("update jobs set repo=null where id=?", crate::pa![malformed]);
+        a.db.run(
+            "update jobs set repo=null where id=?",
+            crate::pa![malformed],
+        );
         a.db.run("delete from jobs where id=?", crate::pa![missing]);
         let requested = [
             (good, "o/a"),

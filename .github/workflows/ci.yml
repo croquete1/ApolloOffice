@@ -289,4 +289,14 @@ jobs:
         if: runner.os == 'Linux' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && contains(github.event.pull_request.title, '[perf-acceptance]')
         timeout-minutes: 25
         shell: bash
-        run: bash quality/benchmark_release_pair.sh "$GITHUB_SHA"
+        env:
+          PERF_INCREMENTAL: ${{ contains(github.event.pull_request.title, '[perf-incremental]') }}
+          PERF_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PERF_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          if [[ "$PERF_INCREMENTAL" == true ]]; then
+            bash quality/benchmark_release_pair.sh "$GITHUB_SHA" "$PERF_BASE_SHA" "$PERF_HEAD_SHA"
+          else
+            bash quality/benchmark_release_pair.sh "$GITHUB_SHA"
+          fi
