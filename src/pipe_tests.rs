@@ -6043,6 +6043,63 @@ else:
     }
 
     #[test]
+    fn regression_receipt_rejects_transport_and_infrastructure_as_red() {
+        let nonce = "attempt";
+        for (transport, output) in [
+            (255, "named test FAILED\n[ci-exit:attempt:1]"),
+            (0, "named test FAILED\n[exit 1]"),
+            (0, "named test FAILED\n[ci-exit:old:1]"),
+            (0, "named test FAILED\n[ci-exit:attempt:124]"),
+            (0, "named test FAILED\n[ci-exit:attempt:127]"),
+            (0, "named test FAILED\n[ci-exit:attempt:137]"),
+            (0, "named test FAILED\nNo space left on device\n[ci-exit:attempt:1]"),
+            (0, "named test FAILED\n[ci-exit:attempt:1]\ncleanup failed"),
+        ] {
+            let r = Out {
+                c: transport,
+                o: output.into(),
+                ..Default::default()
+            };
+            assert!(matches!(verification_run_result(r, nonce), Err(X::Defer(_))));
+        }
+        for exit in [0, 1, 101] {
+            let r = Out {
+                c: 0,
+                o: format!("named test\n[ci-exit:attempt:{exit}]"),
+                ..Default::default()
+            };
+            assert_eq!(verification_run_result(r, nonce).unwrap().0, exit);
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn regression_runner_requires_cleanup_and_defers_inconclusive_results() {
+        let (a, id, dd, repo) = staged_fixture();
+        let j = a.db.jg(id).unwrap();
+        let red = run_t(&a, &j, "HEAD", "echo 'named test FAILED'; exit 1", &[]).await;
+        let green = run_t(&a, &j, "HEAD", "echo 'named test ok'; exit 0", &[]).await;
+        let missing = run_t(&a, &j, "missing-verification-ref", "exit 0", &[]).await;
+        let timeout = run_wt(&a, &j, "echo 'named test FAILED'; exit 124").await;
+        let cleanup = run_t(
+            &a,
+            &j,
+            "HEAD",
+            "touch .git/index.lock; echo 'named test ok'; exit 0",
+            &[],
+        )
+        .await;
+        let lock_exists = repo.join(".git/index.lock").exists();
+        std::fs::remove_dir_all(&dd).unwrap();
+        assert_eq!(red.unwrap().0, 1);
+        assert_eq!(green.unwrap().0, 0);
+        assert!(matches!(missing, Err(X::Defer(_))));
+        assert!(matches!(timeout, Err(X::Defer(_))));
+        assert!(lock_exists, "test must exercise the actual cleanup failure");
+        assert!(matches!(cleanup, Err(X::Defer(_))));
+    }
+
+    #[test]
     fn ci_result_requires_successful_transport_and_matching_attempt_trailer() {
         let nonce = "attempt";
         let (exit, output) = ci_run_result(0, "test ok\n[ci-exit:attempt:0]\n".into(), nonce);
@@ -7430,7 +7487,7 @@ print(json.dumps({"type":"turn.completed","usage":{"input_tokens":10,"output_tok
         })
         .await;
         let (result_a, result_b) = match runs {
-            Ok(results) => results,
+            Ok((left, right)) => (left.unwrap(), right.unwrap()),
             Err(error) => {
                 barrier.abort();
                 let _ = std::fs::remove_dir_all(&data_dir_a);
