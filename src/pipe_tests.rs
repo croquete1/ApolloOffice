@@ -6181,7 +6181,7 @@ else:
             0,
             "test other ... ok"
         )
-        .contains("None of the named"));
+        .contains("Named regression checks"));
         assert!(judgef(
             &ts,
             101,
@@ -6194,6 +6194,26 @@ else:
         assert!(
             judgef(&ts, 101, "test m::t_empty ... FAILED", 1, "boom").contains("with the feature")
         );
+    }
+
+    #[test]
+    fn regression_and_feature_require_positive_green_evidence_for_every_named_test() {
+        let names = vec!["suite::one".to_string(), "suite::two".to_string()];
+        let red = "test suite::one ... FAILED";
+        let feature_red = "error[E0425]: cannot find function";
+        let green = "test suite::one ... ok\ntest suite::two ... ok";
+        assert!(judge(&names, 101, red, 0, green).is_empty());
+        assert!(judgef(&names, 101, feature_red, 0, green).is_empty());
+        for invalid in [
+            "running 0 tests",
+            "test suite::one ... ok",
+            "test suite::one ... ok\ntest suite::two ... ignored",
+            "test suite::one ... ok\ntest suite::two_extra ... ok",
+            "test suite::one ... ok\ntest suite::two discovered",
+        ] {
+            assert!(!judge(&names, 101, red, 0, invalid).is_empty());
+            assert!(!judgef(&names, 101, feature_red, 0, invalid).is_empty());
+        }
     }
 
     #[test]

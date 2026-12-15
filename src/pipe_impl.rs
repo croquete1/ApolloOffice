@@ -1568,6 +1568,14 @@ pub fn judge(ts: &[String], a_e: i32, a_o: &str, b_e: i32, b_o: &str) -> String 
             crate::sh::last(b_o, 3000)
         );
     }
+    let missing = missing_named_checks(ts, b_o);
+    if !missing.is_empty() {
+        return format!(
+            "Named regression checks are missing or did not pass with the fix ({}). Output:\n{}",
+            missing.join(", "),
+            crate::sh::last(b_o, 3000)
+        );
+    }
     String::new()
 }
 
@@ -1584,9 +1592,11 @@ pub fn judgef(ts: &[String], a_e: i32, a_o: &str, b_e: i32, b_o: &str) -> String
                 crate::sh::last(b_o, 3000)
             );
         }
-        if !ts.iter().any(|t| named_check_present(b_o, t)) {
+        let missing = missing_named_checks(ts, b_o);
+        if !missing.is_empty() {
             return format!(
-                "None of the named tests appears in the output of the feature commit. Output:\n{}",
+                "Named regression checks are missing or did not pass with the feature ({}). Output:\n{}",
+                missing.join(", "),
                 crate::sh::last(b_o, 3000)
             );
         }
