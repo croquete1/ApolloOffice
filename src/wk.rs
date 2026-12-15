@@ -240,15 +240,19 @@ fn issue_updated_at(value: &str) -> Option<i64> {
         .map(|value| value.timestamp_millis())
 }
 
-fn changed_since_drop(updated_at: &str, created_at: i64, data: &Value) -> bool {
-    let Some(current) = issue_updated_at(updated_at) else {
-        return false;
+fn changed_since_drop(updated_at: &str, created_at: i64, data: &Value) -> rusqlite::Result<bool> {
+    let current = issue_updated_at(updated_at).ok_or(rusqlite::Error::InvalidQuery)?;
+    let fields = data.as_object().ok_or(rusqlite::Error::InvalidQuery)?;
+    // Only genuine legacy absence permits the creation-time fallback.
+    let previous = match fields.get("source_updated_at") {
+        None if created_at > 0 => created_at,
+        Some(value) => value
+            .as_str()
+            .and_then(issue_updated_at)
+            .ok_or(rusqlite::Error::InvalidQuery)?,
+        None => return Err(rusqlite::Error::InvalidQuery),
     };
-    let previous = data["source_updated_at"]
-        .as_str()
-        .and_then(issue_updated_at)
-        .unwrap_or(created_at);
-    current > previous
+    Ok(current > previous)
 }
 
 // Recheck after remote calls; the caller holds update_transition when writing.
@@ -467,7 +471,7 @@ fn admit_scout_issue(a: &Ax, request: ScoutAdmission<'_>) -> rusqlite::Result<Op
     if let Some((_, old_state, created, raw)) = &previous {
         let old_data: Value =
             serde_json::from_str(raw).map_err(|_| rusqlite::Error::InvalidQuery)?;
-        if old_state != "drop" || !changed_since_drop(updated, *created, &old_data) {
+        if old_state != "drop" || !changed_since_drop(updated, *created, &old_data)? {
             return Ok(None);
         }
     }
@@ -505,6 +509,7 @@ fn scout_delta_since(receipt: &Value) -> Option<String> {
     Some(since.format("%Y-%m-%dT%H:%M:%SZ").to_string())
 }
 
+#[cfg(test)]
 fn scout_local_candidate(a: &Ax, repo: &str, num: i64, updated: &str) -> rusqlite::Result<bool> {
     let rows = a.db.try_all(
         "select j.id,j.st,j.t0,case when j.id is null then '{}' else j.d end d,s.upd,s.why
@@ -519,12 +524,83 @@ fn scout_local_candidate(a: &Ax, repo: &str, num: i64, updated: &str) -> rusqlit
     };
     if !row["id"].is_null()
         && (row["st"] != "drop"
-            || !changed_since_drop(updated, row["t0"].as_i64().unwrap_or(0), &row["d"]))
+            || !changed_since_drop(updated, row["t0"].as_i64().unwrap_or(0), &row["d"])?)
     {
         return Ok(false);
     }
     Ok(row["upd"].as_str() != Some(updated)
         || row["why"].as_str().is_some_and(scout_transient_seen))
+}
+
+// Read-only prefilter. Bound the SQLite lock to one chunk and isolate a
+// malformed history row from other issues. Admission still rechecks the
+// current inventory, history, seen receipt and capacity in its transaction.
+const SCOUT_LOCAL_BATCH: usize = 128;
+
+fn scout_local_candidates(
+    a: &Ax,
+    repo: &str,
+    issues: &[Value],
+) -> rusqlite::Result<std::collections::BTreeMap<i64, rusqlite::Result<bool>>> {
+    use std::collections::BTreeMap;
+
+    let mut updates = BTreeMap::new();
+    if issues.len() > SCOUT_LOCAL_BATCH {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
+    for issue in issues {
+        let num = issue["number"]
+            .as_i64()
+            .filter(|num| *num > 0)
+            .ok_or(rusqlite::Error::InvalidQuery)?;
+        let updated = issue["updatedAt"]
+            .as_str()
+            .ok_or(rusqlite::Error::InvalidQuery)?;
+        if updates.insert(num, updated).is_some() {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
+    }
+    let numbers = updates.keys().copied().collect::<Vec<_>>();
+    let encoded = json!(numbers).to_string();
+    let c = a.db.0.lock().unwrap();
+    let mut stmt = c.prepare_cached(
+        "select input.value,j.id,j.st,j.t0,
+         case when j.id is null then '{}' else j.d end,s.upd,s.why
+         from json_each(?2) input
+         left join jobs j on j.id=(select id from jobs where repo=?1
+           and num=input.value and kind='fix' order by id desc limit 1)
+         left join seen s on s.repo=?1 and s.num=input.value",
+    )?;
+    let mut rows = stmt.query(rusqlite::params![repo, encoded])?;
+    let mut result = BTreeMap::new();
+    while let Some(row) = rows.next()? {
+        let num: i64 = row.get(0)?;
+        let updated = updates.get(&num).ok_or(rusqlite::Error::InvalidQuery)?;
+        let decision = (|| -> rusqlite::Result<bool> {
+            let id: Option<i64> = row.get(1)?;
+            let raw: String = row.get(4)?;
+            let data: Value =
+                serde_json::from_str(&raw).map_err(|_| rusqlite::Error::InvalidQuery)?;
+            if id.is_some() {
+                let state: String = row.get(2)?;
+                let created: i64 = row.get(3)?;
+                if state != "drop" || !changed_since_drop(updated, created, &data)? {
+                    return Ok(false);
+                }
+            }
+            let seen: Option<String> = row.get(5)?;
+            let reason: Option<String> = row.get(6)?;
+            Ok(seen.as_deref() != Some(*updated)
+                || reason.as_deref().is_some_and(scout_transient_seen))
+        })();
+        if result.insert(num, decision).is_some() {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
+    }
+    if result.len() != updates.len() {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
+    Ok(result)
 }
 
 const SCOUT_ATTEMPT_INTERVAL: i64 = 300_000;
@@ -620,6 +696,9 @@ async fn scout1(a: &Ax) -> R<()> {
 }
 
 async fn scout1_with(a: &Ax, me: &str, io: &impl ScoutIo) -> R<()> {
+    if me.trim().is_empty() {
+        return Err(X::E("GitHub identity unavailable".into()));
+    }
     let no = Regex::new(r"(?i)\b(question|wontfix|won't fix|duplicate|invalid|discussion|idea|roadmap|docs?|documentation)\b").unwrap();
     let ft = Regex::new(r"(?i)^\s*(\[?feat(ure)?\]?|\[?request\]?|idea|proposal)[:\] ]").unwrap();
     let nf = Regex::new(
@@ -770,10 +849,19 @@ async fn scout1_with(a: &Ax, me: &str, io: &impl ScoutIo) -> R<()> {
             }
         }
         let mut complete = true;
+        let mut local = std::collections::BTreeMap::new();
+        for chunk in is.chunks(SCOUT_LOCAL_BATCH) {
+            match scout_local_candidates(a, &r, chunk) {
+                Ok(decisions) => local.extend(decisions),
+                Err(error) => {
+                    complete = false;
+                    eprintln!("Scout local candidate batch unavailable for {r}: {error}");
+                }
+            }
+        }
         let mut nw = vec![];
         for i in is {
             let n = i["number"].as_i64().unwrap_or(0);
-            let up = i["updatedAt"].as_str().unwrap_or("").to_string();
             if i["assignees"]
                 .as_array()
                 .map(|x| x.iter().any(|y| y["login"].as_str() != Some(me)))
@@ -798,7 +886,10 @@ async fn scout1_with(a: &Ax, me: &str, io: &impl ScoutIo) -> R<()> {
                 );
                 continue;
             }
-            match scout_local_candidate(a, &r, n, &up) {
+            match local
+                .remove(&n)
+                .unwrap_or(Err(rusqlite::Error::InvalidQuery))
+            {
                 Ok(true) => {}
                 Ok(false) => continue,
                 Err(error) => {
@@ -2042,6 +2133,109 @@ fn persist_vet_outcome(
     Ok(())
 }
 
+// An incomplete remote observation is retryable, not a negative Vet verdict.
+// Keep the decision and durable rejection in the production preflight, with
+// only the external observations injected by tests.
+async fn vet_remote_issue<M, I, F, MF, IF, FF>(
+    a: &Ax,
+    observed: &VetJobObservation,
+    identity: M,
+    issue: I,
+    related: F,
+) -> R<Option<Value>>
+where
+    M: FnOnce() -> MF,
+    I: FnOnce() -> IF,
+    F: FnOnce() -> FF,
+    MF: std::future::Future<Output = String>,
+    IF: std::future::Future<Output = R<Value>>,
+    FF: std::future::Future<Output = Result<Vec<crate::gh::Rf>, String>>,
+{
+    let me = identity().await;
+    if me.trim().is_empty() {
+        return Err(X::Defer("GitHub identity unavailable".into()));
+    }
+    let i = issue().await.map_err(|error| X::Defer(error.to_string()))?;
+    match i["state"].as_str() {
+        Some("CLOSED") => {
+            persist_vet_outcome(a, observed, Some("issue closed"), None)?;
+            return Ok(None);
+        }
+        Some("OPEN") => {}
+        _ => return Err(X::Defer("Invalid issue state during Vet".into())),
+    }
+    let assignees = i["assignees"]
+        .as_array()
+        .ok_or_else(|| X::Defer("Issue assignees unavailable during Vet".into()))?;
+    let mut others = Vec::new();
+    for assignee in assignees {
+        let login = assignee["login"]
+            .as_str()
+            .filter(|login| !login.trim().is_empty())
+            .ok_or_else(|| X::Defer("Invalid issue assignee during Vet".into()))?;
+        if !login.eq_ignore_ascii_case(&me) {
+            others.push(login);
+        }
+    }
+    if !others.is_empty() {
+        let reason = format!("assigned to {}", others.join(", "));
+        persist_vet_outcome(a, observed, Some(&reason), None)?;
+        return Ok(None);
+    }
+    validate_vet_context(&i)?;
+    let lv = crate::gh::live(related().await.map_err(X::Defer)?);
+    if !lv.is_empty() {
+        let reason = format!(
+            "PR already exists: {}",
+            lv.iter()
+                .map(|p| format!("{}#{} ({})", p.rp, p.n, p.st))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        persist_vet_outcome(a, observed, Some(&reason), None)?;
+        return Ok(None);
+    }
+    Ok(Some(i))
+}
+
+fn vet_author_valid(value: &Value) -> bool {
+    match value.get("author") {
+        Some(Value::Null) => true,
+        Some(author) => author["login"]
+            .as_str()
+            .is_some_and(|login| !login.trim().is_empty()),
+        None => false,
+    }
+}
+
+fn validate_vet_context(issue: &Value) -> R<()> {
+    let labels = issue["labels"]
+        .as_array()
+        .ok_or_else(|| X::Defer("Issue labels unavailable during Vet".into()))?;
+    let comments = issue["comments"]
+        .as_array()
+        .ok_or_else(|| X::Defer("Issue comments unavailable during Vet".into()))?;
+    if issue["title"].as_str().is_none()
+        || issue["body"].as_str().is_none()
+        || !vet_author_valid(issue)
+        || labels.iter().any(|label| {
+            !label["name"]
+                .as_str()
+                .is_some_and(|name| !name.trim().is_empty())
+        })
+        || comments.iter().any(|comment| {
+            comment["body"].as_str().is_none()
+                || !vet_author_valid(comment)
+                || !comment["authorAssociation"]
+                    .as_str()
+                    .is_some_and(|association| !association.trim().is_empty())
+        })
+    {
+        return Err(X::Defer("Invalid issue context during Vet".into()));
+    }
+    Ok(())
+}
+
 async fn vet1(a: &Ax, observed: &VetJobObservation) -> R<()> {
     let id = observed.job.id;
     if resume_vet_ready(a, observed)? {
@@ -2264,39 +2458,19 @@ async fn vet1(a: &Ax, observed: &VetJobObservation) -> R<()> {
         return Ok(());
     }
     a.say("vet", &format!("checking {}", j.tag()), Some(id));
-    let i = thread(&j.repo, j.num).await?;
-    if i["state"] != "OPEN" {
-        persist_vet_outcome(a, observed, Some("issue closed"), None)?;
+    let Some(i) = vet_remote_issue(
+        a,
+        observed,
+        || crate::gh::login(a),
+        || thread(&j.repo, j.num),
+        || crate::gh::refs(&j.repo, j.num),
+    )
+    .await?
+    else {
         return Ok(());
-    }
-    let me = crate::gh::login(a).await;
-    let oa: Vec<String> = i["assignees"]
-        .as_array()
-        .cloned()
-        .unwrap_or_default()
-        .iter()
-        .filter_map(|x| x["login"].as_str().map(String::from))
-        .filter(|x| *x != me)
-        .collect();
-    if !oa.is_empty() {
-        let reason = format!("assigned to {}", oa.join(", "));
-        persist_vet_outcome(a, observed, Some(&reason), None)?;
-        return Ok(());
-    }
-    let lv = crate::gh::live(crate::gh::refs(&j.repo, j.num).await.map_err(X::E)?);
-    if !lv.is_empty() {
-        let reason = format!(
-            "PR already exists: {}",
-            lv.iter()
-                .map(|p| format!("{}#{} ({})", p.rp, p.n, p.st))
-                .collect::<Vec<_>>()
-                .join(", ")
-        );
-        persist_vet_outcome(a, observed, Some(&reason), None)?;
-        return Ok(());
-    }
-    let cs: Vec<Value> = i["comments"].as_array().cloned().unwrap_or_default();
-    let cs: Vec<Value> = cs[cs.len().saturating_sub(25)..].to_vec();
+    };
+    let cs = i["comments"].as_array().expect("validated comments");
+    let cs = &cs[cs.len().saturating_sub(25)..];
     let mut gs: Vec<(String, String)> = cs
         .iter()
         .enumerate()
@@ -3887,6 +4061,15 @@ mod t {
             1,
             "x".into(),
         ));
+        for identity in ["", " "] {
+            assert!(scout1_with(&a, identity, &ScoutFixtureIo).await.is_err());
+            assert_eq!(a.db.n("select count(*) from jobs", pa![]), 0);
+            assert_eq!(a.db.n("select count(*) from github_issues", pa![]), 0);
+            assert_eq!(
+                a.db.n("select count(*) from kv where k like 'sc_attempt:%'", pa![]),
+                0
+            );
+        }
         scout1_with(&a, "fixture", &ScoutFixtureIo).await.unwrap();
         for repo in failed {
             assert!(a
@@ -4011,6 +4194,77 @@ mod t {
         assert!(scout_local_candidate(&a, "o/r", 8, new).unwrap());
         a.db.run("drop table seen", pa![]);
         assert!(scout_local_candidate(&a, "o/r", 8, new).is_err());
+    }
+
+    #[test]
+    fn scout_local_candidate_batches_preserve_decisions_and_isolate_bad_rows() {
+        let a = std::sync::Arc::new(crate::app::App::new(
+            crate::db::Db::mem(),
+            std::env::temp_dir(),
+            1,
+            "x".into(),
+        ));
+        let old = "2026-01-01T00:00:00Z";
+        let new = "2026-01-02T00:00:00Z";
+        let mut issues = Vec::new();
+        for num in 1..=SCOUT_LOCAL_BATCH as i64 {
+            issues.push(json!({"number":num,"updatedAt":new}));
+            if num % 3 == 0 {
+                a.db.jnew("o/r", num, "fix", "", "", "ready", "", json!({}), None, 0.0);
+            } else if num % 3 == 1 {
+                a.db.jnew(
+                    "o/r",
+                    num,
+                    "fix",
+                    "",
+                    "",
+                    "drop",
+                    "",
+                    json!({"source_updated_at":old}),
+                    None,
+                    0.0,
+                );
+            }
+            if num % 5 == 0 {
+                a.db.run(
+                    "insert into seen(repo,num,upd,why) values('o/r',?,?,?)",
+                    pa![num, new, SCOUT_RELATED_PR],
+                );
+            } else if num % 7 == 0 {
+                a.db.run(
+                    "insert into seen(repo,num,upd,why) values('o/r',?,?,?)",
+                    pa![num, new, "permanent"],
+                );
+            }
+        }
+        let decisions = scout_local_candidates(&a, "o/r", &issues).unwrap();
+        assert_eq!(decisions.len(), SCOUT_LOCAL_BATCH);
+        for issue in &issues {
+            let num = issue["number"].as_i64().unwrap();
+            assert_eq!(
+                *decisions[&num].as_ref().unwrap(),
+                scout_local_candidate(&a, "o/r", num, new).unwrap(),
+                "issue {num}"
+            );
+        }
+        a.db.run("update jobs set d='{' where repo='o/r' and num=1", pa![]);
+        a.db.run(
+            "update jobs set d=cast(x'ff' as text) where repo='o/r' and num=3",
+            pa![],
+        );
+        let decisions = scout_local_candidates(&a, "o/r", &issues).unwrap();
+        assert!(decisions[&1].is_err());
+        assert!(decisions[&3].is_err());
+        assert!(decisions[&2].as_ref().unwrap());
+        assert_eq!(decisions.len(), SCOUT_LOCAL_BATCH);
+        let mut invalid = issues.clone();
+        invalid.push(issues[0].clone());
+        assert!(scout_local_candidates(&a, "o/r", &invalid).is_err());
+        assert!(
+            scout_local_candidates(&a, "o/r", &[issues[0].clone(), issues[0].clone()]).is_err()
+        );
+        a.db.run("drop table seen", pa![]);
+        assert!(scout_local_candidates(&a, "o/r", &issues).is_err());
     }
 
     #[test]
@@ -4362,6 +4616,68 @@ mod t {
     }
 
     #[test]
+    fn scout_drop_history_distinguishes_legacy_absence_from_corruption() {
+        let a = std::sync::Arc::new(crate::app::App::new(
+            crate::db::Db::mem(),
+            std::env::temp_dir(),
+            1,
+            "x".into(),
+        ));
+        let updated = "2026-01-02T00:00:00Z";
+        let issue = json!({
+            "number": 1, "updatedAt": updated,
+            "title": "Fixture", "url": "fixture",
+            "labels": [], "assignees": []
+        });
+        let issues = std::slice::from_ref(&issue);
+        let data = json!({"source_updated_at":updated});
+        a.db.run("insert into rp(full,ci) values('o/r','test')", pa![]);
+        a.db.replace_issue_snapshot("o/r", issues, 10).unwrap();
+        let id =
+            a.db.jnew("o/r", 1, "fix", "", "", "drop", "", json!({}), None, 0.0);
+        a.db.run("update jobs set t0=1 where id=?", pa![id]);
+        record_scout_skip(&a, "o/r", 10, &issue, SCOUT_RELATED_PR, true).unwrap();
+        let admit = || {
+            admit_scout_issue(
+                &a,
+                ScoutAdmission {
+                    repo: "o/r",
+                    scan_at: 10,
+                    issue: &issue,
+                    capacity: 1,
+                    state: "vet",
+                    reason: "fixture",
+                    data: &data,
+                },
+            )
+        };
+        for invalid in [
+            json!([]),
+            Value::Null,
+            json!({"source_updated_at":null}),
+            json!({"source_updated_at":123}),
+            json!({"source_updated_at":"invalid"}),
+        ] {
+            a.db.run(
+                "update jobs set d=? where id=?",
+                pa![invalid.to_string(), id],
+            );
+            let decisions = scout_local_candidates(&a, "o/r", issues).unwrap();
+            assert!(decisions[&1].is_err());
+            assert!(admit().is_err());
+            assert_eq!(a.db.n("select count(*) from jobs", pa![]), 1);
+            assert_eq!(a.db.n("select count(*) from seen", pa![]), 1);
+        }
+        a.db.run("update jobs set d='{}' where id=?", pa![id]);
+        assert!(*scout_local_candidates(&a, "o/r", issues).unwrap()[&1]
+            .as_ref()
+            .unwrap());
+        assert!(admit().unwrap().is_some());
+        assert_eq!(a.db.n("select count(*) from jobs", pa![]), 2);
+        assert_eq!(a.db.n("select count(*) from seen", pa![]), 0);
+    }
+
+    #[test]
     fn scout_admission_competes_across_connections_and_survives_reopen() {
         let path =
             std::env::temp_dir().join(format!("apollo-scout-race-{}", rand::random::<u64>()));
@@ -4650,6 +4966,139 @@ mod t {
         assert_eq!(a.db.jg(other).unwrap().st, "drop");
         assert_eq!(a.db.jg(other).unwrap().why, "rejected");
         assert!(persist_vet_outcome(&a, &current, Some("replay"), None).is_err());
+    }
+
+    #[tokio::test]
+    async fn vet_remote_issue_defers_inconclusive_observations_without_durable_rejection() {
+        use std::future::ready;
+        let a = std::sync::Arc::new(crate::app::App::new(
+            crate::db::Db::mem(),
+            std::env::temp_dir(),
+            1,
+            "x".into(),
+        ));
+        let id =
+            a.db.jnew("o/r", 1, "fix", "", "", "vet", "", json!({}), None, 0.0);
+        let observed = observe_vet_job(&a, id).unwrap().unwrap();
+        let valid = json!({
+            "state": "OPEN", "assignees": [{"login":"TESTER"}],
+            "title": "Fixture", "body": "", "author": null,
+            "labels": [{"name":"bug"}],
+            "comments": [{"body":"", "author":null, "authorAssociation":"NONE"}]
+        });
+        let before =
+            a.db.try_all("select * from jobs where id=?", pa![id])
+                .unwrap();
+        for (field, invalid) in [
+            ("state", json!("UNKNOWN")),
+            ("assignees", Value::Null),
+            ("assignees", json!([{}])),
+            ("comments", Value::Null),
+            (
+                "comments",
+                json!([{"body":5,"author":null,"authorAssociation":"NONE"}]),
+            ),
+            (
+                "comments",
+                json!([{"body":"ok","authorAssociation":"NONE"}]),
+            ),
+            ("comments", json!([{"body":"ok","author":null}])),
+            ("body", Value::Null),
+            ("title", json!(5)),
+            ("author", json!({})),
+            ("labels", json!([{}])),
+        ] {
+            let mut issue = valid.clone();
+            issue[field] = invalid;
+            let result = vet_remote_issue(
+                &a,
+                &observed,
+                || ready("tester".to_string()),
+                || ready(Ok(issue)),
+                || -> std::future::Ready<Result<Vec<crate::gh::Rf>, String>> {
+                    panic!("invalid context must not query related PRs")
+                },
+            )
+            .await;
+            assert!(matches!(result, Err(X::Defer(_))), "{field}");
+            assert_eq!(
+                a.db.try_all("select * from jobs where id=?", pa![id])
+                    .unwrap(),
+                before
+            );
+        }
+        let missing_identity = vet_remote_issue(
+            &a,
+            &observed,
+            || ready(String::new()),
+            || -> std::future::Ready<R<Value>> { panic!("identity required") },
+            || ready(Ok(vec![])),
+        )
+        .await;
+        assert!(matches!(missing_identity, Err(X::Defer(_))));
+        let failed_thread = vet_remote_issue(
+            &a,
+            &observed,
+            || ready("tester".to_string()),
+            || ready(Err(X::E("fixture transport failure".into()))),
+            || ready(Ok(vec![])),
+        )
+        .await;
+        assert!(matches!(failed_thread, Err(X::Defer(_))));
+        let failed_refs = vet_remote_issue(
+            &a,
+            &observed,
+            || ready("tester".to_string()),
+            || ready(Ok(valid.clone())),
+            || ready(Err("fixture refs failure".into())),
+        )
+        .await;
+        assert!(matches!(failed_refs, Err(X::Defer(_))));
+        assert_eq!(
+            a.db.try_all("select * from jobs where id=?", pa![id])
+                .unwrap(),
+            before
+        );
+        assert_eq!(a.db.n("select count(*) from vet_ready_intents", pa![]), 0);
+        let accepted = vet_remote_issue(
+            &a,
+            &observed,
+            || ready("tester".to_string()),
+            || ready(Ok(valid.clone())),
+            || ready(Ok(vec![])),
+        )
+        .await
+        .unwrap();
+        assert_eq!(accepted, Some(valid));
+        for (num, issue, reason) in [
+            (2, json!({"state":"CLOSED"}), "issue closed"),
+            (
+                3,
+                json!({"state":"OPEN","assignees":[{"login":"other"}]}),
+                "assigned to other",
+            ),
+        ] {
+            let id =
+                a.db.jnew("o/r", num, "fix", "", "", "vet", "", json!({}), None, 0.0);
+            let observed = observe_vet_job(&a, id).unwrap().unwrap();
+            let result = vet_remote_issue(
+                &a,
+                &observed,
+                || ready("tester".to_string()),
+                || ready(Ok(issue)),
+                || -> std::future::Ready<Result<Vec<crate::gh::Rf>, String>> {
+                    panic!("confirmed rejection needs no related PRs")
+                },
+            )
+            .await
+            .unwrap();
+            assert!(result.is_none());
+            let rows =
+                a.db.try_all("select st,why from jobs where id=?", pa![id])
+                    .unwrap();
+            assert_eq!(rows[0]["st"], "drop");
+            assert_eq!(rows[0]["why"], reason);
+        }
     }
 
     #[test]
