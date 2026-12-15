@@ -337,7 +337,47 @@ def run_fixture(source, *, jobs, history, cost_rows, repos, samples, day, at,
                 "seed_sha256": seed_hash, "ledger_sha256": before_ledger}
 
 
-def compare(runs, paths=PATHS):
+def validate_measurements(runs, paths, *, samples=None, rounds=None):
+    """Reject incomplete or unbalanced evidence before calculating statistics."""
+    if set(runs) not in ({"candidate"}, {"baseline", "candidate"}):
+        raise ValueError("invalid benchmark variants")
+    if not paths or len(set(paths)) != len(paths):
+        raise ValueError("invalid benchmark endpoints")
+    expected_rounds = rounds if rounds is not None else len(runs["candidate"])
+    expected_samples = samples
+    for entries in runs.values():
+        if not entries or len(entries) != expected_rounds:
+            raise ValueError("unbalanced benchmark rounds")
+        for entry in entries:
+            if (set(entry["fingerprints"]) != set(paths)
+                    or set(entry["observations"]) != set(paths)):
+                raise ValueError("incomplete endpoint evidence")
+            for path in paths:
+                if not isinstance(entry["fingerprints"][path], str) or not entry["fingerprints"][path]:
+                    raise ValueError("missing semantic fingerprint")
+                observed = entry["observations"][path]
+                if set(observed) != {"wall_ms", "process_cpu_ms", "body_bytes"}:
+                    raise ValueError("incomplete measurement metrics")
+                for metric, values in observed.items():
+                    if not isinstance(values, list) or not values:
+                        raise ValueError("missing measurement samples")
+                    if expected_samples is None:
+                        expected_samples = len(values)
+                    if len(values) != expected_samples:
+                        raise ValueError("unbalanced measurement samples")
+                    for value in values:
+                        if metric == "body_bytes":
+                            valid = type(value) is int and 0 < value <= MAX_BODY
+                        else:
+                            valid = (type(value) in (int, float)
+                                     and 0 <= value <= 1e15
+                                     and (metric != "wall_ms" or value > 0))
+                        if not valid:
+                            raise ValueError("invalid measurement")
+
+
+def compare(runs, paths=PATHS, *, samples=None, rounds=None):
+    validate_measurements(runs, paths, samples=samples, rounds=rounds)
     results = {}
     reference = None
     seed_reference = None
@@ -400,7 +440,8 @@ def benchmark(candidate, baseline=None, *, jobs=500, history=10000, cost_rows=20
     return {"fixture": {"jobs": jobs, "history": history, "cost_rows": cost_rows,
                         "repos": repos, "samples_per_endpoint": samples, "rounds": rounds,
                         "include_cost": include_cost},
-            "measurements": compare(runs, (*PATHS, COST_PATH) if include_cost else PATHS),
+            "measurements": compare(runs, (*PATHS, COST_PATH) if include_cost else PATHS,
+                                    samples=samples, rounds=rounds),
             "scope": "authenticated loopback HTTP; synthetic queue and optional linked PR history; "
                      "process CPU excludes children; RSS high-water includes startup; "
                      "not production or full agent lifecycle"}
