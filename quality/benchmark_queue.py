@@ -22,6 +22,8 @@ from operational_json import loads
 from operational_sample import validate_response_framing
 
 PATHS = ("/api/queue", "/api/state")
+COST_PATH = "/api/cost"
+DAY = 86_400_000
 TOKEN = "fixture-performance-owner"
 ROLES = ("scout", "guard", "vet", "watcher", "hunter", "repro",
          "fixer", "ci", "reviewer", "submit")
@@ -130,7 +132,93 @@ def seed(db, jobs, history, cost_rows, repos, day, at):
                    ((day, names[i % repos]) for i in range(cost_rows)))
 
 
-def ledger_fingerprint(db, *, seeded_fields_only=False):
+def history_group(index):
+    """Two retained fix jobs share a PR; cohorts span three age bands."""
+    return index // 2, (1, 40, 120)[(index // 2) % 3]
+
+
+def seed_cost_history(db, jobs, history, repos, at):
+    names = [f"fixture/r{i:03}" for i in range(repos)]
+    for i in range(history):
+        group, age = history_group(i)
+        repo, number = names[group % repos], group + 1
+        job, started = jobs + i + 1, at - age * DAY
+        db.execute("update jobs set repo=?,pr=?,t0=?,t1=? where id=?",
+                   (repo, number, started, started + 1, job))
+        if i % 2 == 0:
+            db.execute("insert into prs(repo,num,st,d,t0) values(?,?,'merged',?,?)",
+                       (repo, number, '{"base":"main","default_branch":"main"}', started))
+        db.execute("insert into fix_attempts(job,attempt,model,started,finished,elapsed_ms,outcome) "
+                   "values(?,1,?,?,?,1,'accepted')",
+                   (job, f"fixture-{i % 2}", started, started + 1))
+    ids = [row[0] for row in db.execute("select id from cost order by id")]
+    for i, receipt in enumerate(ids):
+        index = i % history
+        group, age = history_group(index)
+        stamp = at - age * DAY + 1
+        day = datetime.fromtimestamp(stamp / 1000, timezone.utc).date().isoformat()
+        # Binary-exact amounts avoid floating-point order artefacts in A/B.
+        db.execute("update cost set job=?,repo=?,t=?,day=?,sub=?,usd=0.125 where id=?",
+                   (jobs + index + 1, names[group % repos], stamp, day, i % 2, receipt))
+    # Insert triggers use wall time. Normalize fixture-only timestamps so
+    # every alternating run starts with the same phase history.
+    db.execute("update job_phase_log set t=(select t0 from jobs where jobs.id=job_phase_log.job)")
+
+
+def expected_cost_history(history, cost_rows):
+    """Independent expected job, PR, paid-receipt and subscription counts."""
+    expected = {age: [0, 0, 0, 0] for age in (1, 40, 120)}
+    for i in range(history):
+        _, age = history_group(i)
+        expected[age][0] += 1
+        expected[age][1] += int(i % 2 == 0)
+    for i in range(cost_rows):
+        _, age = history_group(i % history)
+        expected[age][2 + i % 2] += 1
+    return expected
+
+
+def semantic_cost(payload, jobs, expected):
+    metrics = dict(payload["ops_metrics"])
+    generated = metrics.pop("generated_at")
+    for name, age, days in (("current", 1, 30), ("baseline", 40, 60)):
+        window = dict(metrics[name])
+        metrics[name] = window
+        start, end = window.pop("from"), window.pop("to")
+        expected_end = generated + 1 if name == "current" else generated - 30 * DAY
+        expected_start = generated - (30 if name == "current" else 90) * DAY
+        if (start, end, window["days"]) != (expected_start, expected_end, days):
+            raise ValueError("metrics window mismatch")
+        count, prs, paid, sub = expected[age]
+        total = window["total"]
+        if (total["jobs"] != count + (jobs if name == "current" else 0)
+                or total["prs"]["opened"] != prs or total["validated_fixes"] != prs
+                or total["first_pass"]["samples"] != count
+                or total["first_pass"]["accepted"] != count
+                or total["cost"]["validated_with_complete_cost"] != prs
+                or total["cost"]["validated_with_unknown_cost"] != 0):
+            raise ValueError("cost history fixture was not fully evaluated")
+        consumption = window["consumption_by_repo_model"]
+        if (sum(row["receipts"] for row in consumption) != paid + sub
+                or any(row["unknown_receipts"] != 0 for row in consumption)):
+            raise ValueError("cost receipt coverage mismatch")
+        for field, receipt_field, receipts in (
+                ("paid_usd_per_validated_fix", "known_paid_usd", paid),
+                ("subscription_value_usd_per_validated_fix", "known_subscription_value_usd", sub)):
+            amounts = [row[receipt_field] for row in consumption if row[receipt_field] is not None]
+            amount = total["cost"][field]
+            if (type(amount) not in (int, float) or not math.isfinite(amount)
+                    or amount != receipts * 0.125 / prs
+                    or any(type(x) not in (int, float) or not math.isfinite(x) or x < 0 for x in amounts)
+                    or math.fsum(amounts) != receipts * 0.125):
+                raise ValueError("cost amount mismatch")
+    # Compare every metric, not just the coverage assertions above. Only the
+    # moving window timestamps are omitted after validating their boundaries.
+    return hashlib.sha256(json.dumps(metrics, sort_keys=True,
+                                     separators=(",", ":"), allow_nan=False).encode()).hexdigest()
+
+
+def ledger_fingerprint(db, *, seeded_fields_only=False, include_cost=False):
     """Hash every persisted job and cost row, not just row counts.
 
     Stream in primary-key order so large fixtures need no additional inventory
@@ -143,9 +231,19 @@ def ledger_fingerprint(db, *, seeded_fields_only=False):
         "jobs": "id,repo,num,kind,st,title,d,t0,t1",
         "cost": "id,day,repo,w,md,sub,usd,state,usage_complete",
     }
-    for table in ("jobs", "cost"):
+    order = {"jobs": "id", "cost": "id"}
+    if include_cost:
+        fields["jobs"] += ",pr"
+        fields["cost"] += ",job,t"
+        fields.update({
+            "prs": "repo,num,st,d,t0",
+            "fix_attempts": "id,job,attempt,model,started,finished,elapsed_ms,outcome",
+            "job_phase_log": "id,job,st,t,origin",
+        })
+        order.update({"prs": "repo,num", "fix_attempts": "id", "job_phase_log": "id"})
+    for table, order_by in order.items():
         columns = fields[table] if seeded_fields_only else "*"
-        cursor = db.execute(f"select {columns} from {table} order by id")
+        cursor = db.execute(f"select {columns} from {table} order by {order_by}")
         fingerprint.update(json.dumps([table, [col[0] for col in cursor.description]],
                                       separators=(",", ":")).encode())
         fingerprint.update(b"\n")
@@ -156,7 +254,16 @@ def ledger_fingerprint(db, *, seeded_fields_only=False):
     return fingerprint.hexdigest()
 
 
-def run_fixture(source, *, jobs, history, cost_rows, repos, samples, day, at):
+def run_fixture(source, *, jobs, history, cost_rows, repos, samples, day, at,
+                include_cost=False):
+    paths = (*PATHS, COST_PATH) if include_cost else PATHS
+    expected_costs = expected_cost_history(history, cost_rows) if include_cost else None
+
+    def semantic(path, payload):
+        if path == COST_PATH:
+            return semantic_cost(payload, jobs, expected_costs)
+        return semantic_queue(path, payload, jobs)
+
     # Reuse the repository's isolated process and child-cleanup harness.
     from watcher_process_acceptance import (
         acceptance_directory, db_connection, isolated_network, running, stage_binary,
@@ -181,13 +288,15 @@ def run_fixture(source, *, jobs, history, cost_rows, repos, samples, day, at):
                        env=env, cwd=root, check=True, capture_output=True, timeout=30)
         with closing(db_connection(root)) as db, db:
             seed(db, jobs, history, cost_rows, repos, day, at)
-            before_ledger = ledger_fingerprint(db)
-            seed_hash = ledger_fingerprint(db, seeded_fields_only=True)
+            if include_cost:
+                seed_cost_history(db, jobs, history, repos, at)
+            before_ledger = ledger_fingerprint(db, include_cost=include_cost)
+            seed_hash = ledger_fingerprint(db, seeded_fields_only=True, include_cost=include_cost)
         with socket.socket() as sock:
             sock.bind(("127.0.0.1", 0))
             port = sock.getsockname()[1]
         observations = {path: {"wall_ms": [], "process_cpu_ms": [], "body_bytes": []}
-                        for path in PATHS}
+                        for path in paths}
         fingerprints = {}
         with running(binary, root, env, port=port) as process:
             deadline = time.monotonic() + 45
@@ -200,16 +309,16 @@ def run_fixture(source, *, jobs, history, cost_rows, repos, samples, day, at):
                 except OSError:
                     time.sleep(0.1)
             # Warm both paths before timing, and establish semantic evidence.
-            for path in PATHS:
+            for path in paths:
                 payload, _, _ = request(port, path)
-                fingerprints[path] = semantic_queue(path, payload, jobs)
+                fingerprints[path] = semantic(path, payload)
             for i in range(samples):
-                for path in (PATHS if i % 2 == 0 else PATHS[::-1]):
+                for path in (paths if i % 2 == 0 else paths[::-1]):
                     cpu = process_cpu_ms(process.pid)
                     payload, elapsed, size = request(port, path)
                     cpu = process_cpu_ms(process.pid) - cpu
-                    if semantic_queue(path, payload, jobs) != fingerprints[path]:
-                        raise RuntimeError(f"{path}: queue semantics changed during measurement")
+                    if semantic(path, payload) != fingerprints[path]:
+                        raise RuntimeError(f"{path}: endpoint semantics changed during measurement")
                     for key, value in (("wall_ms", elapsed), ("process_cpu_ms", cpu),
                                        ("body_bytes", size)):
                         observations[path][key].append(value)
@@ -221,14 +330,14 @@ def run_fixture(source, *, jobs, history, cost_rows, repos, samples, day, at):
             expected = {"ready": jobs, **({"done": history} if history else {})}
             if counts != expected or db.execute("select count(*) from cost").fetchone() != (cost_rows,):
                 raise RuntimeError("fixture jobs or cost ledger changed")
-            if ledger_fingerprint(db) != before_ledger:
+            if ledger_fingerprint(db, include_cost=include_cost) != before_ledger:
                 raise RuntimeError("fixture job or cost row contents changed")
         return {"sha256": binary_hash, "observations": observations,
                 "fingerprints": fingerprints, "memory": memory,
                 "seed_sha256": seed_hash, "ledger_sha256": before_ledger}
 
 
-def compare(runs):
+def compare(runs, paths=PATHS):
     results = {}
     reference = None
     seed_reference = None
@@ -253,14 +362,14 @@ def compare(runs):
                 reference = entry["fingerprints"]
             if entry["fingerprints"] != reference:
                 raise ValueError("benchmark semantic mismatch")
-        for path in PATHS:
+        for path in paths:
             result["endpoints"][path] = {
                 metric: summarize([value for entry in entries
                                    for value in entry["observations"][path][metric]])
                 for metric in ("wall_ms", "process_cpu_ms", "body_bytes")}
         results[name] = result
     if "baseline" in results and "candidate" in results:
-        for path in PATHS:
+        for path in paths:
             before = results["baseline"]["endpoints"][path]["wall_ms"]["p50"]
             after = results["candidate"]["endpoints"][path]["wall_ms"]["p50"]
             results["candidate"]["endpoints"][path]["p50_speedup"] = before / after if after > 0 else None
@@ -268,10 +377,12 @@ def compare(runs):
 
 
 def benchmark(candidate, baseline=None, *, jobs=500, history=10000, cost_rows=20000,
-              repos=20, samples=7, rounds=2):
+              repos=20, samples=7, rounds=2, include_cost=False):
     if not (1 <= repos <= jobs <= 2000 and 0 <= history <= 50000
             and 0 <= cost_rows <= 100000 and 3 <= samples <= 20 and 1 <= rounds <= 5):
         raise ValueError("fixture or sample count outside bounds")
+    if include_cost and not (6 <= history <= cost_rows):
+        raise ValueError("cost history requires at least six historical jobs and one receipt per job")
     if baseline is not None and rounds < 2:
         raise ValueError("A/B comparison requires alternating rounds")
     sources = {"candidate": candidate}
@@ -285,12 +396,14 @@ def benchmark(candidate, baseline=None, *, jobs=500, history=10000, cost_rows=20
         for name in (names if i % 2 == 0 else names[::-1]):
             runs[name].append(run_fixture(sources[name], jobs=jobs, history=history,
                                           cost_rows=cost_rows, repos=repos, samples=samples,
-                                          day=day, at=at))
+                                          day=day, at=at, include_cost=include_cost))
     return {"fixture": {"jobs": jobs, "history": history, "cost_rows": cost_rows,
-                        "repos": repos, "samples_per_endpoint": samples, "rounds": rounds},
-            "measurements": compare(runs),
-            "scope": "authenticated loopback HTTP; synthetic queue; process CPU excludes children; "
-                     "RSS high-water includes startup; not production or full agent lifecycle"}
+                        "repos": repos, "samples_per_endpoint": samples, "rounds": rounds,
+                        "include_cost": include_cost},
+            "measurements": compare(runs, (*PATHS, COST_PATH) if include_cost else PATHS),
+            "scope": "authenticated loopback HTTP; synthetic queue and optional linked PR history; "
+                     "process CPU excludes children; RSS high-water includes startup; "
+                     "not production or full agent lifecycle"}
 
 
 def main():
@@ -300,6 +413,8 @@ def main():
     for key, default in (("jobs", 500), ("history", 10000), ("cost-rows", 20000),
                          ("repos", 20), ("samples", 7), ("rounds", 2)):
         parser.add_argument("--" + key, type=int, default=default)
+    parser.add_argument("--include-cost", action="store_true",
+                        help="also measure /api/cost with linked historical PRs and receipts")
     args = vars(parser.parse_args())
     args["candidate"] = args["candidate"].resolve(strict=True)
     if args["baseline"] is not None:
