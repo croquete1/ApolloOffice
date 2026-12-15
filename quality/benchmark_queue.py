@@ -130,15 +130,22 @@ def seed(db, jobs, history, cost_rows, repos, day, at):
                    ((day, names[i % repos]) for i in range(cost_rows)))
 
 
-def ledger_fingerprint(db):
+def ledger_fingerprint(db, *, seeded_fields_only=False):
     """Hash every persisted job and cost row, not just row counts.
 
     Stream in primary-key order so large fixtures need no additional inventory
     in memory. Compare within each binary's own schema, outside timed requests.
     """
     fingerprint = hashlib.sha256()
+    # The explicit seed columns are a shared contract even if the two
+    # binaries have different additional schema columns.
+    fields = {
+        "jobs": "id,repo,num,kind,st,title,d,t0,t1",
+        "cost": "id,day,repo,w,md,sub,usd,state,usage_complete",
+    }
     for table in ("jobs", "cost"):
-        cursor = db.execute(f"select * from {table} order by id")
+        columns = fields[table] if seeded_fields_only else "*"
+        cursor = db.execute(f"select {columns} from {table} order by id")
         fingerprint.update(json.dumps([table, [col[0] for col in cursor.description]],
                                       separators=(",", ":")).encode())
         fingerprint.update(b"\n")
@@ -175,6 +182,7 @@ def run_fixture(source, *, jobs, history, cost_rows, repos, samples, day, at):
         with closing(db_connection(root)) as db, db:
             seed(db, jobs, history, cost_rows, repos, day, at)
             before_ledger = ledger_fingerprint(db)
+            seed_hash = ledger_fingerprint(db, seeded_fields_only=True)
         with socket.socket() as sock:
             sock.bind(("127.0.0.1", 0))
             port = sock.getsockname()[1]
@@ -216,21 +224,31 @@ def run_fixture(source, *, jobs, history, cost_rows, repos, samples, day, at):
             if ledger_fingerprint(db) != before_ledger:
                 raise RuntimeError("fixture job or cost row contents changed")
         return {"sha256": binary_hash, "observations": observations,
-                "fingerprints": fingerprints, "memory": memory}
+                "fingerprints": fingerprints, "memory": memory,
+                "seed_sha256": seed_hash, "ledger_sha256": before_ledger}
 
 
 def compare(runs):
     results = {}
     reference = None
+    seed_reference = None
     for name, entries in runs.items():
         if not entries:
             raise ValueError("missing benchmark runs")
         expected_hash = entries[0]["sha256"]
+        expected_ledger = entries[0]["ledger_sha256"]
         result = {"sha256": expected_hash, "runs": len(entries),
+                  "seed_sha256": entries[0]["seed_sha256"], "ledger_sha256": expected_ledger,
                   "memory_kib": [entry["memory"] for entry in entries], "endpoints": {}}
         for entry in entries:
             if entry["sha256"] != expected_hash:
                 raise ValueError("binary changed between runs")
+            if entry["ledger_sha256"] != expected_ledger:
+                raise ValueError("fixture ledger changed between runs of the same binary")
+            if seed_reference is None:
+                seed_reference = entry["seed_sha256"]
+            if entry["seed_sha256"] != seed_reference:
+                raise ValueError("fixture seed mismatch between benchmark runs")
             if reference is None:
                 reference = entry["fingerprints"]
             if entry["fingerprints"] != reference:

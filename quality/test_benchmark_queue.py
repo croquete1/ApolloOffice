@@ -145,8 +145,9 @@ class QueueBenchmarkTests(unittest.TestCase):
                 self.assertEqual(ledger_fingerprint(db), before)
 
     def test_comparison_requires_same_semantics_and_binary(self):
-        def run(binary, wall, signature="same"):
-            return {"sha256": binary, "memory": {},
+        def run(binary, wall, signature="same", seed="seed", ledger="ledger"):
+            return {"sha256": binary, "memory": {}, "seed_sha256": seed,
+                    "ledger_sha256": ledger,
                     "fingerprints": dict.fromkeys(PATHS, signature),
                     "observations": {path: {"wall_ms": [wall], "process_cpu_ms": [0],
                                             "body_bytes": [100]} for path in PATHS}}
@@ -156,6 +157,30 @@ class QueueBenchmarkTests(unittest.TestCase):
             compare({"baseline": [run("a", 100)], "candidate": [run("b", 10, "different")]})
         with self.assertRaises(ValueError):
             compare({"candidate": [run("b", 10), run("c", 10)]})
+        with self.assertRaisesRegex(ValueError, "seed mismatch"):
+            compare({"baseline": [run("a", 100)], "candidate": [run("b", 10, seed="other")]})
+        with self.assertRaisesRegex(ValueError, "ledger changed"):
+            compare({"candidate": [run("b", 10), run("b", 10, ledger="other")]})
+        result = compare({"baseline": [run("a", 100, ledger="old-schema")],
+                          "candidate": [run("b", 10, ledger="new-schema")]})
+        self.assertEqual(result["candidate"]["seed_sha256"], "seed")
+        self.assertEqual(result["candidate"]["ledger_sha256"], "new-schema")
+
+    def test_seed_fingerprint_matches_across_schema_extensions(self):
+        with closing(sqlite3.connect(":memory:")) as db:
+            db.executescript(
+                "create table jobs(id integer primary key,repo,num,kind,st,title,d,t0,t1);"
+                "create table cost(id integer primary key,day,repo,w,md,sub,usd,state,usage_complete);"
+                "insert into jobs values(1,'o/r',1,'fix','ready','fixture','{}',1,1);"
+                "insert into cost values(1,'2026-12-15','o/r','fixer','fixture',0,0.01,'settled',1);"
+            )
+            seed_hash = ledger_fingerprint(db, seeded_fields_only=True)
+            full_hash = ledger_fingerprint(db)
+            db.execute("alter table jobs add column extra text default 'new'")
+            self.assertEqual(ledger_fingerprint(db, seeded_fields_only=True), seed_hash)
+            self.assertNotEqual(ledger_fingerprint(db), full_hash)
+            db.execute("update cost set usd=0.02")
+            self.assertNotEqual(ledger_fingerprint(db, seeded_fields_only=True), seed_hash)
 
 
 if __name__ == "__main__":
