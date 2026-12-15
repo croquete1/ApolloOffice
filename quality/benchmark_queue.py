@@ -333,7 +333,9 @@ def ledger_fingerprint(db, *, seeded_fields_only=False, include_cost=False):
 
 def fixture_controls(db, groups):
     row = db.execute("select v from kv where k='hold'").fetchone()
-    if row is None or loads(row[0]) != dict.fromkeys(ROLES, True):
+    holds = loads(row[0]) if row is not None else None
+    if (not isinstance(holds, dict) or set(holds) != set(ROLES)
+            or any(value is not True for value in holds.values())):
         raise RuntimeError("fixture worker holds changed")
     if db.execute("select count(*) from hs where on_ is null or on_!=0").fetchone() != (0,):
         raise RuntimeError("fixture host enabled")

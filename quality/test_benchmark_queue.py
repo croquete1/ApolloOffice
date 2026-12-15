@@ -319,7 +319,9 @@ class QueueBenchmarkTests(unittest.TestCase):
                              "insert into rp values('disabled',0),('enabled',1);")
             db.execute("insert into kv values('hold',?)", (json.dumps(dict.fromkeys(ROLES, True)),))
             fixture_controls(db, {"enabled": []})
-            for sql in ("delete from kv", "update hs set on_=1",
+            for sql in ("delete from kv",
+                        "update kv set v=json_set(v,'$.scout',1) where k='hold'",
+                        "update hs set on_=1", "update hs set on_=null",
                         "update rp set on_=1 where full='disabled'",
                         "update rp set on_=0 where full='enabled'"):
                 db.execute("savepoint mutation")
