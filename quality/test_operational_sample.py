@@ -151,8 +151,26 @@ class SampleTests(unittest.TestCase):
         self.assertEqual(result["waiting"], 4)
         self.assertEqual(result["peer_evidence"], "unverified")
         self.assertGreaterEqual(result["request_ms"], 0)
+        self.assertGreaterEqual(result["pre_request_ms"], 0)
+        self.assertGreaterEqual(result["http_exchange_ms"], 0)
+        self.assertLessEqual(result["pre_request_ms"] + result["http_exchange_ms"],
+                             result["request_ms"] + 0.002)
         self.assertEqual(requests, [("/api/state", "ao=fixture-token")])
         self.assertNotIn("fixture-token", json.dumps(result))
+
+    def test_split_latency_uses_distinct_measurement_boundaries(self):
+        port, requests = self.serve(200, b'{"t":123,"ops":{"waiting":4}}')
+        start = time.monotonic()
+        # The real socket and watchdog retain their real clock; only the
+        # sampler's measurements are deterministic in this fixture.
+        with patch("operational_sample.time", wraps=time) as clock:
+            clock.monotonic.side_effect = [start, start + 0.05, start + 0.08, start + 0.09]
+            result = sample(port, "fixture-token", allow_unverified=True)
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual(result["request_ms"], 90)
+        self.assertEqual(result["pre_request_ms"], 50)
+        self.assertEqual(result["http_exchange_ms"], 30)
+        self.assertEqual(requests, [("/api/state", "ao=fixture-token")])
 
     def test_truncated_and_ambiguous_responses_are_unavailable(self):
         payload = b'{"t":123,"ops":{"waiting":4}}'
