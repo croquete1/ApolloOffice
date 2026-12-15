@@ -853,6 +853,53 @@ open(os.path.join(d, "finished"), "w").write("0")
     }
 
     #[test]
+    fn queue_attempt_batch_preserves_full_prefix_and_unknown_history() {
+        let db=crate::db::Db::mem();
+        db.run("insert into rp(full,ci,on_,bud) values('o/r','true',0,0)",pa![]);
+        let ids:Vec<_>=(1..=55).map(|num|db.jnew("o/r",num,"fix","fixture","","ready","",json!({}),None,0.0)).collect();
+        let first=ids[0];
+        let second=ids[1];
+        for (job,attempt,started,finished,outcome) in [
+            (first,3,1000,Some(3000),"accepted"),
+            (first,2,1000,None,"running"),
+            (first,1,1000,Some(999),"failed"),
+            (second,1,1000,Some(1000),"rejected"),
+        ] {
+            db.0.lock().unwrap().execute("insert into fix_attempts(job,attempt,model,started,finished,outcome) values(?,?,'fixture',?,?,?)",
+                rusqlite::params![job,attempt,started,finished,outcome]).unwrap();
+        }
+        let a=std::sync::Arc::new(crate::app::App::new(db,std::env::temp_dir(),1,"x".into()));
+        let view=queue_explain(&a,50).unwrap();
+        assert_eq!(view["total"],55);
+        let displayed=view["jobs"].as_array().unwrap();
+        assert_eq!(displayed.len(),50);
+        for job in displayed {
+            let id=job["id"].as_i64().unwrap();
+            let legacy=a.db.try_all(
+                "select count(*) n, sum(case when finished>=started then finished-started end) fixer_ms,
+                 (select outcome from fix_attempts where job=? order by id desc limit 1) last_outcome
+                 from fix_attempts where job=?",pa![id,id]).unwrap();
+            assert_eq!(job["attempts"],legacy[0]["n"]);
+            assert_eq!(job["fixer_ms"],legacy[0]["fixer_ms"]);
+            assert_eq!(job["last_outcome"],legacy[0]["last_outcome"]);
+        }
+        let lookup=|id:i64| displayed.iter().find(|job|job["id"]==id).unwrap();
+        assert_eq!(lookup(first)["attempts"],3);
+        assert_eq!(lookup(first)["fixer_ms"],2000);
+        assert_eq!(lookup(first)["last_outcome"],"failed");
+        assert_eq!(lookup(second)["fixer_ms"],0);
+        assert!(lookup(ids[2])["fixer_ms"].is_null());
+        let summary=queue_explain(&a,0).unwrap();
+        assert_eq!(summary["total"],55);
+        assert_eq!(summary["blocked_counts"],view["blocked_counts"]);
+        assert_eq!(summary["eligible_total"],view["eligible_total"]);
+        assert!(summary["jobs"].as_array().unwrap().is_empty());
+        a.db.0.lock().unwrap().execute_batch("alter table fix_attempts rename to unavailable_attempts").unwrap();
+        assert!(queue_attempts(&a,&[]).unwrap().is_empty());
+        assert!(queue_explain(&a,50).is_err());
+    }
+
+    #[test]
     fn queue_quota_observations_are_per_repository_and_refresh_per_view() {
         let db=crate::db::Db::mem();
         db.run("insert into rp(full,ci,on_,maxo,maxd) values('o/a','true',0,1,0),('o/b','true',0,0,0),('o/invalid','true',0,-1,0)",pa![]);
