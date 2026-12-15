@@ -256,39 +256,75 @@ fn window(c: &rusqlite::Connection, from: i64, to: i64) -> rusqlite::Result<Valu
     let mut open: BTreeMap<String, i64> = BTreeMap::new();
     let mut history: BTreeMap<String, Value> = BTreeMap::new();
     let mut invalid_intervals: BTreeMap<String, u64> = BTreeMap::new();
-    let mut log = c.prepare("select st, t, origin from job_phase_log where job=? order by id")?;
-    for (id, repo) in &ids {
-        let entries: Vec<(Option<String>, i64, String)> = log
-            .query_map([id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
-            .collect::<rusqlite::Result<_>>()?;
-        // Complete: starts at creation. Partial: the job predates the log, so
-        // its first phase has no known start. None: no entry at all.
-        let kind = match entries.first() {
-            None => "none",
-            Some(e) if e.2 == "insert" => "complete",
-            Some(_) => "partial",
-        };
-        let h = history
-            .entry(repo.clone())
-            .or_insert_with(|| json!({"complete": 0, "partial": 0, "none": 0}));
-        h[kind] = json!(h[kind].as_i64().unwrap_or(0) + 1);
-        if entries.is_empty() {
-            continue;
-        }
-        for w in entries.windows(2) {
-            let phase = w[0].0.clone().unwrap_or_default();
-            if let Some(duration) = phase_duration(w[0].1, w[1].1) {
-                phases
-                    .entry((repo.clone(), phase))
-                    .or_default()
-                    .push(duration);
-            } else {
-                *invalid_intervals.entry(repo.clone()).or_default() += 1;
+    // Read a bounded number of job histories per statement. The existing
+    // (job,id) index supplies the same per-job ordering, including equal or
+    // invalid timestamps. Keep only the current job's history in memory.
+    const PHASE_BATCH: usize = 128;
+    ids.sort_unstable_by_key(|(id, _)| *id);
+    for chunk in ids.chunks(PHASE_BATCH) {
+        let placeholders = std::iter::repeat_n("?", chunk.len())
+            .collect::<Vec<_>>()
+            .join(",");
+        let mut log = c.prepare_cached(&format!(
+            "select job, st, t, origin from job_phase_log
+             where job in ({placeholders}) order by job,id"
+        ))?;
+        let mut rows = log
+            .query_map(
+                rusqlite::params_from_iter(chunk.iter().map(|(id, _)| id)),
+                |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, Option<String>>(1)?,
+                        r.get::<_, i64>(2)?,
+                        r.get::<_, String>(3)?,
+                    ))
+                },
+            )?
+            .peekable();
+        for (id, repo) in chunk {
+            let mut entries = Vec::new();
+            while let Some(next) = rows.peek() {
+                if matches!(next, Ok((job, _, _, _)) if job != id) {
+                    break;
+                }
+                let (_, st, t, origin) = rows.next().expect("peeked phase row")?;
+                entries.push((st, t, origin));
+            }
+            // Complete: starts at creation. Partial: the job predates the log, so
+            // its first phase has no known start. None: no entry at all.
+            let kind = match entries.first() {
+                None => "none",
+                Some(e) if e.2 == "insert" => "complete",
+                Some(_) => "partial",
+            };
+            let h = history
+                .entry(repo.clone())
+                .or_insert_with(|| json!({"complete": 0, "partial": 0, "none": 0}));
+            h[kind] = json!(h[kind].as_i64().unwrap_or(0) + 1);
+            if entries.is_empty() {
+                continue;
+            }
+            for w in entries.windows(2) {
+                let phase = w[0].0.clone().unwrap_or_default();
+                if let Some(duration) = phase_duration(w[0].1, w[1].1) {
+                    phases
+                        .entry((repo.clone(), phase))
+                        .or_default()
+                        .push(duration);
+                } else {
+                    *invalid_intervals.entry(repo.clone()).or_default() += 1;
+                }
+            }
+            let last = entries.last().and_then(|e| e.0.clone()).unwrap_or_default();
+            if !matches!(last.as_str(), "done" | "drop" | "x") {
+                *open.entry(repo.clone()).or_default() += 1;
             }
         }
-        let last = entries.last().and_then(|e| e.0.clone()).unwrap_or_default();
-        if !matches!(last.as_str(), "done" | "drop" | "x") {
-            *open.entry(repo.clone()).or_default() += 1;
+        // Every returned row must belong to a requested job. Do not silently
+        // discard unexpected rows or a late SQLite error.
+        if rows.next().is_some() {
+            return Err(rusqlite::Error::InvalidQuery);
         }
     }
     let by_model: Vec<Value> = groups
@@ -638,6 +674,57 @@ mod t {
         assert_eq!(ci["samples"], 1);
         assert_eq!(ci["median_ms"], 50);
         assert_eq!(ci["avg_ms"], 50);
+    }
+
+    #[test]
+    fn batched_phase_history_preserves_missing_partial_and_invalid_rows() {
+        let db = Db::mem();
+        let at = 100 * DAY;
+        let c = db.0.lock().unwrap();
+        let mut invalid_job = 0;
+        for n in 1..=260 {
+            let repo = if n % 2 == 0 { "o/a" } else { "o/b" };
+            let id = job(&c, repo, at - DAY, 0);
+            c.execute("delete from job_phase_log where job=?", [id])
+                .unwrap();
+            let entries = match n % 4 {
+                0 => vec![],
+                1 => vec![(None, 100, "update")],
+                2 => vec![(Some("vet"), 100, "insert"), (Some("done"), 150, "update")],
+                _ => {
+                    invalid_job = id;
+                    vec![(Some("vet"), 100, "insert"), (Some("fix"), 99, "update")]
+                }
+            };
+            for (st, t, origin) in entries {
+                c.execute(
+                    "insert into job_phase_log(job,st,t,origin) values(?,?,?,?)",
+                    params![id, st, t, origin],
+                )
+                .unwrap();
+            }
+        }
+        let m = ops_metrics(&c, at).unwrap();
+        let current = &m["current"];
+        assert_eq!(
+            current["phase_history"],
+            json!({"o/a":{"complete":65,"partial":0,"none":65},
+                   "o/b":{"complete":65,"partial":65,"none":0}})
+        );
+        assert_eq!(current["jobs_in_open_phase"], json!({"o/b":130}));
+        assert_eq!(current["invalid_phase_intervals"], json!({"o/b":65}));
+        assert_eq!(
+            current["phases"],
+            json!([{"repo":"o/a","phase":"vet","samples":65,
+                    "median_ms":50,"avg_ms":50}])
+        );
+        assert_eq!(m["baseline"]["phases"], json!([]));
+        c.execute(
+            "update job_phase_log set t='invalid' where job=?",
+            [invalid_job],
+        )
+        .unwrap();
+        assert!(ops_metrics(&c, at).is_err());
     }
 
     #[test]
