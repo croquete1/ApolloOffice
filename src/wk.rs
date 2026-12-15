@@ -4977,7 +4977,8 @@ mod t {
             1,
             "x".into(),
         ));
-        let id = a.db.jnew("o/r", 1, "fix", "", "", "vet", "", json!({}), None, 0.0);
+        let id =
+            a.db.jnew("o/r", 1, "fix", "", "", "vet", "", json!({}), None, 0.0);
         let observed = observe_vet_job(&a, id).unwrap().unwrap();
         let valid = json!({
             "state": "OPEN", "assignees": [{"login":"TESTER"}],
@@ -4985,14 +4986,22 @@ mod t {
             "labels": [{"name":"bug"}],
             "comments": [{"body":"", "author":null, "authorAssociation":"NONE"}]
         });
-        let before = a.db.try_all("select * from jobs where id=?", pa![id]).unwrap();
+        let before =
+            a.db.try_all("select * from jobs where id=?", pa![id])
+                .unwrap();
         for (field, invalid) in [
             ("state", json!("UNKNOWN")),
             ("assignees", Value::Null),
             ("assignees", json!([{}])),
             ("comments", Value::Null),
-            ("comments", json!([{"body":5,"author":null,"authorAssociation":"NONE"}])),
-            ("comments", json!([{"body":"ok","authorAssociation":"NONE"}])),
+            (
+                "comments",
+                json!([{"body":5,"author":null,"authorAssociation":"NONE"}]),
+            ),
+            (
+                "comments",
+                json!([{"body":"ok","authorAssociation":"NONE"}]),
+            ),
             ("comments", json!([{"body":"ok","author":null}])),
             ("body", Value::Null),
             ("title", json!(5)),
@@ -5012,7 +5021,11 @@ mod t {
             )
             .await;
             assert!(matches!(result, Err(X::Defer(_))), "{field}");
-            assert_eq!(a.db.try_all("select * from jobs where id=?", pa![id]).unwrap(), before);
+            assert_eq!(
+                a.db.try_all("select * from jobs where id=?", pa![id])
+                    .unwrap(),
+                before
+            );
         }
         let missing_identity = vet_remote_issue(
             &a,
@@ -5041,7 +5054,11 @@ mod t {
         )
         .await;
         assert!(matches!(failed_refs, Err(X::Defer(_))));
-        assert_eq!(a.db.try_all("select * from jobs where id=?", pa![id]).unwrap(), before);
+        assert_eq!(
+            a.db.try_all("select * from jobs where id=?", pa![id])
+                .unwrap(),
+            before
+        );
         assert_eq!(a.db.n("select count(*) from vet_ready_intents", pa![]), 0);
         let accepted = vet_remote_issue(
             &a,
@@ -5055,9 +5072,14 @@ mod t {
         assert_eq!(accepted, Some(valid));
         for (num, issue, reason) in [
             (2, json!({"state":"CLOSED"}), "issue closed"),
-            (3, json!({"state":"OPEN","assignees":[{"login":"other"}]}), "assigned to other"),
+            (
+                3,
+                json!({"state":"OPEN","assignees":[{"login":"other"}]}),
+                "assigned to other",
+            ),
         ] {
-            let id = a.db.jnew("o/r", num, "fix", "", "", "vet", "", json!({}), None, 0.0);
+            let id =
+                a.db.jnew("o/r", num, "fix", "", "", "vet", "", json!({}), None, 0.0);
             let observed = observe_vet_job(&a, id).unwrap().unwrap();
             let result = vet_remote_issue(
                 &a,
@@ -5071,7 +5093,9 @@ mod t {
             .await
             .unwrap();
             assert!(result.is_none());
-            let rows = a.db.try_all("select st,why from jobs where id=?", pa![id]).unwrap();
+            let rows =
+                a.db.try_all("select st,why from jobs where id=?", pa![id])
+                    .unwrap();
             assert_eq!(rows[0]["st"], "drop");
             assert_eq!(rows[0]["why"], reason);
         }
