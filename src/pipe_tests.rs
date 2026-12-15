@@ -6784,15 +6784,24 @@ else:
         assert!(cfg_ok(&config, url).is_ok());
         let sentinel = root.join("outside.txt");
         std::fs::write(&sentinel, "preserve").unwrap();
+        let parent_init = bash("git init -q && git add outside.txt && git -c user.name=Fixture -c user.email=fixture@example.invalid commit -qm parent");
+        assert_eq!(parent_init.c, 0, "{}", parent_init.e);
+        std::fs::write(&sentinel, "preserve dirty parent").unwrap();
         std::fs::write(target.join("untracked.txt"), "remove").unwrap();
         let reset = bash(&cleanup_checkout_script(target.to_str().unwrap()));
         assert_eq!(reset.c, 0, "{}", reset.e);
         assert!(!target.join("untracked.txt").exists());
-        assert_eq!(std::fs::read_to_string(&sentinel).unwrap(), "preserve");
+        assert_eq!(
+            std::fs::read_to_string(&sentinel).unwrap(),
+            "preserve dirty parent"
+        );
         let missing = root.join("missing");
         let reset = bash(&cleanup_checkout_script(missing.to_str().unwrap()));
         assert_ne!(reset.c, 0);
-        assert_eq!(std::fs::read_to_string(&sentinel).unwrap(), "preserve");
+        assert_eq!(
+            std::fs::read_to_string(&sentinel).unwrap(),
+            "preserve dirty parent"
+        );
         std::fs::rename(target.join(".git"), target.join("git-backup")).unwrap();
         std::fs::write(target.join(".git"), "invalid git marker").unwrap();
         assert!(checkout_inventory_result(&bash(&script), marker).is_err());
