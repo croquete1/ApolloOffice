@@ -571,8 +571,9 @@ def pagination_scenario(source_binary):
             db.execute("insert into kv(k,v) values('hold',?)", (json.dumps(dict.fromkeys(roles, True)),))
             db.execute("update hs set on_=0")
             db.execute("insert into rp(full,on_,hunt,iss,auto_merge) values('o/r',1,0,0,0)")
-            # Separate repository: no due PR can legitimately warm its cache.
-            db.execute("insert into rp(full,on_,hunt,iss,auto_merge) values('a/skipped',1,0,0,0)")
+            # Watcher tracks recent merges even for disabled repositories.
+            # Disable other agents so only Watcher could query this repository.
+            db.execute("insert into rp(full,on_,hunt,iss,auto_merge) values('a/skipped',0,0,0,0)")
             db.execute("insert into prs(repo,num,st,upd,merged,d) values('a/skipped',99,'merged',strftime('%Y-%m-%dT%H:%M:%SZ','now'),strftime('%Y-%m-%dT%H:%M:%SZ','now'),'{}')")
             for number in (1001, 1002):
                 db.execute("insert into prs(repo,num,st,upd,d) values('o/r',?,'open',?,?)",
