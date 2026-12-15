@@ -3462,12 +3462,90 @@ fn watcher_poll_recent(at: i64, stored: Option<i64>, gap: i64) -> bool {
         .is_some_and(|age| (0..gap).contains(&age))
 }
 
+fn watcher_gap(p: &Value, at: i64) -> i64 {
+    let age = p["upd"]
+        .as_str()
+        .and_then(|u| chrono::DateTime::parse_from_rfc3339(u).ok())
+        .and_then(|u| at.checked_sub(u.timestamp_millis()))
+        .unwrap_or(0);
+    if age > 14 * 86_400_000 {
+        6 * 3_600_000
+    } else if age > 7 * 86_400_000 {
+        3_600_000
+    } else {
+        0
+    }
+}
+
+fn watcher_fields(p: &Value) -> &'static str {
+    if p["d"]["auto_merge"] == true {
+        "number,state,mergedAt,updatedAt,title,url,mergeable,headRefName,headRepositoryOwner,headRepository,baseRefName,baseRefOid,reviewDecision,isDraft,headRefOid,statusCheckRollup"
+    } else {
+        "number,state,mergedAt,updatedAt,title,url,mergeable,headRefName,headRepositoryOwner,headRepository,baseRefName,baseRefOid,reviewDecision,headRefOid"
+    }
+}
+
+struct WatcherPrefetch {
+    repo: String,
+    number: i64,
+    fields: &'static str,
+    started: std::time::Instant,
+    result: Result<Value, String>,
+}
+
+impl WatcherPrefetch {
+    fn take_if_fresh(self, repo: &str, number: i64, fields: &str) -> Option<Result<Value, String>> {
+        (self.repo == repo
+            && self.number == number
+            && self.fields == fields
+            && self.started.elapsed() < std::time::Duration::from_secs(30))
+        .then_some(self.result)
+    }
+}
+
+// Only prefetch recent open PRs that cannot be skipped by cooldown. No
+// provider calls, writes, comments or decisions are performed by this batch.
+// Keep order and the full result per row, including errors.
+async fn prefetch_watcher_group<F, Fut>(
+    rows: &[Value],
+    at: i64,
+    read: F,
+) -> Vec<Option<WatcherPrefetch>>
+where
+    F: Fn(String, i64, &'static str) -> Fut,
+    Fut: Future<Output = Result<Value, String>>,
+{
+    debug_assert!(rows.len() <= crate::gh::GH_READ_BATCH);
+    futures::future::join_all(rows.iter().map(|p| {
+        let read = &read;
+        async move {
+            if p["st"] != "open" || watcher_gap(p, at) != 0 || !p["d"].is_object() {
+                return None;
+            }
+            let repo = p["repo"].as_str().filter(|s| !s.trim().is_empty())?.to_string();
+            let number = p["num"].as_i64().filter(|n| *n > 0)?;
+            let fields = watcher_fields(p);
+            let started = std::time::Instant::now();
+            let result = read(repo.clone(), number, fields).await;
+            Some(WatcherPrefetch {
+                repo,
+                number,
+                fields,
+                started,
+                result,
+            })
+        }
+    }))
+    .await
+}
+
 async fn watch_pr(
     a: &Ax,
     p: Value,
     me: &str,
     lu: &mut std::collections::HashMap<String, std::collections::HashMap<i64, String>>,
     default_branches: &mut std::collections::HashMap<String, String>,
+    prefetched: Option<WatcherPrefetch>,
 ) -> R<()> {
     let r = p["repo"]
         .as_str()
@@ -3514,18 +3592,7 @@ async fn watch_pr(
     let has_pending =
         a.db.has_pending_review(&r, n)
             .map_err(|e| X::E(e.to_string()))?;
-    let ag = p["upd"]
-        .as_str()
-        .and_then(|u| chrono::DateTime::parse_from_rfc3339(u).ok())
-        .map(|u| now() - u.timestamp_millis())
-        .unwrap_or(0);
-    let gap = if ag > 14 * 86_400_000 {
-        6 * 3_600_000
-    } else if ag > 7 * 86_400_000 {
-        3_600_000
-    } else {
-        0
-    };
+    let gap = watcher_gap(&p, now());
     // A due or unacknowledged PR must be read individually anyway.
     // Avoid two full paginated inventory reads when no cooldown can skip it.
     let sk = format!("ws:{r}#{n}");
@@ -3565,17 +3632,12 @@ async fn watch_pr(
             return Ok(());
         }
     }
-    let fields = if p["d"]["auto_merge"].as_bool() == Some(true) {
-        "number,state,mergedAt,updatedAt,title,url,mergeable,headRefName,headRepositoryOwner,headRepository,baseRefName,baseRefOid,reviewDecision,isDraft,headRefOid,statusCheckRollup"
-    } else {
-        "number,state,mergedAt,updatedAt,title,url,mergeable,headRefName,headRepositoryOwner,headRepository,baseRefName,baseRefOid,reviewDecision,headRefOid"
+    let fields = watcher_fields(&p);
+    let observed = match prefetched.and_then(|read| read.take_if_fresh(&r, n, fields)) {
+        Some(result) => result,
+        None => crate::gh::observed_pr_view(&r, n, fields).await,
     };
-    let v = match ghj(
-        &["pr", "view", &n.to_string(), "-R", &r, "--json", fields],
-        60,
-    )
-    .await
-    {
+    let v = match observed {
         Ok(v) => v,
         Err(e) => {
             a.say(
@@ -3982,18 +4044,30 @@ async fn watch1(a: &Ax, cursor: &mut WatcherDeliveryCursor) -> R<()> {
     let mut lu = std::collections::HashMap::new();
     let mut default_branches = std::collections::HashMap::new();
     let rows=a.db.try_all("select * from prs where st='open' or (st='merged' and merged>strftime('%Y-%m-%dT%H:%M:%SZ','now','-2 days')) order by repo,num",pa![]).map_err(|e|X::E(e.to_string()))?;
-    for p in rows {
+    for group in rows.chunks(crate::gh::GH_READ_BATCH) {
         a.held("watcher").await;
-        let tag = format!("{}#{}", p["repo"].as_str().unwrap_or("?"), p["num"]);
-        if let Err(error) = watch_pr(a, p, &me, &mut lu, &mut default_branches).await {
-            a.say(
-                "watcher",
-                &format!(
-                    "{tag}: processing deferred: {}",
-                    crate::sh::head(&errm(&error), 200)
-                ),
-                None,
-            );
+        let reads = prefetch_watcher_group(group, now(), |repo, number, fields| async move {
+            crate::gh::observed_pr_view(&repo, number, fields).await
+        })
+        .await;
+        // A pause during the remote reads invalidates all prefetched
+        // observations in this group. Never hold a slot across effects.
+        let mut discard = false;
+        for (p, read) in group.iter().zip(reads) {
+            discard |= a.hold("watcher");
+            a.held("watcher").await;
+            let tag = format!("{}#{}", p["repo"].as_str().unwrap_or("?"), p["num"]);
+            let read = if discard { None } else { read };
+            if let Err(error) = watch_pr(a, p.clone(), &me, &mut lu, &mut default_branches, read).await {
+                a.say(
+                    "watcher",
+                    &format!(
+                        "{tag}: processing deferred: {}",
+                        crate::sh::head(&errm(&error), 200)
+                    ),
+                    None,
+                );
+            }
         }
     }
     if let Err(error) = deliver_watcher_outbox(a, &me, cursor).await {
@@ -6235,6 +6309,80 @@ mod watcher_evidence_inventory_tests {
     }
 
     #[tokio::test]
+    async fn watcher_prefetch_preserves_order_budget_and_individual_failures() {
+        use std::cell::Cell;
+        let at = 1_767_225_600_000;
+        let rows: Vec<_> = (1..=4)
+            .map(|n| json!({"repo":"fixture/repo","num":n,"st":"open",
+                "upd":"2026-01-01T00:00:00Z","d":{"auto_merge":n==2}}))
+            .collect();
+        let active = Cell::new(0);
+        let peak = Cell::new(0);
+        let calls = Cell::new(0);
+        let reads = prefetch_watcher_group(&rows, at, |repo, n, fields| {
+            let active = &active;
+            let peak = &peak;
+            let calls = &calls;
+            async move {
+                assert_eq!(repo, "fixture/repo");
+                assert_eq!(fields.contains("statusCheckRollup"), n == 2);
+                active.set(active.get() + 1);
+                peak.set(peak.get().max(active.get()));
+                calls.set(calls.get() + 1);
+                tokio::task::yield_now().await;
+                active.set(active.get() - 1);
+                if n == 3 {
+                    Err("fixture unavailable".into())
+                } else {
+                    Ok(json!({"number":n}))
+                }
+            }
+        })
+        .await;
+        assert_eq!(peak.get(), crate::gh::GH_READ_BATCH);
+        assert_eq!(calls.get(), 4);
+        for (row, read) in rows.iter().zip(reads) {
+            let n = row["num"].as_i64().unwrap();
+            let result = read.unwrap().take_if_fresh("fixture/repo", n, watcher_fields(row)).unwrap();
+            if n == 3 {
+                assert!(result.is_err());
+            } else {
+                assert_eq!(result.unwrap()["number"], n);
+            }
+        }
+
+        let skipped = [
+            json!({"repo":"fixture/repo","num":1,"st":"merged","d":{}}),
+            json!({"repo":"fixture/repo","num":2,"st":"open","upd":"2020-01-01T00:00:00Z","d":{}}),
+            json!({"repo":"fixture/repo","num":0,"st":"open","d":{}}),
+            json!({"repo":"fixture/repo","num":4,"st":"open","d":null}),
+        ];
+        let reads = prefetch_watcher_group(&skipped, at, |_, _, _| async {
+            panic!("skipped rows must not prefetch");
+        })
+        .await;
+        assert!(reads.into_iter().all(|read| read.is_none()));
+    }
+
+    #[test]
+    fn watcher_prefetch_rejects_expired_or_mismatched_observations() {
+        let row = json!({"d":{}});
+        let make = |started| WatcherPrefetch {
+            repo: "fixture/repo".into(),
+            number: 7,
+            fields: watcher_fields(&row),
+            started,
+            result: Ok(json!({"number":7})),
+        };
+        let now = std::time::Instant::now();
+        assert!(make(now).take_if_fresh("other/repo", 7, watcher_fields(&row)).is_none());
+        assert!(make(now).take_if_fresh("fixture/repo", 8, watcher_fields(&row)).is_none());
+        assert!(make(now).take_if_fresh("fixture/repo", 7, "other-fields").is_none());
+        assert!(make(now - std::time::Duration::from_secs(30))
+            .take_if_fresh("fixture/repo", 7, watcher_fields(&row)).is_none());
+    }
+
+    #[tokio::test]
     async fn skipped_watcher_prs_do_not_resolve_repository_metadata() {
         let a = std::sync::Arc::new(crate::app::App::new(
             crate::db::Db::mem(),
@@ -6261,6 +6409,7 @@ mod watcher_evidence_inventory_tests {
             "fixture",
             &mut updates,
             &mut branches,
+            None,
         )
         .await
         .unwrap();
@@ -6272,6 +6421,7 @@ mod watcher_evidence_inventory_tests {
             "fixture",
             &mut updates,
             &mut branches,
+            None,
         )
         .await
         .unwrap();
