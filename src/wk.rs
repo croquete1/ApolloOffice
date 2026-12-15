@@ -2133,6 +2133,109 @@ fn persist_vet_outcome(
     Ok(())
 }
 
+// An incomplete remote observation is retryable, not a negative Vet verdict.
+// Keep the decision and durable rejection in the production preflight, with
+// only the external observations injected by tests.
+async fn vet_remote_issue<M, I, F, MF, IF, FF>(
+    a: &Ax,
+    observed: &VetJobObservation,
+    identity: M,
+    issue: I,
+    related: F,
+) -> R<Option<Value>>
+where
+    M: FnOnce() -> MF,
+    I: FnOnce() -> IF,
+    F: FnOnce() -> FF,
+    MF: std::future::Future<Output = String>,
+    IF: std::future::Future<Output = R<Value>>,
+    FF: std::future::Future<Output = Result<Vec<crate::gh::Rf>, String>>,
+{
+    let me = identity().await;
+    if me.trim().is_empty() {
+        return Err(X::Defer("GitHub identity unavailable".into()));
+    }
+    let i = issue().await.map_err(|error| X::Defer(error.to_string()))?;
+    match i["state"].as_str() {
+        Some("CLOSED") => {
+            persist_vet_outcome(a, observed, Some("issue closed"), None)?;
+            return Ok(None);
+        }
+        Some("OPEN") => {}
+        _ => return Err(X::Defer("Invalid issue state during Vet".into())),
+    }
+    let assignees = i["assignees"]
+        .as_array()
+        .ok_or_else(|| X::Defer("Issue assignees unavailable during Vet".into()))?;
+    let mut others = Vec::new();
+    for assignee in assignees {
+        let login = assignee["login"]
+            .as_str()
+            .filter(|login| !login.trim().is_empty())
+            .ok_or_else(|| X::Defer("Invalid issue assignee during Vet".into()))?;
+        if !login.eq_ignore_ascii_case(&me) {
+            others.push(login);
+        }
+    }
+    if !others.is_empty() {
+        let reason = format!("assigned to {}", others.join(", "));
+        persist_vet_outcome(a, observed, Some(&reason), None)?;
+        return Ok(None);
+    }
+    validate_vet_context(&i)?;
+    let lv = crate::gh::live(related().await.map_err(X::Defer)?);
+    if !lv.is_empty() {
+        let reason = format!(
+            "PR already exists: {}",
+            lv.iter()
+                .map(|p| format!("{}#{} ({})", p.rp, p.n, p.st))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        persist_vet_outcome(a, observed, Some(&reason), None)?;
+        return Ok(None);
+    }
+    Ok(Some(i))
+}
+
+fn vet_author_valid(value: &Value) -> bool {
+    match value.get("author") {
+        Some(Value::Null) => true,
+        Some(author) => author["login"]
+            .as_str()
+            .is_some_and(|login| !login.trim().is_empty()),
+        None => false,
+    }
+}
+
+fn validate_vet_context(issue: &Value) -> R<()> {
+    let labels = issue["labels"]
+        .as_array()
+        .ok_or_else(|| X::Defer("Issue labels unavailable during Vet".into()))?;
+    let comments = issue["comments"]
+        .as_array()
+        .ok_or_else(|| X::Defer("Issue comments unavailable during Vet".into()))?;
+    if issue["title"].as_str().is_none()
+        || issue["body"].as_str().is_none()
+        || !vet_author_valid(issue)
+        || labels.iter().any(|label| {
+            !label["name"]
+                .as_str()
+                .is_some_and(|name| !name.trim().is_empty())
+        })
+        || comments.iter().any(|comment| {
+            comment["body"].as_str().is_none()
+                || !vet_author_valid(comment)
+                || !comment["authorAssociation"]
+                    .as_str()
+                    .is_some_and(|association| !association.trim().is_empty())
+        })
+    {
+        return Err(X::Defer("Invalid issue context during Vet".into()));
+    }
+    Ok(())
+}
+
 async fn vet1(a: &Ax, observed: &VetJobObservation) -> R<()> {
     let id = observed.job.id;
     if resume_vet_ready(a, observed)? {
@@ -2355,42 +2458,19 @@ async fn vet1(a: &Ax, observed: &VetJobObservation) -> R<()> {
         return Ok(());
     }
     a.say("vet", &format!("checking {}", j.tag()), Some(id));
-    let me = crate::gh::login(a).await;
-    if me.trim().is_empty() {
-        return Err(X::E("GitHub identity unavailable".into()));
-    }
-    let i = thread(&j.repo, j.num).await?;
-    if i["state"] != "OPEN" {
-        persist_vet_outcome(a, observed, Some("issue closed"), None)?;
+    let Some(i) = vet_remote_issue(
+        a,
+        observed,
+        || crate::gh::login(a),
+        || thread(&j.repo, j.num),
+        || crate::gh::refs(&j.repo, j.num),
+    )
+    .await?
+    else {
         return Ok(());
-    }
-    let oa: Vec<String> = i["assignees"]
-        .as_array()
-        .cloned()
-        .unwrap_or_default()
-        .iter()
-        .filter_map(|x| x["login"].as_str().map(String::from))
-        .filter(|x| *x != me)
-        .collect();
-    if !oa.is_empty() {
-        let reason = format!("assigned to {}", oa.join(", "));
-        persist_vet_outcome(a, observed, Some(&reason), None)?;
-        return Ok(());
-    }
-    let lv = crate::gh::live(crate::gh::refs(&j.repo, j.num).await.map_err(X::E)?);
-    if !lv.is_empty() {
-        let reason = format!(
-            "PR already exists: {}",
-            lv.iter()
-                .map(|p| format!("{}#{} ({})", p.rp, p.n, p.st))
-                .collect::<Vec<_>>()
-                .join(", ")
-        );
-        persist_vet_outcome(a, observed, Some(&reason), None)?;
-        return Ok(());
-    }
-    let cs: Vec<Value> = i["comments"].as_array().cloned().unwrap_or_default();
-    let cs: Vec<Value> = cs[cs.len().saturating_sub(25)..].to_vec();
+    };
+    let cs = i["comments"].as_array().expect("validated comments");
+    let cs = &cs[cs.len().saturating_sub(25)..];
     let mut gs: Vec<(String, String)> = cs
         .iter()
         .enumerate()
@@ -4886,6 +4966,115 @@ mod t {
         assert_eq!(a.db.jg(other).unwrap().st, "drop");
         assert_eq!(a.db.jg(other).unwrap().why, "rejected");
         assert!(persist_vet_outcome(&a, &current, Some("replay"), None).is_err());
+    }
+
+    #[tokio::test]
+    async fn vet_remote_issue_defers_inconclusive_observations_without_durable_rejection() {
+        use std::future::ready;
+        let a = std::sync::Arc::new(crate::app::App::new(
+            crate::db::Db::mem(),
+            std::env::temp_dir(),
+            1,
+            "x".into(),
+        ));
+        let id = a.db.jnew("o/r", 1, "fix", "", "", "vet", "", json!({}), None, 0.0);
+        let observed = observe_vet_job(&a, id).unwrap().unwrap();
+        let valid = json!({
+            "state": "OPEN", "assignees": [{"login":"TESTER"}],
+            "title": "Fixture", "body": "", "author": null,
+            "labels": [{"name":"bug"}],
+            "comments": [{"body":"", "author":null, "authorAssociation":"NONE"}]
+        });
+        let before = a.db.try_all("select * from jobs where id=?", pa![id]).unwrap();
+        for (field, invalid) in [
+            ("state", json!("UNKNOWN")),
+            ("assignees", Value::Null),
+            ("assignees", json!([{}])),
+            ("comments", Value::Null),
+            ("comments", json!([{"body":5,"author":null,"authorAssociation":"NONE"}])),
+            ("comments", json!([{"body":"ok","authorAssociation":"NONE"}])),
+            ("comments", json!([{"body":"ok","author":null}])),
+            ("body", Value::Null),
+            ("title", json!(5)),
+            ("author", json!({})),
+            ("labels", json!([{}])),
+        ] {
+            let mut issue = valid.clone();
+            issue[field] = invalid;
+            let result = vet_remote_issue(
+                &a,
+                &observed,
+                || ready("tester".to_string()),
+                || ready(Ok(issue)),
+                || -> std::future::Ready<Result<Vec<crate::gh::Rf>, String>> {
+                    panic!("invalid context must not query related PRs")
+                },
+            )
+            .await;
+            assert!(matches!(result, Err(X::Defer(_))), "{field}");
+            assert_eq!(a.db.try_all("select * from jobs where id=?", pa![id]).unwrap(), before);
+        }
+        let missing_identity = vet_remote_issue(
+            &a,
+            &observed,
+            || ready(String::new()),
+            || -> std::future::Ready<R<Value>> { panic!("identity required") },
+            || ready(Ok(vec![])),
+        )
+        .await;
+        assert!(matches!(missing_identity, Err(X::Defer(_))));
+        let failed_thread = vet_remote_issue(
+            &a,
+            &observed,
+            || ready("tester".to_string()),
+            || ready(Err(X::E("fixture transport failure".into()))),
+            || ready(Ok(vec![])),
+        )
+        .await;
+        assert!(matches!(failed_thread, Err(X::Defer(_))));
+        let failed_refs = vet_remote_issue(
+            &a,
+            &observed,
+            || ready("tester".to_string()),
+            || ready(Ok(valid.clone())),
+            || ready(Err("fixture refs failure".into())),
+        )
+        .await;
+        assert!(matches!(failed_refs, Err(X::Defer(_))));
+        assert_eq!(a.db.try_all("select * from jobs where id=?", pa![id]).unwrap(), before);
+        assert_eq!(a.db.n("select count(*) from vet_ready_intents", pa![]), 0);
+        let accepted = vet_remote_issue(
+            &a,
+            &observed,
+            || ready("tester".to_string()),
+            || ready(Ok(valid.clone())),
+            || ready(Ok(vec![])),
+        )
+        .await
+        .unwrap();
+        assert_eq!(accepted, Some(valid));
+        for (num, issue, reason) in [
+            (2, json!({"state":"CLOSED"}), "issue closed"),
+            (3, json!({"state":"OPEN","assignees":[{"login":"other"}]}), "assigned to other"),
+        ] {
+            let id = a.db.jnew("o/r", num, "fix", "", "", "vet", "", json!({}), None, 0.0);
+            let observed = observe_vet_job(&a, id).unwrap().unwrap();
+            let result = vet_remote_issue(
+                &a,
+                &observed,
+                || ready("tester".to_string()),
+                || ready(Ok(issue)),
+                || -> std::future::Ready<Result<Vec<crate::gh::Rf>, String>> {
+                    panic!("confirmed rejection needs no related PRs")
+                },
+            )
+            .await
+            .unwrap();
+            assert!(result.is_none());
+            let rows = a.db.try_all("select st,why from jobs where id=?", pa![id]).unwrap();
+            assert_eq!(rows[0]["st"], "drop");
+            assert_eq!(rows[0]["why"], reason);
+        }
     }
 
     #[test]
