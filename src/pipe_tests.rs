@@ -7487,7 +7487,7 @@ print(json.dumps({"type":"turn.completed","usage":{"input_tokens":10,"output_tok
         })
         .await;
         let (result_a, result_b) = match runs {
-            Ok((left, right)) => (left.unwrap(), right.unwrap()),
+            Ok(results) => results,
             Err(error) => {
                 barrier.abort();
                 let _ = std::fs::remove_dir_all(&data_dir_a);
@@ -7502,6 +7502,8 @@ print(json.dumps({"type":"turn.completed","usage":{"input_tokens":10,"output_tok
         assert!(barrier_result.is_ok(), "barrier task failed: {barrier_result:?}");
         assert!(cleanup_a.is_ok(), "fixture A cleanup failed: {cleanup_a:?}");
         assert!(cleanup_b.is_ok(), "fixture B cleanup failed: {cleanup_b:?}");
+        let result_a = result_a.unwrap();
+        let result_b = result_b.unwrap();
         assert_eq!(result_a.0, 0, "{}", result_a.1);
         assert_eq!(result_b.0, 0, "{}", result_b.1);
         assert!(result_a.1.contains("APOLLO_STAGED_LOG_A"), "{}", result_a.1);
@@ -8218,6 +8220,33 @@ print(json.dumps({"type": "turn.completed", "usage": {"input_tokens": 1, "output
     async fn red_fixture_commit(a: &Ax, job: &mut Job, tc: &str, tests: &[String], title: &str) -> R<Option<String>> {
         persist_red_precommit(&a.db, job, "staged_red", json!({"test_cmd":tc,"tests":tests,"title":title,"stage":"pending"})).unwrap();
         red_commit(a, job, tc, tests, title).await
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn staged_red_timeout_never_creates_commit_or_evidence() {
+        let (a, id, dd, repo) = staged_fixture();
+        let _cleanup = TempDirGuard::new(dd);
+        let mut job = a.db.jg(id).unwrap();
+        let base = job.s("base");
+        let tc = "bash t/sum_test.sh";
+        let tests = vec!["sum".to_string()];
+        let path = repo.join("t/sum_test.sh");
+        std::fs::write(&path, "echo 'not ok 1 - sum'; exit 124\n").unwrap();
+        let failed = red_fixture_commit(&a, &mut job, tc, &tests, "t").await;
+        assert!(matches!(failed, Err(X::Defer(_))));
+        assert_eq!(head_sha(&repo), base);
+        assert!(a.db.jg(id).unwrap().d["red_output"].is_null());
+        assert_eq!(a.db.jg(id).unwrap().d["staged_red"]["stage"], "pending");
+
+        // Same reserved job and command, now a genuine behavioural failure.
+        std::fs::write(&path, RED_FAIL).unwrap();
+        assert!(red_commit(&a, &mut job, tc, &tests, "t")
+            .await
+            .unwrap()
+            .is_none());
+        assert_ne!(head_sha(&repo), base);
+        assert!(a.db.jg(id).unwrap().d["red_output"].is_string());
     }
 
     #[cfg(unix)]
