@@ -3,7 +3,7 @@
 use super::*;
 use axum::{
     extract::{OriginalUri, State},
-    http::{header, HeaderValue, StatusCode},
+    http::{header, HeaderValue, Method, StatusCode},
     response::{IntoResponse, Response},
     Json, Router,
 };
@@ -29,7 +29,20 @@ fn pr(number: i64) -> Value {
     })
 }
 
-async fn serve(State(fixture): State<Fixture>, OriginalUri(uri): OriginalUri) -> Response {
+async fn serve(
+    State(fixture): State<Fixture>,
+    OriginalUri(uri): OriginalUri,
+    method: Method,
+) -> Response {
+    if method != Method::GET {
+        *fixture
+            .counts
+            .lock()
+            .unwrap()
+            .entry("unexpected".into())
+            .or_default() += 1;
+        return StatusCode::METHOD_NOT_ALLOWED.into_response();
+    }
     let path = uri.path();
     let parts: Vec<_> = path.split('/').collect();
     let query = uri.query().unwrap_or("");
@@ -195,8 +208,11 @@ os.execv(os.environ["APOLLO_FIXTURE_REAL_GH"], [os.environ["APOLLO_FIXTURE_REAL_
     let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
 
     let mut command = tokio::process::Command::new(std::env::current_exe().unwrap());
+    // libtest names omit the crate name from module_path!().
+    let (_, test_module) = module_path!().split_once("::").unwrap();
+    let test_name = format!("{test_module}::child");
     command
-        .args(["--ignored", "--exact", &format!("{}::child", module_path!()), "--nocapture"])
+        .args(["--ignored", "--exact", &test_name, "--nocapture"])
         .env_clear()
         .env("PATH", "/usr/bin:/bin")
         .env("HOME", &root)
