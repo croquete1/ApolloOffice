@@ -17,6 +17,9 @@ import statistics
 import subprocess
 import time
 
+from operational_json import loads
+from operational_sample import validate_response_framing
+
 PATHS = ("/api/queue", "/api/state")
 TOKEN = "fixture-performance-owner"
 ROLES = ("scout", "guard", "vet", "watcher", "hunter", "repro",
@@ -70,12 +73,16 @@ def request(port, path, timeout=30):
         started = time.perf_counter_ns()
         connection.request("GET", path, headers={"Cookie": "ao=" + TOKEN,
                            "Origin": f"http://127.0.0.1:{port}", "X-AO": "1"})
-        response = connection.getresponse()
-        raw = response.read(MAX_BODY + 1)
-        elapsed = (time.perf_counter_ns() - started) / 1e6
-        if response.status != 200 or len(raw) > MAX_BODY:
-            raise RuntimeError(f"{path}: invalid HTTP response ({response.status})")
-        return json.loads(raw), elapsed, len(raw)
+        with connection.getresponse() as response:
+            if response.status != 200:
+                raise RuntimeError(f"{path}: invalid HTTP response ({response.status})")
+            validate_response_framing(response)
+            raw = response.read(MAX_BODY + 1)
+            elapsed = (time.perf_counter_ns() - started) / 1e6
+            # Bounded reads can return valid JSON before the declared EOF.
+            if len(raw) > MAX_BODY or response.length not in (None, 0):
+                raise RuntimeError(f"{path}: oversized or truncated HTTP response")
+        return loads(raw), elapsed, len(raw)
     finally:
         connection.close()
 

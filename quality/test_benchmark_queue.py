@@ -1,11 +1,61 @@
+import http.client
+import socketserver
 import sqlite3
+import threading
 import unittest
 from contextlib import closing
 
-from benchmark_queue import PATHS, compare, cpu_ticks, ledger_fingerprint, semantic_queue, summarize
+from benchmark_queue import PATHS, compare, cpu_ticks, ledger_fingerprint, request, semantic_queue, summarize
 
 
 class QueueBenchmarkTests(unittest.TestCase):
+    def test_request_rejects_incomplete_ambiguous_and_duplicate_json(self):
+        payload = b'{"ok":true}'
+        length = str(len(payload)).encode()
+        chunked = b"%x\r\n" % len(payload) + payload + b"\r\n0\r\n\r\n"
+        cl = b"Content-Length: " + length + b"\r\n"
+        te = b"Transfer-Encoding: chunked\r\n"
+        cases = (
+            (cl, payload, True),
+            (te, chunked, True),
+            (b"", payload, True),
+            (b"Content-Length: 100\r\n", payload, False),
+            (cl + cl, payload, False),
+            (b"Content-Length: +" + length + b"\r\n", payload, False),
+            (b"Transfer-Encoding: gzip\r\n", payload, False),
+            (cl + te, chunked, False),
+            (te + te, chunked, False),
+            (b"", b'{"ok":false,"ok":true}', False),
+            (b"Content-Length: invalid\r\n", payload, False),
+        )
+        for headers, body, valid in cases:
+            with self.subTest(headers=headers, body=body):
+                class Handler(socketserver.BaseRequestHandler):
+                    def handle(self):
+                        self.request.recv(4096)
+                        self.request.sendall(
+                            b"HTTP/1.1 200 OK\r\nConnection: close\r\n"
+                            + headers + b"\r\n" + body
+                        )
+
+                with socketserver.TCPServer(("127.0.0.1", 0), Handler) as server:
+                    server.timeout = 3
+                    worker = threading.Thread(target=server.handle_request)
+                    worker.start()
+                    try:
+                        port = server.server_address[1]
+                        if valid:
+                            result, elapsed, size = request(port, "/api/queue", timeout=2)
+                            self.assertEqual(result, {"ok": True})
+                            self.assertGreaterEqual(elapsed, 0)
+                            self.assertEqual(size, len(payload))
+                        else:
+                            with self.assertRaises((ValueError, RuntimeError, http.client.HTTPException)):
+                                request(port, "/api/queue", timeout=2)
+                    finally:
+                        worker.join(4)
+                    self.assertFalse(worker.is_alive())
+
     def test_summary_nearest_rank_and_median(self):
         self.assertEqual(summarize([4, 1, 2, 3]), {"samples": 4, "p50": 2.5, "p95": 4})
         for invalid in ([], [-1], [float("nan")]):
