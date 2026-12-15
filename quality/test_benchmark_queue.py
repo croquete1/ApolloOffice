@@ -9,6 +9,46 @@ from benchmark_queue import PATHS, compare, cpu_ticks, ledger_fingerprint, reque
 
 
 class QueueBenchmarkTests(unittest.TestCase):
+    def test_request_deadline_bounds_drip_framing(self):
+        payload = b'{"ok":true}'
+        for framing in (b"Content-Length: " + str(len(payload)).encode() + b"\r\n", b""):
+            for slow in (False, True):
+                with self.subTest(framing=framing, slow=slow):
+                    stop = threading.Event()
+
+                    class Handler(socketserver.BaseRequestHandler):
+                        def handle(self):
+                            self.request.recv(4096)
+                            try:
+                                self.request.sendall(
+                                    b"HTTP/1.1 200 OK\r\nConnection: close\r\n"
+                                    + framing + b"\r\n"
+                                )
+                                for byte in payload:
+                                    if slow and stop.wait(0.04):
+                                        return
+                                    self.request.sendall(bytes([byte]))
+                            except OSError:
+                                pass
+
+                    with socketserver.TCPServer(("127.0.0.1", 0), Handler) as server:
+                        server.timeout = 3
+                        worker = threading.Thread(target=server.handle_request)
+                        worker.start()
+                        try:
+                            port = server.server_address[1]
+                            if slow:
+                                with self.assertRaises((OSError, http.client.HTTPException)):
+                                    request(port, "/api/queue", timeout=0.2)
+                            else:
+                                result, _, size = request(port, "/api/queue", timeout=2)
+                                self.assertEqual(result, {"ok": True})
+                                self.assertEqual(size, len(payload))
+                        finally:
+                            stop.set()
+                            worker.join(4)
+                        self.assertFalse(worker.is_alive())
+
     def test_request_rejects_incomplete_ambiguous_and_duplicate_json(self):
         payload = b'{"ok":true}'
         length = str(len(payload)).encode()
