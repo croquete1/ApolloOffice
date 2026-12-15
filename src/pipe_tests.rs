@@ -3889,6 +3889,77 @@ open(os.path.join(d, "finished"), "w").write("0")
         assert!(pick_inventory(&a).unwrap().is_empty());
     }
 
+    #[test]
+    fn cached_picker_order_matches_previous_comparator() {
+        let a = std::sync::Arc::new(crate::app::App::new(
+            crate::db::Db::mem(),
+            std::env::temp_dir(),
+            1,
+            "x".into(),
+        ));
+        let active = ["o/a h1", "o/a h2", "o/b h1", "malformed"];
+        a.act.lock().unwrap().extend(active.iter().map(|s| s.to_string()));
+        let at = 4 * 86_400_000;
+        let mut rows = Vec::new();
+        for (i, kind) in ["fix", "review", "mergecheck", "hunt", "rebase", "unknown"].iter().enumerate() {
+            for j in 0..48 {
+                let priority = [-f64::MAX, -1.0, -0.0, 0.0, 0.5, f64::MAX][j % 6];
+                rows.push(json!({
+                    "id": i * 48 + j, "kind": kind, "st": if j % 13 == 0 {"submit"} else {"ready"},
+                    "repo": if j % 3 == 0 {Value::Null} else if j % 3 == 1 {json!("o/a")} else {json!("o/b")},
+                    "prio": priority,
+                    "t0": if j % 2 == 0 {1} else {at},
+                    "repo_last_admitted": (j % 5) * 10,
+                    "manual_priority": if j % 4 == 0 {json!(0)} else {Value::Null},
+                    "d": {"rs": j % 11 == 0, "rp": j % 17 == 0, "issue_priority": j % 4}
+                }));
+            }
+        }
+        // Equal numeric keys with distinct payloads must retain stable order.
+        rows.push(json!({"id":999,"repo":"o/a","kind":"fix","prio":-0.0,"title":"first"}));
+        rows.push(json!({"id":999,"repo":"o/a","kind":"fix","prio":0.0,"title":"second"}));
+        rows.reverse();
+        let mut expected = rows.clone();
+        let repos = active.iter().filter_map(|entry| entry.split_once(' ').map(|(repo, _)| repo)).collect::<Vec<_>>();
+        expected.sort_by(|x,y| {
+            let left=pick_rank(x,at); let right=pick_rank(y,at);
+            (left.0,left.1,left.2).cmp(&(right.0,right.1,right.2))
+                .then_with(|| {
+                    if left.0!=3 { return std::cmp::Ordering::Equal; }
+                    let count=|row:&Value| repos.iter().filter(|repo| Some(**repo)==row["repo"].as_str()).count();
+                    count(x).cmp(&count(y)).then_with(||x["repo_last_admitted"].as_i64().unwrap_or(0).cmp(&y["repo_last_admitted"].as_i64().unwrap_or(0)))
+                })
+                .then_with(||left.partial_cmp(&right).unwrap_or(std::cmp::Ordering::Equal))
+        });
+        pick_order(&a, &mut rows, at);
+        assert_eq!(rows, expected);
+    }
+
+    #[tokio::test]
+    async fn picker_skips_remote_ci_for_locally_blocked_jobs() {
+        let db=crate::db::Db::mem();
+        db.run("insert into hs(id,ssh,ln,dk,on_) values('local','',1,0,1)",pa![]);
+        db.run("insert into rp(full,ci,on_,maxo,maxd) values('o/quota','true',1,1,0),('o/off','true',0,0,0),('o/ok','true',1,0,0)",pa![]);
+        db.run("insert into prs(repo,num,st) values('o/quota',1,'open')",pa![]);
+        let blocked=db.jnew("o/quota",2,"fix","quota","","ready","",json!({}),None,0.0);
+        let disabled=db.jnew("o/off",1,"fix","disabled","","ready","",json!({}),None,0.0);
+        let healthy=db.jnew("o/ok",1,"fix","healthy","","ready","",json!({}),None,0.0);
+        let a=std::sync::Arc::new(crate::app::App::new(db,std::env::temp_dir(),1,"x".into()));
+        a.db.set_job_schedule(blocked,Some(0),&[]).unwrap();
+        a.db.set_job_schedule(disabled,Some(1),&[]).unwrap();
+        a.db.set_job_schedule(healthy,Some(2),&[]).unwrap();
+        let mut seen=Vec::new();
+        let chosen=pick_with(&a,"local",false,|repo,host| {
+            seen.push((repo,host));
+            std::future::ready(false)
+        }).await;
+        assert_eq!(chosen,Some((healthy,"o/ok".into())));
+        assert_eq!(seen,vec![("o/ok".to_string(),"local".to_string())]);
+        assert!(!a.lk.lock().unwrap().contains(&blocked));
+        assert!(!a.lk.lock().unwrap().contains(&disabled));
+        assert!(a.lk.lock().unwrap().contains(&healthy));
+    }
+
     #[tokio::test]
     async fn picker_balances_repositories_without_overriding_manual_p0() {
         let db=crate::db::Db::mem();
