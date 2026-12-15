@@ -268,9 +268,11 @@ pub(crate) fn issue_refs(pr: &Value) -> BTreeSet<String> {
         pr["title"].as_str().unwrap_or(""),
         pr["body"].as_str().unwrap_or("")
     );
-    let re = regex::Regex::new(r"(?i)\b(?:fix(?:e[sd])?|close[sd]?|resolve[sd]?)\s*:?\s+#(\d+)\b")
-        .unwrap();
-    re.captures_iter(&source)
+    static RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?i)\b(?:fix(?:e[sd])?|close[sd]?|resolve[sd]?)\s*:?\s+#(\d+)\b")
+            .unwrap()
+    });
+    RE.captures_iter(&source)
         .filter_map(|c| c.get(1).map(|m| m.as_str().to_string()))
         .collect()
 }
@@ -307,31 +309,123 @@ fn check_state(pr: &Value) -> &'static str {
     "pendente"
 }
 
+// Index only positive PR numbers, exactly as the previous pairwise
+// assessment did. Keep the row index separate from the number so even
+// repeated or malformed identifiers retain the same advisory semantics.
+struct RelationIndex<'a> {
+    by_key: BTreeMap<&'a str, usize>,
+    postings: Vec<Vec<(usize, i64)>>,
+}
+
+impl<'a> RelationIndex<'a> {
+    fn push(&mut self, keys: impl IntoIterator<Item = &'a str>, rows: Vec<(usize, i64)>) {
+        let slot = self.postings.len();
+        self.postings.push(rows);
+        for key in keys {
+            self.by_key.insert(key, slot);
+        }
+    }
+}
+
+fn relation_index<'a>(keys: &'a [BTreeSet<String>], numbers: &[i64]) -> RelationIndex<'a> {
+    let mut by_key: BTreeMap<&str, Vec<(usize, i64)>> = BTreeMap::new();
+    for (i, (keys, &number)) in keys.iter().zip(numbers).enumerate() {
+        if number > 0 {
+            for key in keys {
+                by_key.entry(key.as_str()).or_default().push((i, number));
+            }
+        }
+    }
+    let mut index = RelationIndex {
+        by_key: BTreeMap::new(),
+        postings: Vec::new(),
+    };
+    // Only consolidate long, exactly equal postings. The map verifies full
+    // equality, not merely a hash or a matching length. Short sparse lists
+    // avoid hashing and keep the original inexpensive construction path.
+    const MIN_SHARED_POSTING: usize = 32;
+    let mut shared: std::collections::HashMap<Vec<(usize, i64)>, Vec<&str>> =
+        std::collections::HashMap::new();
+    for (key, rows) in by_key {
+        if rows.len() >= MIN_SHARED_POSTING {
+            shared.entry(rows).or_default().push(key);
+        } else {
+            index.push([key], rows);
+        }
+    }
+    for (rows, keys) in shared {
+        index.push(keys, rows);
+    }
+    index
+}
+
+fn related_numbers(
+    i: usize,
+    keys: &[BTreeSet<String>],
+    numbers: &[i64],
+    index: &RelationIndex<'_>,
+    positive: usize,
+) -> BTreeSet<i64> {
+    let mut slots: Vec<_> = keys[i]
+        .iter()
+        .filter_map(|key| index.by_key.get(key.as_str()).copied())
+        .collect();
+    // A common key already covers every valid target; visiting any other
+    // bucket cannot add evidence to this report.
+    if let Some(&slot) = slots
+        .iter()
+        .find(|&&slot| index.postings[slot].len() == positive)
+    {
+        return index.postings[slot]
+            .iter()
+            .filter_map(|&(j, number)| (j != i).then_some(number))
+            .collect();
+    }
+    let visits = |slots: &[usize]| {
+        slots.iter().fold(0_usize, |total, &slot| {
+            total.saturating_add(index.postings[slot].len())
+        })
+    };
+    // Deduplicate only when the original visit budget would be exceeded.
+    // Equal long postings can otherwise trigger a needless dense fallback.
+    if visits(&slots) > keys.len() {
+        slots.sort_unstable();
+        slots.dedup();
+    }
+    // Distinct dense postings still use the previous pairwise predicate.
+    if visits(&slots) > keys.len() {
+        return keys
+            .iter()
+            .zip(numbers)
+            .enumerate()
+            .filter_map(|(j, (other, &number))| {
+                (j != i && number > 0 && !keys[i].is_disjoint(other)).then_some(number)
+            })
+            .collect();
+    }
+    slots
+        .iter()
+        .flat_map(|&slot| index.postings[slot].iter())
+        .filter_map(|&(j, number)| (j != i).then_some(number))
+        .collect()
+}
+
 pub fn assess(prs: &[Value]) -> Vec<Value> {
     let paths: Vec<_> = prs.iter().map(work_files).collect();
     let issues: Vec<_> = prs.iter().map(issue_refs).collect();
+    let numbers: Vec<_> = prs
+        .iter()
+        .map(|pr| pr["number"].as_i64().unwrap_or(0))
+        .collect();
+    let positive = numbers.iter().filter(|&&number| number > 0).count();
+    let path_index = relation_index(&paths, &numbers);
+    let issue_index = relation_index(&issues, &numbers);
     prs.iter()
         .enumerate()
         .map(|(i, p)| {
-            let number = p["number"].as_i64().unwrap_or(0);
-            let mut overlaps = BTreeSet::new();
-            let mut duplicates = BTreeSet::new();
-            for (j, other) in prs.iter().enumerate() {
-                if i == j {
-                    continue;
-                }
-                let n = other["number"].as_i64().unwrap_or(0);
-                if n <= 0 {
-                    continue;
-                }
-                let same_issue = !issues[i].is_empty() && !issues[i].is_disjoint(&issues[j]);
-                if same_issue {
-                    duplicates.insert(n);
-                }
-                if !paths[i].is_empty() && !paths[i].is_disjoint(&paths[j]) {
-                    overlaps.insert(n);
-                }
-            }
+            let number = numbers[i];
+            let overlaps = related_numbers(i, &paths, &numbers, &path_index, positive);
+            let duplicates = related_numbers(i, &issues, &numbers, &issue_index, positive);
             let checks = check_state(p);
             let draft = p["isDraft"].as_bool() != Some(false);
             let merge_state = p["mergeStateStatus"].as_str().unwrap_or("");
@@ -2995,6 +3089,116 @@ mod tests {
         assert_eq!(assess(&[pr.clone()])[0]["checks"], "pendente");
         pr["statusCheckRollup"][0]["conclusion"] = json!("FAILURE");
         assert_eq!(assess(&[pr])[0]["checks"], "falhou");
+    }
+
+    #[test]
+    fn relation_postings_share_only_equal_long_target_rows() {
+        let keys: Vec<BTreeSet<String>> = (0..96)
+            .map(|i| {
+                let mut keys = BTreeSet::from([format!("unique-{i}")]);
+                if i < 48 {
+                    keys.extend(["a".into(), "b".into()]);
+                } else {
+                    keys.insert("c".into());
+                }
+                keys
+            })
+            .collect();
+        let numbers: Vec<i64> = (1..=96).collect();
+        let index = relation_index(&keys, &numbers);
+        assert_eq!(index.by_key["a"], index.by_key["b"]);
+        assert_ne!(index.by_key["a"], index.by_key["c"]);
+        assert_ne!(index.by_key["unique-0"], index.by_key["unique-1"]);
+        for i in 0..keys.len() {
+            let expected: BTreeSet<_> = keys
+                .iter()
+                .zip(&numbers)
+                .enumerate()
+                .filter_map(|(j, (other, &number))| {
+                    (j != i && !keys[i].is_disjoint(other)).then_some(number)
+                })
+                .collect();
+            assert_eq!(
+                related_numbers(i, &keys, &numbers, &index, numbers.len()),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn indexed_assessment_matches_pairwise_relations() {
+        assert!(assess(&[]).is_empty());
+        for mode in 0..4 {
+            let mut prs: Vec<_> = (0..160)
+                .map(|i| {
+                    let number = if i % 17 == 0 { 0 } else { i + 1 };
+                    let mut pr =
+                        sample(number, &format!("src/unique-{i}.rs"), &format!("{}", i / 2));
+                    match mode {
+                        1 => {
+                            pr["files"] = json!([
+                                {"path":format!("src/{}.rs", i % 23)},
+                                {"path":format!("src/{}.rs", i % 13)},
+                                {"path":"docs/shared.md"}
+                            ]);
+                        }
+                        2 => {
+                            pr["files"] = json!([
+                                {"path":"src/shared.rs"},{"path":"src/another.rs"}
+                            ]);
+                            pr["body"] = json!("Fixes #42; resolves #43");
+                        }
+                        3 => {
+                            pr["files"] = json!([
+                                {"path":format!("src/group-{}.rs", i % 2)},
+                                {"path":format!("src/other-{}.rs", i % 2)},
+                                {"path":format!("src/third-{}.rs", i % 2)}
+                            ]);
+                            pr["body"] = json!(format!(
+                                "Fixes #{}; resolves #{}; closes #{}",
+                                42 + i % 2,
+                                100 + i % 2,
+                                200 + i % 2
+                            ));
+                        }
+                        _ => {}
+                    }
+                    pr
+                })
+                .collect();
+            // The old advisory reader excludes invalid targets, not source
+            // rows, and uses row identity rather than number to exclude self.
+            prs[1]["number"] = Value::Null;
+            prs[3]["number"] = prs[2]["number"].clone();
+            if mode != 2 {
+                prs[4]["files"] = json!([{"path":"docs/ignored.md"}]);
+                prs[4]["body"] = json!("No closing reference");
+            }
+            let actual = assess(&prs);
+            let paths: Vec<_> = prs.iter().map(work_files).collect();
+            let issues: Vec<_> = prs.iter().map(issue_refs).collect();
+            for (i, row) in actual.iter().enumerate() {
+                let reference = |keys: &[BTreeSet<String>]| {
+                    prs.iter()
+                        .enumerate()
+                        .filter_map(|(j, pr)| {
+                            let n = pr["number"].as_i64().unwrap_or(0);
+                            (i != j && n > 0 && !keys[i].is_disjoint(&keys[j])).then_some(n)
+                        })
+                        .collect::<BTreeSet<_>>()
+                };
+                assert_eq!(
+                    row["overlaps"],
+                    json!(reference(&paths)),
+                    "mode {mode}, row {i}"
+                );
+                assert_eq!(
+                    row["possible_duplicates"],
+                    json!(reference(&issues)),
+                    "mode {mode}, row {i}"
+                );
+            }
+        }
     }
 
     #[test]
