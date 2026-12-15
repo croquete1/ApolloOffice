@@ -185,6 +185,51 @@ def sample(port, token, *, peer=None, allow_unverified=False):
         conn.close()
 
 
+def read_token():
+    if not sys.stdin.isatty():
+        raise ValueError("interactive terminal required for session token")
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", getpass.GetPassWarning)
+            token = getpass.getpass("Existing local session token (ao): ")
+    except (getpass.GetPassWarning, EOFError, OSError):
+        raise ValueError("secure terminal input unavailable")
+    if not re.fullmatch(r"[A-Za-z0-9._~-]{1,512}", token):
+        raise ValueError("invalid session token")
+    return token
+
+
+def collect(port, token, duration, interval, *, peer, allow_unverified=False, output=None):
+    """Use the same bounded sampler for stdout or a private evidence bundle."""
+    configured = ({"configured_source_commit": peer.source_commit,
+                   "configured_binary_sha256": peer.digest} if peer is not None else {})
+    session_id = uuid.uuid4().hex
+    start = time.monotonic()
+    sequence = 0
+    while True:
+        observed = time.monotonic()
+        try:
+            result = sample(port, token, peer=peer, allow_unverified=allow_unverified)
+        except AuthenticationLost:
+            result = {"status": "authentication_lost"}
+        completed = time.monotonic() - start
+        terminal = result["status"] == "authentication_lost" or completed >= duration
+        print(json.dumps({"session_id": session_id, "requested_duration_s": duration,
+                          "requested_interval_s": interval,
+                          "sample_index": sequence, "terminal": terminal,
+                          "elapsed_s": round(observed - start, 3),
+                          "completed_elapsed_s": round(completed, 3),
+                          "observed_epoch_ms": time.time_ns() // 1_000_000, **configured, **result},
+                         allow_nan=False), file=output, flush=True)
+        if result["status"] == "authentication_lost":
+            return 2
+        if terminal:
+            return 0
+        sequence += 1
+        remaining = max(0, duration - (time.monotonic() - start))
+        time.sleep(min(interval, remaining))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--port", type=int, required=True)
@@ -214,43 +259,12 @@ def main():
             peer = resolve_peer(*selection)
         except (OSError, ValueError, subprocess.SubprocessError, RecursionError):
             parser.error("signed peer reference unavailable")
-    configured = ({"configured_source_commit": peer.source_commit,
-                   "configured_binary_sha256": peer.digest} if peer is not None else {})
-    if not sys.stdin.isatty():
-        parser.error("interactive terminal required for session token")
     try:
-        with warnings.catch_warnings():
-            warnings.simplefilter("error", getpass.GetPassWarning)
-            token = getpass.getpass("Existing local session token (ao): ")
-    except (getpass.GetPassWarning, EOFError, OSError):
-        parser.error("secure terminal input unavailable")
-    if not re.fullmatch(r"[A-Za-z0-9._~-]{1,512}", token):
-        parser.error("invalid session token")
-    session_id = uuid.uuid4().hex
-    start = time.monotonic()
-    sequence = 0
-    while True:
-        observed = time.monotonic()
-        try:
-            result = sample(args.port, token, peer=peer, allow_unverified=args.allow_unverified_peer)
-        except AuthenticationLost:
-            result = {"status": "authentication_lost"}
-        completed = time.monotonic() - start
-        terminal = result["status"] == "authentication_lost" or completed >= args.duration_seconds
-        print(json.dumps({"session_id": session_id, "requested_duration_s": args.duration_seconds,
-                          "requested_interval_s": args.interval_seconds,
-                          "sample_index": sequence, "terminal": terminal,
-                          "elapsed_s": round(observed - start, 3),
-                          "completed_elapsed_s": round(completed, 3),
-                          "observed_epoch_ms": time.time_ns() // 1_000_000, **configured, **result},
-                         allow_nan=False), flush=True)
-        if result["status"] == "authentication_lost":
-            return 2
-        if terminal:
-            return 0
-        sequence += 1
-        remaining = max(0, args.duration_seconds - (time.monotonic() - start))
-        time.sleep(min(args.interval_seconds, remaining))
+        token = read_token()
+    except ValueError as error:
+        parser.error(str(error))
+    return collect(args.port, token, args.duration_seconds, args.interval_seconds,
+                   peer=peer, allow_unverified=args.allow_unverified_peer)
 
 
 if __name__ == "__main__":

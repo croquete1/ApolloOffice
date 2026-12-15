@@ -1,0 +1,92 @@
+"""Exercise the bundle writer with the actual collector envelope and summarizer."""
+import hashlib
+import json
+from pathlib import Path
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+from operational_run import DURATION, run
+
+
+class BundleTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.directory = Path(self.temp.name) / "evidence"
+        self.peer = SimpleNamespace(source_commit="a" * 40, digest="b" * 64)
+
+    def fake_collect(self, port, token, duration, interval, *, peer, output):
+        self.assertEqual((port, token, duration, interval), (1234, "fixture-secret", DURATION, 3600))
+        for index in range(25):
+            elapsed = index * 3600
+            output.write(json.dumps({
+                "session_id": "c" * 32, "requested_duration_s": duration,
+                "requested_interval_s": interval, "sample_index": index,
+                "elapsed_s": elapsed, "completed_elapsed_s": elapsed,
+                "terminal": index == 24, "status": "ok",
+                "configured_source_commit": peer.source_commit,
+                "configured_binary_sha256": peer.digest,
+                "peer_evidence": "accepted_socket_before_request",
+                "source_time_ms": 1700000000000 + elapsed * 1000,
+                "observed_epoch_ms": 1700000000000 + elapsed * 1000,
+            }) + "\n")
+        return 0
+
+    def execute(self, collector=None, elapsed=DURATION):
+        with (patch("operational_run.collect", side_effect=collector or self.fake_collect),
+              patch("operational_run.time.monotonic", side_effect=[100, 100 + elapsed])):
+            return run(self.directory, 1234, "fixture-secret", 3600, self.peer)
+
+    def test_complete_session_and_private_digest(self):
+        self.assertEqual(self.execute(), 0)
+        raw = (self.directory / "samples.jsonl").read_bytes()
+        report = json.loads((self.directory / "report.json").read_text())
+        self.assertTrue(report["coverage_complete"])
+        self.assertTrue(all(report["coverage_checks"].values()))
+        self.assertFalse(report["offline_authenticity_verified"])
+        self.assertEqual(report["samples_sha256"], hashlib.sha256(raw).hexdigest())
+        self.assertNotIn(b"fixture-secret", raw)
+        self.assertNotIn("fixture-secret", json.dumps(report))
+        self.assertFalse((self.directory / ".report.pending").exists())
+        with self.assertRaises(FileExistsError):
+            self.execute()
+        self.assertEqual((self.directory / "samples.jsonl").read_bytes(), raw)
+
+    def test_fake_duration_cannot_claim_coverage(self):
+        self.assertEqual(self.execute(elapsed=1), 1)
+        report = json.loads((self.directory / "report.json").read_text())
+        self.assertFalse(report["coverage_complete"])
+        self.assertFalse(report["coverage_checks"]["duration_reached"])
+
+    def test_incomplete_authentication_retains_report(self):
+        def collect(*args, **kwargs):
+            output = kwargs["output"]
+            output.write(json.dumps({
+                "session_id": "c" * 32, "requested_duration_s": DURATION,
+                "requested_interval_s": 3600, "sample_index": 0,
+                "elapsed_s": 0, "completed_elapsed_s": 1, "terminal": True,
+                "status": "authentication_lost",
+                "configured_source_commit": self.peer.source_commit,
+                "configured_binary_sha256": self.peer.digest,
+            }) + "\n")
+            return 2
+        self.assertEqual(self.execute(collect, elapsed=1), 1)
+        report = json.loads((self.directory / "report.json").read_text())
+        self.assertFalse(report["coverage_complete"])
+        self.assertEqual(report["collector_exit"], 2)
+
+    def test_invalid_or_interrupted_stream_has_no_final_report(self):
+        for interrupt in (False, True):
+            with self.subTest(interrupt=interrupt):
+                self.directory = Path(self.temp.name) / str(interrupt)
+                def collect(*args, **kwargs):
+                    kwargs["output"].write("invalid\n")
+                    if interrupt:
+                        raise KeyboardInterrupt
+                    return 0
+                with self.assertRaises(KeyboardInterrupt if interrupt else ValueError):
+                    self.execute(collect)
+                self.assertEqual((self.directory / "samples.jsonl").read_text(), "invalid\n")
+                self.assertFalse((self.directory / "report.json").exists())

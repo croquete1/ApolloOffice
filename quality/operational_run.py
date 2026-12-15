@@ -1,0 +1,138 @@
+"""Collect one verified 24-hour session into a new private evidence directory.
+
+No deployment, release, state changes or automatic P4 acceptance. The report
+describes observed coverage, not continuous uptime or authenticated offline data.
+"""
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import time
+
+from operational_peer_session import resolve_peer
+from operational_sample import collect, read_token
+from operational_summary import summarize
+
+DURATION = 86400
+
+
+def coverage_checks(summary, elapsed, exit_code, interval):
+    coverage = summary["successful_observation_coverage"]
+    peer = summary["peer_evidence_observations"]
+    successful = summary["statuses"]["ok"]
+    source = summary["source_clock_observations"]
+    return {
+        "collector_completed": exit_code == 0,
+        "duration_reached": elapsed >= DURATION and summary["duration_reached"] is True,
+        "single_ordered_session": summary["session_bound"] and summary["sequence_bound"]
+                                  and summary["terminal_sample_observed"] is True,
+        "successful_peer_observations": successful >= 2
+            and peer["configured_reference_matches_expected"] is True
+            and peer["accepted_socket_before_request_samples"] == successful,
+        "successful_coverage": successful >= 2
+            and coverage["start_gap_s"] is not None
+            and coverage["start_gap_s"] <= 2 * interval
+            and coverage["end_gap_s"] is not None
+            and coverage["end_gap_s"] <= 2 * interval
+            and coverage["gaps_over_twice_interval"] == 0,
+        "source_clock_observed": successful >= 2
+            and source["source_timestamp_samples"] == successful
+            and source["age_samples"] == successful
+            and source["future_source_timestamp_samples"] == 0
+            and source["age_over_threshold_samples"] == 0
+            and source["regressed_source_timestamp_pairs"] == 0,
+    }
+
+
+def private_file(path):
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    return os.fdopen(fd, "w", encoding="utf-8", newline="\n")
+
+
+def run(directory, port, token, interval, peer):
+    # Exclusive directory: never resume/mix sessions or overwrite evidence.
+    directory.mkdir(mode=0o700)
+    samples = directory / "samples.jsonl"
+    started = time.monotonic()
+    with private_file(samples) as output:
+        try:
+            exit_code = collect(port, token, DURATION, interval, peer=peer, output=output)
+        finally:
+            output.flush()
+            os.fsync(output.fileno())
+    elapsed = time.monotonic() - started
+    # Analyze and hash the same private file handle. The digest is an integrity
+    # reference, not a signature, and cannot authenticate a modified bundle.
+    with samples.open("rb") as stream:
+        summary = summarize(stream, interval, DURATION,
+                            expected_commit=peer.source_commit, expected_digest=peer.digest)
+        stream.seek(0)
+        digest = hashlib.file_digest(stream, "sha256").hexdigest()
+    checks = coverage_checks(summary, elapsed, exit_code, interval)
+    complete = all(checks.values())
+    report = {
+        "schema": 1, "scope": "verified_local_observation_not_production_acceptance",
+        "source_commit": peer.source_commit, "binary_sha256": peer.digest,
+        "samples_sha256": digest, "collector_exit": exit_code,
+        "collection_elapsed_s": round(elapsed, 3),
+        "coverage_checks": checks, "coverage_complete": complete,
+        "offline_authenticity_verified": False, "summary": summary,
+    }
+    # Publish a report only after the raw evidence is synced and parsed.
+    # An interrupted/invalid session retains samples but has no final report.
+    pending = directory / ".report.pending"
+    with private_file(pending) as output:
+        json.dump(report, output, allow_nan=False, indent=2)
+        output.write("\n")
+        output.flush()
+        os.fsync(output.fileno())
+    os.replace(pending, directory / "report.json")
+    fd = os.open(directory, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    return 0 if complete else 1
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--output", type=Path, required=True, help="new directory, never overwritten")
+    parser.add_argument("--port", type=int, required=True)
+    parser.add_argument("--interval-seconds", type=int, default=60)
+    parser.add_argument("--peer-pid", type=int, required=True)
+    parser.add_argument("--peer-metadata", type=Path, required=True)
+    parser.add_argument("--peer-public-key", required=True, help="independently trusted Ed25519 public key")
+    parser.add_argument("--peer-asset", choices=("apollo-office-linux-x64", "apollo-office-linux-arm64"),
+                        required=True)
+    parser.add_argument("--peer-version", required=True)
+    parser.add_argument("--peer-source-commit", required=True)
+    args = parser.parse_args()
+    if sys.platform != "linux" or not 1 <= args.port <= 65535 or not 10 <= args.interval_seconds <= 3600:
+        parser.error("Linux, port 1..65535 and interval 10..3600 required")
+    if os.path.lexists(args.output):
+        parser.error("output already exists")
+    try:
+        peer = resolve_peer(args.peer_pid, args.peer_metadata, args.peer_public_key,
+                            args.peer_asset, args.peer_version, args.peer_source_commit)
+    except (OSError, ValueError, subprocess.SubprocessError, RecursionError):
+        parser.error("signed peer reference unavailable")
+    try:
+        token = read_token()
+    except ValueError as error:
+        parser.error(str(error))
+    try:
+        return run(args.output, args.port, token, args.interval_seconds, peer)
+    except KeyboardInterrupt:
+        print("collection interrupted; no completed report", file=sys.stderr)
+        return 130
+    except (OSError, ValueError, RecursionError):
+        print("collection or evidence validation failed; inspect private output", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
