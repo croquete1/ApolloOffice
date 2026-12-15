@@ -3129,8 +3129,15 @@ impl DashboardStream {
 // The SQLite change counter is connection-relative. It only detects commits
 // from other connections, so it supplements (never replaces) CHG and the
 // periodic rebuild for clock-derived state and missed in-process events.
-fn dashboard_data_version(db: &crate::db::Db) -> Option<i64> {
-    let conn = db.0.try_lock().ok()?;
+fn dashboard_data_version(db: &crate::db::Db, wait_for_snapshot: bool) -> Option<i64> {
+    let conn = if wait_for_snapshot {
+        // Already on the blocking snapshot executor. Do not lose the
+        // change baseline just because another database user holds the lock.
+        db.0.lock().ok()?
+    } else {
+        // Background probes must not queue behind a busy database.
+        db.0.try_lock().ok()?
+    };
     conn.pragma_query_value(None, "data_version", |row| row.get(0))
         .ok()
 }
@@ -3146,10 +3153,11 @@ async fn dashboard_external_change(a: &Ax, previous: Option<i64>) {
     loop {
         probe.tick().await;
         let office = a.clone();
-        let observed = tokio::task::spawn_blocking(move || dashboard_data_version(&office.db))
-            .await
-            .ok()
-            .flatten();
+        let observed =
+            tokio::task::spawn_blocking(move || dashboard_data_version(&office.db, false))
+                .await
+                .ok()
+                .flatten();
         if observed.is_some_and(|version| version != previous) {
             return;
         }
@@ -3174,7 +3182,7 @@ async fn dashboard_frames(a: Ax, sender: std::sync::Arc<DashboardSender>) {
         let result = tokio::task::spawn_blocking(move || {
             // Observe before reading state, so an external commit during the
             // snapshot is not silently treated as already represented.
-            let version = dashboard_data_version(&office.db);
+            let version = dashboard_data_version(&office.db, true);
             let mut value = state(&office);
             value["t"] = json!(0);
             let comparison = value.to_string();
@@ -4520,8 +4528,8 @@ mod t {
             root.clone(),
         ));
         let mut writer = rusqlite::Connection::open(&database).unwrap();
-        let initial = dashboard_data_version(&a.db).unwrap();
-        assert_eq!(dashboard_data_version(&a.db), Some(initial));
+        let initial = dashboard_data_version(&a.db, false).unwrap();
+        assert_eq!(dashboard_data_version(&a.db, false), Some(initial));
         a.db.0
             .lock()
             .unwrap()
@@ -4530,7 +4538,7 @@ mod t {
                 [],
             )
             .unwrap();
-        assert_eq!(dashboard_data_version(&a.db), Some(initial));
+        assert_eq!(dashboard_data_version(&a.db, false), Some(initial));
         {
             let tx = writer.transaction().unwrap();
             tx.execute(
@@ -4540,18 +4548,35 @@ mod t {
             .unwrap();
             tx.rollback().unwrap();
         }
-        assert_eq!(dashboard_data_version(&a.db), Some(initial));
-        {
-            let _locked = a.db.0.lock().unwrap();
-            assert_eq!(dashboard_data_version(&a.db), None);
-        }
+        assert_eq!(dashboard_data_version(&a.db, false), Some(initial));
+        let snapshot = {
+            let locked = a.db.0.lock().unwrap();
+            assert_eq!(dashboard_data_version(&a.db, false), None);
+            let office = a.clone();
+            let (started, ready) = std::sync::mpsc::channel();
+            let snapshot = tokio::task::spawn_blocking(move || {
+                started.send(()).unwrap();
+                dashboard_data_version(&office.db, true)
+            });
+            ready.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+            assert!(!snapshot.is_finished());
+            drop(locked);
+            snapshot
+        };
+        assert_eq!(
+            tokio::time::timeout(std::time::Duration::from_secs(5), snapshot)
+                .await
+                .unwrap()
+                .unwrap(),
+            Some(initial)
+        );
         writer
             .execute(
                 "update kv set v='3' where k='dashboard-version-fixture'",
                 [],
             )
             .unwrap();
-        assert_ne!(dashboard_data_version(&a.db), Some(initial));
+        assert_ne!(dashboard_data_version(&a.db, false), Some(initial));
         tokio::time::timeout(
             std::time::Duration::from_secs(5),
             dashboard_external_change(&a, Some(initial)),
