@@ -47,6 +47,7 @@ def summarize(stream, interval, duration, *, expected_commit=None, expected_dige
     gh_delta = dict.fromkeys(GH_COUNTERS, 0)
     age_known, oldest_age = [], []
     latencies, waiting, eligible = [], [], []
+    pre_request_latencies, exchange_latencies = [], []
     block_values = {key: [] for key in BLOCKS}
     delivery_values = {key: [] for key in ("published_fixes", "open_fixes", "merged_fixes")}
     hosts = {key: [] for key in ("fresh", "cpu_load_ratio_max", "memory_free_ratio_min",
@@ -142,6 +143,13 @@ def summarize(stream, interval, duration, *, expected_commit=None, expected_dige
         latency = item.get("request_ms")
         if number(latency):
             latencies.append(latency)
+            pre_request, exchange = item.get("pre_request_ms"), item.get("http_exchange_ms")
+            # Both components belong to the same observation. Allow only the
+            # rounding tolerance of the three millisecond measurements.
+            if (number(pre_request) and number(exchange)
+                    and pre_request + exchange <= latency + 0.002):
+                pre_request_latencies.append(pre_request)
+                exchange_latencies.append(exchange)
         queue, ready = item.get("waiting"), item.get("eligible_observed")
         if count(queue):
             waiting.append(queue)
@@ -209,9 +217,11 @@ def summarize(stream, interval, duration, *, expected_commit=None, expected_dige
                         hold_known[role] += 1
                         if not held and ready > 0 and not item["paused"] and state in ("idle", "sleep"):
                             unheld_idle[role] += 1
-    latencies.sort()
-    def percentile(p):
-        return latencies[math.ceil(p * len(latencies)) - 1] if latencies else None
+    def latency_summary(values):
+        values.sort()
+        def percentile(p):
+            return values[math.ceil(p * len(values)) - 1] if values else None
+        return {"samples": len(values), "p50": percentile(0.5), "p95": percentile(0.95)}
     return {
         "samples": rows, "statuses": counts,
         "successful_sample_fraction": counts["ok"] / rows if rows else None,
@@ -247,7 +257,10 @@ def summarize(stream, interval, duration, *, expected_commit=None, expected_dige
         "first_elapsed_s": first, "last_elapsed_s": previous,
         "largest_inter_sample_gap_s": max_gap if rows > 1 else None,
         "gaps_over_twice_interval": gaps,
-        "request_latency_ms": {"samples": len(latencies), "p50": percentile(0.5), "p95": percentile(0.95)},
+        "request_latency_ms": latency_summary(latencies),
+        "pre_request_latency_ms": latency_summary(pre_request_latencies),
+        "http_exchange_latency_ms": latency_summary(exchange_latencies),
+        "unknown_split_latency_samples": counts["ok"] - len(exchange_latencies),
         "waiting": {"samples": len(waiting), "max": max(waiting, default=None)},
         "eligible_observed": {"samples": len(eligible), "max": max(eligible, default=None)},
         "eligibility_and_pause_samples": known_eligibility,

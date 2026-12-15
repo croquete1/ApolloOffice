@@ -134,6 +134,7 @@ def sample(port, token, *, peer=None, allow_unverified=False):
     try:
         with request_deadline(conn, REQUEST_TIMEOUT) as check:
             evidence = authorize(conn, peer, started + REQUEST_TIMEOUT, check)
+            http_started = time.monotonic()
             conn.request("GET", "/api/state", headers={"Cookie": "ao=" + token, "Accept": "application/json"})
             with conn.getresponse() as response:
                 check()
@@ -144,6 +145,7 @@ def sample(port, token, *, peer=None, allow_unverified=False):
                 validate_response_framing(response)
                 raw = response.read(MAX_BYTES + 1)
                 check()
+                http_completed = time.monotonic()
                 if len(raw) > MAX_BYTES:
                     return {"status": "response_too_large"}
                 # Bounded HTTPResponse.read can return early EOF without raising.
@@ -153,7 +155,12 @@ def sample(port, token, *, peer=None, allow_unverified=False):
                 if peer is not None and metrics["daemon_version"] != peer.version:
                     return {"status": "unavailable"}
                 return {"status": "ok", "peer_evidence": evidence,
-                        "request_ms": round((time.monotonic() - started) * 1000, 3), **metrics}
+                        # Keep the legacy total; isolate transport/peer setup and
+                        # HTTP exchange from JSON projection and each other.
+                        "request_ms": round((time.monotonic() - started) * 1000, 3),
+                        "pre_request_ms": round((http_started - started) * 1000, 3),
+                        "http_exchange_ms": round((http_completed - http_started) * 1000, 3),
+                        **metrics}
     except (OSError, http.client.HTTPException, ValueError, RecursionError):
         return {"status": "unavailable"}
     finally:
