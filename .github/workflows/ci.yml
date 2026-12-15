@@ -24,6 +24,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          # Full history only for an explicitly opted-in in-repository A/B run.
+          fetch-depth: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && contains(github.event.pull_request.title, '[perf-acceptance]') && '0' || '1' }}
       - name: Control Room frontend tests (Node.js)
         run: node --test
       - name: Read pinned development toolchain
@@ -281,3 +283,10 @@ jobs:
           export APOLLO_OFFICE_REAL_SSH=1
           export APOLLO_OFFICE_SSH_CONTROL_DIR="$fixture"
           cargo test --locked real_ssh_worker_transport -- --ignored --nocapture
+
+      # Optional representative comparison; keep all existing gates unchanged.
+      - name: P4 release A/B acceptance (isolated network)
+        if: runner.os == 'Linux' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && contains(github.event.pull_request.title, '[perf-acceptance]')
+        timeout-minutes: 25
+        shell: bash
+        run: bash quality/benchmark_release_pair.sh "$GITHUB_SHA"
