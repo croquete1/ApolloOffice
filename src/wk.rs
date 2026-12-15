@@ -3229,6 +3229,13 @@ pub(crate) fn defer_oversized_comments(
     deferred
 }
 
+fn watcher_poll_recent(at: i64, stored: Option<i64>, gap: i64) -> bool {
+    stored
+        .filter(|t| *t > 0)
+        .and_then(|t| at.checked_sub(t))
+        .is_some_and(|age| (0..gap).contains(&age))
+}
+
 async fn watch_pr(
     a: &Ax,
     p: Value,
@@ -3245,15 +3252,9 @@ async fn watch_pr(
         .as_i64()
         .filter(|n| *n > 0)
         .ok_or_else(|| X::E("tracked PR without number".into()))?;
-    let default_branch = repo_default_branch(a, default_branches, &r).await;
     if p["st"] == "merged" {
         let wk = format!("wm:{r}#{n}");
-        if a.db
-            .kg(&wk)
-            .as_i64()
-            .map(|t| now() - t < 1_800_000)
-            .unwrap_or(false)
-        {
+        if watcher_poll_recent(now(), a.db.kg(&wk).as_i64(), 1_800_000) {
             return Ok(());
         }
         let v = ghj(
@@ -3275,6 +3276,7 @@ async fn watch_pr(
         }
         let up = valid_pr_timestamp(&v)?;
         let base = valid_pr_base(&v)?;
+        let default_branch = repo_default_branch(a, default_branches, &r).await;
         a.db.persist_watcher_pr_metadata(&p, &v, ("merged", &up, &base), &default_branch)
             .map_err(|error| X::E(format!("could not persist merged PR metadata: {error}")))?;
         if p["d"]["comment_seen_at"].as_str() != Some(up.as_str()) {
@@ -3301,12 +3303,7 @@ async fn watch_pr(
     // A due or unacknowledged PR must be read individually anyway.
     // Avoid two full paginated inventory reads when no cooldown can skip it.
     let sk = format!("ws:{r}#{n}");
-    let poll_recent = || {
-        let at = now();
-        a.db.kg(&sk)
-            .as_i64()
-            .is_some_and(|t| t > 0 && t <= at && at - t < gap)
-    };
+    let poll_recent = || watcher_poll_recent(now(), a.db.kg(&sk).as_i64(), gap);
     if gap > 0
         && !has_pending
         && p["d"]["seen"] == true
@@ -3387,6 +3384,9 @@ async fn watch_pr(
     {
         return Err(X::E("open PR HEAD or base SHA unavailable".into()));
     }
+    // Resolve the default branch only for a valid observation that will be
+    // persisted, never for a PR skipped by cooldown or inventory hints.
+    let default_branch = repo_default_branch(a, default_branches, &r).await;
     // A successful metadata observation is not a successful comment inventory.
     // Invalidate the old cursor atomically when either observed SHA changes.
     a.db.persist_watcher_pr_metadata(&p, &v, (st, &up, &base), &default_branch)
@@ -5720,6 +5720,64 @@ mod pusher_pagination_tests {
 #[cfg(test)]
 mod watcher_evidence_inventory_tests {
     use super::*;
+
+    #[test]
+    fn watcher_cooldown_rejects_future_missing_and_expired_receipts() {
+        assert!(watcher_poll_recent(100, Some(100), 10));
+        assert!(watcher_poll_recent(109, Some(100), 10));
+        assert!(!watcher_poll_recent(110, Some(100), 10));
+        assert!(!watcher_poll_recent(99, Some(100), 10));
+        assert!(!watcher_poll_recent(100, None, 10));
+        assert!(!watcher_poll_recent(100, Some(0), 200));
+        assert!(!watcher_poll_recent(i64::MIN, Some(1), 10));
+        assert!(!watcher_poll_recent(100, Some(100), 0));
+    }
+
+    #[tokio::test]
+    async fn skipped_watcher_prs_do_not_resolve_repository_metadata() {
+        let a = std::sync::Arc::new(crate::app::App::new(
+            crate::db::Db::mem(),
+            std::env::temp_dir(),
+            47302,
+            "apollo-office".into(),
+        ));
+        let repo = "fixture/metadata";
+        let old = "2020-01-01T00:00:00Z";
+        // Preseed the process cache so a regression of the eager lookup
+        // does not access the network. The per-cycle map exposes that lookup.
+        crate::gh::cs(&a, &format!("meta:{repo}"), &json!({"main":"main"}));
+        let at = now();
+        a.db.ks(&format!("wm:{repo}#1"), &json!(at));
+        a.db.ks(&format!("ws:{repo}#2"), &json!(at));
+        let mut branches = std::collections::HashMap::new();
+        let mut updates = std::collections::HashMap::from([(
+            repo.to_string(),
+            std::collections::HashMap::from([(2, old.to_string())]),
+        )]);
+        watch_pr(
+            &a,
+            json!({"repo":repo,"num":1,"st":"merged"}),
+            "fixture",
+            &mut updates,
+            &mut branches,
+        )
+        .await
+        .unwrap();
+        assert!(branches.is_empty());
+        watch_pr(
+            &a,
+            json!({"repo":repo,"num":2,"st":"open","upd":old,
+                "d":{"seen":true,"comment_seen_at":old}}),
+            "fixture",
+            &mut updates,
+            &mut branches,
+        )
+        .await
+        .unwrap();
+        assert!(branches.is_empty());
+        assert_eq!(a.db.kg(&format!("wm:{repo}#1")), at);
+        assert_eq!(a.db.kg(&format!("ws:{repo}#2")), at);
+    }
 
     #[test]
     fn merged_snapshot_requires_same_state_merge_time_and_update() {

@@ -9042,6 +9042,7 @@ pub(crate) fn queue_explain(a: &Ax, limit: usize) -> rusqlite::Result<Value> {
     // One preliminary quota observation per repository in this read-only view.
     // Never reuse it across views or in the transactional admission gate.
     let mut repo_quotas = std::collections::BTreeMap::<String, Option<bool>>::new();
+    let mut repo_budgets = std::collections::BTreeMap::<String, Option<String>>::new();
     // Every row is evaluated, so "no eligible job" is never claimed from a
     // truncated page; only the listing is limited.
     for (position, j) in rows.iter().enumerate() {
@@ -9059,7 +9060,7 @@ pub(crate) fn queue_explain(a: &Ax, limit: usize) -> rusqlite::Result<Value> {
         let dependencies = dependencies_by_job.remove(&id).unwrap_or_default();
         let pending: Vec<Value> = dependencies.iter().filter(|x| x["satisfied"] != 1).map(|x| x["prerequisite"].clone()).collect();
         if !pending.is_empty() { blocked.push(json!({"reason":"dependencies_pending","jobs":pending})); }
-        if let Some(reason) = crate::ai::rbud(a, Some(id)) { blocked.push(json!({"reason":"budget","detail":reason})); }
+        if let Some(reason) = crate::ai::queue_budget(a, id, &repo, &mut repo_budgets) { blocked.push(json!({"reason":"budget","detail":reason})); }
         if assigned.contains(&id) { blocked.push(json!({"reason":"assigned"})); }
         if j["kind"] == "hunt" {
             if a.hold("hunter") { blocked.push(json!({"reason":"hunter_paused"})); }

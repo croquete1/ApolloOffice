@@ -737,6 +737,34 @@ open(os.path.join(d, "finished"), "w").write("0")
     }
 
     #[test]
+    fn queue_budget_observations_refresh_and_preserve_ledger_errors() {
+        let db=crate::db::Db::mem();
+        db.run("insert into rp(full,ci,on_,bud) values('o/a','true',0,1.0),('o/b','true',0,0),('o/invalid','true',0,-1)",pa![]);
+        for repo in ["o/a","o/b","o/invalid"] {
+            for number in [1,2] {
+                db.jnew(repo,number,"fix","fixture","","ready","",json!({}),None,0.0);
+            }
+        }
+        let a=std::sync::Arc::new(crate::app::App::new(db,std::env::temp_dir(),1,"x".into()));
+        let blocked=|repo:&str| {
+            let view=queue_explain(&a,50).unwrap();
+            view["jobs"].as_array().unwrap().iter().filter(|j|j["repo"]==repo &&
+                j["blocked"].as_array().unwrap().iter().any(|b|b["reason"]=="budget")).count()
+        };
+        assert_eq!(blocked("o/a"),0);
+        assert_eq!(blocked("o/b"),0);
+        assert_eq!(blocked("o/invalid"),2);
+        a.db.run("insert into cost(day,repo,sub,usd,state,usage_complete) values(?,'o/a',0,1.0,'settled',1)",pa![crate::db::day()]);
+        assert_eq!(blocked("o/a"),2);
+        assert_eq!(queue_explain(&a,0).unwrap()["blocked_counts"]["budget"],4);
+        a.db.run("update rp set bud=2.0 where full='o/a'",pa![]);
+        assert_eq!(blocked("o/a"),0);
+        a.db.run("update cost set usage_complete=0 where repo='o/a'",pa![]);
+        assert_eq!(blocked("o/a"),2);
+        assert_eq!(blocked("o/b"),0);
+    }
+
+    #[test]
     fn queue_quota_observations_are_per_repository_and_refresh_per_view() {
         let db=crate::db::Db::mem();
         db.run("insert into rp(full,ci,on_,maxo,maxd) values('o/a','true',0,1,0),('o/b','true',0,0,0),('o/invalid','true',0,-1,0)",pa![]);
