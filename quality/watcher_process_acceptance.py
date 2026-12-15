@@ -43,7 +43,7 @@ def fake_gh():
         print(json.dumps({"login": "tester", "id": 1, "name": "Tester"}))
         return 0
     if args == ["api", "repos/o/r"]:
-        print(json.dumps({"full_name": "o/r", "default_branch": "main", "permissions": {"push": True}}))
+        print(json.dumps({"full_name": "o/r", "default_branch": "main", "private": False, "fork": False, "archived": False, "permissions": {"push": True}}))
         return 0
     scout_phase = os.environ.get("SCOUT_PAGINATION_PHASE")
     if scout_phase:
