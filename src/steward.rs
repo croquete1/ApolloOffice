@@ -3077,12 +3077,14 @@ mod tests {
                         3 => {
                             pr["files"] = json!([
                                 {"path":format!("src/group-{}.rs", i % 2)},
-                                {"path":format!("src/other-{}.rs", i % 2)}
+                                {"path":format!("src/other-{}.rs", i % 2)},
+                                {"path":format!("src/third-{}.rs", i % 2)}
                             ]);
                             pr["body"] = json!(format!(
-                                "Fixes #{}; resolves #{}",
+                                "Fixes #{}; resolves #{}; closes #{}",
                                 42 + i % 2,
-                                100 + i % 2
+                                100 + i % 2,
+                                200 + i % 2
                             ));
                         }
                         _ => {}
@@ -3094,8 +3096,10 @@ mod tests {
             // rows, and uses row identity rather than number to exclude self.
             prs[1]["number"] = Value::Null;
             prs[3]["number"] = prs[2]["number"].clone();
-            prs[4]["files"] = json!([{"path":"docs/ignored.md"}]);
-            prs[4]["body"] = json!("No closing reference");
+            if mode != 2 {
+                prs[4]["files"] = json!([{"path":"docs/ignored.md"}]);
+                prs[4]["body"] = json!("No closing reference");
+            }
             let actual = assess(&prs);
             let paths: Vec<_> = prs.iter().map(work_files).collect();
             let issues: Vec<_> = prs.iter().map(issue_refs).collect();
@@ -3109,7 +3113,11 @@ mod tests {
                         })
                         .collect::<BTreeSet<_>>()
                 };
-                assert_eq!(row["overlaps"], json!(reference(&paths)), "mode {mode}, row {i}");
+                assert_eq!(
+                    row["overlaps"],
+                    json!(reference(&paths)),
+                    "mode {mode}, row {i}"
+                );
                 assert_eq!(
                     row["possible_duplicates"],
                     json!(reference(&issues)),
