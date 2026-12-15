@@ -7,6 +7,94 @@ mod t {
     use std::os::unix::fs::PermissionsExt;
 
     #[tokio::test]
+    async fn fixer_race_requires_complete_identity_and_thread_before_related_lookup() {
+        use std::future::ready;
+
+        let job = Job::of(json!({"repo":"o/r","num":7,"kind":"fix","t0":1,"d":{}}));
+        let valid = json!({"state":"OPEN","assignees":[],"comments":[]});
+        for identity in ["", " "] {
+            let result = taken_with(
+                &job,
+                || ready(identity.to_string()),
+                || -> std::future::Ready<Result<Value, String>> {
+                    panic!("unknown identity must stop before issue lookup")
+                },
+                || -> std::future::Ready<Result<Vec<crate::gh::Rf>, String>> {
+                    panic!("unknown identity must stop before related PR lookup")
+                },
+            )
+            .await;
+            assert!(matches!(result, Err(X::Defer(_))));
+        }
+        let comment = json!({"author":{"login":"other"},"createdAt":"2026-01-02T00:00:00Z","body":"I'll fix this"});
+        let invalid = [
+            json!({}),
+            json!({"state":"UNKNOWN","assignees":[],"comments":[]}),
+            json!({"state":"OPEN","comments":[]}),
+            json!({"state":"OPEN","assignees":[{"login":null}],"comments":[]}),
+            json!({"state":"OPEN","assignees":[]}),
+            json!({"state":"OPEN","assignees":[],"comments":[{"body":"I'll fix this","createdAt":"invalid","author":{"login":"other"}}]}),
+            json!({"state":"OPEN","assignees":[],"comments":[{"createdAt":"2026-01-02T00:00:00Z","author":{"login":"other"}}]}),
+            json!({"state":"OPEN","assignees":[],"comments":[{"body":"I'll fix this","createdAt":"2026-01-02T00:00:00Z"}]}),
+        ];
+        for thread in invalid {
+            let result = taken_with(
+                &job,
+                || ready("worker".to_string()),
+                || ready(Ok(thread)),
+                || -> std::future::Ready<Result<Vec<crate::gh::Rf>, String>> {
+                    panic!("incomplete thread must stop before related lookup")
+                },
+            )
+            .await;
+            assert!(matches!(result, Err(X::Defer(_))));
+        }
+        for thread in [
+            json!({"state":"CLOSED"}),
+            json!({"state":"OPEN","assignees":[{"login":"other"}],"comments":[]}),
+            json!({"state":"OPEN","assignees":[],"comments":[comment.clone()]}),
+            json!({"state":"OPEN","assignees":[],"comments":[{"author":null,"createdAt":"2026-01-02T00:00:00Z","body":"I'll fix this"}]}),
+        ] {
+            let result = taken_with(
+                &job,
+                || ready("worker".to_string()),
+                || ready(Ok(thread)),
+                || -> std::future::Ready<Result<Vec<crate::gh::Rf>, String>> {
+                    panic!("positive claim must stop before related lookup")
+                },
+            )
+            .await
+            .unwrap();
+            assert!(!result.is_empty());
+        }
+        for author in ["", "other", "WORKER"] {
+            let result = taken_with(
+                &job,
+                || ready("worker".to_string()),
+                || ready(Ok(valid.clone())),
+                || ready(Ok(vec![crate::gh::Rf {
+                    n: 9,
+                    rp: "o/r".into(),
+                    st: "open".into(),
+                    by: author.into(),
+                }])),
+            )
+            .await
+            .unwrap();
+            assert_eq!(result.is_empty(), author == "WORKER");
+        }
+        let result = taken_with(
+            &job,
+            || ready("worker".to_string()),
+            || ready(Ok(json!({"state":"OPEN","assignees":[{"login":"WORKER"}],"comments":[]}))),
+            || ready(Ok(vec![])),
+        )
+        .await
+        .unwrap();
+        assert!(result.is_empty());
+    }
+
+    #[tokio::test]
     async fn scheduler_ci_hold_rechecks_marker_after_remote_observation() {
         for mutation in ["none", "replace", "remove", "malformed", "db_error"] {
             let a = std::sync::Arc::new(crate::app::App::new(
