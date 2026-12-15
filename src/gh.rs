@@ -159,7 +159,9 @@ fn normalize_user_identity(v: &Value) -> Result<Value, String> {
         }
         _ => return Err("Invalid GitHub display name".into()),
     };
-    Ok(json!({"login": login, "name": name, "mail": format!("{id}+{login}@users.noreply.github.com")}))
+    Ok(
+        json!({"login": login, "name": name, "mail": format!("{id}+{login}@users.noreply.github.com")}),
+    )
 }
 
 pub async fn me(a: &App) -> Result<Value, String> {
