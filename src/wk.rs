@@ -505,6 +505,7 @@ fn scout_delta_since(receipt: &Value) -> Option<String> {
     Some(since.format("%Y-%m-%dT%H:%M:%SZ").to_string())
 }
 
+#[cfg(test)]
 fn scout_local_candidate(a: &Ax, repo: &str, num: i64, updated: &str) -> rusqlite::Result<bool> {
     let rows = a.db.try_all(
         "select j.id,j.st,j.t0,case when j.id is null then '{}' else j.d end d,s.upd,s.why
@@ -525,6 +526,77 @@ fn scout_local_candidate(a: &Ax, repo: &str, num: i64, updated: &str) -> rusqlit
     }
     Ok(row["upd"].as_str() != Some(updated)
         || row["why"].as_str().is_some_and(scout_transient_seen))
+}
+
+// Read-only prefilter. Bound the SQLite lock to one chunk and isolate a
+// malformed history row from other issues. Admission still rechecks the
+// current inventory, history, seen receipt and capacity in its transaction.
+const SCOUT_LOCAL_BATCH: usize = 128;
+
+fn scout_local_candidates(
+    a: &Ax,
+    repo: &str,
+    issues: &[Value],
+) -> rusqlite::Result<std::collections::BTreeMap<i64, rusqlite::Result<bool>>> {
+    use std::collections::BTreeMap;
+
+    let mut updates = BTreeMap::new();
+    if issues.len() > SCOUT_LOCAL_BATCH {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
+    for issue in issues {
+        let num = issue["number"]
+            .as_i64()
+            .filter(|num| *num > 0)
+            .ok_or(rusqlite::Error::InvalidQuery)?;
+        let updated = issue["updatedAt"]
+            .as_str()
+            .ok_or(rusqlite::Error::InvalidQuery)?;
+        if updates.insert(num, updated).is_some() {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
+    }
+    let numbers = updates.keys().copied().collect::<Vec<_>>();
+    let encoded = json!(numbers).to_string();
+    let c = a.db.0.lock().unwrap();
+    let mut stmt = c.prepare_cached(
+        "select input.value,j.id,j.st,j.t0,
+         case when j.id is null then '{}' else j.d end,s.upd,s.why
+         from json_each(?2) input
+         left join jobs j on j.id=(select id from jobs where repo=?1
+           and num=input.value and kind='fix' order by id desc limit 1)
+         left join seen s on s.repo=?1 and s.num=input.value",
+    )?;
+    let mut rows = stmt.query(rusqlite::params![repo, encoded])?;
+    let mut result = BTreeMap::new();
+    while let Some(row) = rows.next()? {
+        let num: i64 = row.get(0)?;
+        let updated = updates.get(&num).ok_or(rusqlite::Error::InvalidQuery)?;
+        let decision = (|| -> rusqlite::Result<bool> {
+            let id: Option<i64> = row.get(1)?;
+            let raw: String = row.get(4)?;
+            let data: Value =
+                serde_json::from_str(&raw).map_err(|_| rusqlite::Error::InvalidQuery)?;
+            if id.is_some() {
+                let state: String = row.get(2)?;
+                let created: i64 = row.get(3)?;
+                if state != "drop" || !changed_since_drop(updated, created, &data) {
+                    return Ok(false);
+                }
+            }
+            let seen: Option<String> = row.get(5)?;
+            let reason: Option<String> = row.get(6)?;
+            Ok(seen.as_deref() != Some(*updated)
+                || reason.as_deref().is_some_and(scout_transient_seen))
+        })();
+        if result.insert(num, decision).is_some() {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
+    }
+    if result.len() != updates.len() {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
+    Ok(result)
 }
 
 const SCOUT_ATTEMPT_INTERVAL: i64 = 300_000;
@@ -770,10 +842,19 @@ async fn scout1_with(a: &Ax, me: &str, io: &impl ScoutIo) -> R<()> {
             }
         }
         let mut complete = true;
+        let mut local = std::collections::BTreeMap::new();
+        for chunk in is.chunks(SCOUT_LOCAL_BATCH) {
+            match scout_local_candidates(a, &r, chunk) {
+                Ok(decisions) => local.extend(decisions),
+                Err(error) => {
+                    complete = false;
+                    eprintln!("Scout local candidate batch unavailable for {r}: {error}");
+                }
+            }
+        }
         let mut nw = vec![];
         for i in is {
             let n = i["number"].as_i64().unwrap_or(0);
-            let up = i["updatedAt"].as_str().unwrap_or("").to_string();
             if i["assignees"]
                 .as_array()
                 .map(|x| x.iter().any(|y| y["login"].as_str() != Some(me)))
@@ -798,7 +879,7 @@ async fn scout1_with(a: &Ax, me: &str, io: &impl ScoutIo) -> R<()> {
                 );
                 continue;
             }
-            match scout_local_candidate(a, &r, n, &up) {
+            match local.remove(&n).unwrap_or(Err(rusqlite::Error::InvalidQuery)) {
                 Ok(true) => {}
                 Ok(false) => continue,
                 Err(error) => {
@@ -4011,6 +4092,57 @@ mod t {
         assert!(scout_local_candidate(&a, "o/r", 8, new).unwrap());
         a.db.run("drop table seen", pa![]);
         assert!(scout_local_candidate(&a, "o/r", 8, new).is_err());
+    }
+
+    #[test]
+    fn scout_local_candidate_batches_preserve_decisions_and_isolate_bad_rows() {
+        let a = std::sync::Arc::new(crate::app::App::new(
+            crate::db::Db::mem(),
+            std::env::temp_dir(),
+            1,
+            "x".into(),
+        ));
+        let old = "2026-01-01T00:00:00Z";
+        let new = "2026-01-02T00:00:00Z";
+        let mut issues = Vec::new();
+        for num in 1..=SCOUT_LOCAL_BATCH as i64 {
+            issues.push(json!({"number":num,"updatedAt":new}));
+            if num % 3 == 0 {
+                a.db.jnew("o/r", num, "fix", "", "", "ready", "", json!({}), None, 0.0);
+            } else if num % 3 == 1 {
+                a.db.jnew("o/r", num, "fix", "", "", "drop", "", json!({"source_updated_at":old}), None, 0.0);
+            }
+            if num % 5 == 0 {
+                a.db.run("insert into seen(repo,num,upd,why) values('o/r',?,?,?)",
+                         pa![num, new, SCOUT_RELATED_PR]);
+            } else if num % 7 == 0 {
+                a.db.run("insert into seen(repo,num,upd,why) values('o/r',?,?,?)",
+                         pa![num, new, "permanent"]);
+            }
+        }
+        let decisions = scout_local_candidates(&a, "o/r", &issues).unwrap();
+        assert_eq!(decisions.len(), SCOUT_LOCAL_BATCH);
+        for issue in &issues {
+            let num = issue["number"].as_i64().unwrap();
+            assert_eq!(
+                *decisions[&num].as_ref().unwrap(),
+                scout_local_candidate(&a, "o/r", num, new).unwrap(),
+                "issue {num}"
+            );
+        }
+        a.db.run("update jobs set d='{' where repo='o/r' and num=1", pa![]);
+        a.db.run("update jobs set d=cast(x'ff' as text) where repo='o/r' and num=3", pa![]);
+        let decisions = scout_local_candidates(&a, "o/r", &issues).unwrap();
+        assert!(decisions[&1].is_err());
+        assert!(decisions[&3].is_err());
+        assert!(decisions[&2].as_ref().unwrap());
+        assert_eq!(decisions.len(), SCOUT_LOCAL_BATCH);
+        let mut invalid = issues.clone();
+        invalid.push(issues[0].clone());
+        assert!(scout_local_candidates(&a, "o/r", &invalid).is_err());
+        assert!(scout_local_candidates(&a, "o/r", &[issues[0].clone(), issues[0].clone()]).is_err());
+        a.db.run("drop table seen", pa![]);
+        assert!(scout_local_candidates(&a, "o/r", &issues).is_err());
     }
 
     #[test]
