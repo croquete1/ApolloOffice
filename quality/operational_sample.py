@@ -15,7 +15,7 @@ import uuid
 import warnings
 from pathlib import Path
 
-from operational_counters import GH_COUNTERS
+from operational_counters import GH_COUNTERS, coherent_counters
 from operational_deadline import request_deadline
 from operational_json import loads
 from operational_pagination import project_pagination
@@ -52,9 +52,7 @@ def gh_observation(value):
     counters = {key: count(value.get(key)) for key in GH_COUNTERS}
     if any(v is None or v > 2**64 - 1 for v in counters.values()):
         return None
-    if not (counters["paginated_api_attempts"] <= counters["api_attempts"] <= counters["attempts"]
-            and counters["spawned"] <= counters["completed"] <= counters["attempts"]
-            and counters["failed"] <= counters["completed"]):
+    if not coherent_counters(counters):
         return None
     return {"generation": generation, **counters}
 
