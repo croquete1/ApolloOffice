@@ -3903,10 +3903,11 @@ open(os.path.join(d, "finished"), "w").write("0")
         let mut rows = Vec::new();
         for (i, kind) in ["fix", "review", "mergecheck", "hunt", "rebase", "unknown"].iter().enumerate() {
             for j in 0..48 {
+                let priority = [-f64::MAX, -1.0, -0.0, 0.0, 0.5, f64::MAX][j % 6];
                 rows.push(json!({
                     "id": i * 48 + j, "kind": kind, "st": if j % 13 == 0 {"submit"} else {"ready"},
                     "repo": if j % 3 == 0 {Value::Null} else if j % 3 == 1 {json!("o/a")} else {json!("o/b")},
-                    "prio": [-f64::MAX, -1.0, -0.0, 0.0, 0.5, f64::MAX][j % 6],
+                    "prio": priority,
                     "t0": if j % 2 == 0 {1} else {at},
                     "repo_last_admitted": (j % 5) * 10,
                     "manual_priority": if j % 4 == 0 {json!(0)} else {Value::Null},
