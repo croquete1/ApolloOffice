@@ -142,7 +142,8 @@ fn window(c: &rusqlite::Connection, from: i64, to: i64) -> rusqlite::Result<Valu
     // subsequent jobs are in another window. Distinct models are not credited
     // to an arbitrary winner; the PR is attributed to the mixed bucket.
     // Select cohorts before computing models and costs, but keep every fix
-    // linked to an eligible PR, including jobs outside this window.
+    // linked to an eligible PR, including jobs outside this window. Aggregate
+    // receipts in one indexed pass per job before grouping the whole PR.
     let mut pr_query = c.prepare(
         "with cohort as materialized (
            select repo, pr from jobs where kind='fix' and pr>0
@@ -151,14 +152,16 @@ fn window(c: &rusqlite::Connection, from: i64, to: i64) -> rusqlite::Result<Valu
            select j.id, j.repo, j.pr,
              coalesce((select f.model from fix_attempts f where f.job=j.id
                order by (f.outcome='accepted') desc, f.id desc limit 1),'unknown') model,
-             (select count(*) from cost x where x.job=j.id) cost_rows,
-             (select count(*) from cost x where x.job=j.id and not coalesce(
+             count(x.id) cost_rows,
+             sum(case when x.id is not null and not coalesce(
                typeof(x.usd) in ('integer','real') and x.usd>=0 and x.usd<1e308
-               and x.state='settled' and x.usage_complete=1 and x.sub in (0,1),0)) cost_bad,
-             (select coalesce(sum(x.usd),0) from cost x where x.job=j.id and x.sub=0) paid,
-             (select coalesce(sum(x.usd),0) from cost x where x.job=j.id and x.sub=1) sub
+               and x.state='settled' and x.usage_complete=1 and x.sub in (0,1),0)
+               then 1 else 0 end) cost_bad,
+             coalesce(sum(case when x.sub=0 then x.usd end),0) paid,
+             coalesce(sum(case when x.sub=1 then x.usd end),0) sub
            from jobs j cross join cohort q on q.repo is j.repo and q.pr=j.pr
-           where j.kind='fix' and j.pr>0
+           left join cost x on x.job=j.id
+           where j.kind='fix' and j.pr>0 group by j.id
          )
          select coalesce(l.repo,''), case when min(l.model)=max(l.model)
              then min(l.model) else 'mixed' end,
@@ -497,6 +500,49 @@ mod t {
         assert_eq!(mixed["validated_fixes"], 1);
         assert_eq!(result["baseline"]["total"]["prs"]["opened"], 1);
         assert_eq!(result["baseline"]["total"]["prs"]["open"], 1);
+    }
+
+    #[test]
+    fn pr_cost_aggregation_preserves_missing_and_invalid_receipts() {
+        let db = Db::mem();
+        let at = 100 * DAY;
+        let c = db.0.lock().unwrap();
+        for number in 1..=5 {
+            let id = job(&c, "o/r", at - DAY, number);
+            attempt(&c, id, 1, "m", "accepted");
+            pr(&c, "o/r", number, "merged");
+            match number {
+                1 => {
+                    cost(&c, id, Some(0.0), 0, "settled");
+                    cost(&c, id, Some(2.0), 0, "settled");
+                    cost(&c, id, Some(3.0), 1, "settled");
+                }
+                2 => {
+                    cost(&c, id, Some(10.0), 0, "settled");
+                    cost(&c, id, None, 1, "settled");
+                }
+                3 => {
+                    cost(&c, id, Some(10.0), 0, "settled");
+                    cost(&c, id, Some(0.0), 1, "uncertain");
+                }
+                4 => {
+                    cost(&c, id, Some(0.0), 0, "settled");
+                    c.execute("update cost set usage_complete=0 where job=?", [id])
+                        .unwrap();
+                }
+                _ => {} // No receipt: unknown, not zero.
+            }
+        }
+        let m = ops_metrics(&c, at).unwrap();
+        let total = &m["current"]["total"];
+        assert_eq!(total["validated_fixes"], 5);
+        assert_eq!(total["cost"]["validated_with_complete_cost"], 1);
+        assert_eq!(total["cost"]["validated_with_unknown_cost"], 4);
+        assert_eq!(total["cost"]["paid_usd_per_validated_fix"], 2.0);
+        assert_eq!(
+            total["cost"]["subscription_value_usd_per_validated_fix"],
+            3.0
+        );
     }
 
     #[test]
