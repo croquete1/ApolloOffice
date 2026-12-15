@@ -20,6 +20,53 @@ pub fn cs(a: &App, k: &str, v: &Value) {
     a.cache.lock().unwrap().insert(k.into(), (now(), v.clone()));
 }
 
+// Serialize only misses for the same existing metadata cache key. Weak
+// entries do not retain locks after all callers have finished or cancelled.
+type MetadataLock = tokio::sync::Mutex<()>;
+
+#[derive(Default)]
+pub(crate) struct MetadataFlights {
+    locks: std::sync::Mutex<std::collections::HashMap<String, std::sync::Weak<MetadataLock>>>,
+}
+
+impl MetadataFlights {
+    fn lock(&self, key: &str) -> std::sync::Arc<MetadataLock> {
+        let mut locks = self.locks.lock().unwrap();
+        locks.retain(|_, entry| entry.strong_count() != 0);
+        if let Some(lock) = locks.get(key).and_then(std::sync::Weak::upgrade) {
+            return lock;
+        }
+        let lock = std::sync::Arc::new(MetadataLock::new(()));
+        locks.insert(key.to_owned(), std::sync::Arc::downgrade(&lock));
+        lock
+    }
+}
+
+async fn cached_metadata_with<F, Fut>(
+    a: &App,
+    key: &str,
+    ttl: i64,
+    fetch: F,
+) -> Result<Value, String>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<Value, String>>,
+{
+    if let Some(value) = cg(a, key, ttl) {
+        return Ok(value);
+    }
+    let lock = a.metadata_flights.lock(key);
+    let _guard = lock.lock().await;
+    // The leader may have populated the cache while we waited. Failures
+    // are not cached; cancellation releases the per-key guard.
+    if let Some(value) = cg(a, key, ttl) {
+        return Ok(value);
+    }
+    let value = fetch().await?;
+    cs(a, key, &value);
+    Ok(value)
+}
+
 pub(crate) struct HeadObservation {
     generation: u64,
     started: Instant,
@@ -173,13 +220,10 @@ where
     F: FnOnce() -> Fut,
     Fut: std::future::Future<Output = Result<Value, String>>,
 {
-    if let Some(v) = cg(a, "me", 3_600_000) {
-        return Ok(v);
-    }
-    let v = fetch().await?;
-    let o = normalize_user_identity(&v)?;
-    cs(a, "me", &o);
-    Ok(o)
+    cached_metadata_with(a, "me", 3_600_000, || async {
+        normalize_user_identity(&fetch().await?)
+    })
+    .await
 }
 
 pub async fn login(a: &App) -> String {
@@ -250,13 +294,10 @@ where
     Fut: std::future::Future<Output = Result<Value, String>>,
 {
     let k = format!("meta:{r}");
-    if let Some(v) = cg(a, &k, 600_000) {
-        return Ok(v);
-    }
-    let v = fetch(format!("repos/{r}")).await?;
-    let o = normalize_repository_metadata(&v)?;
-    cs(a, &k, &o);
-    Ok(o)
+    cached_metadata_with(a, &k, 600_000, || async {
+        normalize_repository_metadata(&fetch(format!("repos/{r}")).await?)
+    })
+    .await
 }
 
 // Validate the first inventory before spending another paginated request.
@@ -717,6 +758,104 @@ mod issue_listing_tests {
         .await
         .unwrap();
         assert_eq!(cached, good);
+    }
+
+    #[tokio::test]
+    async fn concurrent_identity_and_metadata_cache_misses_are_coalesced() {
+        let a = App::new(
+            crate::db::Db::mem(),
+            std::env::temp_dir(),
+            47304,
+            "apollo-office".into(),
+        );
+        let calls = std::cell::Cell::new(0);
+        let release = tokio::sync::Notify::new();
+        let mut readers = Box::pin(futures::future::join_all((0..10).map(|_| {
+            me_with(&a, || async {
+                calls.set(calls.get() + 1);
+                release.notified().await;
+                Ok(json!({"login":"worker","id":9}))
+            })
+        })));
+        assert!(futures::poll!(&mut readers).is_pending());
+        assert_eq!(calls.get(), 1);
+        release.notify_one();
+        let results = tokio::time::timeout(Duration::from_secs(2), readers)
+            .await
+            .unwrap();
+        assert_eq!(calls.get(), 1);
+        assert!(results
+            .iter()
+            .all(|v| v.as_ref().is_ok_and(|v| v["login"] == "worker")));
+
+        calls.set(0);
+        let mut readers = Box::pin(futures::future::join_all((0..10).map(|_| {
+            meta_with(&a, "Owner/Repo", |endpoint| {
+                assert_eq!(endpoint, "repos/Owner/Repo");
+                async {
+                    calls.set(calls.get() + 1);
+                    release.notified().await;
+                    Ok(repository_metadata())
+                }
+            })
+        })));
+        assert!(futures::poll!(&mut readers).is_pending());
+        assert_eq!(calls.get(), 1);
+        release.notify_one();
+        let results = tokio::time::timeout(Duration::from_secs(2), readers)
+            .await
+            .unwrap();
+        assert_eq!(calls.get(), 1);
+        assert!(results
+            .iter()
+            .all(|v| v.as_ref().is_ok_and(|v| v["full"] == "Owner/Repo")));
+    }
+
+    #[tokio::test]
+    async fn metadata_miss_cancellation_releases_only_its_key() {
+        let a = App::new(
+            crate::db::Db::mem(),
+            std::env::temp_dir(),
+            47305,
+            "apollo-office".into(),
+        );
+        let mut leader = Box::pin(meta_with(&a, "Owner/Repo", |_| {
+            std::future::pending::<Result<Value, String>>()
+        }));
+        assert!(futures::poll!(&mut leader).is_pending());
+        let mut follower = Box::pin(meta_with(&a, "Owner/Repo", |_| async {
+            Ok(repository_metadata())
+        }));
+        assert!(futures::poll!(&mut follower).is_pending());
+        let other = tokio::time::timeout(
+            Duration::from_secs(2),
+            meta_with(&a, "Owner/Other", |_| async {
+                let mut value = repository_metadata();
+                value["full_name"] = json!("Owner/Other");
+                Ok(value)
+            }),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(other["full"], "Owner/Other");
+        assert!(cg(&a, "meta:Owner/Repo", 600_000).is_none());
+        drop(leader);
+        let value = tokio::time::timeout(Duration::from_secs(2), follower)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(value["full"], "Owner/Repo");
+        assert_eq!(
+            a.metadata_flights
+                .locks
+                .lock()
+                .unwrap()
+                .values()
+                .filter(|entry| entry.strong_count() != 0)
+                .count(),
+            0
+        );
     }
 
     fn issue(number: i64) -> Value {
