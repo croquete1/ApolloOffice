@@ -321,26 +321,55 @@ async fn pull(a: &Ax, j: &Job, url: &str, br: &str, dst: &str) -> R<()> {
     ship(a, j, &tm, dst).await
 }
 
-pub fn cfg_ok(l: &str, url: &str) -> Result<(), String> {
+#[derive(Debug, PartialEq, Eq)]
+enum CheckoutConfigError {
+    Ambiguous,
+    Unsafe,
+}
+
+// Git's NUL-delimited records cannot turn a multiline value into a second
+// key. Inspect the complete origin identity even when a forbidden key occurs.
+fn cfg_ok(l: &str, url: &str) -> Result<(), CheckoutConfigError> {
     let ok = Regex::new(r"^(core\.(repositoryformatversion|filemode|bare|logallrefupdates|ignorecase|precomposeunicode|symlinks)|remote\.origin\.(url|fetch|promisor|partialclonefilter)|branch\.[^=]*\.(remote|merge)|user\.(name|email)|extensions\.(objectformat|partialclone)|gc\.[a-z]+|maintenance\.[a-z]+|fetch\.[a-z]+|init\.[a-z]+)$").unwrap();
+    let records = l
+        .strip_suffix('\0')
+        .filter(|text| !text.is_empty() && !text.contains('\u{fffd}'))
+        .ok_or(CheckoutConfigError::Ambiguous)?;
     let mut origin = false;
-    for x in l.lines().map(|x| x.trim()).filter(|x| !x.is_empty()) {
-        let (k, v) = x.split_once('=').unwrap_or((x, ""));
-        let k = k.to_lowercase();
-        if !ok.is_match(&k) {
-            return Err(format!("unexpected git config {k}"));
+    let mut unsafe_key = false;
+    for record in records.split('\0') {
+        let (k, v) = record
+            .split_once('\n')
+            .ok_or(CheckoutConfigError::Ambiguous)?;
+        if k.is_empty() || k.contains('\r') || v.contains(['\n', '\r']) {
+            return Err(CheckoutConfigError::Ambiguous);
         }
+        let k = k.to_lowercase();
+        unsafe_key |= !ok.is_match(&k);
         if k == "remote.origin.url" {
             if origin || v != url {
-                return Err("origin identity is ambiguous or points somewhere else".into());
+                return Err(CheckoutConfigError::Ambiguous);
             }
             origin = true;
         }
     }
     if !origin {
-        return Err("origin identity is missing".into());
+        return Err(CheckoutConfigError::Ambiguous);
+    }
+    if unsafe_key {
+        return Err(CheckoutConfigError::Unsafe);
     }
     Ok(())
+}
+
+fn checkout_reuse(config: Option<&str>, url: &str) -> R<bool> {
+    match config.map(|text| cfg_ok(text, url)) {
+        Some(Ok(())) => Ok(true),
+        None | Some(Err(CheckoutConfigError::Unsafe)) => Ok(false),
+        Some(Err(CheckoutConfigError::Ambiguous)) => Err(X::Defer(
+            "Checkout configuration identity ambiguous; checkout preserved".into(),
+        )),
+    }
 }
 
 fn model_usage_update(j: &Job, md: &str) -> Option<Value> {
@@ -991,9 +1020,9 @@ fn checkout_inventory_script(dir: &str, marker: &str) -> String {
         r#"_ao_checkout="{dir}"
 if [ -L "$_ao_checkout" ] || [ -L "$_ao_checkout/.git" ]; then exit 1; fi
 if [ -d "$_ao_checkout/.git" ]; then
-    cd "$_ao_checkout" &&
+    [ -f "$_ao_checkout/.git/config" ] && [ ! -L "$_ao_checkout/.git/config" ] &&
         printf '%s\n' '{marker}:present' &&
-        git config --local --no-includes --list &&
+        git config --file "$_ao_checkout/.git/config" --no-includes --null --list &&
         printf '%s\n' '{marker}:end'
 else
     _ao_parent=$_ao_checkout
@@ -1011,19 +1040,20 @@ fi"#
 }
 
 fn checkout_inventory_result(out: &Out, marker: &str) -> R<Option<String>> {
-    let absent = format!("{marker}:absent");
-    let present = format!("{marker}:present");
-    let end = format!("{marker}:end");
+    let absent = format!("{marker}:absent\n{marker}:end\n");
+    let present = format!("{marker}:present\n");
+    let end = format!("{marker}:end\n");
     if out.c == 0 {
-        let lines: Vec<_> = out.o.lines().collect();
-        match lines.as_slice() {
-            [first, last] if *first == absent && *last == end => return Ok(None),
-            [first, config @ .., last] if *first == present && *last == end => {
-                if !config.is_empty() {
-                    return Ok(Some(config.join("\n")));
-                }
-            }
-            _ => {}
+        if out.o == absent {
+            return Ok(None);
+        }
+        if let Some(config) = out
+            .o
+            .strip_prefix(&present)
+            .and_then(|text| text.strip_suffix(&end))
+            .filter(|text| text.ends_with('\0') && !text.contains('\u{fffd}'))
+        {
+            return Ok(Some(config.to_string()));
         }
     }
     Err(X::Defer(
@@ -1033,7 +1063,7 @@ fn checkout_inventory_result(out: &Out, marker: &str) -> R<Option<String>> {
 
 fn cleanup_checkout_script(dir: &str) -> String {
     format!(
-        r#"cd "{dir}" && {{
+        r#"cd "{dir}" && [ -d .git ] && [ ! -L .git ] && [ -f .git/config ] && [ ! -L .git/config ] && {{
     {{ git rebase --abort; git merge --abort; git cherry-pick --abort; }} 2>/dev/null
     git reset -q --hard && git clean -fdq && test -d .git
 }}"#
@@ -1133,7 +1163,7 @@ async fn prep(a: &Ax, j: &mut Job) -> R<()> {
     .await;
     let config = checkout_inventory_result(&inventory, &marker)?;
     kill(a, j)?;
-    if config.as_deref().is_some_and(|text| cfg_ok(text, &url).is_ok()) {
+    if checkout_reuse(config.as_deref(), &url)? {
         let reset = crate::sh::hx_repo(
             a,
             &j.h(),
@@ -1149,7 +1179,7 @@ async fn prep(a: &Ax, j: &mut Job) -> R<()> {
         }
     } else {
         // Only a complete observation can authorize the existing fresh-clone
-        // path (absent checkout or observed unsafe local configuration).
+        // path (absent checkout or unsafe config with exact origin identity).
         a.say(
             "repro",
             &format!("[{}] cloning {}", j.h(), j.repo),
