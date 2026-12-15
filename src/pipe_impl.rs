@@ -9455,9 +9455,15 @@ fn idle_ci_has_picker_candidate(a: &Ax, repo: &str, at: i64) -> rusqlite::Result
         {
             continue;
         }
-        if crate::ai::rbud(a, Some(id)).is_none() {
-            return Ok(true);
+        if crate::ai::rbud(a, Some(id)).is_some() {
+            continue;
         }
+        // The picker now checks fix quotas before observing remote CI.
+        // A quota-blocked fix cannot perform picker-driven recovery.
+        if row["kind"] == "fix" && !pick_quota_available(a, repo)? {
+            continue;
+        }
+        return Ok(true);
     }
     Ok(false)
 }
@@ -9574,6 +9580,15 @@ fn idle_ci_inventory_omits_healthy_repositories_but_keeps_pending_holds() {
     a.lk.lock().unwrap().insert(queued);
     assert!(idle_ci_candidates(&a).unwrap().contains(&"o/queued".to_owned()));
     a.lk.lock().unwrap().remove(&queued);
+    assert!(!idle_ci_candidates(&a).unwrap().contains(&"o/queued".to_owned()));
+    // The picker checks repository quota before red(). A full quota must
+    // not suppress the separate idle recovery path.
+    a.db.run("update rp set maxo=1,maxd=0 where full='o/queued'",pa![]);
+    a.db.run("insert into prs(repo,num,st) values('o/queued',99,'open')",pa![]);
+    assert!(!idle_ci_has_picker_candidate(&a,"o/queued",now()).unwrap());
+    assert!(idle_ci_candidates(&a).unwrap().contains(&"o/queued".to_owned()));
+    a.db.run("update prs set st='closed' where repo='o/queued' and num=99",pa![]);
+    assert!(idle_ci_has_picker_candidate(&a,"o/queued",now()).unwrap());
     assert!(!idle_ci_candidates(&a).unwrap().contains(&"o/queued".to_owned()));
     // A malformed ready job in one held repo must not abort the others.
     a.db.run("update jobs set d='not-json' where id=?",pa![queued]);
@@ -9906,6 +9921,34 @@ fn mk_hunt(a: &Ax) -> bool {
             false
         }
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn idle_ci_recovery_with_quota_blocked_ready_fix() {
+    let db = crate::db::Db::mem();
+    db.run("insert into hs(id,ln,dk,on_) values('local',1,0,1)",pa![]);
+    db.run("insert into rp(full,ci,on_,maxo,maxd) values('o/r','true',1,1,0)",pa![]);
+    db.run("insert into prs(repo,num,st) values('o/r',99,'open')",pa![]);
+    let id = db.jnew("o/r",1,"fix","fixture","","ready","",json!({}),None,0.0);
+    let a = std::sync::Arc::new(crate::app::App::new(db,std::env::temp_dir(),1,"x".into()));
+    let marker = json!({"sha":"a".repeat(40)});
+    a.db.ks("cired:o/r@local",&marker);
+    assert_eq!(bl(&a,"o/r").unwrap(),0);
+    assert!(idle_ci_candidates(&a).unwrap().contains(&"o/r".to_owned()));
+    let head = json!({"s":"b".repeat(40)});
+    assert!(refresh_idle_ci_with(&a,"o/r",0,||std::future::ready(head.clone())).await);
+    assert_eq!(bl(&a,"o/r").unwrap(),1);
+    assert_eq!(a.db.kg("cired:o/r@local"),marker);
+    assert!(!admit(&a,"o/r","local",id));
+    assert!(a.lk.lock().unwrap().is_empty());
+    assert_eq!(a.db.jg(id).unwrap().st,"ready");
+    a.db.run("update prs set st='closed' where repo='o/r' and num=99",pa![]);
+    crate::gh::begin_head_observation(&a,"o/r");
+    assert!(idle_ci_has_picker_candidate(&a,"o/r",now()).unwrap());
+    assert!(!refresh_idle_ci_with(&a,"o/r",0,||std::future::ready(Value::Null)).await);
+    assert!(!red_with(&a,"o/r","local",||std::future::ready(head)).await);
+    assert!(admit(&a,"o/r","local",id));
 }
 
 #[cfg(test)]
