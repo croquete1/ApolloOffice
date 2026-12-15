@@ -141,9 +141,14 @@ fn window(c: &rusqlite::Connection, from: i64, to: i64) -> rusqlite::Result<Valu
     // Assign each PR to the cohort of its earliest retained fix job, even if
     // subsequent jobs are in another window. Distinct models are not credited
     // to an arbitrary winner; the PR is attributed to the mixed bucket.
+    // Select cohorts before computing models and costs, but keep every fix
+    // linked to an eligible PR, including jobs outside this window.
     let mut pr_query = c.prepare(
-        "with linked as (
-           select j.id, j.repo, j.pr, j.t0,
+        "with cohort as materialized (
+           select repo, pr from jobs where kind='fix' and pr>0
+           group by repo,pr having min(t0)>=? and min(t0)<?
+         ), linked as (
+           select j.id, j.repo, j.pr,
              coalesce((select f.model from fix_attempts f where f.job=j.id
                order by (f.outcome='accepted') desc, f.id desc limit 1),'unknown') model,
              (select count(*) from cost x where x.job=j.id) cost_rows,
@@ -152,7 +157,8 @@ fn window(c: &rusqlite::Connection, from: i64, to: i64) -> rusqlite::Result<Valu
                and x.state='settled' and x.usage_complete=1 and x.sub in (0,1),0)) cost_bad,
              (select coalesce(sum(x.usd),0) from cost x where x.job=j.id and x.sub=0) paid,
              (select coalesce(sum(x.usd),0) from cost x where x.job=j.id and x.sub=1) sub
-           from jobs j where j.kind='fix' and j.pr>0
+           from jobs j cross join cohort q on q.repo is j.repo and q.pr=j.pr
+           where j.kind='fix' and j.pr>0
          )
          select coalesce(l.repo,''), case when min(l.model)=max(l.model)
              then min(l.model) else 'mixed' end,
@@ -166,7 +172,7 @@ fn window(c: &rusqlite::Connection, from: i64, to: i64) -> rusqlite::Result<Valu
            sum(case when l.cost_rows=0 or l.cost_bad<>0 then 1 else 0 end),
            sum(l.paid), sum(l.sub)
          from linked l left join prs p on p.repo=l.repo and p.num=l.pr
-         group by l.repo,l.pr,p.st having min(l.t0)>=? and min(l.t0)<?",
+         group by l.repo,l.pr,p.st",
     )?;
     let prs = pr_query.query_map(params![from, to], |r| {
         Ok((
@@ -437,6 +443,60 @@ mod t {
             1
         );
         assert!(result["baseline"]["total"]["cost"]["paid_usd_per_validated_fix"].is_null());
+    }
+
+    #[test]
+    fn pr_cohort_prefilter_preserves_cross_window_jobs_and_null_keys() {
+        let db = Db::mem();
+        let at = 100 * DAY;
+        let c = db.0.lock().unwrap();
+        let current = job(&c, "o/r", at - DAY, 1);
+        let future = job(&c, "o/r", at + DAY, 1);
+        let no_time = job(&c, "o/r", at - DAY, 1);
+        c.execute("update jobs set t0=null where id=?", [no_time])
+            .unwrap();
+        for (id, model, usd) in [
+            (current, "m1", 1.0),
+            (future, "m2", 2.0),
+            (no_time, "m1", 4.0),
+        ] {
+            attempt(&c, id, 1, model, "accepted");
+            cost(&c, id, Some(usd), 0, "settled");
+        }
+        pr(&c, "o/r", 1, "merged");
+
+        // A PR whose earliest job predates both windows stays excluded,
+        // even if a later job would otherwise belong to the current window.
+        job(&c, "o/r", at - 95 * DAY, 2);
+        job(&c, "o/r", at - DAY, 2);
+        pr(&c, "o/r", 2, "merged");
+
+        // The same PR number in another repository is a different cohort.
+        job(&c, "other/r", at - 40 * DAY, 1);
+        pr(&c, "other/r", 1, "open");
+
+        // Legacy null repo keys group together but cannot match a tracked PR.
+        let null_repo = job(&c, "o/r", at - DAY, 3);
+        c.execute("update jobs set repo=null where id=?", [null_repo])
+            .unwrap();
+        let empty_repo = job(&c, "", at - DAY, 3);
+        assert_ne!(null_repo, empty_repo);
+
+        let result = ops_metrics(&c, at).unwrap();
+        let cur = &result["current"];
+        assert_eq!(cur["total"]["prs"]["opened"], 3);
+        assert_eq!(cur["total"]["prs"]["unknown_state"], 2);
+        assert_eq!(cur["total"]["validated_fixes"], 1);
+        assert_eq!(cur["total"]["cost"]["paid_usd_per_validated_fix"], 7.0);
+        let mixed = cur["by_repo_model"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["model"] == "mixed")
+            .unwrap();
+        assert_eq!(mixed["validated_fixes"], 1);
+        assert_eq!(result["baseline"]["total"]["prs"]["opened"], 1);
+        assert_eq!(result["baseline"]["total"]["prs"]["open"], 1);
     }
 
     #[test]
