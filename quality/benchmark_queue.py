@@ -132,6 +132,83 @@ def seed(db, jobs, history, cost_rows, repos, day, at):
                    ((day, names[i % repos]) for i in range(cost_rows)))
 
 
+def dashboard_fixture(rows, repos, at):
+    groups = {f"fixture/dashboard-{i:04}": [] for i in range(min(rows, repos))}
+    for i in range(rows):
+        repo = f"fixture/dashboard-{i % len(groups):04}"
+        status = "filtered" if i % 3 == 0 else "waiting"
+        updated = datetime.fromtimestamp((at - (rows - i) * 1000) / 1000,
+                                         timezone.utc).isoformat()
+        state, priority = (("draft", 8), ("ci_falhou", 1), ("conflito", 2))[i % 3]
+        pr = {"number": i + 1, "title": "Fixture PR", "url": "", "state": state,
+              "priority": priority, "next_action": "Fixture review"}
+        groups[repo].append((i + 1, status, updated, pr))
+    return groups
+
+
+def seed_dashboard(db, groups, at):
+    # No jobs belong to these enabled repositories. All worker roles remain
+    # held, hosts disabled, and the harness has no external network.
+    for repo, entries in groups.items():
+        db.execute("insert into rp(full,on_,hunt,iss,auto_merge,ci,maxo,maxd,bud) "
+                   "values(?,1,0,1,0,'true',0,0,100000.0)", (repo,))
+        db.executemany("insert into github_issues(repo,num,title,url,updated,skip_reason) "
+                       "values(?,?,'Fixture issue','',?,?)",
+                       ((repo, num, updated, "fixture" if status == "filtered" else "")
+                        for num, status, updated, _ in entries))
+        prs = [pr for _, _, _, pr in entries]
+        db.execute("insert into kv(k,v) values(?,?)",
+                   (f"steward:{repo}", json.dumps({"at": at, "prs": prs})))
+
+
+def expected_dashboard(groups):
+    summary, issues, prs = [], [], []
+    states = dict.fromkeys(("draft", "conflito", "duplicado_possivel", "sobreposicao",
+                            "ci_falhou", "ci_pendente", "revisao_pendente",
+                            "revisao_final_necessaria"), 0)
+    for repo, entries in groups.items():
+        waiting = sum(status == "waiting" for _, status, _, _ in entries)
+        summary.append([repo, len(entries), waiting, len(entries) - waiting])
+        for num, status, updated, pr in entries:
+            issues.append((status != "waiting", updated, repo, num, status))
+            prs.append({"repo": repo, "num": pr["number"],
+                        **{k: pr[k] for k in ("title", "url", "state", "priority", "next_action")}})
+            states[pr["state"]] += 1
+    issues.sort()
+    prs.sort(key=lambda pr: pr["priority"])
+    return {"summary": summary, "issues": [[repo, num, status] for _, _, repo, num, status in issues[:80]],
+            "total": len(issues), "states": states, "prs": prs[:40]}
+
+
+def semantic_dashboard(payload, expected):
+    summary = [[row[k] for k in ("repo", "open", "waiting", "filtered")]
+               for row in payload["issue_summary"]]
+    issues = [[row[k] for k in ("repo", "num", "status")] for row in payload["issue_backlog"]]
+    steward = payload["pr_steward"]
+    actual = {"summary": summary, "issues": issues, "total": steward["total"],
+              "states": steward["states"], "prs": steward["prs"]}
+    if actual != expected or steward["blocked"] != expected["total"]:
+        raise ValueError("dashboard fixture semantics mismatch")
+    return hashlib.sha256(json.dumps({key: payload[key] for key in
+                                     ("issue_summary", "issue_backlog", "pr_steward")},
+                                    sort_keys=True, separators=(",", ":"),
+                                    allow_nan=False).encode()).hexdigest()
+
+
+def dashboard_ledger(db):
+    fingerprint = hashlib.sha256()
+    for sql in ("select full,on_,iss,hunt,auto_merge,ci,maxo,maxd,bud from rp "
+                "where full like 'fixture/dashboard-%' order by full",
+                "select repo,num,title,url,author,updated,labels,assignees,seen_at,is_open,skip_reason "
+                "from github_issues where repo like 'fixture/dashboard-%' order by repo,num",
+                "select k,v from kv where k like 'steward:fixture/dashboard-%' "
+                "or k like 'steward:error:fixture/dashboard-%' order by k"):
+        for row in db.execute(sql):
+            fingerprint.update(json.dumps(row, separators=(",", ":"), allow_nan=False).encode())
+            fingerprint.update(b"\n")
+    return fingerprint.hexdigest()
+
+
 def history_group(index):
     """Two retained fix jobs share a PR; cohorts span three age bands."""
     return index // 2, (1, 40, 120)[(index // 2) % 3]
@@ -255,14 +332,19 @@ def ledger_fingerprint(db, *, seeded_fields_only=False, include_cost=False):
 
 
 def run_fixture(source, *, jobs, history, cost_rows, repos, samples, day, at,
-                include_cost=False):
+                include_cost=False, dashboard_rows=0):
     paths = (*PATHS, COST_PATH) if include_cost else PATHS
     expected_costs = expected_cost_history(history, cost_rows) if include_cost else None
+    groups = dashboard_fixture(dashboard_rows, repos, at)
+    expected_dash = expected_dashboard(groups) if groups else None
 
     def semantic(path, payload):
         if path == COST_PATH:
             return semantic_cost(payload, jobs, expected_costs)
-        return semantic_queue(path, payload, jobs)
+        signature = semantic_queue(path, payload, jobs)
+        if path == "/api/state" and expected_dash is not None:
+            signature = hashlib.sha256((signature + semantic_dashboard(payload, expected_dash)).encode()).hexdigest()
+        return signature
 
     # Reuse the repository's isolated process and child-cleanup harness.
     from watcher_process_acceptance import (
@@ -290,8 +372,12 @@ def run_fixture(source, *, jobs, history, cost_rows, repos, samples, day, at,
             seed(db, jobs, history, cost_rows, repos, day, at)
             if include_cost:
                 seed_cost_history(db, jobs, history, repos, at)
+            seed_dashboard(db, groups, at)
             before_ledger = ledger_fingerprint(db, include_cost=include_cost)
             seed_hash = ledger_fingerprint(db, seeded_fields_only=True, include_cost=include_cost)
+            before_dashboard = dashboard_ledger(db) if groups else None
+            if before_dashboard is not None:
+                seed_hash = hashlib.sha256((seed_hash + before_dashboard).encode()).hexdigest()
         with socket.socket() as sock:
             sock.bind(("127.0.0.1", 0))
             port = sock.getsockname()[1]
@@ -332,6 +418,10 @@ def run_fixture(source, *, jobs, history, cost_rows, repos, samples, day, at,
                 raise RuntimeError("fixture jobs or cost ledger changed")
             if ledger_fingerprint(db, include_cost=include_cost) != before_ledger:
                 raise RuntimeError("fixture job or cost row contents changed")
+            if before_dashboard is not None and dashboard_ledger(db) != before_dashboard:
+                raise RuntimeError("fixture dashboard inventory changed")
+        if before_dashboard is not None:
+            before_ledger = hashlib.sha256((before_ledger + before_dashboard).encode()).hexdigest()
         return {"sha256": binary_hash, "observations": observations,
                 "fingerprints": fingerprints, "memory": memory,
                 "seed_sha256": seed_hash, "ledger_sha256": before_ledger}
@@ -417,9 +507,10 @@ def compare(runs, paths=PATHS, *, samples=None, rounds=None):
 
 
 def benchmark(candidate, baseline=None, *, jobs=500, history=10000, cost_rows=20000,
-              repos=20, samples=7, rounds=2, include_cost=False):
+              repos=20, samples=7, rounds=2, include_cost=False, dashboard_rows=0):
     if not (1 <= repos <= jobs <= 2000 and 0 <= history <= 50000
-            and 0 <= cost_rows <= 100000 and 3 <= samples <= 20 and 1 <= rounds <= 5):
+            and 0 <= cost_rows <= 100000 and 3 <= samples <= 20 and 1 <= rounds <= 5
+            and 0 <= dashboard_rows <= 10000):
         raise ValueError("fixture or sample count outside bounds")
     if include_cost and not (6 <= history <= cost_rows):
         raise ValueError("cost history requires at least six historical jobs and one receipt per job")
@@ -436,13 +527,14 @@ def benchmark(candidate, baseline=None, *, jobs=500, history=10000, cost_rows=20
         for name in (names if i % 2 == 0 else names[::-1]):
             runs[name].append(run_fixture(sources[name], jobs=jobs, history=history,
                                           cost_rows=cost_rows, repos=repos, samples=samples,
-                                          day=day, at=at, include_cost=include_cost))
+                                          day=day, at=at, include_cost=include_cost,
+                                          dashboard_rows=dashboard_rows))
     return {"fixture": {"jobs": jobs, "history": history, "cost_rows": cost_rows,
                         "repos": repos, "samples_per_endpoint": samples, "rounds": rounds,
-                        "include_cost": include_cost},
+                        "include_cost": include_cost, "dashboard_rows_per_inventory": dashboard_rows},
             "measurements": compare(runs, (*PATHS, COST_PATH) if include_cost else PATHS,
                                     samples=samples, rounds=rounds),
-            "scope": "authenticated loopback HTTP; synthetic queue and optional linked PR history; "
+            "scope": "authenticated loopback HTTP; synthetic queue, optional linked PR history and dashboard inventories; "
                      "process CPU excludes children; RSS high-water includes startup; "
                      "not production or full agent lifecycle"}
 
@@ -456,6 +548,8 @@ def main():
         parser.add_argument("--" + key, type=int, default=default)
     parser.add_argument("--include-cost", action="store_true",
                         help="also measure /api/cost with linked historical PRs and receipts")
+    parser.add_argument("--dashboard-rows", type=int, default=0,
+                        help="also seed this many issues and Steward PRs in enabled repositories")
     args = vars(parser.parse_args())
     args["candidate"] = args["candidate"].resolve(strict=True)
     if args["baseline"] is not None:

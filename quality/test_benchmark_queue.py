@@ -1,5 +1,6 @@
 import copy
 import http.client
+import json
 import socketserver
 import sqlite3
 import threading
@@ -7,8 +8,9 @@ import unittest
 from contextlib import closing
 
 from benchmark_queue import (
-    DAY, PATHS, benchmark, compare, cpu_ticks, expected_cost_history,
-    ledger_fingerprint, request, seed_cost_history, semantic_cost, semantic_queue, summarize,
+    DAY, PATHS, benchmark, compare, cpu_ticks, dashboard_fixture, dashboard_ledger,
+    expected_cost_history, expected_dashboard, ledger_fingerprint, request, seed_cost_history,
+    seed_dashboard, semantic_cost, semantic_dashboard, semantic_queue, summarize,
 )
 
 
@@ -291,6 +293,56 @@ class QueueBenchmarkTests(unittest.TestCase):
             benchmark(None, history=5, include_cost=True)
         with self.assertRaisesRegex(ValueError, "cost history requires"):
             benchmark(None, history=10, cost_rows=9, include_cost=True)
+
+    def test_dashboard_fixture_exercises_full_counts_and_bounded_previews(self):
+        for rows, repos in ((1, 1), (39, 2), (40, 3), (41, 3), (79, 2),
+                            (80, 20), (81, 20), (1000, 20), (3, 20)):
+            with self.subTest(rows=rows, repos=repos), closing(sqlite3.connect(":memory:")) as db:
+                db.executescript(
+                    "create table rp(full text unique,on_ int,hunt int,iss int,auto_merge int,"
+                    "ci text,maxo int,maxd int,bud real);"
+                    "create table github_issues(repo text not null,num int not null,title text not null,"
+                    "url text not null,author text default '',updated text default '',labels text default '[]',"
+                    "assignees text default '[]',seen_at int not null default 0,is_open int not null default 1,"
+                    "skip_reason text default '',primary key(repo,num));"
+                    "create table kv(k text primary key,v text);"
+                )
+                groups = dashboard_fixture(rows, repos, 1000 * DAY)
+                seed_dashboard(db, groups, 1000 * DAY)
+                expected = expected_dashboard(groups)
+                summary = [dict(zip(("repo", "open", "waiting", "filtered"), row))
+                           for row in db.execute("select repo,count(*),sum(skip_reason=''),"
+                                                 "sum(skip_reason!='') from github_issues group by repo order by repo")]
+                issues = [dict(zip(("repo", "num", "status"), row))
+                          for row in db.execute("select repo,num,case when skip_reason='' then 'waiting' "
+                                                "else 'filtered' end from github_issues "
+                                                "order by (skip_reason!=''),updated limit 80")]
+                prs = []
+                for key, value in db.execute("select k,v from kv order by k"):
+                    for pr in json.loads(value)["prs"]:
+                        prs.append({"repo": key.removeprefix("steward:"), "num": pr.pop("number"), **pr})
+                states = {key: sum(pr["state"] == key for pr in prs) for key in expected["states"]}
+                payload = {"issue_summary": summary, "issue_backlog": issues,
+                           "pr_steward": {"total": len(prs), "blocked": len(prs), "states": states,
+                                          "prs": sorted(prs, key=lambda pr: pr["priority"])[:40]}}
+                semantic_dashboard(payload, expected)
+                for key in ("issue_summary", "issue_backlog"):
+                    bad = copy.deepcopy(payload)
+                    bad[key].pop()
+                    with self.assertRaises(ValueError):
+                        semantic_dashboard(bad, expected)
+                for key in ("total", "blocked", "prs", "states"):
+                    bad = copy.deepcopy(payload)
+                    bad["pr_steward"][key] = None
+                    with self.assertRaises(ValueError):
+                        semantic_dashboard(bad, expected)
+                before = dashboard_ledger(db)
+                db.execute("update github_issues set title='changed' where num=1")
+                self.assertNotEqual(dashboard_ledger(db), before)
+
+        self.assertEqual(dashboard_fixture(0, 1, 1000 * DAY), {})
+        with self.assertRaisesRegex(ValueError, "outside bounds"):
+            benchmark(None, dashboard_rows=10001)
 
     def test_seed_fingerprint_matches_across_schema_extensions(self):
         with closing(sqlite3.connect(":memory:")) as db:
