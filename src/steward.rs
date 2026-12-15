@@ -268,9 +268,11 @@ pub(crate) fn issue_refs(pr: &Value) -> BTreeSet<String> {
         pr["title"].as_str().unwrap_or(""),
         pr["body"].as_str().unwrap_or("")
     );
-    let re = regex::Regex::new(r"(?i)\b(?:fix(?:e[sd])?|close[sd]?|resolve[sd]?)\s*:?\s+#(\d+)\b")
-        .unwrap();
-    re.captures_iter(&source)
+    static RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?i)\b(?:fix(?:e[sd])?|close[sd]?|resolve[sd]?)\s*:?\s+#(\d+)\b")
+            .unwrap()
+    });
+    RE.captures_iter(&source)
         .filter_map(|c| c.get(1).map(|m| m.as_str().to_string()))
         .collect()
 }
@@ -307,31 +309,80 @@ fn check_state(pr: &Value) -> &'static str {
     "pendente"
 }
 
+// Index only positive PR numbers, exactly as the previous pairwise
+// assessment did. Keep the row index separate from the number so even
+// repeated or malformed identifiers retain the same advisory semantics.
+type RelationIndex<'a> = BTreeMap<&'a str, Vec<(usize, i64)>>;
+
+fn relation_index<'a>(keys: &'a [BTreeSet<String>], numbers: &[i64]) -> RelationIndex<'a> {
+    let mut index: RelationIndex<'a> = BTreeMap::new();
+    for (i, (keys, &number)) in keys.iter().zip(numbers).enumerate() {
+        if number > 0 {
+            for key in keys {
+                index.entry(key.as_str()).or_default().push((i, number));
+            }
+        }
+    }
+    index
+}
+
+fn related_numbers(
+    i: usize,
+    keys: &[BTreeSet<String>],
+    numbers: &[i64],
+    index: &RelationIndex<'_>,
+    positive: usize,
+) -> BTreeSet<i64> {
+    let buckets: Vec<_> = keys[i]
+        .iter()
+        .filter_map(|key| index.get(key.as_str()))
+        .collect();
+    // A common key already covers every valid target; visiting any other
+    // bucket cannot add evidence to this report.
+    if let Some(bucket) = buckets.iter().find(|bucket| bucket.len() == positive) {
+        return bucket
+            .iter()
+            .filter_map(|&(j, number)| (j != i).then_some(number))
+            .collect();
+    }
+    let visits = buckets
+        .iter()
+        .fold(0_usize, |total, bucket| total.saturating_add(bucket.len()));
+    // In a dense, multi-key inventory, avoid repeatedly inserting the same
+    // targets. Retain the old bounded pairwise search for that row.
+    if visits > keys.len() {
+        return keys
+            .iter()
+            .zip(numbers)
+            .enumerate()
+            .filter_map(|(j, (other, &number))| {
+                (j != i && number > 0 && !keys[i].is_disjoint(other)).then_some(number)
+            })
+            .collect();
+    }
+    buckets
+        .into_iter()
+        .flatten()
+        .filter_map(|&(j, number)| (j != i).then_some(number))
+        .collect()
+}
+
 pub fn assess(prs: &[Value]) -> Vec<Value> {
     let paths: Vec<_> = prs.iter().map(work_files).collect();
     let issues: Vec<_> = prs.iter().map(issue_refs).collect();
+    let numbers: Vec<_> = prs
+        .iter()
+        .map(|pr| pr["number"].as_i64().unwrap_or(0))
+        .collect();
+    let positive = numbers.iter().filter(|&&number| number > 0).count();
+    let path_index = relation_index(&paths, &numbers);
+    let issue_index = relation_index(&issues, &numbers);
     prs.iter()
         .enumerate()
         .map(|(i, p)| {
-            let number = p["number"].as_i64().unwrap_or(0);
-            let mut overlaps = BTreeSet::new();
-            let mut duplicates = BTreeSet::new();
-            for (j, other) in prs.iter().enumerate() {
-                if i == j {
-                    continue;
-                }
-                let n = other["number"].as_i64().unwrap_or(0);
-                if n <= 0 {
-                    continue;
-                }
-                let same_issue = !issues[i].is_empty() && !issues[i].is_disjoint(&issues[j]);
-                if same_issue {
-                    duplicates.insert(n);
-                }
-                if !paths[i].is_empty() && !paths[i].is_disjoint(&paths[j]) {
-                    overlaps.insert(n);
-                }
-            }
+            let number = numbers[i];
+            let overlaps = related_numbers(i, &paths, &numbers, &path_index, positive);
+            let duplicates = related_numbers(i, &issues, &numbers, &issue_index, positive);
             let checks = check_state(p);
             let draft = p["isDraft"].as_bool() != Some(false);
             let merge_state = p["mergeStateStatus"].as_str().unwrap_or("");
@@ -2995,6 +3046,77 @@ mod tests {
         assert_eq!(assess(&[pr.clone()])[0]["checks"], "pendente");
         pr["statusCheckRollup"][0]["conclusion"] = json!("FAILURE");
         assert_eq!(assess(&[pr])[0]["checks"], "falhou");
+    }
+
+    #[test]
+    fn indexed_assessment_matches_pairwise_relations() {
+        assert!(assess(&[]).is_empty());
+        for mode in 0..4 {
+            let mut prs: Vec<_> = (0..160)
+                .map(|i| {
+                    let number = if i % 17 == 0 { 0 } else { i + 1 };
+                    let mut pr = sample(
+                        number,
+                        &format!("src/unique-{i}.rs"),
+                        &format!("{}", i / 2),
+                    );
+                    match mode {
+                        1 => {
+                            pr["files"] = json!([
+                                {"path":format!("src/{}.rs", i % 23)},
+                                {"path":format!("src/{}.rs", i % 13)},
+                                {"path":"docs/shared.md"}
+                            ]);
+                        }
+                        2 => {
+                            pr["files"] = json!([
+                                {"path":"src/shared.rs"},{"path":"src/another.rs"}
+                            ]);
+                            pr["body"] = json!("Fixes #42; resolves #43");
+                        }
+                        3 => {
+                            pr["files"] = json!([
+                                {"path":format!("src/group-{}.rs", i % 2)},
+                                {"path":format!("src/other-{}.rs", i % 2)}
+                            ]);
+                            pr["body"] = json!(format!(
+                                "Fixes #{}; resolves #{}",
+                                42 + i % 2,
+                                100 + i % 2
+                            ));
+                        }
+                        _ => {}
+                    }
+                    pr
+                })
+                .collect();
+            // The old advisory reader excludes invalid targets, not source
+            // rows, and uses row identity rather than number to exclude self.
+            prs[1]["number"] = Value::Null;
+            prs[3]["number"] = prs[2]["number"].clone();
+            prs[4]["files"] = json!([{"path":"docs/ignored.md"}]);
+            prs[4]["body"] = json!("No closing reference");
+            let actual = assess(&prs);
+            let paths: Vec<_> = prs.iter().map(work_files).collect();
+            let issues: Vec<_> = prs.iter().map(issue_refs).collect();
+            for (i, row) in actual.iter().enumerate() {
+                let reference = |keys: &[BTreeSet<String>]| {
+                    prs.iter()
+                        .enumerate()
+                        .filter_map(|(j, pr)| {
+                            let n = pr["number"].as_i64().unwrap_or(0);
+                            (i != j && n > 0 && !keys[i].is_disjoint(&keys[j])).then_some(n)
+                        })
+                        .collect::<BTreeSet<_>>()
+                };
+                assert_eq!(row["overlaps"], json!(reference(&paths)), "mode {mode}, row {i}");
+                assert_eq!(
+                    row["possible_duplicates"],
+                    json!(reference(&issues)),
+                    "mode {mode}, row {i}"
+                );
+            }
+        }
     }
 
     #[test]
