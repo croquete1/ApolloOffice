@@ -3985,7 +3985,10 @@ mod t {
             assert!(scout1_with(&a, identity, &ScoutFixtureIo).await.is_err());
             assert_eq!(a.db.n("select count(*) from jobs", pa![]), 0);
             assert_eq!(a.db.n("select count(*) from github_issues", pa![]), 0);
-            assert_eq!(a.db.n("select count(*) from kv where k like 'sc_attempt:%'", pa![]), 0);
+            assert_eq!(
+                a.db.n("select count(*) from kv where k like 'sc_attempt:%'", pa![]),
+                0
+            );
         }
         scout1_with(&a, "fixture", &ScoutFixtureIo).await.unwrap();
         for repo in failed {
