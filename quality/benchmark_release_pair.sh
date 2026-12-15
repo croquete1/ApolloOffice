@@ -1,15 +1,37 @@
 #!/usr/bin/env bash
-# Build the pinned ancestor using the same Rust toolchain as the candidate.
+# Build the pinned ancestor or the exact PR base using the candidate toolchain.
 # Only execute the two binaries under the existing unprivileged network fixture.
 set -euo pipefail
 export GIT_NO_REPLACE_OBJECTS=1
 root="$(git rev-parse --show-toplevel)"
 cd "$root"
-baseline="$(cat quality/performance-baseline.txt)"
 candidate="$(git rev-parse HEAD)"
-[[ "$baseline" =~ ^[0-9a-f]{40}$ ]]
-[[ "${1:-}" == "$candidate" && "$candidate" != "$baseline" ]]
+[[ "${1:-}" == "$candidate" ]] || { echo "candidate checkout mismatch" >&2; exit 1; }
 [[ "$(git rev-parse --is-shallow-repository)" == false ]]
+case "$#" in
+  1)
+    baseline="$(cat quality/performance-baseline.txt)"
+    comparison=historical
+    ;;
+  3)
+    # GitHub's PR merge checkout must be exactly the two event commits,
+    # not an arbitrary ancestor or a newer base observed after the run.
+    baseline="$2"
+    pr_head="$3"
+    [[ "$baseline" =~ ^[0-9a-f]{40}$ && "$pr_head" =~ ^[0-9a-f]{40}$ ]] || {
+      echo "invalid PR identity" >&2; exit 1;
+    }
+    [[ "$(git rev-list --parents -n 1 "$candidate")" == "$candidate $baseline $pr_head" ]] || {
+      echo "PR merge parents mismatch" >&2; exit 1;
+    }
+    comparison=incremental
+    ;;
+  *)
+    echo "expected checkout SHA, optionally exact PR base and head SHAs" >&2
+    exit 1
+    ;;
+esac
+[[ "$baseline" =~ ^[0-9a-f]{40}$ && "$candidate" != "$baseline" ]]
 [[ "$(git cat-file -t "$baseline")" == commit ]]
 git merge-base --is-ancestor "$baseline" "$candidate"
 git diff --exit-code HEAD --
@@ -50,13 +72,14 @@ run_pair() {
     exec setpriv --reuid "$uid" --regid "$gid" --clear-groups -- env -i PATH=/usr/bin:/bin python3 "$@"
   ' _ "$(id -u)" "$(id -g)" "$root/quality/benchmark_queue.py" "$candidate_bin" \
       --baseline "$baseline_bin" --samples 7 --rounds 2 --include-cost "$@" > "$work/$scenario.json"
-  python3 - "$work/$scenario.json" "$scenario" "$baseline" "$candidate" "$baseline_tree" "$candidate_tree" "$baseline_hash" "$candidate_hash" "$version" <<'PY'
+  python3 - "$work/$scenario.json" "$scenario" "$baseline" "$candidate" "$baseline_tree" "$candidate_tree" "$baseline_hash" "$candidate_hash" "$version" "$comparison" "${pr_head:-}" <<'PY'
 import json
 import platform
 import sys
 from pathlib import Path
 
-path, scenario, base, candidate, base_tree, candidate_tree, base_hash, candidate_hash, rust = sys.argv[1:]
+(path, scenario, base, candidate, base_tree, candidate_tree, base_hash,
+ candidate_hash, rust, comparison, pr_head) = sys.argv[1:]
 report = json.loads(Path(path).read_text())
 measured = report["measurements"]
 if (set(measured) != {"baseline", "candidate"}
@@ -64,7 +87,9 @@ if (set(measured) != {"baseline", "candidate"}
         or measured["candidate"]["sha256"] != candidate_hash):
     raise SystemExit("measured executable identity mismatch")
 report["provenance"] = {
-    "scenario": scenario, "baseline_commit": base, "candidate_checkout_commit": candidate,
+    "scenario": scenario, "comparison": comparison,
+    "baseline_commit": base, "candidate_checkout_commit": candidate,
+    "pull_request_head": pr_head or None,
     "baseline_tree": base_tree, "candidate_tree": candidate_tree,
     "rust_version": rust, "machine": platform.machine(), "kernel": platform.release(),
 }
