@@ -6697,6 +6697,79 @@ else:
     }
 
     #[test]
+    fn bundle_observation_distinguishes_absence_from_failure() {
+        let reference = "refs/ao/in/1";
+        let sha = "a".repeat(40);
+        let valid = format!("{reference} {sha}\n");
+        let out = |c, o: &str, e: &str| Out {
+            c,
+            o: o.into(),
+            e: e.into(),
+        };
+        assert_eq!(
+            bundle_ref_observation(&out(0, &valid, ""), reference).unwrap(),
+            Some(sha)
+        );
+        assert_eq!(
+            bundle_ref_observation(&out(0, "", ""), reference).unwrap(),
+            None
+        );
+        for bad in [
+            out(255, &valid, ""),
+            out(0, "", "broken ref"),
+            out(0, "refs/ao/in/10 aaaa", ""),
+            out(0, &format!("{valid}{valid}"), ""),
+        ] {
+            assert!(bundle_ref_observation(&bad, reference).is_err());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn private_bundle_scripts_require_exact_head_and_preserve_other_files() {
+        let root = std::env::temp_dir().join(format!(
+            "apollo-bundle-{}",
+            hex::encode(rand::random::<[u8; 16]>())
+        ));
+        std::fs::create_dir(&root).unwrap();
+        let _cleanup = TempDirGuard::new(root.clone());
+        let source = root.join("source");
+        let target = root.join("target");
+        std::fs::create_dir(&source).unwrap();
+        std::fs::create_dir(&target).unwrap();
+        let bash = |cwd: &std::path::Path, command: &str| {
+            std::process::Command::new("/bin/bash")
+                .args(["-c", command])
+                .current_dir(cwd)
+                .env("TMPDIR", &root)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .output()
+                .unwrap()
+        };
+        let init = bash(&source, "git init -q && git -c user.name=Fixture -c user.email=fixture@example.invalid commit --allow-empty -qm initial && git update-ref refs/ao/in/1 HEAD && git rev-parse HEAD");
+        assert!(init.status.success());
+        let sha = String::from_utf8(init.stdout).unwrap().trim().to_string();
+        assert!(bash(&target, "git init -q").status.success());
+        let sentinel = root.join("ao-in-1.bundle");
+        std::fs::write(&sentinel, "preserve").unwrap();
+        let spool = BundleSpool::new(&root, 1).unwrap();
+        let another = BundleSpool::new(&root, 1).unwrap();
+        assert_ne!(spool.dir, another.dir);
+        let output = bash(&source, &bundle_export_script("refs/ao/in/1", &sha, None));
+        assert!(output.status.success());
+        let encoded = String::from_utf8(output.stdout).unwrap();
+        let wrong = "b".repeat(40);
+        assert!(!bash(&target, &bundle_import_script(&encoded, "refs/ao/in/1", "refs/ao/dst/1", &wrong)).status.success());
+        assert!(!bash(&target, "git rev-parse --verify refs/ao/dst/1").status.success());
+        assert!(!bash(&target, &bundle_import_script("!invalid!", "refs/ao/in/1", "refs/ao/dst/1", &sha)).status.success());
+        assert!(bash(&target, &bundle_import_script(&encoded, "refs/ao/in/1", "refs/ao/dst/1", &sha)).status.success());
+        assert!(!bash(&source, &bundle_export_script("refs/ao/in/1", &wrong, None)).status.success());
+        assert_eq!(std::fs::read_to_string(&sentinel).unwrap(), "preserve");
+        assert!(!std::fs::read_dir(&root).unwrap().any(|entry| entry.unwrap().file_name().to_string_lossy().starts_with("ao-bundle.")));
+    }
+
+    #[test]
     fn checkout_inventory_requires_complete_success_and_exact_origin() {
         let url = "https://github.com/o/r.git";
         let marker = "APOLLO_CHECKOUT_fixture";

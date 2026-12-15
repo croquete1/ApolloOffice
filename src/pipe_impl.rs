@@ -234,52 +234,137 @@ async fn public(a: &Ax, j: &Job) -> R<bool> {
     Ok(!mt["private"].as_bool().unwrap_or(true))
 }
 
+// Each attempt owns its private spool directory.
+struct BundleSpool {
+    dir: std::path::PathBuf,
+    file: std::path::PathBuf,
+}
+
+impl BundleSpool {
+    fn new(root: &std::path::Path, job: i64) -> R<Self> {
+        let run = root.join("run");
+        std::fs::create_dir_all(&run).map_err(|e| X::E(e.to_string()))?;
+        let dir = run.join(format!(
+            "bundle-{job}-{}",
+            hex::encode(rand::random::<[u8; 16]>())
+        ));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            std::fs::DirBuilder::new().mode(0o700).create(&dir)
+                .map_err(|e| X::E(e.to_string()))?;
+        }
+        #[cfg(not(unix))]
+        std::fs::create_dir(&dir).map_err(|e| X::E(e.to_string()))?;
+        let file = dir.join("transfer.bundle");
+        Ok(Self { dir, file })
+    }
+}
+
+impl Drop for BundleSpool {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.file);
+        let _ = std::fs::remove_dir(&self.dir);
+    }
+}
+
+fn bundle_ref_observation(out: &Out, reference: &str) -> R<Option<String>> {
+    if out.c == 0 && out.e.trim().is_empty() {
+        let text = out.o.trim_end_matches(['\n', '\r']);
+        if text.is_empty() {
+            return Ok(None);
+        }
+        if let Some((name, sha)) = text.split_once(' ') {
+            if name == reference && crate::db::valid_git_sha(sha) {
+                return Ok(Some(sha.to_string()));
+            }
+        }
+    }
+    Err(X::Defer("Bundle ref observation unavailable or ambiguous".into()))
+}
+
+fn bundle_import_script(encoded: &str, src: &str, dst: &str, sha: &str) -> String {
+    let refspec = q(&format!("+{src}:{dst}"));
+    let head = q(&format!("{sha} {src}"));
+    let src = q(src);
+    let dst = q(dst);
+    let expected = q(sha);
+    format!(
+        r#"(
+set -e
+umask 077
+if [ -z "$TMPDIR" ]; then TMPDIR=/tmp; fi
+_ao_bundle=$(mktemp -d "$TMPDIR/ao-bundle.XXXXXXXX")
+trap 'rm -f -- "$_ao_bundle/transfer.bundle"; rmdir -- "$_ao_bundle"' EXIT
+base64 -d > "$_ao_bundle/transfer.bundle" <<'AO_BUNDLE_DATA'
+{encoded}
+AO_BUNDLE_DATA
+[ "$(git bundle list-heads "$_ao_bundle/transfer.bundle" {src})" = {head} ]
+git fetch -q --no-tags -- "$_ao_bundle/transfer.bundle" {refspec}
+[ "$(git rev-parse --verify {dst})" = {expected} ]
+)"#
+    )
+}
+
+fn bundle_export_script(reference: &str, sha: &str, base: Option<&str>) -> String {
+    let expected = q(&format!("{sha} {reference}"));
+    let reference = q(reference);
+    let exclude = base.map(|base| q(&format!("^{base}"))).unwrap_or_default();
+    format!(
+        r#"(
+set -e
+set -o pipefail
+umask 077
+if [ -z "$TMPDIR" ]; then TMPDIR=/tmp; fi
+_ao_bundle=$(mktemp -d "$TMPDIR/ao-bundle.XXXXXXXX")
+trap 'rm -f -- "$_ao_bundle/transfer.bundle"; rmdir -- "$_ao_bundle"' EXIT
+git bundle create -q "$_ao_bundle/transfer.bundle" {reference} {exclude}
+[ "$(git bundle list-heads "$_ao_bundle/transfer.bundle" {reference})" = {expected} ]
+base64 < "$_ao_bundle/transfer.bundle" | tr -d '\n\r'
+)"#
+    )
+}
+
 async fn ship(a: &Ax, j: &Job, src: &str, dst: &str) -> R<()> {
-    let tg = lok(a, &j.repo, &["rev-parse", src], false, 60).await?;
-    let have = x(a, j, &format!("git rev-parse -q --verify {}", q(dst)), 60)
-        .await
-        .o
-        .trim()
-        .to_string();
-    if have == tg {
+    let tg = checkout_head(lok(a, &j.repo, &["rev-parse", src], false, 60).await?)?;
+    let observed = x(
+        a,
+        j,
+        &format!("git for-each-ref '--format=%(refname) %(objectname)' -- {}", q(dst)),
+        60,
+    )
+    .await;
+    let have = bundle_ref_observation(&observed, dst)?;
+    if have.as_deref() == Some(tg.as_str()) {
         return Ok(());
     }
-    let f = a.dd.join("run").join(format!("ship-{}.bundle", j.id));
-    let _ = std::fs::create_dir_all(f.parent().unwrap());
-    let fs = f.display().to_string();
-    let inc = !have.is_empty()
-        && lg(
-            a,
-            &j.repo,
-            &["cat-file", "-e", &format!("{have}^{{commit}}")],
-            false,
-            60,
-        )
-        .await
-        .c == 0;
-    let ex = format!("^{have}");
-    let mut av = vec!["bundle", "create", "-q", fs.as_str(), src];
-    if inc {
-        av.push(ex.as_str());
+    kill(a, j)?;
+    let spool = BundleSpool::new(&a.dd, j.id)?;
+    let fs = spool.file.to_str().ok_or_else(|| X::E("Invalid bundle path".into()))?;
+    let mut incremental = false;
+    if let Some(have) = have.as_deref() {
+        if lg(a, &j.repo, &["cat-file", "-e", &format!("{have}^{{commit}}")], false, 60)
+            .await
+            .c == 0
+        {
+            incremental = lg(a, &j.repo, &["bundle", "create", "-q", fs, src, &format!("^{have}")], false, 1800)
+                .await
+                .c == 0;
+        }
     }
-    if lg(a, &j.repo, &av, false, 1800).await.c != 0 {
-        lok(
-            a,
-            &j.repo,
-            &["bundle", "create", "-q", &fs, src],
-            false,
-            1800,
-        )
-        .await?;
+    if !incremental {
+        if spool.file.exists() {
+            std::fs::remove_file(&spool.file).map_err(|e| X::E(e.to_string()))?;
+        }
+        lok(a, &j.repo, &["bundle", "create", "-q", fs, src], false, 1800).await?;
     }
     use base64::Engine;
     let b = base64::engine::general_purpose::STANDARD
-        .encode(std::fs::read(&f).map_err(|x| X::E(x.to_string()))?);
-    let _ = std::fs::remove_file(&f);
-    let tf = format!("/tmp/ao-in-{}.bundle", j.id);
-    let r = x(a, j, &format!("base64 -d > {tf} <<'B64'\n{b}\nB64\ngit fetch -q --no-tags {tf} +{src}:{dst}; e=$?; rm -f {tf}; exit $e"), 1800).await;
-    if r.c != 0 {
-        return Err(oe(&r, "git fetch bundle", &j.h()));
+        .encode(std::fs::read(&spool.file).map_err(|e| X::E(e.to_string()))?);
+    kill(a, j)?;
+    let receipt = x(a, j, &bundle_import_script(&b, src, dst, &tg), 1800).await;
+    if receipt.c != 0 {
+        return Err(X::Defer("Bundle transfer or exact destination confirmation failed; reconcile before retry".into()));
     }
     Ok(())
 }
@@ -6569,13 +6654,17 @@ async fn submit(a: &Ax, j: &mut Job) -> R<(String, i64)> {
         1800,
     )
     .await;
-    let tf = format!("/tmp/ao-out-{}.bundle", j.id);
-    let bf = a.dd.join("run").join(format!("out-{}.bundle", j.id));
-    let _ = std::fs::create_dir_all(bf.parent().unwrap());
-    let bfs = bf.display().to_string();
+    let spool = BundleSpool::new(&a.dd, j.id)?;
+    let bfs = spool.file.to_str().ok_or_else(|| X::E("Invalid bundle path".into()))?;
+    let source = format!("refs/heads/{br}");
+    let base = j.s("base");
     let mut got = false;
-    for ex in [true, false] {
-        let c = format!("cd \"{}\" && rm -f {tf} && git bundle create -q {tf} {} {} >/dev/null 2>&1 || exit 3; base64 < {tf} | tr -d '\\n\\r'; rm -f {tf}", dir(a, j), q(&format!("refs/heads/{br}")), if ex { format!("^{}", q(&j.s("base"))) } else { String::new() });
+    for exclusion in [Some(base.as_str()), None] {
+        if exclusion.is_some_and(|sha| !crate::db::valid_git_sha(sha)) {
+            continue;
+        }
+        kill(a, j)?;
+        let c = format!("cd \"{}\" && {}", dir(a, j), bundle_export_script(&source, &sha, exclusion));
         let o = crate::sh::hxk_repo(a, &j.h(), &j.repo, &c, 1800).await;
         if o.c != 0 {
             continue;
@@ -6584,7 +6673,7 @@ async fn submit(a: &Ax, j: &mut Job) -> R<(String, i64)> {
         let Ok(b) = base64::engine::general_purpose::STANDARD.decode(o.o.trim()) else {
             continue;
         };
-        if std::fs::write(&bf, b).is_err() {
+        if std::fs::write(&spool.file, b).is_err() {
             continue;
         }
         let f = lg(
@@ -6594,25 +6683,23 @@ async fn submit(a: &Ax, j: &mut Job) -> R<(String, i64)> {
                 "fetch",
                 "-q",
                 "--no-tags",
-                &bfs,
-                &format!("+refs/heads/{br}:{pr}"),
+                bfs,
+                &format!("+{source}:{pr}"),
             ],
             false,
             600,
         )
         .await;
         if f.c == 0
-            && lg(a, &j.repo, &["rev-parse", &pr], false, 60)
+            && lok(a, &j.repo, &["rev-parse", "--verify", &pr], false, 60)
                 .await
-                .o
-                .trim()
-                == sha
+                .is_ok_and(|observed| observed == sha)
         {
             got = true;
             break;
         }
     }
-    let _ = std::fs::remove_file(&bf);
+    std::mem::drop(spool);
     if !got {
         return e("could not take the commits from the build machine");
     }
