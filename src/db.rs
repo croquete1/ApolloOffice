@@ -876,6 +876,13 @@ fn init(c: &mut Connection) -> anyhow::Result<()> {
              on conflict(repo,number,job) do update set charged=max(charged,excluded.charged);",
         )?;
     }
+    // Additive read-path indexes, after the legacy jobs table rebuild.
+    // Keep the existing schema/trust version: older binaries can ignore
+    // these indexes, and no data or authorization semantics change.
+    tx.execute_batch(
+        "create index if not exists jobs_repo_state on jobs(repo,st);
+         create index if not exists jobs_state_time_repo on jobs(st,t1,repo);",
+    )?;
     tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     sync_trust_schema_version(&tx)?;
     tx.commit()?;
@@ -5895,6 +5902,84 @@ mod strict_db_tests {
             pa![today],
         );
         assert_eq!(daily_token_usage(&db.0.lock().unwrap(), today).unwrap(), 5);
+    }
+
+    #[test]
+    fn history_read_indexes_preserve_legacy_rows_and_query_results() {
+        let mut c = Connection::open_in_memory().unwrap();
+        // Exercise the real v4 rebuild (no AUTOINCREMENT), not only a
+        // new database. The additive indexes must survive the rebuild.
+        c.execute_batch(
+            "create table jobs(id integer primary key, repo text, num int, kind text default 'fix', title text, url text, st text, why text default '', d text default '{}', pr int, prio real default 0, t0 int, t1 int);
+             pragma user_version=4;
+             insert into jobs(id,repo,st,t1) values
+                (1,'o/a','done',100000000),
+                (2,'o/a','done',13600000),
+                (3,'o/a','done',13599999),
+                (4,'o/b','done',100000001),
+                (5,'o/b','drop',100000000),
+                (6,'o/b','ready',100000000),
+                (7,null,'done',100000000),
+                (8,'o/a','done',null),
+                (9,'o/a',null,100000000);",
+        )
+        .unwrap();
+        let queries = [
+            "select st,count(*) from jobs group by st",
+            "select repo,st,count(*) from jobs group by repo,st order by repo,st",
+            "select count(*) from jobs where st='done' and t1>=13600000",
+            "select repo,count(*) from jobs where st='done' and t1>=13600000 group by repo",
+            "select cast((100000000-t1)/3600000 as int),count(*) from jobs where st='done' and t1 between 13600000 and 100000000 group by 1",
+        ];
+        let read = |conn: &Connection| {
+            queries
+                .iter()
+                .map(|sql| {
+                    let mut stmt = conn.prepare(sql).unwrap();
+                    let columns = stmt.column_count();
+                    stmt.query_map([], |row| {
+                        (0..columns)
+                            .map(|i| row.get::<_, rusqlite::types::Value>(i))
+                            .collect::<rusqlite::Result<Vec<_>>>()
+                    })
+                    .unwrap()
+                    .collect::<rusqlite::Result<Vec<_>>>()
+                    .unwrap()
+                })
+                .collect::<Vec<_>>()
+        };
+        let expected = read(&c);
+        init(&mut c).unwrap();
+        init(&mut c).unwrap();
+        assert_eq!(read(&c), expected);
+        for (name, columns) in [
+            ("jobs_repo_state", "repo,st"),
+            ("jobs_state_time_repo", "st,t1,repo"),
+        ] {
+            let actual: String = c
+                .query_row(
+                    "select group_concat(name,',') from (select name from pragma_index_info(?) order by seqno)",
+                    [name],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(actual, columns);
+        }
+        let version: i64 = c
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
+
+        // A state/time transition must be visible to all indexed readers.
+        c.execute("update jobs set st='done',t1=100000000 where id=6", [])
+            .unwrap();
+        let indexed = read(&c);
+        assert_ne!(indexed, expected);
+        c.execute_batch("drop index jobs_repo_state; drop index jobs_state_time_repo;")
+            .unwrap();
+        assert_eq!(read(&c), indexed);
+        init(&mut c).unwrap();
+        assert_eq!(read(&c), indexed);
     }
 
     #[test]
