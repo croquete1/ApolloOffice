@@ -198,6 +198,28 @@ class SummaryTests(unittest.TestCase):
         self.assertEqual(result["observed_delta"]["api_attempts"], 0)
         self.assertEqual(result["observed_delta"]["completed"], 2)
 
+    def test_impossible_spawn_interval_does_not_authorize_pagination_delta(self):
+        before = {"generation": "a" * 32, "attempts": 10, "api_attempts": 5,
+                  "paginated_api_attempts": 3, "completed": 6, "spawned": 5, "failed": 3}
+        impossible = {**before, "completed": 8}
+        after = {**impossible, "completed": 9, "spawned": 6}
+        pages = {"parsed_streams": 1, "parsed_page_documents": 2, "rejected_streams": 0}
+        later_pages = {**pages, "parsed_streams": 2, "parsed_page_documents": 4}
+        result = summarize(stream(
+            good(0, gh_cli=before, gh_pagination=pages),
+            good(10, gh_cli=impossible, gh_pagination=later_pages),
+            good(20, gh_cli=after, gh_pagination=later_pages)
+        ), 10, 60)
+        cli = result["gh_cli_observed_intervals"]
+        self.assertEqual(cli["valid_samples"], 3)
+        self.assertEqual(cli["comparable_intervals"], 1)
+        self.assertEqual(cli["discontinuities"], 1)
+        self.assertEqual(cli["observed_delta"]["completed"], 1)
+        pagination = result["gh_pagination_observations"]
+        self.assertEqual(pagination["comparable_intervals"], 1)
+        self.assertEqual(pagination["discontinuities"], 1)
+        self.assertEqual(pagination["observed_delta"]["parsed_page_documents"], 0)
+
     def test_sequence_and_successful_coverage_are_independent(self):
         def row(index, start, end, status="ok", terminal=False, generation="a" * 32):
             counters = {"generation": generation, **dict.fromkeys(
