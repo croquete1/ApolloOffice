@@ -1280,7 +1280,12 @@ fn timeline_refs(rows: Vec<Value>) -> Result<Vec<Rf>, String> {
 }
 
 pub async fn refs(r: &str, n: i64) -> Result<Vec<Rf>, String> {
-    refs_with(r, n, |endpoint| async move { observed_api(&endpoint).await }).await
+    refs_with(
+        r,
+        n,
+        |endpoint| async move { observed_api(&endpoint).await },
+    )
+    .await
 }
 
 async fn refs_with<F, Fut>(repo: &str, number: i64, mut read: F) -> Result<Vec<Rf>, String>
@@ -1521,7 +1526,10 @@ async fn shared_observation_budget_limits_concurrent_scout_and_guard_and_recover
     assert_eq!(active.get(), 0);
     assert_eq!(slots.available_permits(), GH_READ_BATCH);
 
-    let held = slots.acquire_many((GH_READ_BATCH - 1) as u32).await.unwrap();
+    let held = slots
+        .acquire_many((GH_READ_BATCH - 1) as u32)
+        .await
+        .unwrap();
     let mut running = Box::pin(with_observation_slot(
         &slots,
         std::future::pending::<Result<(), String>>(),
