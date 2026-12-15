@@ -1316,9 +1316,9 @@ type IssueRefs = std::collections::BTreeMap<i64, Result<Vec<Rf>, String>>;
 // Limit read-only fan-out, including requests that internally paginate.
 // Wait for each group to finish; never detach work or overlap a group's
 // final inventory observation with the reads it is supposed to bracket.
-const GH_READ_BATCH: usize = 4;
+pub(crate) const GH_READ_BATCH: usize = 4;
 
-// The Scout and Guard may run simultaneously for several repositories.
+// The Scout, Guard and Watcher may run simultaneously for several repositories.
 // Share a budget at the transport boundary, not just within each batch.
 // Other gh callers retain their existing policy; this is not a global
 // GitHub rate limiter, nor a count of the HTTP requests inside gh.
@@ -1334,6 +1334,29 @@ async fn with_observation_slot<T>(
         .await
         .map_err(|_| "GitHub observation budget closed")?;
     read.await
+}
+
+pub(crate) async fn observed_pr_view(
+    repo: &str,
+    number: i64,
+    fields: &str,
+) -> Result<Value, String> {
+    with_observation_slot(
+        &GH_OBSERVATION_SLOTS,
+        ghj(
+            &[
+                "pr",
+                "view",
+                &number.to_string(),
+                "-R",
+                repo,
+                "--json",
+                fields,
+            ],
+            60,
+        ),
+    )
+    .await
 }
 
 async fn observed_api(endpoint: &str) -> Result<Vec<Value>, String> {
