@@ -65,7 +65,12 @@ jobs:
         run: |
           set -euo pipefail
           cargo install cargo-audit --version 0.23.0 --locked
-          cargo audit --version | grep -Fx 'cargo-audit 0.23.0'
+          # Query the installed executable's top-level version, not the
+          # cargo subcommand parser. Print it even when validation fails.
+          audit_bin="$CARGO_HOME/bin/cargo-audit"
+          audit_version="$("$audit_bin" --version)"
+          printf '%s\n' "$audit_version"
+          [[ "$audit_version" == 'cargo-audit 0.23.0' ]]
           cargo audit --deny warnings --ignore RUSTSEC-2026-0543
       - name: Clippy
         if: runner.os == 'Linux'
