@@ -283,8 +283,14 @@ fn bundle_ref_observation(out: &Out, reference: &str) -> R<Option<String>> {
     Err(X::Defer("Bundle ref observation unavailable or ambiguous".into()))
 }
 
-fn bundle_import_script(encoded: &str, src: &str, dst: &str, sha: &str) -> String {
-    let refspec = q(&format!("+{src}:{dst}"));
+fn bundle_import_script(
+    encoded: &str,
+    src: &str,
+    dst: &str,
+    sha: &str,
+    previous: Option<&str>,
+) -> String {
+    let previous = q(previous.unwrap_or("0000000000000000000000000000000000000000"));
     let head = q(&format!("{sha} {src}"));
     let src = q(src);
     let dst = q(dst);
@@ -299,8 +305,14 @@ trap 'rm -f -- "$_ao_bundle/transfer.bundle"; rmdir -- "$_ao_bundle"' EXIT
 base64 -d > "$_ao_bundle/transfer.bundle" <<'AO_BUNDLE_DATA'
 {encoded}
 AO_BUNDLE_DATA
-[ "$(git bundle list-heads "$_ao_bundle/transfer.bundle" {src})" = {head} ]
-git fetch -q --no-tags -- "$_ao_bundle/transfer.bundle" {refspec}
+_ao_heads=$(git bundle list-heads "$_ao_bundle/transfer.bundle")
+[ "$_ao_heads" = {head} ]
+git fetch -q --no-tags --no-write-fetch-head -- "$_ao_bundle/transfer.bundle" {src}
+git cat-file -e {expected}'^{{commit}}'
+_ao_sym=0
+git symbolic-ref -q {dst} >/dev/null 2>&1 || _ao_sym=$?
+[ "$_ao_sym" = 1 ]
+git update-ref --no-deref {dst} {expected} {previous}
 [ "$(git rev-parse --verify {dst})" = {expected} ]
 )"#
     )
@@ -319,7 +331,8 @@ if [ -z "$TMPDIR" ]; then TMPDIR=/tmp; fi
 _ao_bundle=$(mktemp -d "$TMPDIR/ao-bundle.XXXXXXXX")
 trap 'rm -f -- "$_ao_bundle/transfer.bundle"; rmdir -- "$_ao_bundle"' EXIT
 git bundle create -q "$_ao_bundle/transfer.bundle" {reference} {exclude}
-[ "$(git bundle list-heads "$_ao_bundle/transfer.bundle" {reference})" = {expected} ]
+_ao_heads=$(git bundle list-heads "$_ao_bundle/transfer.bundle")
+[ "$_ao_heads" = {expected} ]
 base64 < "$_ao_bundle/transfer.bundle" | tr -d '\n\r'
 )"#
     )
@@ -330,7 +343,10 @@ async fn ship(a: &Ax, j: &Job, src: &str, dst: &str) -> R<()> {
     let observed = x(
         a,
         j,
-        &format!("git for-each-ref '--format=%(refname) %(objectname)' -- {}", q(dst)),
+        &format!(
+            "git symbolic-ref -q {0} >/dev/null 2>&1; [ $? = 1 ] && git for-each-ref '--format=%(refname) %(objectname)' -- {0}",
+            q(dst)
+        ),
         60,
     )
     .await;
@@ -362,7 +378,13 @@ async fn ship(a: &Ax, j: &Job, src: &str, dst: &str) -> R<()> {
     let b = base64::engine::general_purpose::STANDARD
         .encode(std::fs::read(&spool.file).map_err(|e| X::E(e.to_string()))?);
     kill(a, j)?;
-    let receipt = x(a, j, &bundle_import_script(&b, src, dst, &tg), 1800).await;
+    let receipt = x(
+        a,
+        j,
+        &bundle_import_script(&b, src, dst, &tg, have.as_deref()),
+        1800,
+    )
+    .await;
     if receipt.c != 0 {
         return Err(X::Defer("Bundle transfer or exact destination confirmation failed; reconcile before retry".into()));
     }
@@ -6676,6 +6698,20 @@ async fn submit(a: &Ax, j: &mut Job) -> R<(String, i64)> {
         if std::fs::write(&spool.file, b).is_err() {
             continue;
         }
+        // The worker is not the authority for the received bytes. Validate
+        // the locally decoded bundle before it may change the mirror ref.
+        let heads = lg(
+            a,
+            &j.repo,
+            &["bundle", "list-heads", bfs],
+            false,
+            60,
+        )
+        .await;
+        if heads.c != 0 || heads.o.trim() != format!("{sha} {source}") {
+            continue;
+        }
+        kill(a, j)?;
         let f = lg(
             a,
             &j.repo,

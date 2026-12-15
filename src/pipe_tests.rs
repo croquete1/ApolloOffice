@@ -6760,11 +6760,33 @@ else:
         assert!(output.status.success());
         let encoded = String::from_utf8(output.stdout).unwrap();
         let wrong = "b".repeat(40);
-        assert!(!bash(&target, &bundle_import_script(&encoded, "refs/ao/in/1", "refs/ao/dst/1", &wrong)).status.success());
+        assert!(!bash(&target, &bundle_import_script(&encoded, "refs/ao/in/1", "refs/ao/dst/1", &wrong, None)).status.success());
         assert!(!bash(&target, "git rev-parse --verify refs/ao/dst/1").status.success());
-        assert!(!bash(&target, &bundle_import_script("!invalid!", "refs/ao/in/1", "refs/ao/dst/1", &sha)).status.success());
-        assert!(bash(&target, &bundle_import_script(&encoded, "refs/ao/in/1", "refs/ao/dst/1", &sha)).status.success());
+        assert!(!bash(&target, &bundle_import_script("!invalid!", "refs/ao/in/1", "refs/ao/dst/1", &sha, None)).status.success());
+        assert!(bash(&target, &bundle_import_script(&encoded, "refs/ao/in/1", "refs/ao/dst/1", &sha, None)).status.success());
         assert!(!bash(&source, &bundle_export_script("refs/ao/in/1", &wrong, None)).status.success());
+        let next = bash(&source, "git -c user.name=Fixture -c user.email=fixture@example.invalid commit --allow-empty -qm second && git update-ref refs/ao/in/1 HEAD && git rev-parse HEAD");
+        assert!(next.status.success());
+        let next = String::from_utf8(next.stdout).unwrap().trim().to_string();
+        let delta = bash(
+            &source,
+            &bundle_export_script("refs/ao/in/1", &next, Some(&sha)),
+        );
+        assert!(delta.status.success());
+        let delta = String::from_utf8(delta.stdout).unwrap();
+        // Another operation owns the destination now; a stale absence
+        // observation must not overwrite it, even with a valid bundle.
+        assert!(!bash(&target, &bundle_import_script(&delta, "refs/ao/in/1", "refs/ao/dst/1", &next, None)).status.success());
+        let observed = bash(&target, "git rev-parse refs/ao/dst/1");
+        assert_eq!(String::from_utf8(observed.stdout).unwrap().trim(), sha);
+        assert!(bash(&target, &bundle_import_script(&delta, "refs/ao/in/1", "refs/ao/dst/1", &next, Some(&sha))).status.success());
+        let observed = bash(&target, "git rev-parse refs/ao/dst/1");
+        assert_eq!(String::from_utf8(observed.stdout).unwrap().trim(), next);
+        // A dangling symbolic ref is not equivalent to absence.
+        assert!(bash(&target, "git symbolic-ref refs/ao/symbolic refs/ao/missing").status.success());
+        assert!(!bash(&target, &bundle_import_script(&encoded, "refs/ao/in/1", "refs/ao/symbolic", &sha, None)).status.success());
+        let observed = bash(&target, "git symbolic-ref refs/ao/symbolic");
+        assert_eq!(String::from_utf8(observed.stdout).unwrap().trim(), "refs/ao/missing");
         assert_eq!(std::fs::read_to_string(&sentinel).unwrap(), "preserve");
         assert!(!std::fs::read_dir(&root).unwrap().any(|entry| entry.unwrap().file_name().to_string_lossy().starts_with("ao-bundle.")));
     }
