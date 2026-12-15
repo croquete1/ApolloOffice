@@ -9079,6 +9079,33 @@ fn pick_inventory(a: &Ax) -> rusqlite::Result<Vec<Value>> {
     a.db.try_all(PICK_INVENTORY, pa![])
 }
 
+// The real picker only needs candidates whose persisted retry/dependency
+// gates allow admission at the start of this sweep. Exclude blocked rows
+// before decoding their full JSON or calculating historical fairness. The
+// dashboard continues to observe the entire inventory, including blockers.
+// This is a negative-only preselection: newly eligible rows are reconsidered
+// on the next sweep. Every selected row still passes schedule_eligible and
+// the final transactional admission, including changes during remote I/O.
+const PICK_ADMISSION_INVENTORY: &str = "with candidates as materialized (
+        select j.id,j.repo from jobs j left join job_schedule s on s.job=j.id
+        where j.st in ('ready','submit') and typeof(j.repo)='text'
+        and coalesce(s.retry_after,0)<=?1
+        and not exists(select 1 from job_dependencies dep
+            where dep.job=j.id and not exists(select 1 from jobs prior join prs p
+                on p.repo=prior.repo and p.num=prior.pr
+                where prior.id=dep.prerequisite and prior.st='done' and p.st='merged'))),
+        active_repos as (select distinct repo from candidates),
+        repo_history as materialized (select active.repo,(select max(hist.admitted_at) from job_schedule hist join jobs previous on previous.id=hist.job where previous.repo=active.repo) last_admitted from active_repos active)
+        select j.*,s.manual_priority,coalesce(s.retry_after,0) retry_after,coalesce(s.retry_reason,'') retry_reason,
+        coalesce(h.last_admitted,0) repo_last_admitted
+        from candidates candidate join jobs j on j.id=candidate.id
+        left join job_schedule s on s.job=j.id left join repo_history h on h.repo=j.repo
+        order by j.id";
+
+fn pick_admission_inventory(a: &Ax, at: i64) -> rusqlite::Result<Vec<Value>> {
+    a.db.try_all(PICK_ADMISSION_INVENTORY, pa![at])
+}
+
 /// The scheduler's order, shared by `pick` and the read-only queue view.
 fn pick_order(a: &Ax, c: &mut [Value], at: i64) {
     // Snapshot active counts once; do not scan the reservation set for each
@@ -9306,7 +9333,8 @@ where
     if a.drain.load(std::sync::atomic::Ordering::Relaxed) {
         return None;
     }
-    let mut c = match pick_inventory(a) {
+    let at = now();
+    let mut c = match pick_admission_inventory(a, at) {
         Ok(rows)=>rows,
         Err(error)=>{ eprintln!("scheduler inventory unavailable: {error}"); return None; }
     };
