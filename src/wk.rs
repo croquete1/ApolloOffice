@@ -879,7 +879,10 @@ async fn scout1_with(a: &Ax, me: &str, io: &impl ScoutIo) -> R<()> {
                 );
                 continue;
             }
-            match local.remove(&n).unwrap_or(Err(rusqlite::Error::InvalidQuery)) {
+            match local
+                .remove(&n)
+                .unwrap_or(Err(rusqlite::Error::InvalidQuery))
+            {
                 Ok(true) => {}
                 Ok(false) => continue,
                 Err(error) => {
@@ -4110,14 +4113,29 @@ mod t {
             if num % 3 == 0 {
                 a.db.jnew("o/r", num, "fix", "", "", "ready", "", json!({}), None, 0.0);
             } else if num % 3 == 1 {
-                a.db.jnew("o/r", num, "fix", "", "", "drop", "", json!({"source_updated_at":old}), None, 0.0);
+                a.db.jnew(
+                    "o/r",
+                    num,
+                    "fix",
+                    "",
+                    "",
+                    "drop",
+                    "",
+                    json!({"source_updated_at":old}),
+                    None,
+                    0.0,
+                );
             }
             if num % 5 == 0 {
-                a.db.run("insert into seen(repo,num,upd,why) values('o/r',?,?,?)",
-                         pa![num, new, SCOUT_RELATED_PR]);
+                a.db.run(
+                    "insert into seen(repo,num,upd,why) values('o/r',?,?,?)",
+                    pa![num, new, SCOUT_RELATED_PR],
+                );
             } else if num % 7 == 0 {
-                a.db.run("insert into seen(repo,num,upd,why) values('o/r',?,?,?)",
-                         pa![num, new, "permanent"]);
+                a.db.run(
+                    "insert into seen(repo,num,upd,why) values('o/r',?,?,?)",
+                    pa![num, new, "permanent"],
+                );
             }
         }
         let decisions = scout_local_candidates(&a, "o/r", &issues).unwrap();
@@ -4131,7 +4149,10 @@ mod t {
             );
         }
         a.db.run("update jobs set d='{' where repo='o/r' and num=1", pa![]);
-        a.db.run("update jobs set d=cast(x'ff' as text) where repo='o/r' and num=3", pa![]);
+        a.db.run(
+            "update jobs set d=cast(x'ff' as text) where repo='o/r' and num=3",
+            pa![],
+        );
         let decisions = scout_local_candidates(&a, "o/r", &issues).unwrap();
         assert!(decisions[&1].is_err());
         assert!(decisions[&3].is_err());
@@ -4140,7 +4161,9 @@ mod t {
         let mut invalid = issues.clone();
         invalid.push(issues[0].clone());
         assert!(scout_local_candidates(&a, "o/r", &invalid).is_err());
-        assert!(scout_local_candidates(&a, "o/r", &[issues[0].clone(), issues[0].clone()]).is_err());
+        assert!(
+            scout_local_candidates(&a, "o/r", &[issues[0].clone(), issues[0].clone()]).is_err()
+        );
         a.db.run("drop table seen", pa![]);
         assert!(scout_local_candidates(&a, "o/r", &issues).is_err());
     }
