@@ -331,6 +331,47 @@ def ledger_fingerprint(db, *, seeded_fields_only=False, include_cost=False):
     return fingerprint.hexdigest()
 
 
+def fixture_controls(db, groups):
+    row = db.execute("select v from kv where k='hold'").fetchone()
+    if row is None or loads(row[0]) != dict.fromkeys(ROLES, True):
+        raise RuntimeError("fixture worker holds changed")
+    if db.execute("select count(*) from hs where on_ is null or on_!=0").fetchone() != (0,):
+        raise RuntimeError("fixture host enabled")
+    enabled = [row[0] for row in db.execute("select full from rp where on_=1 order by full")]
+    if enabled != sorted(groups):
+        raise RuntimeError("fixture enabled repositories changed")
+
+
+def check_live_holds(payload):
+    workers = payload.get("w")
+    if not isinstance(workers, dict) or any(
+            not isinstance(workers.get(role), dict)
+            or workers[role].get("hold") is not True
+            or "job" not in workers[role] or workers[role]["job"] is not None
+            for role in ROLES):
+        raise RuntimeError("fixture live worker holds or admissions changed")
+
+
+def write_fixture_gh(root):
+    fake = root / "gh"
+    # Permit the two read-only startup probes with their actual argument
+    # shapes. Record every other invocation without retaining its arguments.
+    fake.write_text(
+        "#!/bin/sh\n"
+        "if [ \"$#\" -eq 2 ] && [ \"$1\" = api ] && [ \"$2\" = user ]; then\n"
+        "  echo '{\"login\":\"tester\",\"id\":1}'\n"
+        "elif [ \"$#\" -eq 4 ] && [ \"$1\" = api ] && [ \"$2\" = rate_limit ] "
+        "&& [ \"$3\" = --jq ] && [ \"$4\" = .rate.remaining ]; then\n"
+        "  echo 5000\n"
+        "else\n"
+        "  printf '%s\\n' unexpected >> \"$0.unexpected\"\n"
+        "  exit 99\n"
+        "fi\n"
+    )
+    fake.chmod(0o700)
+    return fake
+
+
 def run_fixture(source, *, jobs, history, cost_rows, repos, samples, day, at,
                 include_cost=False, dashboard_rows=0):
     paths = (*PATHS, COST_PATH) if include_cost else PATHS
@@ -342,8 +383,10 @@ def run_fixture(source, *, jobs, history, cost_rows, repos, samples, day, at,
         if path == COST_PATH:
             return semantic_cost(payload, jobs, expected_costs)
         signature = semantic_queue(path, payload, jobs)
-        if path == "/api/state" and expected_dash is not None:
-            signature = hashlib.sha256((signature + semantic_dashboard(payload, expected_dash)).encode()).hexdigest()
+        if path == "/api/state":
+            check_live_holds(payload)
+            if expected_dash is not None:
+                signature = hashlib.sha256((signature + semantic_dashboard(payload, expected_dash)).encode()).hexdigest()
         return signature
 
     # Reuse the repository's isolated process and child-cleanup harness.
@@ -357,12 +400,7 @@ def run_fixture(source, *, jobs, history, cost_rows, repos, samples, day, at,
         stage_binary(source, binary)
         binary_hash = digest(binary)
         (root / "home").mkdir()
-        fake = root / "gh"
-        fake.write_text("#!/bin/sh\ncase \"$1 $2\" in\n"
-                        " 'api user') echo '{\"login\":\"tester\",\"id\":1}';;\n"
-                        " 'api rate_limit') echo 5000;;\n"
-                        " *) exit 99;;\nesac\n")
-        fake.chmod(0o700)
+        fake = write_fixture_gh(root)
         env = {"PATH": "/usr/bin:/bin", "HOME": str(root / "home"), "TZ": "UTC",
                "APOLLO_OFFICE_GH": str(fake), "APOLLO_OFFICE_CLAUDE": "/bin/false",
                "APOLLO_OFFICE_CODEX": "/bin/false", "APOLLO_OFFICE_OPENCODE": "/bin/false"}
@@ -373,6 +411,7 @@ def run_fixture(source, *, jobs, history, cost_rows, repos, samples, day, at,
             if include_cost:
                 seed_cost_history(db, jobs, history, repos, at)
             seed_dashboard(db, groups, at)
+            fixture_controls(db, groups)
             before_ledger = ledger_fingerprint(db, include_cost=include_cost)
             seed_hash = ledger_fingerprint(db, seeded_fields_only=True, include_cost=include_cost)
             before_dashboard = dashboard_ledger(db) if groups else None
@@ -409,9 +448,12 @@ def run_fixture(source, *, jobs, history, cost_rows, repos, samples, day, at,
                                        ("body_bytes", size)):
                         observations[path][key].append(value)
             memory = memory_kib(process.pid)
+        if fake.with_suffix(".unexpected").exists():
+            raise RuntimeError("fixture attempted an unexpected GitHub operation")
         if datetime.now(timezone.utc).date().isoformat() != day:
             raise RuntimeError("benchmark crossed UTC midnight")
         with closing(db_connection(root)) as db:
+            fixture_controls(db, groups)
             counts = dict(db.execute("select st,count(*) from jobs group by st"))
             expected = {"ready": jobs, **({"done": history} if history else {})}
             if counts != expected or db.execute("select count(*) from cost").fetchone() != (cost_rows,):

@@ -3,14 +3,19 @@ import http.client
 import json
 import socketserver
 import sqlite3
+import os
+import subprocess
+import tempfile
+from pathlib import Path
 import threading
 import unittest
 from contextlib import closing
 
 from benchmark_queue import (
-    DAY, PATHS, benchmark, compare, cpu_ticks, dashboard_fixture, dashboard_ledger,
-    expected_cost_history, expected_dashboard, ledger_fingerprint, request, seed_cost_history,
-    seed_dashboard, semantic_cost, semantic_dashboard, semantic_queue, summarize,
+    DAY, PATHS, ROLES, benchmark, check_live_holds, compare, cpu_ticks, dashboard_fixture,
+    dashboard_ledger, expected_cost_history, expected_dashboard, fixture_controls,
+    ledger_fingerprint, request, seed_cost_history, seed_dashboard, semantic_cost,
+    semantic_dashboard, semantic_queue, summarize, write_fixture_gh,
 )
 
 
@@ -293,6 +298,54 @@ class QueueBenchmarkTests(unittest.TestCase):
             benchmark(None, history=5, include_cost=True)
         with self.assertRaisesRegex(ValueError, "cost history requires"):
             benchmark(None, history=10, cost_rows=9, include_cost=True)
+
+    def test_fixture_controls_reject_live_and_durable_admission_changes(self):
+        live = {"w": {role: {"hold": True, "job": None} for role in ROLES}}
+        check_live_holds(live)
+        for role in ROLES:
+            for field, value in (("hold", False), ("hold", 1), ("job", 1)):
+                bad = copy.deepcopy(live)
+                bad["w"][role][field] = value
+                with self.assertRaises(RuntimeError):
+                    check_live_holds(bad)
+            bad = copy.deepcopy(live)
+            del bad["w"][role]["job"]
+            with self.assertRaises(RuntimeError):
+                check_live_holds(bad)
+        with closing(sqlite3.connect(":memory:")) as db:
+            db.executescript("create table kv(k text primary key,v text);"
+                             "create table hs(on_ int); create table rp(full text,on_ int);"
+                             "insert into hs values(0);"
+                             "insert into rp values('disabled',0),('enabled',1);")
+            db.execute("insert into kv values('hold',?)", (json.dumps(dict.fromkeys(ROLES, True)),))
+            fixture_controls(db, {"enabled": []})
+            for sql in ("delete from kv", "update hs set on_=1",
+                        "update rp set on_=1 where full='disabled'",
+                        "update rp set on_=0 where full='enabled'"):
+                db.execute("savepoint mutation")
+                db.execute(sql)
+                with self.assertRaises(RuntimeError):
+                    fixture_controls(db, {"enabled": []})
+                db.execute("rollback to mutation")
+                db.execute("release mutation")
+            fixture_controls(db, {"enabled": []})
+
+    @unittest.skipUnless(os.name == "posix" and Path("/bin/sh").is_file(), "POSIX benchmark harness")
+    def test_fixture_gh_allows_only_read_only_probes_and_records_other_calls(self):
+        with tempfile.TemporaryDirectory() as directory:
+            fake = write_fixture_gh(Path(directory))
+            for args, expected in ((["api", "user"], '{"login":"tester","id":1}'),
+                                   (["api", "rate_limit", "--jq", ".rate.remaining"], "5000")):
+                result = subprocess.run([str(fake), *args], capture_output=True, text=True, check=True)
+                self.assertEqual(result.stdout.strip(), expected)
+            marker = fake.with_suffix(".unexpected")
+            self.assertFalse(marker.exists())
+            for args in (["api", "user", "--method", "POST"],
+                         ["api", "rate_limit", "--jq", "unexpected"],
+                         ["pr", "merge", "private"], ["api", "user", "--paginate"]):
+                result = subprocess.run([str(fake), *args], capture_output=True, text=True)
+                self.assertEqual(result.returncode, 99)
+            self.assertEqual(marker.read_text().splitlines(), ["unexpected"] * 4)
 
     def test_dashboard_fixture_exercises_full_counts_and_bounded_previews(self):
         for rows, repos in ((1, 1), (39, 2), (40, 3), (41, 3), (79, 2),
