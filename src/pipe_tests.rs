@@ -6197,6 +6197,48 @@ else:
     }
 
     #[test]
+    fn named_results_reject_nonexecution_and_unrelated_failures() {
+        let names = vec!["suite::case".to_string()];
+        let red = "test suite::case ... FAILED";
+        let green = "test suite::case ... ok";
+        for report in [
+            "ok 1 - suite::case # SKIP unavailable",
+            "ok 1 - suite::case # TODO implement",
+            "suite::case XPASS",
+            "suite::case not passed",
+            "suite::case pending success",
+            "suite::case cancelled ok",
+            "✖ suite::case ok",
+        ] {
+            assert!(!judge(&names, 101, red, 0, report).is_empty());
+            assert!(!judgef(&names, 101, "error[E0425]: cannot find", 0, report).is_empty());
+            assert!(!judgeopt(&names, 0, green, 0, report).is_empty());
+        }
+        assert!(!passing_check_line("ok 1 - skip # SKIP", "skip"));
+        assert!(!passing_check_line("ok 1 - todo # TODO", "todo"));
+        for report in [
+            "suite::case discovered\nother FAILED",
+            "test suite::case ... ok\ntest other ... FAILED",
+            "test suite::case_extra ... FAILED",
+            "not ok 1 - suite::case # TODO expected failure",
+            "suite::case no failure",
+        ] {
+            assert!(!judge(&names, 1, report, 0, green).is_empty());
+        }
+        for report in [
+            "test suite::case ... FAILED",
+            "FAILED suite::case - assert 1 == 2",
+            "--- FAIL: suite::case (0.00s)",
+            "✕ suite::case",
+            "✖ suite::case (1.279553ms)",
+            "not ok 1 - suite::case",
+            "suite::case java.lang.AssertionError: values differ",
+        ] {
+            assert!(judge(&names, 1, report, 0, green).is_empty(), "{report}");
+        }
+    }
+
+    #[test]
     fn regression_and_feature_require_positive_green_evidence_for_every_named_test() {
         let names = vec!["suite::one".to_string(), "suite::two".to_string()];
         let red = "test suite::one ... FAILED";
@@ -8966,6 +9008,8 @@ print(json.dumps({"type":"turn.completed","usage":{"input_tokens":10,"output_tok
         for (report, accepted) in [
             ("sum discovered", false),
             ("sum ignored", false),
+            ("ok 1 - sum # SKIP unavailable", false),
+            ("ok 1 - sum # TODO expected", false),
             ("ok 1 - sum_extra", false),
             ("ok 1 - other\nsum", false),
             ("ok 1 - sum", true),
@@ -9007,6 +9051,36 @@ print(json.dumps({"type":"turn.completed","usage":{"input_tokens":10,"output_tok
                 assert_eq!(head_sha(&repo), red, "{report}: GREEN must not commit");
                 assert_eq!(count_above(&repo, &base), "1");
             }
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn staged_red_rejects_named_discovery_or_unrelated_failure_before_commit() {
+        for report in [
+            "sum discovered\nnot ok 1 - other",
+            "ok 1 - sum\nnot ok 2 - other",
+            "not ok 1 - sum_extra",
+            "not ok 1 - sum # TODO expected",
+        ] {
+            let (a, id, dd, repo) = staged_fixture();
+            let _cleanup = TempDirGuard::new(dd);
+            let mut job = a.db.jg(id).unwrap();
+            let base = job.s("base");
+            let script = format!("printf '%s\\n' {}\nexit 1\n", q(report));
+            std::fs::write(repo.join("t/sum_test.sh"), script).unwrap();
+            let feedback = red_fixture_commit(
+                &a,
+                &mut job,
+                "bash t/run.sh",
+                &["sum".to_string()],
+                "t",
+            )
+            .await
+            .unwrap();
+            assert!(feedback.as_deref().is_some_and(|s| s.contains("appears failing")));
+            assert_eq!(head_sha(&repo), base);
+            assert!(a.db.jg(id).unwrap().d["red_output"].is_null());
         }
     }
 
