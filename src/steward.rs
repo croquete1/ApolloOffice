@@ -3055,11 +3055,8 @@ mod tests {
             let mut prs: Vec<_> = (0..160)
                 .map(|i| {
                     let number = if i % 17 == 0 { 0 } else { i + 1 };
-                    let mut pr = sample(
-                        number,
-                        &format!("src/unique-{i}.rs"),
-                        &format!("{}", i / 2),
-                    );
+                    let mut pr =
+                        sample(number, &format!("src/unique-{i}.rs"), &format!("{}", i / 2));
                     match mode {
                         1 => {
                             pr["files"] = json!([

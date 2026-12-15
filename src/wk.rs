@@ -234,6 +234,64 @@ fn issue_age_key(issue: &Value) -> i64 {
         .unwrap_or(i64::MAX)
 }
 
+// Priority normalization and RFC3339 parsing are more expensive than
+// comparing integer keys. Compute the key at most once per candidate and
+// retain the same stable ordering, including equal or missing keys.
+fn sort_scout_candidates(issues: &mut [Value]) {
+    issues.sort_by_cached_key(|issue| {
+        (
+            issue_priority(issue),
+            issue_age_key(issue),
+            issue["number"].as_i64().unwrap_or(i64::MAX),
+        )
+    });
+}
+
+#[cfg(test)]
+#[test]
+fn scout_cached_order_preserves_priority_age_number_and_ties() {
+    let mut issues = vec![
+        json!({"tag":"tie-first","number":7,"createdAt":"2026-01-02T00:00:00Z"}),
+        json!({"tag":"low","number":1,"labels":[{"name":"P3"}]}),
+        json!({"tag":"invalid-date","number":1,"createdAt":"invalid",
+               "updatedAt":"2026-01-01T00:00:00Z"}),
+        json!({"tag":"high","number":2,"labels":[{"name":" PRIORITY:HIGH "}]}),
+        json!({"tag":"tie-second","number":7,"createdAt":"2026-01-02T01:00:00+01:00"}),
+        json!({"tag":"smaller-number","number":3,"createdAt":"2026-01-02T00:00:00Z"}),
+        json!({"tag":"fallback","number":8,"updatedAt":"2026-01-01T00:00:00Z"}),
+        json!({"tag":"critical","number":9,"labels":[{"name":"low"},{"name":"P0"}]}),
+        json!({"tag":"missing-number","createdAt":"2026-01-02T00:00:00Z"}),
+    ];
+    let mut reference = issues.clone();
+    reference.sort_by_key(|issue| {
+        (
+            issue_priority(issue),
+            issue_age_key(issue),
+            issue["number"].as_i64().unwrap_or(i64::MAX),
+        )
+    });
+    sort_scout_candidates(&mut issues);
+    assert_eq!(issues, reference);
+    let tags: Vec<&str> = issues
+        .iter()
+        .map(|issue| issue["tag"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        tags,
+        [
+            "critical",
+            "high",
+            "fallback",
+            "smaller-number",
+            "tie-first",
+            "tie-second",
+            "missing-number",
+            "invalid-date",
+            "low",
+        ]
+    );
+}
+
 fn issue_updated_at(value: &str) -> Option<i64> {
     chrono::DateTime::parse_from_rfc3339(value)
         .ok()
@@ -921,13 +979,7 @@ async fn scout1_with(a: &Ax, me: &str, io: &impl ScoutIo) -> R<()> {
             }
             nw.push(i);
         }
-        nw.sort_by_key(|issue| {
-            (
-                issue_priority(issue),
-                issue_age_key(issue),
-                issue["number"].as_i64().unwrap_or(i64::MAX),
-            )
-        });
+        sort_scout_candidates(&mut nw);
         if !nw.is_empty() {
             a.say("scout", &format!("{r}: {} new issues", nw.len()), None);
         }
