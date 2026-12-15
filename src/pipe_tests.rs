@@ -6043,6 +6043,63 @@ else:
     }
 
     #[test]
+    fn regression_receipt_rejects_transport_and_infrastructure_as_red() {
+        let nonce = "attempt";
+        for (transport, output) in [
+            (255, "named test FAILED\n[ci-exit:attempt:1]"),
+            (0, "named test FAILED\n[exit 1]"),
+            (0, "named test FAILED\n[ci-exit:old:1]"),
+            (0, "named test FAILED\n[ci-exit:attempt:124]"),
+            (0, "named test FAILED\n[ci-exit:attempt:127]"),
+            (0, "named test FAILED\n[ci-exit:attempt:137]"),
+            (0, "named test FAILED\nNo space left on device\n[ci-exit:attempt:1]"),
+            (0, "named test FAILED\n[ci-exit:attempt:1]\ncleanup failed"),
+        ] {
+            let r = Out {
+                c: transport,
+                o: output.into(),
+                ..Default::default()
+            };
+            assert!(matches!(verification_run_result(r, nonce), Err(X::Defer(_))));
+        }
+        for exit in [0, 1, 101] {
+            let r = Out {
+                c: 0,
+                o: format!("named test\n[ci-exit:attempt:{exit}]"),
+                ..Default::default()
+            };
+            assert_eq!(verification_run_result(r, nonce).unwrap().0, exit);
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn regression_runner_requires_cleanup_and_defers_inconclusive_results() {
+        let (a, id, dd, repo) = staged_fixture();
+        let j = a.db.jg(id).unwrap();
+        let red = run_t(&a, &j, "HEAD", "echo 'named test FAILED'; exit 1", &[]).await;
+        let green = run_t(&a, &j, "HEAD", "echo 'named test ok'; exit 0", &[]).await;
+        let missing = run_t(&a, &j, "missing-verification-ref", "exit 0", &[]).await;
+        let timeout = run_wt(&a, &j, "echo 'named test FAILED'; exit 124").await;
+        let cleanup = run_t(
+            &a,
+            &j,
+            "HEAD",
+            "touch .git/index.lock; echo 'named test ok'; exit 0",
+            &[],
+        )
+        .await;
+        let lock_exists = repo.join(".git/index.lock").exists();
+        std::fs::remove_dir_all(&dd).unwrap();
+        assert_eq!(red.unwrap().0, 1);
+        assert_eq!(green.unwrap().0, 0);
+        assert!(matches!(missing, Err(X::Defer(_))));
+        assert!(matches!(timeout, Err(X::Defer(_))));
+        assert!(lock_exists, "test must exercise the actual cleanup failure");
+        assert!(matches!(cleanup, Err(X::Defer(_))));
+    }
+
+    #[test]
     fn ci_result_requires_successful_transport_and_matching_attempt_trailer() {
         let nonce = "attempt";
         let (exit, output) = ci_run_result(0, "test ok\n[ci-exit:attempt:0]\n".into(), nonce);
@@ -6124,7 +6181,7 @@ else:
             0,
             "test other ... ok"
         )
-        .contains("None of the named"));
+        .contains("Named regression checks"));
         assert!(judgef(
             &ts,
             101,
@@ -6137,6 +6194,26 @@ else:
         assert!(
             judgef(&ts, 101, "test m::t_empty ... FAILED", 1, "boom").contains("with the feature")
         );
+    }
+
+    #[test]
+    fn regression_and_feature_require_positive_green_evidence_for_every_named_test() {
+        let names = vec!["suite::one".to_string(), "suite::two".to_string()];
+        let red = "test suite::one ... FAILED";
+        let feature_red = "error[E0425]: cannot find function";
+        let green = "test suite::one ... ok\ntest suite::two ... ok";
+        assert!(judge(&names, 101, red, 0, green).is_empty());
+        assert!(judgef(&names, 101, feature_red, 0, green).is_empty());
+        for invalid in [
+            "running 0 tests",
+            "test suite::one ... ok",
+            "test suite::one ... ok\ntest suite::two ... ignored",
+            "test suite::one ... ok\ntest suite::two_extra ... ok",
+            "test suite::one ... ok\ntest suite::two discovered",
+        ] {
+            assert!(!judge(&names, 101, red, 0, invalid).is_empty());
+            assert!(!judgef(&names, 101, feature_red, 0, invalid).is_empty());
+        }
     }
 
     #[test]
@@ -7445,6 +7522,8 @@ print(json.dumps({"type":"turn.completed","usage":{"input_tokens":10,"output_tok
         assert!(barrier_result.is_ok(), "barrier task failed: {barrier_result:?}");
         assert!(cleanup_a.is_ok(), "fixture A cleanup failed: {cleanup_a:?}");
         assert!(cleanup_b.is_ok(), "fixture B cleanup failed: {cleanup_b:?}");
+        let result_a = result_a.unwrap();
+        let result_b = result_b.unwrap();
         assert_eq!(result_a.0, 0, "{}", result_a.1);
         assert_eq!(result_b.0, 0, "{}", result_b.1);
         assert!(result_a.1.contains("APOLLO_STAGED_LOG_A"), "{}", result_a.1);
@@ -8161,6 +8240,33 @@ print(json.dumps({"type": "turn.completed", "usage": {"input_tokens": 1, "output
     async fn red_fixture_commit(a: &Ax, job: &mut Job, tc: &str, tests: &[String], title: &str) -> R<Option<String>> {
         persist_red_precommit(&a.db, job, "staged_red", json!({"test_cmd":tc,"tests":tests,"title":title,"stage":"pending"})).unwrap();
         red_commit(a, job, tc, tests, title).await
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn staged_red_timeout_never_creates_commit_or_evidence() {
+        let (a, id, dd, repo) = staged_fixture();
+        let _cleanup = TempDirGuard::new(dd);
+        let mut job = a.db.jg(id).unwrap();
+        let base = job.s("base");
+        let tc = "bash t/sum_test.sh";
+        let tests = vec!["sum".to_string()];
+        let path = repo.join("t/sum_test.sh");
+        std::fs::write(&path, "echo 'not ok 1 - sum'; exit 124\n").unwrap();
+        let failed = red_fixture_commit(&a, &mut job, tc, &tests, "t").await;
+        assert!(matches!(failed, Err(X::Defer(_))));
+        assert_eq!(head_sha(&repo), base);
+        assert!(a.db.jg(id).unwrap().d["red_output"].is_null());
+        assert_eq!(a.db.jg(id).unwrap().d["staged_red"]["stage"], "pending");
+
+        // Same reserved job and command, now a genuine behavioural failure.
+        std::fs::write(&path, RED_FAIL).unwrap();
+        assert!(red_commit(&a, &mut job, tc, &tests, "t")
+            .await
+            .unwrap()
+            .is_none());
+        assert_ne!(head_sha(&repo), base);
+        assert!(a.db.jg(id).unwrap().d["red_output"].is_string());
     }
 
     #[cfg(unix)]
