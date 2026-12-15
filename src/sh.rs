@@ -224,7 +224,48 @@ pub async fn run(p: &str, a: &[String], r: Rq<'_>) -> Out {
 
 // The boolean is set only by a successful OS spawn, never inferred from stderr.
 pub(crate) async fn run_with_spawn(p: &str, a: &[String], r: Rq<'_>) -> (Out, bool) {
-    run_with_spawn_priority(p, a, r, false).await
+    run_with_spawn_priority(p, a, r, false, false).await
+}
+
+// Worker logs retain their lossy/tail semantics. Remote structured receipts
+// require a complete, valid UTF-8 stream, not a reconstructed prefix.
+async fn read_stdout(
+    mut reader: impl tokio::io::AsyncBufRead + Unpin,
+    line: Option<&(dyn Fn(&str) + Send + Sync)>,
+    keep: bool,
+    strict: bool,
+) -> Result<String, &'static str> {
+    let mut output = String::new();
+    let mut bytes = Vec::new();
+    loop {
+        bytes.clear();
+        match reader.read_until(b'\n', &mut bytes).await {
+            Ok(0) => break,
+            Err(_) if strict => return Err("GitHub stdout read failed"),
+            Err(_) => break,
+            Ok(_) => {
+                let text = if strict {
+                    std::borrow::Cow::Borrowed(
+                        std::str::from_utf8(&bytes).map_err(|_| "GitHub stdout is not UTF-8")?,
+                    )
+                } else {
+                    String::from_utf8_lossy(&bytes)
+                };
+                if let Some(callback) = line {
+                    callback(text.trim_end());
+                }
+                output.push_str(&text);
+                if !keep && output.len() > MAXO * 2 {
+                    let mut offset = output.len() - MAXO;
+                    while !output.is_char_boundary(offset) {
+                        offset += 1;
+                    }
+                    output = output.split_off(offset);
+                }
+            }
+        }
+    }
+    Ok(output)
 }
 
 async fn run_with_spawn_priority(
@@ -232,6 +273,7 @@ async fn run_with_spawn_priority(
     a: &[String],
     r: Rq<'_>,
     low_priority: bool,
+    strict_stdout: bool,
 ) -> (Out, bool) {
     let mut c = cmd(p, a);
     #[cfg(windows)]
@@ -325,32 +367,7 @@ async fn run_with_spawn_priority(
     let mut se = ch.stderr.take().unwrap();
     let ln = r.ln;
     let kp = r.keep;
-    let rd = async move {
-        let mut o = String::new();
-        let mut l = BufReader::new(so);
-        let mut b = Vec::new();
-        loop {
-            b.clear();
-            match l.read_until(b'\n', &mut b).await {
-                Ok(0) | Err(_) => break,
-                Ok(_) => {
-                    let s = String::from_utf8_lossy(&b);
-                    if let Some(f) = ln {
-                        f(s.trim_end());
-                    }
-                    o.push_str(&s);
-                    if !kp && o.len() > MAXO * 2 {
-                        let mut k = o.len() - MAXO;
-                        while !o.is_char_boundary(k) {
-                            k += 1;
-                        }
-                        o = o.split_off(k);
-                    }
-                }
-            }
-        }
-        o
-    };
+    let rd = read_stdout(BufReader::new(so), ln, kp, strict_stdout);
     let re = async move {
         let mut b = Vec::new();
         let _ = se.read_to_end(&mut b).await;
@@ -367,10 +384,17 @@ async fn run_with_spawn_priority(
             {
                 process_group.0 = 0;
             }
-            Out {
-                c: st.ok().and_then(|s| s.code()).unwrap_or(-1),
-                o: if kp { o } else { tail(&o) },
-                e,
+            match o {
+                Ok(o) => Out {
+                    c: st.ok().and_then(|s| s.code()).unwrap_or(-1),
+                    o: if kp { o } else { tail(&o) },
+                    e,
+                },
+                Err(error) => Out {
+                    c: -1,
+                    o: String::new(),
+                    e: error.into(),
+                },
             }
         }
         Err(_) => {
@@ -1176,6 +1200,7 @@ async fn hxr(
             ..Default::default()
         },
         h.ssh.is_empty() && !h.dk,
+        false,
     )
     .await
     .0;
@@ -1608,7 +1633,7 @@ pub async fn gh_input_with_spawn(
         .unwrap_or_else(|e| e.into_inner())
         .begin(a);
     let v: Vec<String> = a.iter().map(|x| x.to_string()).collect();
-    let (r, started) = run_with_spawn(
+    let (r, started) = run_with_spawn_priority(
         &tool("gh"),
         &v,
         Rq {
@@ -1621,6 +1646,8 @@ pub async fn gh_input_with_spawn(
             keep: true,
             ..Default::default()
         },
+        false,
+        true,
     )
     .await;
     gh_counters()
@@ -1647,12 +1674,98 @@ pub async fn gh_input_with_spawn(
     Ok(r.o)
 }
 
-pub async fn ghj(a: &[&str], t: u64) -> Result<Value, String> {
-    let o = gh(a, t).await?;
-    if o.trim().is_empty() {
+// Remote observations must not silently let the last duplicate object key
+// decide a claim, check result or inventory. Preserve ordinary JSON values
+// and the parser's nesting limit while rejecting ambiguity at every depth.
+struct UniqueGhJson(Value);
+
+impl<'de> serde::Deserialize<'de> for UniqueGhJson {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        use serde::de::{Error, MapAccess, SeqAccess, Visitor};
+
+        struct UniqueVisitor;
+        impl<'de> Visitor<'de> for UniqueVisitor {
+            type Value = UniqueGhJson;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("JSON without duplicate object keys")
+            }
+
+            fn visit_bool<E: Error>(self, value: bool) -> Result<Self::Value, E> {
+                Ok(UniqueGhJson(Value::Bool(value)))
+            }
+
+            fn visit_i64<E: Error>(self, value: i64) -> Result<Self::Value, E> {
+                Ok(UniqueGhJson(Value::from(value)))
+            }
+
+            fn visit_u64<E: Error>(self, value: u64) -> Result<Self::Value, E> {
+                Ok(UniqueGhJson(Value::from(value)))
+            }
+
+            fn visit_f64<E: Error>(self, value: f64) -> Result<Self::Value, E> {
+                serde_json::Number::from_f64(value)
+                    .map(Value::Number)
+                    .map(UniqueGhJson)
+                    .ok_or_else(|| E::custom("invalid JSON number"))
+            }
+
+            fn visit_str<E: Error>(self, value: &str) -> Result<Self::Value, E> {
+                Ok(UniqueGhJson(Value::String(value.to_owned())))
+            }
+
+            fn visit_string<E: Error>(self, value: String) -> Result<Self::Value, E> {
+                Ok(UniqueGhJson(Value::String(value)))
+            }
+
+            fn visit_unit<E: Error>(self) -> Result<Self::Value, E> {
+                Ok(UniqueGhJson(Value::Null))
+            }
+
+            fn visit_none<E: Error>(self) -> Result<Self::Value, E> {
+                Ok(UniqueGhJson(Value::Null))
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let mut values = Vec::new();
+                while let Some(UniqueGhJson(value)) = seq.next_element()? {
+                    values.push(value);
+                }
+                Ok(UniqueGhJson(Value::Array(values)))
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut values = serde_json::Map::new();
+                while let Some(key) = map.next_key::<String>()? {
+                    if values.contains_key(&key) {
+                        return Err(A::Error::custom("duplicate GitHub JSON object key"));
+                    }
+                    let UniqueGhJson(value) = map.next_value()?;
+                    values.insert(key, value);
+                }
+                Ok(UniqueGhJson(Value::Object(values)))
+            }
+        }
+
+        deserializer.deserialize_any(UniqueVisitor)
+    }
+}
+
+fn parse_gh_json(output: &str) -> Result<Value, String> {
+    if output.trim().is_empty() {
         return Ok(Value::Null);
     }
-    serde_json::from_str(&o).map_err(|e| format!("gh json: {e}"))
+    serde_json::from_str::<UniqueGhJson>(output)
+        .map(|value| value.0)
+        .map_err(|e| format!("gh json: {e}"))
+}
+
+pub async fn ghj(a: &[&str], t: u64) -> Result<Value, String> {
+    let o = gh(a, t).await?;
+    parse_gh_json(&o)
 }
 
 fn record_pagination<T>(result: Result<(T, u64), String>) -> Result<T, String> {
@@ -1713,10 +1826,10 @@ fn counted_pages(
     let mut total = None;
     let mut state = None;
     for (pages, page) in serde_json::Deserializer::from_str(output)
-        .into_iter::<Value>()
+        .into_iter::<UniqueGhJson>()
         .enumerate()
     {
-        let page = page.map_err(|e| format!("gh counted page JSON: {e}"))?;
+        let UniqueGhJson(page) = page.map_err(|e| format!("gh counted page JSON: {e}"))?;
         page_count = page_count.saturating_add(1);
         let count = page["total_count"].as_u64().ok_or("missing total_count")?;
         if total.is_some_and(|prior| prior != count) {
@@ -1783,8 +1896,8 @@ fn api_pages(output: &str) -> Result<(Vec<Value>, u64), String> {
     }
     let mut rows = Vec::new();
     let mut page_count = 0u64;
-    for page in serde_json::Deserializer::from_str(output).into_iter::<Value>() {
-        let page = page.map_err(|e| format!("gh paginated json: {e}"))?;
+    for page in serde_json::Deserializer::from_str(output).into_iter::<UniqueGhJson>() {
+        let UniqueGhJson(page) = page.map_err(|e| format!("gh paginated json: {e}"))?;
         let Value::Array(items) = page else {
             return Err("gh paginated response must contain arrays".into());
         };
@@ -2920,6 +3033,7 @@ mod t {
             ],
             Rq::default(),
             true,
+            false,
         )
         .await;
         assert!(started);
@@ -3209,6 +3323,109 @@ mod t {
         .await;
         assert_eq!(result.c, 0);
         assert_eq!(result.o, ":allowed");
+    }
+
+    #[tokio::test]
+    async fn github_stdout_rejects_invalid_bytes_without_changing_worker_logs() {
+        for (script, valid) in [
+            (r#"printf '{"login":"a\377"}\n'"#, false),
+            (r#"printf '{"login":"caf\303\251"}\n'"#, true),
+            (r#"printf '{"login":"a\357\277\275"}\n'"#, true),
+        ] {
+            let args = ["-c".into(), script.into()];
+            let (out, spawned) = run_with_spawn_priority(
+                &bash(),
+                &args,
+                Rq {
+                    keep: true,
+                    ..Default::default()
+                },
+                false,
+                true,
+            )
+            .await;
+            assert!(spawned);
+            if valid {
+                assert_eq!(out.c, 0, "{}", out.all());
+                assert!(parse_gh_json(&out.o).is_ok());
+            } else {
+                assert_ne!(out.c, 0);
+                assert!(out.o.is_empty());
+                assert_eq!(out.e, "GitHub stdout is not UTF-8");
+                let worker = run(&bash(), &args, Rq::default()).await;
+                assert_eq!(worker.c, 0);
+                assert_eq!(parse_gh_json(&worker.o).unwrap()["login"], "a�");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn github_stdout_read_error_is_not_complete_json() {
+        struct Broken;
+        impl tokio::io::AsyncRead for Broken {
+            fn poll_read(
+                self: std::pin::Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+                _buf: &mut tokio::io::ReadBuf<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                std::task::Poll::Ready(Err(std::io::Error::other("fixture read failure")))
+            }
+        }
+        let prefix = b"{\"state\":\"OPEN\"}\n";
+        let reader = || BufReader::new(std::io::Cursor::new(prefix).chain(Broken));
+        assert_eq!(
+            read_stdout(reader(), None, true, true).await,
+            Err("GitHub stdout read failed")
+        );
+        let legacy = read_stdout(reader(), None, true, false).await.unwrap();
+        assert_eq!(parse_gh_json(&legacy).unwrap()["state"], "OPEN");
+        let complete = BufReader::new(std::io::Cursor::new(prefix));
+        let valid = read_stdout(complete, None, true, true).await.unwrap();
+        assert_eq!(parse_gh_json(&valid).unwrap()["state"], "OPEN");
+    }
+
+    #[test]
+    fn github_json_rejects_duplicate_keys_in_all_observation_parsers() {
+        let ordinary = r#"{"state":"CLOSED","state":"OPEN"}"#;
+        assert_eq!(
+            serde_json::from_str::<Value>(ordinary).unwrap()["state"],
+            "OPEN"
+        );
+        for output in [
+            ordinary,
+            r#"{"comments":[{"author":{"login":"other","login":"me"}}]}"#,
+            r#"{"id":1,"\u0069d":2}"#,
+            r#"{"nested":{"a":1,"a":1}}"#,
+        ] {
+            assert!(parse_gh_json(output).is_err(), "{output}");
+            assert!(api_pages(&format!("[{output}]")).is_err(), "{output}");
+        }
+        let valid = r#"{"null":null,"bool":true,"int":-3,"uint":18446744073709551615,"float":1.5,"text":"ok","array":[{"a":1},{"a":2}]}"#;
+        assert_eq!(
+            parse_gh_json(valid).unwrap(),
+            serde_json::from_str::<Value>(valid).unwrap()
+        );
+        assert_eq!(parse_gh_json(" ").unwrap(), Value::Null);
+        assert!(parse_gh_json("{} {}").is_err());
+        assert!(api_pages("[{\"id\":1}]\n[{\"id\":2,\"id\":3}]").is_err());
+        let checks = r#"{"total_count":1,"check_runs":[{"id":1,"conclusion":"success"}]}"#;
+        assert!(counted_pages(checks, "check_runs", None).is_ok());
+        for output in [
+            r#"{"total_count":2,"total_count":1,"check_runs":[{"id":1}]}"#,
+            r#"{"total_count":1,"check_runs":[{"id":1,"conclusion":"failure","conclusion":"success"}]}"#,
+            r#"{"total_count":1,"check_runs":[],"check_runs":[{"id":1}]}"#,
+        ] {
+            assert!(
+                counted_pages(output, "check_runs", None).is_err(),
+                "{output}"
+            );
+        }
+        assert!(counted_pages(
+            r#"{"total_count":1,"sha":"old","sha":"wanted","state":"success","statuses":[{"id":1}]}"#,
+            "statuses",
+            Some("wanted")
+        )
+        .is_err());
     }
 
     #[test]
