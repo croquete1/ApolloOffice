@@ -3937,6 +3937,88 @@ open(os.path.join(d, "finished"), "w").write("0")
     }
 
     #[test]
+    fn admission_preselection_preserves_live_predicate_and_full_dashboard() {
+        let db=crate::db::Db::mem();
+        db.0.lock().unwrap().execute_batch("
+            insert into jobs(id,repo,num,kind,st,pr,d) values
+                (1,'o/a',1,'fix','done',10,'{}'),
+                (2,'o/a',2,'fix','done',20,'{}'),
+                (3,'o/a',3,'fix','ready',30,'{}'),
+                (4,'o/a',4,'fix','ready',null,'{}'),
+                (5,'o/b',5,'review','submit',null,'{}'),
+                (6,'o/b',6,'fix','ready',null,'{}'),
+                (7,'o/b',7,'fix','ready',null,'{}'),
+                (8,'o/b',8,'fix','ready',null,'{}'),
+                (9,'o/c',9,'fix','ready',null,'{}'),
+                (10,null,10,'fix','ready',null,'{}'),
+                (11,'o/c',11,'fix','ready',null,'{}'),
+                (12,'o/c',12,'fix','ready',null,'{}'),
+                (13,'o/a',13,'fix','ready',null,'{}');
+            insert into prs(repo,num,st) values('o/a',10,'merged'),('o/a',20,'open'),('o/a',30,'merged');
+            insert into job_schedule(job,manual_priority,retry_after,retry_reason,admitted_at) values
+                (1,null,0,'',40),(4,0,100,'wait',0),(5,1,101,'wait',0),(11,2,0,'',0);
+            insert into job_dependencies(job,prerequisite) values(6,1),(7,2),(8,3),(9,999),(12,1),(12,2),(13,1);
+        ").unwrap();
+        let a=std::sync::Arc::new(crate::app::App::new(db,std::env::temp_dir(),1,"x".into()));
+        let compare=|at| {
+            let full=pick_inventory(&a).unwrap();
+            let expected:Vec<_>=full.iter().filter(|row| a.db.schedule_eligible(
+                row["id"].as_i64().unwrap(),row["repo"].as_str().unwrap_or(""),at).unwrap()).cloned().collect();
+            let actual=pick_admission_inventory(&a,at).unwrap();
+            assert_eq!(actual,expected);
+            assert!(full.len()>actual.len());
+            actual.iter().map(|row|row["id"].as_i64().unwrap()).collect::<Vec<_>>()
+        };
+        assert_eq!(compare(99),vec![3,6,11,13]);
+        assert_eq!(compare(100),vec![3,4,6,11,13]);
+        assert_eq!(compare(101),vec![3,4,5,6,11,13]);
+        a.db.run("update prs set st='merged' where repo='o/a' and num=20",pa![]);
+        assert_eq!(compare(101),vec![3,4,5,6,7,11,12,13]);
+        a.db.run("update jobs set st='done' where id=3",pa![]);
+        assert_eq!(compare(101),vec![4,5,6,7,8,11,12,13]);
+        a.db.0.lock().unwrap().execute_batch("alter table job_dependencies rename to unavailable_dependencies").unwrap();
+        assert!(pick_admission_inventory(&a,101).is_err());
+        assert_eq!(pick_inventory(&a).unwrap().len(),10);
+    }
+
+    #[tokio::test]
+    async fn admission_preselection_never_authorizes_stale_schedule_after_remote_check() {
+        let db=crate::db::Db::mem();
+        db.run("insert into hs(id,ssh,ln,dk,on_) values('local','',1,0,1)",pa![]);
+        db.run("insert into rp(full,ci,on_,maxo,maxd,bud) values('o/a','true',1,0,0,0),('o/b','true',1,0,0,0),('o/c','true',1,0,0,0)",pa![]);
+        let first=db.jnew("o/a",1,"fix","first","","ready","",json!({}),None,0.0);
+        let healthy=db.jnew("o/b",1,"fix","healthy","","ready","",json!({}),None,0.0);
+        let delayed=db.jnew("o/c",1,"fix","delayed","","ready","",json!({}),None,0.0);
+        let a=std::sync::Arc::new(crate::app::App::new(db,std::env::temp_dir(),1,"x".into()));
+        for (id,priority) in [(first,0),(delayed,1),(healthy,2)] {
+            a.db.set_job_schedule(id,Some(priority),&[]).unwrap();
+        }
+        let future=now()+3_600_000;
+        a.db.run("update job_schedule set retry_after=? where job=?",pa![future,delayed]);
+        let mut observed=Vec::new();
+        let selected=pick_with(&a,"local",false,|repo,_| {
+            observed.push(repo.clone());
+            if repo=="o/a" {
+                // Invalidate a previously eligible row during remote I/O and
+                // unblock a row excluded at the beginning of this sweep.
+                a.db.run("update job_schedule set retry_after=? where job=?",pa![future,first]);
+                a.db.run("update job_schedule set retry_after=0 where job=?",pa![delayed]);
+            }
+            std::future::ready(false)
+        }).await;
+        assert_eq!(selected,Some((healthy,"o/b".into())));
+        assert_eq!(observed,vec!["o/a","o/b"]);
+        assert!(!a.lk.lock().unwrap().contains(&first));
+        assert_eq!(a.db.n("select admitted_at from job_schedule where job=?",pa![first]),0);
+        assert!(a.lk.lock().unwrap().remove(&healthy));
+        assert!(a.act.lock().unwrap().remove("o/b local"));
+        a.db.jset(healthy,&[("st",json!("done"))]);
+        assert_eq!(pick_with(&a,"local",false,|_,_|std::future::ready(false)).await,
+                   Some((delayed,"o/c".into())));
+        assert!(!a.lk.lock().unwrap().contains(&first));
+    }
+
+    #[test]
     fn cached_picker_order_matches_previous_comparator() {
         let a = std::sync::Arc::new(crate::app::App::new(
             crate::db::Db::mem(),
