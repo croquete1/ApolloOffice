@@ -1473,7 +1473,7 @@ const MAX_NAMED_CHECKS: usize = 64;
 const MAX_NAMED_CHECK_NAME_BYTES: usize = 512;
 const VERIFY_LOG_SETUP: &str = r#"umask 077; ao_t_log=$(mktemp /tmp/ao-t-XXXXXXXX) || { echo "could not create private verification log" >&2; exit 1; }; trap 'rm -f "$ao_t_log"' EXIT"#;
 
-async fn run_t(a: &Ax, j: &Job, at: &str, c: &str, named: &[String]) -> (i32, String) {
+async fn run_t(a: &Ax, j: &Job, at: &str, c: &str, named: &[String]) -> R<(i32, String)> {
     let evidence = named
         .iter()
         .map(|name| {
@@ -1489,13 +1489,23 @@ async fn run_t(a: &Ax, j: &Job, at: &str, c: &str, named: &[String]) -> (i32, St
     } else {
         format!("printf '\\n[Named check evidence]\\n'; {evidence}; printf '\\n[End named check evidence]\\n';")
     };
-    let r = x(a, j, &format!("{VERIFY_LOG_SETUP}; if git checkout -q {} 2>&1; then {{ to 3600 bash -c {}\n}} > \"$ao_t_log\" 2>&1; e=$?; {evidence} tail -c 30000 \"$ao_t_log\"; git checkout -q -f -- . 2>/dev/null; git clean -fdq 2>/dev/null; else e=125; echo \"[checkout failed]\"; git status --short 2>&1 | head -20; fi; echo \"[exit $e]\"", q(at), q(c)), 3700).await;
-    let e = Regex::new(r"\[exit (\d+)\]\s*$")
-        .unwrap()
-        .captures(&r.o)
-        .and_then(|m| m[1].parse::<i32>().ok())
-        .unwrap_or(-1);
-    (e, r.o)
+    let nonce = hex::encode(rand::random::<[u8; 16]>());
+    // Group the whole script behind x()'s directory check. Emit the receipt
+    // only after checkout, output collection, identity and cleanup succeed.
+    let script = format!("({VERIFY_LOG_SETUP}; git checkout -q {} || exit 1; expected=$(git rev-parse --verify HEAD) || exit 1; {{ to 3600 bash -c {}\n}} > \"$ao_t_log\" 2>&1; e=$?; {evidence} tail -c 30000 \"$ao_t_log\" || exit 1; actual=$(git rev-parse --verify HEAD) || exit 1; test \"$actual\" = \"$expected\" && git diff --cached --quiet || exit 1; git checkout -q -f -- . && git clean -fdq || exit 1; printf '\\n[ci-exit:{nonce}:%s]\\n' \"$e\")", q(at), q(c));
+    verification_run_result(x(a, j, &script, 3700).await, &nonce)
+}
+
+// An interrupted command cannot be a legitimate RED (or GREEN) result.
+// Keep the checkout and let durable recovery reconcile before further work.
+fn verification_run_result(r: Out, nonce: &str) -> R<(i32, String)> {
+    let (exit, output) = ci_run_result(r.c, r.o, nonce);
+    if !(0..124).contains(&exit) || ci_infrastructure_failure(exit, &output).is_some() {
+        return Err(X::Defer(format!(
+            "Regression verification outcome unavailable (exit {exit}); reconcile checkpoint before retry"
+        )));
+    }
+    Ok((exit, output))
 }
 
 pub fn fails(o: &str) -> Vec<String> {
@@ -1558,6 +1568,14 @@ pub fn judge(ts: &[String], a_e: i32, a_o: &str, b_e: i32, b_o: &str) -> String 
             crate::sh::last(b_o, 3000)
         );
     }
+    let missing = missing_named_checks(ts, b_o);
+    if !missing.is_empty() {
+        return format!(
+            "Named regression checks are missing or did not pass with the fix ({}). Output:\n{}",
+            missing.join(", "),
+            crate::sh::last(b_o, 3000)
+        );
+    }
     String::new()
 }
 
@@ -1574,9 +1592,11 @@ pub fn judgef(ts: &[String], a_e: i32, a_o: &str, b_e: i32, b_o: &str) -> String
                 crate::sh::last(b_o, 3000)
             );
         }
-        if !ts.iter().any(|t| named_check_present(b_o, t)) {
+        let missing = missing_named_checks(ts, b_o);
+        if !missing.is_empty() {
             return format!(
-                "None of the named tests appears in the output of the feature commit. Output:\n{}",
+                "Named regression checks are missing or did not pass with the feature ({}). Output:\n{}",
+                missing.join(", "),
                 crate::sh::last(b_o, 3000)
             );
         }
@@ -1773,8 +1793,8 @@ async fn verify(a: &Ax, j: &mut Job, f: &Value) -> R<String> {
         it.next().unwrap_or("").to_string(),
         it.next().unwrap_or("").to_string(),
     );
-    let (ae, ao) = run_t(a, j, &at, &tc, &ts).await;
-    let (be, bo) = run_t(a, j, &b, &tc, &ts).await;
+    let (ae, ao) = run_t(a, j, &at, &tc, &ts).await?;
+    let (be, bo) = run_t(a, j, &b, &tc, &ts).await?;
     ok(a, j, &format!("git checkout -q {}", q(&j.s("br"))), 120).await?;
     let r = if j.opt() { judgeopt(&ts, ae, &ao, be, &bo) } else if j.feat() { judgef(&ts, ae, &ao, be, &bo) } else { judge(&ts, ae, &ao, be, &bo) };
     if r.is_empty() {
@@ -3163,7 +3183,7 @@ async fn vrev(a: &Ax, j: &Job, f: &Value) -> R<String> {
         if Regex::new(crate::mcp::BAD).unwrap().is_match(&c) {
             return Ok("test_cmd contains forbidden commands".into());
         }
-        let (e, o) = run_t(a, j, "HEAD", &c, &[]).await;
+        let (e, o) = run_t(a, j, "HEAD", &c, &[]).await?;
         ok(a, j, &format!("git checkout -q {}", q(&j.s("br"))), 120).await?;
         if e != 0 {
             return Ok(format!("Tests fail:\n{}", crate::sh::last(&o, 3000)));
@@ -3253,10 +3273,10 @@ async fn changed_paths(a: &Ax, j: &Job) -> R<Vec<String>> {
 }
 
 /// Run a command in the current working tree (no checkout), returning (exit, output).
-async fn run_wt(a: &Ax, j: &Job, c: &str) -> (i32, String) {
-    let r = x(a, j, &format!("{{ to 3600 bash -c {}\n}} 2>&1; echo \"[exit $?]\"", q(c)), 3700).await;
-    let e = Regex::new(r"\[exit (\d+)\]\s*$").unwrap().captures(&r.o).and_then(|m| m[1].parse::<i32>().ok()).unwrap_or(-1);
-    (e, r.o)
+async fn run_wt(a: &Ax, j: &Job, c: &str) -> R<(i32, String)> {
+    let nonce = hex::encode(rand::random::<[u8; 16]>());
+    let script = format!("({{ to 3600 bash -c {}\n}} 2>&1; e=$?; printf '\\n[ci-exit:{nonce}:%s]\\n' \"$e\")", q(c));
+    verification_run_result(x(a, j, &script, 3700).await, &nonce)
 }
 
 /// A model-supplied test command may only run the project's tests: it is never
@@ -3434,7 +3454,7 @@ async fn red_commit(a: &Ax, j: &mut Job, tc: &str, ts: &[String], title: &str) -
     if !nontest.is_empty() {
         return Ok(Some(format!("The RED phase must change test files only, but these look like implementation code: {}. Move every production change to the GREEN phase.", nontest.iter().take(10).cloned().collect::<Vec<_>>().join(", "))));
     }
-    let (e, o) = run_wt(a, j, tc).await;
+    let (e, o) = run_wt(a, j, tc).await?;
     // TOCTOU / untrusted test_cmd: re-read state AFTER the command ran.
     if ok(a, j, "git rev-parse HEAD", 60).await? != base {
         return Ok(Some("The test command changed git history. test_cmd may only run the tests. Output:\n".to_string() + &crate::sh::last(&o, 2000)));
@@ -3503,7 +3523,7 @@ async fn green_commit(a: &Ax, j: &mut Job, red_files: &[String], test_commit: &s
     if !bad.is_empty() {
         return Ok(Some(format!("The fix may change only the allowlisted production files for this repository; these are not permitted: {}. The regression test, the test runner and any script it invokes must stay exactly as committed in the RED phase.", bad.iter().take(10).cloned().collect::<Vec<_>>().join(", "))));
     }
-    let (e, o) = run_wt(a, j, tc).await;
+    let (e, o) = run_wt(a, j, tc).await?;
     if ok(a, j, "git rev-parse HEAD", 60).await? != test_commit {
         return Ok(Some("The test command changed git history. test_cmd may only run the tests. Output:\n".to_string() + &crate::sh::last(&o, 2000)));
     }
@@ -3730,7 +3750,7 @@ async fn staged_resume(a: &Ax, j: &mut Job, base: &str, br: &str) -> R<Resume> {
             if bad_test_cmd(a, j, &tc).is_some() {
                 return drop("staged resume: the frozen test command is no longer permitted; manual inspection required".to_string());
             }
-            let (e, o) = run_wt(a, j, &tc).await;
+            let (e, o) = run_wt(a, j, &tc).await?;
             if e == 0 || Regex::new(CE).unwrap().is_match(&o) || !ts.iter().any(|t| o.contains(&bare(t))) {
                 return drop(format!("staged resume: the RED commit {} no longer fails its frozen test legitimately; refusing to reset, manual inspection required", crate::sh::head(&red, 12)));
             }
@@ -4841,7 +4861,7 @@ async fn finish_rebase_validation(a: &Ax, j: &mut Job) -> R<()> {
     let fx = j.s("fx");
     let tc = j.s("test_cmd");
     if !tc.is_empty() && !Regex::new(crate::mcp::BAD).unwrap().is_match(&tc) {
-        let (e, _) = run_t(a, j, "HEAD", &tc, &[]).await;
+        let (e, _) = run_t(a, j, "HEAD", &tc, &[]).await?;
         ok(a, j, &format!("git checkout -q {}", q(&j.s("br"))), 120).await?;
         if e != 0 {
             return drop("PR tests fail after rebase");
@@ -9039,6 +9059,10 @@ pub(crate) fn queue_explain(a: &Ax, limit: usize) -> rusqlite::Result<Value> {
     let mut oldest_job_age_ms: Option<i64> = None;
     let mut blocked_counts = std::collections::BTreeMap::<String, usize>::new();
     let mut repo_capacity = std::collections::BTreeMap::<String, bool>::new();
+    // One preliminary quota observation per repository in this read-only view.
+    // Never reuse it across views or in the transactional admission gate.
+    let mut repo_quotas = std::collections::BTreeMap::<String, Option<bool>>::new();
+    let mut repo_budgets = std::collections::BTreeMap::<String, Option<String>>::new();
     // Every row is evaluated, so "no eligible job" is never claimed from a
     // truncated page; only the listing is limited.
     for (position, j) in rows.iter().enumerate() {
@@ -9056,7 +9080,7 @@ pub(crate) fn queue_explain(a: &Ax, limit: usize) -> rusqlite::Result<Value> {
         let dependencies = dependencies_by_job.remove(&id).unwrap_or_default();
         let pending: Vec<Value> = dependencies.iter().filter(|x| x["satisfied"] != 1).map(|x| x["prerequisite"].clone()).collect();
         if !pending.is_empty() { blocked.push(json!({"reason":"dependencies_pending","jobs":pending})); }
-        if let Some(reason) = crate::ai::rbud(a, Some(id)) { blocked.push(json!({"reason":"budget","detail":reason})); }
+        if let Some(reason) = crate::ai::queue_budget(a, id, &repo, &mut repo_budgets) { blocked.push(json!({"reason":"budget","detail":reason})); }
         if assigned.contains(&id) { blocked.push(json!({"reason":"assigned"})); }
         if j["kind"] == "hunt" {
             if a.hold("hunter") { blocked.push(json!({"reason":"hunter_paused"})); }
@@ -9073,10 +9097,10 @@ pub(crate) fn queue_explain(a: &Ax, limit: usize) -> rusqlite::Result<Value> {
                 _ => blocked.push(json!({"reason":"repository_unknown"})),
             }
             if j["kind"] == "fix" {
-                match pick_quota_available(a, &repo) {
-                    Ok(false) => blocked.push(json!({"reason":"repository_quota"})),
-                    Err(_) => blocked.push(json!({"reason":"repository_quota_unavailable"})),
-                    Ok(true) => {}
+                match *repo_quotas.entry(repo.clone()).or_insert_with(|| pick_quota_available(a, &repo).ok()) {
+                    Some(false) => blocked.push(json!({"reason":"repository_quota"})),
+                    None => blocked.push(json!({"reason":"repository_quota_unavailable"})),
+                    Some(true) => {}
                 }
             }
             if rr.first().is_some_and(|r| r["on_"] == 1 && r["ci"].as_str().is_some_and(|ci| !ci.trim().is_empty())) {
