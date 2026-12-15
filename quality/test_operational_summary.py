@@ -36,6 +36,27 @@ class SummaryTests(unittest.TestCase):
         self.assertEqual(result["request_latency_ms"], {"samples": 2, "p50": 4, "p95": 10})
         self.assertEqual(result["waiting"], {"samples": 2, "max": 5})
 
+    def test_split_latency_only_counts_coherent_successful_observations(self):
+        result = summarize(stream(
+            good(0, request_ms=90, pre_request_ms=50, http_exchange_ms=30),
+            good(10, request_ms=20, pre_request_ms=5, http_exchange_ms=10),
+            good(20, request_ms=10, pre_request_ms=5, http_exchange_ms=6),
+            good(30, request_ms=10, pre_request_ms=True, http_exchange_ms=1),
+            good(40, request_ms=10, http_exchange_ms=5),
+            good(50, request_ms=10),
+            {"elapsed_s": 60, "status": "unavailable", "request_ms": 10,
+             "pre_request_ms": 3, "http_exchange_ms": 5},
+        ), 10, 60)
+        self.assertEqual(result["request_latency_ms"]["samples"], 6)
+        self.assertEqual(result["pre_request_latency_ms"], {"samples": 2, "p50": 5, "p95": 50})
+        self.assertEqual(result["http_exchange_latency_ms"], {"samples": 2, "p50": 10, "p95": 30})
+        self.assertEqual(result["unknown_split_latency_samples"], 4)
+        legacy = summarize(stream(good(0, request_ms=8)), 10, 60)
+        self.assertEqual(legacy["request_latency_ms"]["samples"], 1)
+        self.assertEqual(legacy["http_exchange_latency_ms"]["samples"], 0)
+        self.assertIsNone(legacy["pre_request_latency_ms"]["p95"])
+        self.assertEqual(legacy["unknown_split_latency_samples"], 1)
+
     def test_idle_uses_known_eligibility_pause_and_role(self):
         result = summarize(stream(good(0, eligible_observed=2, paused=False, roles={"fixer": "idle"}),
                                   good(60, eligible_observed=2, paused=True, roles={"fixer": "idle"}),

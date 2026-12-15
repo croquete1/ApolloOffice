@@ -224,7 +224,48 @@ pub async fn run(p: &str, a: &[String], r: Rq<'_>) -> Out {
 
 // The boolean is set only by a successful OS spawn, never inferred from stderr.
 pub(crate) async fn run_with_spawn(p: &str, a: &[String], r: Rq<'_>) -> (Out, bool) {
-    run_with_spawn_priority(p, a, r, false).await
+    run_with_spawn_priority(p, a, r, false, false).await
+}
+
+// Worker logs retain their lossy/tail semantics. Remote structured receipts
+// require a complete, valid UTF-8 stream, not a reconstructed prefix.
+async fn read_stdout(
+    mut reader: impl tokio::io::AsyncBufRead + Unpin,
+    line: Option<&(dyn Fn(&str) + Send + Sync)>,
+    keep: bool,
+    strict: bool,
+) -> Result<String, &'static str> {
+    let mut output = String::new();
+    let mut bytes = Vec::new();
+    loop {
+        bytes.clear();
+        match reader.read_until(b'\n', &mut bytes).await {
+            Ok(0) => break,
+            Err(_) if strict => return Err("GitHub stdout read failed"),
+            Err(_) => break,
+            Ok(_) => {
+                let text = if strict {
+                    std::borrow::Cow::Borrowed(
+                        std::str::from_utf8(&bytes).map_err(|_| "GitHub stdout is not UTF-8")?,
+                    )
+                } else {
+                    String::from_utf8_lossy(&bytes)
+                };
+                if let Some(callback) = line {
+                    callback(text.trim_end());
+                }
+                output.push_str(&text);
+                if !keep && output.len() > MAXO * 2 {
+                    let mut offset = output.len() - MAXO;
+                    while !output.is_char_boundary(offset) {
+                        offset += 1;
+                    }
+                    output = output.split_off(offset);
+                }
+            }
+        }
+    }
+    Ok(output)
 }
 
 async fn run_with_spawn_priority(
@@ -232,6 +273,7 @@ async fn run_with_spawn_priority(
     a: &[String],
     r: Rq<'_>,
     low_priority: bool,
+    strict_stdout: bool,
 ) -> (Out, bool) {
     let mut c = cmd(p, a);
     #[cfg(windows)]
@@ -325,32 +367,7 @@ async fn run_with_spawn_priority(
     let mut se = ch.stderr.take().unwrap();
     let ln = r.ln;
     let kp = r.keep;
-    let rd = async move {
-        let mut o = String::new();
-        let mut l = BufReader::new(so);
-        let mut b = Vec::new();
-        loop {
-            b.clear();
-            match l.read_until(b'\n', &mut b).await {
-                Ok(0) | Err(_) => break,
-                Ok(_) => {
-                    let s = String::from_utf8_lossy(&b);
-                    if let Some(f) = ln {
-                        f(s.trim_end());
-                    }
-                    o.push_str(&s);
-                    if !kp && o.len() > MAXO * 2 {
-                        let mut k = o.len() - MAXO;
-                        while !o.is_char_boundary(k) {
-                            k += 1;
-                        }
-                        o = o.split_off(k);
-                    }
-                }
-            }
-        }
-        o
-    };
+    let rd = read_stdout(BufReader::new(so), ln, kp, strict_stdout);
     let re = async move {
         let mut b = Vec::new();
         let _ = se.read_to_end(&mut b).await;
@@ -367,10 +384,17 @@ async fn run_with_spawn_priority(
             {
                 process_group.0 = 0;
             }
-            Out {
-                c: st.ok().and_then(|s| s.code()).unwrap_or(-1),
-                o: if kp { o } else { tail(&o) },
-                e,
+            match o {
+                Ok(o) => Out {
+                    c: st.ok().and_then(|s| s.code()).unwrap_or(-1),
+                    o: if kp { o } else { tail(&o) },
+                    e,
+                },
+                Err(error) => Out {
+                    c: -1,
+                    o: String::new(),
+                    e: error.into(),
+                },
             }
         }
         Err(_) => {
@@ -1176,6 +1200,7 @@ async fn hxr(
             ..Default::default()
         },
         h.ssh.is_empty() && !h.dk,
+        false,
     )
     .await
     .0;
@@ -1608,7 +1633,7 @@ pub async fn gh_input_with_spawn(
         .unwrap_or_else(|e| e.into_inner())
         .begin(a);
     let v: Vec<String> = a.iter().map(|x| x.to_string()).collect();
-    let (r, started) = run_with_spawn(
+    let (r, started) = run_with_spawn_priority(
         &tool("gh"),
         &v,
         Rq {
@@ -1621,6 +1646,8 @@ pub async fn gh_input_with_spawn(
             keep: true,
             ..Default::default()
         },
+        false,
+        true,
     )
     .await;
     gh_counters()
@@ -3006,6 +3033,7 @@ mod t {
             ],
             Rq::default(),
             true,
+            false,
         )
         .await;
         assert!(started);
@@ -3295,6 +3323,65 @@ mod t {
         .await;
         assert_eq!(result.c, 0);
         assert_eq!(result.o, ":allowed");
+    }
+
+    #[tokio::test]
+    async fn github_stdout_rejects_invalid_bytes_without_changing_worker_logs() {
+        for (script, valid) in [
+            (r#"printf '{"login":"a\377"}\n'"#, false),
+            (r#"printf '{"login":"caf\303\251"}\n'"#, true),
+            (r#"printf '{"login":"a\357\277\275"}\n'"#, true),
+        ] {
+            let args = ["-c".into(), script.into()];
+            let (out, spawned) = run_with_spawn_priority(
+                &bash(),
+                &args,
+                Rq {
+                    keep: true,
+                    ..Default::default()
+                },
+                false,
+                true,
+            )
+            .await;
+            assert!(spawned);
+            if valid {
+                assert_eq!(out.c, 0, "{}", out.all());
+                assert!(parse_gh_json(&out.o).is_ok());
+            } else {
+                assert_ne!(out.c, 0);
+                assert!(out.o.is_empty());
+                assert_eq!(out.e, "GitHub stdout is not UTF-8");
+                let worker = run(&bash(), &args, Rq::default()).await;
+                assert_eq!(worker.c, 0);
+                assert_eq!(parse_gh_json(&worker.o).unwrap()["login"], "a�");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn github_stdout_read_error_is_not_complete_json() {
+        struct Broken;
+        impl tokio::io::AsyncRead for Broken {
+            fn poll_read(
+                self: std::pin::Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+                _buf: &mut tokio::io::ReadBuf<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                std::task::Poll::Ready(Err(std::io::Error::other("fixture read failure")))
+            }
+        }
+        let prefix = b"{\"state\":\"OPEN\"}\n";
+        let reader = || BufReader::new(std::io::Cursor::new(prefix).chain(Broken));
+        assert_eq!(
+            read_stdout(reader(), None, true, true).await,
+            Err("GitHub stdout read failed")
+        );
+        let legacy = read_stdout(reader(), None, true, false).await.unwrap();
+        assert_eq!(parse_gh_json(&legacy).unwrap()["state"], "OPEN");
+        let complete = BufReader::new(std::io::Cursor::new(prefix));
+        let valid = read_stdout(complete, None, true, true).await.unwrap();
+        assert_eq!(parse_gh_json(&valid).unwrap()["state"], "OPEN");
     }
 
     #[test]
