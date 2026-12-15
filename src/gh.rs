@@ -2502,3 +2502,7 @@ mod t {
         assert_eq!(pick_ci(&n(&["README.md"]), None, None, false).0, "");
     }
 }
+
+#[cfg(all(test, target_os = "linux"))]
+#[path = "gh_http_tests.rs"]
+mod http_acceptance;
