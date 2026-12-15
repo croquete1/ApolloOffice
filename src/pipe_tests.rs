@@ -6734,7 +6734,7 @@ else:
         assert!(checkout_reuse(Some(&config), url).unwrap());
         assert!(!checkout_reuse(None, url).unwrap());
         let forbidden = format!("{config}core.hookspath\n/tmp/hooks\0");
-        assert!(!checkout_reuse(Some(&forbidden), url).unwrap());
+        assert!(matches!(checkout_reuse(Some(&forbidden), url), Err(X::Defer(_))));
         for ambiguous in [
             format!("{config}{config}"),
             "core.hookspath\n/tmp/hooks\0remote.origin.url\nhttps://wrong.example/r.git\0".to_string(),
@@ -6801,15 +6801,51 @@ else:
         assert_eq!(parent_init.c, 0, "{}", parent_init.e);
         std::fs::write(&sentinel, "preserve dirty parent").unwrap();
         std::fs::write(target.join("untracked.txt"), "remove").unwrap();
-        let reset = bash(&cleanup_checkout_script(target.to_str().unwrap()));
+        let reset = bash(&cleanup_checkout_script(target.to_str().unwrap(), &config));
         assert_eq!(reset.c, 0, "{}", reset.e);
         assert!(!target.join("untracked.txt").exists());
         assert_eq!(
             std::fs::read_to_string(&sentinel).unwrap(),
             "preserve dirty parent"
         );
+        // A changed but syntactically valid config cannot authorize reset.
+        std::fs::write(target.join("protected.txt"), "preserve").unwrap();
+        let change = format!("git -C {target_q} config user.name Changed");
+        assert_eq!(bash(&change).c, 0);
+        assert_ne!(bash(&cleanup_checkout_script(target.to_str().unwrap(), &config)).c, 0);
+        assert!(target.join("protected.txt").is_file());
+
+        // Absence must not authorize removing an existing non-Git directory,
+        // including a directory that appeared after the initial observation.
+        let new_target = root.join("new").join("checkout");
+        let new_path = new_target.to_str().unwrap();
+        let new_inventory = checkout_inventory_script(new_path, marker);
+        assert!(checkout_inventory_result(&bash(&new_inventory), marker)
+            .unwrap()
+            .is_none());
+        std::fs::create_dir_all(&new_target).unwrap();
+        std::fs::write(new_target.join("sentinel"), "preserve").unwrap();
+        assert!(checkout_inventory_result(&bash(&new_inventory), marker).is_err());
+        assert_ne!(bash(&fresh_checkout_script(new_path, "git init -q .")).c, 0);
+        assert_eq!(std::fs::read_to_string(new_target.join("sentinel")).unwrap(), "preserve");
+        let alias = root.join("alias");
+        std::os::unix::fs::symlink(root.join("new"), &alias).unwrap();
+        let alias_target = alias.join("checkout");
+        assert!(checkout_inventory_result(
+            &bash(&checkout_inventory_script(alias_target.to_str().unwrap(), marker)),
+            marker,
+        ).is_err());
+        assert_ne!(bash(&fresh_checkout_script(alias_target.to_str().unwrap(), "git init -q .")).c, 0);
+        assert!(new_target.join("sentinel").is_file());
+        let alias_missing = alias.join("missing");
+        assert_ne!(bash(&fresh_checkout_script(alias_missing.to_str().unwrap(), "git init -q .")).c, 0);
+        assert!(!root.join("new/missing").exists());
+        let clean_target = root.join("fresh").join("checkout");
+        assert_eq!(bash(&fresh_checkout_script(clean_target.to_str().unwrap(), "git init -q .")).c, 0);
+        assert!(clean_target.join(".git").is_dir());
+
         let missing = root.join("missing");
-        let reset = bash(&cleanup_checkout_script(missing.to_str().unwrap()));
+        let reset = bash(&cleanup_checkout_script(missing.to_str().unwrap(), &config));
         assert_ne!(reset.c, 0);
         assert_eq!(
             std::fs::read_to_string(&sentinel).unwrap(),
@@ -6824,7 +6860,7 @@ else:
         std::fs::rename(target.join(".git/config"), target.join("config-backup")).unwrap();
         std::os::unix::fs::symlink(target.join("config-backup"), target.join(".git/config")).unwrap();
         assert!(checkout_inventory_result(&bash(&script), marker).is_err());
-        assert_ne!(bash(&cleanup_checkout_script(target.to_str().unwrap())).c, 0);
+        assert_ne!(bash(&cleanup_checkout_script(target.to_str().unwrap(), &config)).c, 0);
         std::fs::remove_file(target.join(".git/config")).unwrap();
         std::fs::rename(target.join("config-backup"), target.join(".git/config")).unwrap();
         let multiline = format!("git -C {target_q} config user.name {}", q("Fixture\nremote.origin.url=https://github.com/o/r.git"));

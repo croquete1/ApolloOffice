@@ -365,7 +365,10 @@ fn cfg_ok(l: &str, url: &str) -> Result<(), CheckoutConfigError> {
 fn checkout_reuse(config: Option<&str>, url: &str) -> R<bool> {
     match config.map(|text| cfg_ok(text, url)) {
         Some(Ok(())) => Ok(true),
-        None | Some(Err(CheckoutConfigError::Unsafe)) => Ok(false),
+        None => Ok(false),
+        Some(Err(CheckoutConfigError::Unsafe)) => Err(X::Defer(
+            "Unsafe checkout configuration; checkout preserved for reconciliation".into(),
+        )),
         Some(Err(CheckoutConfigError::Ambiguous)) => Err(X::Defer(
             "Checkout configuration identity ambiguous; checkout preserved".into(),
         )),
@@ -1015,26 +1018,47 @@ async fn job_network_probe(a: &Ax, j: &Job) -> R<()> {
 
 // A failed transport or incomplete observation is not permission to erase a
 // checkout. Inspect existence and local config in one supervised worker call.
+// Compare the physical path of the nearest existing ancestor. An existing
+// non-Git directory is not absence; never erase it to prepare a clone.
+const CHECKOUT_PATH_GUARD: &str = r#"
+_ao_check_path() {
+    case "$_ao_checkout" in /*) ;; *) return 1 ;; esac
+    case "$_ao_checkout/" in *//*|*/./*|*/../*) return 1 ;; esac
+    _ao_parent=$_ao_checkout
+    while [ ! -e "$_ao_parent" ] && [ ! -L "$_ao_parent" ]; do
+        _ao_next=${_ao_parent%/*}
+        [ -n "$_ao_next" ] || _ao_next=/
+        [ "$_ao_next" != "$_ao_parent" ] || return 1
+        _ao_parent=$_ao_next
+    done
+    [ ! -L "$_ao_parent" ] && [ -d "$_ao_parent" ] &&
+        [ -r "$_ao_parent" ] && [ -x "$_ao_parent" ] &&
+        [ "$(cd -P -- "$_ao_parent" && pwd -P)" = "$_ao_parent" ]
+}
+"#;
+
+fn checkout_path_script(dir: &str) -> String {
+    // SSH work roots intentionally expand HOME on the worker, not locally.
+    let path = if let Some(rest) = dir.strip_prefix("$HOME/") {
+        format!("\"$HOME\"/{}", q(rest))
+    } else {
+        q(dir)
+    };
+    format!("_ao_checkout={path}\n{CHECKOUT_PATH_GUARD}\n_ao_check_path || exit 1\n")
+}
+
 fn checkout_inventory_script(dir: &str, marker: &str) -> String {
+    let guard = checkout_path_script(dir);
     format!(
-        r#"_ao_checkout="{dir}"
-if [ -L "$_ao_checkout" ] || [ -L "$_ao_checkout/.git" ]; then exit 1; fi
-if [ -d "$_ao_checkout/.git" ]; then
-    [ -f "$_ao_checkout/.git/config" ] && [ ! -L "$_ao_checkout/.git/config" ] &&
+        r#"{guard}
+if [ ! -e "$_ao_checkout" ] && [ ! -L "$_ao_checkout" ]; then
+    printf '%s\n' '{marker}:absent' '{marker}:end'
+else
+    [ -d "$_ao_checkout/.git" ] && [ ! -L "$_ao_checkout/.git" ] &&
+        [ -f "$_ao_checkout/.git/config" ] && [ ! -L "$_ao_checkout/.git/config" ] &&
         printf '%s\n' '{marker}:present' &&
         git config --file "$_ao_checkout/.git/config" --no-includes --null --list &&
         printf '%s\n' '{marker}:end'
-else
-    _ao_parent=$_ao_checkout
-    while [ ! -e "$_ao_parent" ] && [ ! -L "$_ao_parent" ]; do
-        _ao_next=${{_ao_parent%/*}}
-        [ -n "$_ao_next" ] || _ao_next=/
-        [ "$_ao_next" != "$_ao_parent" ] || exit 1
-        _ao_parent=$_ao_next
-    done
-    [ -d "$_ao_parent" ] && [ -r "$_ao_parent" ] && [ -x "$_ao_parent" ] || exit 1
-    [ ! -e "$_ao_checkout/.git" ] && [ ! -L "$_ao_checkout/.git" ] || exit 1
-    printf '%s\n' '{marker}:absent' '{marker}:end'
 fi"#
     )
 }
@@ -1061,12 +1085,36 @@ fn checkout_inventory_result(out: &Out, marker: &str) -> R<Option<String>> {
     ))
 }
 
-fn cleanup_checkout_script(dir: &str) -> String {
+fn cleanup_checkout_script(dir: &str, config: &str) -> String {
+    let guard = checkout_path_script(dir);
+    let records = config
+        .strip_suffix('\0')
+        .unwrap_or(config)
+        .split('\0')
+        .map(q)
+        .collect::<Vec<_>>()
+        .join(" ");
     format!(
-        r#"cd "{dir}" && [ -d .git ] && [ ! -L .git ] && [ -f .git/config ] && [ ! -L .git/config ] && {{
+        r#"{guard}
+cd -P -- "$_ao_checkout" && [ "$(pwd -P)" = "$_ao_checkout" ] &&
+[ -d .git ] && [ ! -L .git ] && [ -f .git/config ] && [ ! -L .git/config ] &&
+( set -o pipefail; git config --file .git/config --no-includes --null --list | cmp -s - <(printf '%s\0' {records}) ) && {{
     {{ git rebase --abort; git merge --abort; git cherry-pick --abort; }} 2>/dev/null
     git reset -q --hard && git clean -fdq && test -d .git
 }}"#
+    )
+}
+
+fn fresh_checkout_script(dir: &str, command: &str) -> String {
+    let guard = checkout_path_script(dir);
+    // mkdir reserves a genuinely absent leaf. Never remove an existing
+    // target, even when it appeared after inventory or clone failed.
+    format!(
+        r#"{guard}
+mkdir -p -- "${{_ao_checkout%/*}}" && _ao_check_path &&
+mkdir -- "$_ao_checkout" && _ao_check_path &&
+cd -P -- "$_ao_checkout" && [ "$(pwd -P)" = "$_ao_checkout" ] &&
+{command}"#
     )
 }
 
@@ -1136,7 +1184,6 @@ async fn prep(a: &Ax, j: &mut Job) -> R<()> {
     let mt = crate::gh::meta(a, &j.repo).await.map_err(X::E)?;
     let mn = mt["main"].as_str().unwrap_or("main").to_string();
     let d = dir(a, j);
-    let base = hbid(a, &j.h());
     let url = format!("{}{}.git", gitb(), j.repo);
     let pb = public(a, j).await?;
     let stopped = crate::sh::hx_repo(
@@ -1163,12 +1210,13 @@ async fn prep(a: &Ax, j: &mut Job) -> R<()> {
     .await;
     let config = checkout_inventory_result(&inventory, &marker)?;
     kill(a, j)?;
-    if checkout_reuse(config.as_deref(), &url)? {
+    if let Some(config) = config.as_deref() {
+        checkout_reuse(Some(config), &url)?;
         let reset = crate::sh::hx_repo(
             a,
             &j.h(),
             &j.repo,
-            &cleanup_checkout_script(&d),
+            &cleanup_checkout_script(&d, config),
             1200,
         )
         .await;
@@ -1178,8 +1226,8 @@ async fn prep(a: &Ax, j: &mut Job) -> R<()> {
             ));
         }
     } else {
-        // Only a complete observation can authorize the existing fresh-clone
-        // path (absent checkout or unsafe config with exact origin identity).
+        // A complete absence observation still needs an exclusive mkdir
+        // before any Git initialization; never delete an existing target.
         a.say(
             "repro",
             &format!("[{}] cloning {}", j.h(), j.repo),
@@ -1187,22 +1235,25 @@ async fn prep(a: &Ax, j: &mut Job) -> R<()> {
         );
         let c = if pb {
             format!(
-                "git clone -q --no-checkout --filter=blob:none {} \"{d}\"",
+                "git clone -q --no-checkout --filter=blob:none {} .",
                 q(&url)
             )
         } else {
             format!(
-                "git init -q \"{d}\" && git -C \"{d}\" remote add origin {}",
+                "git init -q . && git remote add origin {}",
                 q(&url)
             )
         };
         let r = crate::sh::hx_repo(a, &j.h(), &j.repo,
-            &format!("mkdir -p \"{base}\" && rm -rf \"{d}\" && {c}"),
+            &fresh_checkout_script(&d, &c),
             1800,
         )
         .await;
         if r.c != 0 {
-            return Err(oe(&r, "git clone", &j.h()));
+            return Err(X::Defer(format!(
+                "Checkout creation failed (exit {}); target preserved for reconciliation",
+                r.c
+            )));
         }
     }
     pull(a, j, &url, &mn, &format!("refs/remotes/origin/{mn}")).await?;
