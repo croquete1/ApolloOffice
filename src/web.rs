@@ -4372,7 +4372,13 @@ mod t {
             let (status, _) =
                 dashboard_socket(port, "dashboard-fixture", "https://invalid.example").await;
             assert!(status.starts_with("HTTP/1.1 403 "));
-            assert!(a.dashboard_stream.sender.lock().unwrap().upgrade().is_none());
+            assert!(a
+                .dashboard_stream
+                .sender
+                .lock()
+                .unwrap()
+                .upgrade()
+                .is_none());
 
             let mut sockets = Vec::new();
             for _ in 0..10 {
@@ -4388,18 +4394,17 @@ mod t {
                 let sender = a.dashboard_stream.sender.lock().unwrap().upgrade().unwrap();
                 assert_eq!(sender.receiver_count(), 10);
             }
-            let direct: Value = a
-                .hc
-                .get(format!("{origin}/api/state"))
-                .header("Cookie", "ao=dashboard-fixture")
-                .send()
-                .await
-                .unwrap()
-                .error_for_status()
-                .unwrap()
-                .json()
-                .await
-                .unwrap();
+            let direct: Value =
+                a.hc.get(format!("{origin}/api/state"))
+                    .header("Cookie", "ao=dashboard-fixture")
+                    .send()
+                    .await
+                    .unwrap()
+                    .error_for_status()
+                    .unwrap()
+                    .json()
+                    .await
+                    .unwrap();
             assert_eq!(direct["me"], "wire-first");
             assert_eq!(direct["v"], crate::app::V);
 
@@ -4428,8 +4433,7 @@ mod t {
                 tokio::time::sleep(std::time::Duration::from_millis(10)).await;
             }
             a.db.ks("name", &json!("wire-reconnect"));
-            let (status, mut socket) =
-                dashboard_socket(port, "dashboard-fixture", &origin).await;
+            let (status, mut socket) = dashboard_socket(port, "dashboard-fixture", &origin).await;
             assert!(status.starts_with("HTTP/1.1 101 "));
             dashboard_wire_state(&mut socket, "wire-reconnect").await;
             drop(socket);
