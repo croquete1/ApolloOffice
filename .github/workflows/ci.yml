@@ -267,3 +267,73 @@ jobs:
           export APOLLO_OFFICE_REAL_SSH=1
           export APOLLO_OFFICE_SSH_CONTROL_DIR="$fixture"
           cargo test --locked real_ssh_worker_transport -- --ignored --nocapture
+
+      # Temporary, explicitly scoped performance experiment. Remove this
+      # block before merging the benchmark PR; normal CI gates are unchanged.
+      - name: Fetch exact performance baseline source
+        if: runner.os == 'Linux' && github.event_name == 'pull_request' && github.head_ref == 'chatgpt/p4-full-queue-benchmark-2026-12-15'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: d6e883dd2a26188b3c4c5e6fdcc1689d806bc746
+          path: .benchmark-baseline
+          persist-credentials: false
+      - name: Fetch exact performance candidate source
+        if: runner.os == 'Linux' && github.event_name == 'pull_request' && github.head_ref == 'chatgpt/p4-full-queue-benchmark-2026-12-15'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 6d91060b434a13b20af6f8ebc7a0b66250157fb8
+          path: .benchmark-candidate
+          persist-credentials: false
+      - name: Compare release daemons A/B (temporary experiment)
+        if: runner.os == 'Linux' && github.event_name == 'pull_request' && github.head_ref == 'chatgpt/p4-full-queue-benchmark-2026-12-15'
+        timeout-minutes: 25
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git -C .benchmark-baseline rev-parse HEAD)" = "d6e883dd2a26188b3c4c5e6fdcc1689d806bc746"
+          test "$(git -C .benchmark-candidate rev-parse HEAD)" = "6d91060b434a13b20af6f8ebc7a0b66250157fb8"
+          # The already-built release binary has identical runtime source to
+          # the pinned baseline. Verify every tracked blob, except precisely
+          # the Python benchmark and this temporary workflow instrumentation.
+          python3 - <<'PY'
+          import subprocess
+          def tree(path):
+              raw = subprocess.check_output(["git", "-C", path, "ls-tree", "-r", "-z", "HEAD"])
+              return {entry.split(b"\t", 1)[1]: entry.split(b"\t", 1)[0]
+                      for entry in raw.split(b"\0") if entry}
+          before = tree(".benchmark-baseline")
+          current = tree(".")
+          candidate = tree(".benchmark-candidate")
+          def changed(left, right):
+              return {key for key in left.keys() | right.keys() if left.get(key) != right.get(key)}
+          assert changed(before, current) == {
+              b".github/workflows/ci.yml", b"quality/benchmark_queue.py",
+              b"quality/test_benchmark_queue.py", b"quality/scheduler_process_acceptance.py",
+          }, "baseline runtime source differs"
+          assert changed(before, candidate) == {
+              b"src/ai.rs", b"src/pipe_impl.rs", b"src/pipe_tests.rs",
+          }, "unexpected candidate changes"
+          PY
+          cmp .benchmark-baseline/Cargo.lock .benchmark-candidate/Cargo.lock
+          cmp .benchmark-baseline/quality/rust-version.txt .benchmark-candidate/quality/rust-version.txt
+          rustc --version
+          cargo --version
+          scratch="$(mktemp -d "$RUNNER_TEMP/apollo-ab.XXXXXXXX")"
+          trap 'rm -rf -- "$scratch"' EXIT
+          CARGO_TARGET_DIR="$scratch/target" cargo build --manifest-path .benchmark-candidate/Cargo.toml --release --locked
+          baseline="$PWD/target/release/apollo-office"
+          candidate="$scratch/target/release/apollo-office"
+          sha256sum "$baseline" "$candidate"
+          for fixture in standard large; do
+            if [ "$fixture" = standard ]; then
+              jobs=500; history=10000; costs=20000; samples=7
+            else
+              jobs=2000; history=50000; costs=100000; samples=3
+            fi
+            printf 'Apollo A/B fixture: %s\n' "$fixture"
+            sudo unshare --net -- bash -c '
+              set -euo pipefail
+              ip link set lo up
+              exec setpriv --reuid "$1" --regid "$2" --clear-groups -- env -i PATH=/usr/bin:/bin python3 "$3" "$4" --baseline "$5" --jobs "$6" --history "$7" --cost-rows "$8" --repos 20 --samples "$9" --rounds 2
+            ' _ "$(id -u)" "$(id -g)" "$PWD/quality/benchmark_queue.py" "$candidate" "$baseline" "$jobs" "$history" "$costs" "$samples"
+          done
