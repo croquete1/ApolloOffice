@@ -6208,6 +6208,7 @@ else:
             "suite::case not passed",
             "suite::case pending success",
             "suite::case cancelled ok",
+            "✖ suite::case ok",
         ] {
             assert!(!judge(&names, 101, red, 0, report).is_empty());
             assert!(!judgef(&names, 101, "error[E0425]: cannot find", 0, report).is_empty());
@@ -6229,6 +6230,7 @@ else:
             "FAILED suite::case - assert 1 == 2",
             "--- FAIL: suite::case (0.00s)",
             "✕ suite::case",
+            "✖ suite::case (1.279553ms)",
             "not ok 1 - suite::case",
             "suite::case java.lang.AssertionError: values differ",
         ] {

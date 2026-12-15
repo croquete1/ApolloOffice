@@ -1513,7 +1513,7 @@ pub fn fails(o: &str) -> Vec<String> {
         r"(?m)^test (\S+) \.\.\. FAILED\s*$",
         r"(?m)^FAILED (\S+?)(?: - .*)?\s*$",
         r"(?m)^\s*--- FAIL: (\S+)",
-        r"(?m)^\s*(?:✕|×)\s+(.+?)(?:\s+\(\d+(?:\.\d+)? ?m?s\))?\s*$",
+        r"(?m)^\s*(?:✕|✖|×)\s+(.+?)(?:\s+\(\d+(?:\.\d+)? ?m?s\))?\s*$",
         r"(?m)^not ok \d+ - (.+?)\s*$",
     ];
     let mut v = BTreeSet::new();
@@ -1744,6 +1744,7 @@ fn failure_status(status: &str, words: &[&str]) -> bool {
             || word.ends_with("assertionerror")
     }) || words.windows(2).any(|pair| pair == ["not", "ok"])
         || status.contains('✕')
+        || status.contains('✖')
         || status.contains('×')
 }
 
