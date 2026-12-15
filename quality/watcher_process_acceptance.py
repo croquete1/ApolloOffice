@@ -37,9 +37,13 @@ def fake_gh():
     args = sys.argv[2:]
     fixture = json.loads((root / "fixture.json").read_text())
     if args[:2] == ["api", "rate_limit"]:
+        if os.environ.get("WATCHER_BATCH_PHASE") == "bounded":
+            (root / f"batch-probe-{uuid.uuid4().hex}").touch()
         print(5000)
         return 0
     if args[:2] == ["api", "user"]:
+        if os.environ.get("WATCHER_BATCH_PHASE") == "bounded":
+            (root / f"batch-login-{uuid.uuid4().hex}").touch()
         print(json.dumps({"login": "tester", "id": 1, "name": "Tester"}))
         return 0
     # A cooldown-only repository sorts before o/r, whose completed receipt
@@ -669,7 +673,8 @@ def watcher_batch_scenario(source_binary):
         env = {"PATH": "/usr/bin:/bin", "HOME": str(root / "home"),
                "WATCHER_FIXTURE": str(root), "APOLLO_OFFICE_GH": str(gh),
                "APOLLO_OFFICE_CLAUDE": "/bin/false", "APOLLO_OFFICE_CODEX": "/bin/false",
-               "APOLLO_OFFICE_OPENCODE": "/bin/false", "WATCHER_BATCH_PHASE": "bounded"}
+               "APOLLO_OFFICE_OPENCODE": "/bin/false", "WATCHER_BATCH_PHASE": "bounded",
+               "APOLLO_OFFICE_FAST": "1"}
         stamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         base = "b" * 40
         pr = {"number": 1, "state": "OPEN", "mergedAt": None, "updatedAt": stamp,
@@ -711,7 +716,15 @@ def watcher_batch_scenario(source_binary):
                 if predicate():
                     return
                 time.sleep(0.02)
-            raise AssertionError(f"{label}: starts={starts()}, receipts={receipts()}")
+            with closing(db_connection(root)) as db:
+                events = db.execute(
+                    "select w,m from ev order by id desc limit 20").fetchall()
+            probes = len(list(root.glob("batch-probe-*")))
+            logins = len(list(root.glob("batch-login-*")))
+            log = (root / "process.log").read_text(errors="replace")[-3000:]
+            raise AssertionError(
+                f"{label}: starts={starts()}, receipts={receipts()}, "
+                f"probes={probes}, logins={logins}, events={events}, log={log}")
 
         with running(binary, root, env) as process:
             await_condition(process, lambda: len(starts()) >= 4, "first batch barrier")

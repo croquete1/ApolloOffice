@@ -375,7 +375,7 @@ def write_fixture_gh(root):
 
 
 def run_fixture(source, *, jobs, history, cost_rows, repos, samples, day, at,
-                include_cost=False, dashboard_rows=0):
+                include_cost=False, dashboard_rows=0, websocket_measure=None):
     paths = (*PATHS, COST_PATH) if include_cost else PATHS
     expected_costs = expected_cost_history(history, cost_rows) if include_cost else None
     groups = dashboard_fixture(dashboard_rows, repos, at)
@@ -449,6 +449,9 @@ def run_fixture(source, *, jobs, history, cost_rows, repos, samples, day, at,
                     for key, value in (("wall_ms", elapsed), ("process_cpu_ms", cpu),
                                        ("body_bytes", size)):
                         observations[path][key].append(value)
+            websocket = (websocket_measure(port, process, root, semantic,
+                                           fingerprints["/api/state"])
+                         if websocket_measure is not None else None)
             memory = memory_kib(process.pid)
         if fake.with_suffix(".unexpected").exists():
             raise RuntimeError("fixture attempted an unexpected GitHub operation")
@@ -468,7 +471,8 @@ def run_fixture(source, *, jobs, history, cost_rows, repos, samples, day, at,
             before_ledger = hashlib.sha256((before_ledger + before_dashboard).encode()).hexdigest()
         return {"sha256": binary_hash, "observations": observations,
                 "fingerprints": fingerprints, "memory": memory,
-                "seed_sha256": seed_hash, "ledger_sha256": before_ledger}
+                "seed_sha256": seed_hash, "ledger_sha256": before_ledger,
+                **({"websocket": websocket} if websocket is not None else {})}
 
 
 def validate_measurements(runs, paths, *, samples=None, rounds=None):
