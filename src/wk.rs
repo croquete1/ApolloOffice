@@ -240,15 +240,23 @@ fn issue_updated_at(value: &str) -> Option<i64> {
         .map(|value| value.timestamp_millis())
 }
 
-fn changed_since_drop(updated_at: &str, created_at: i64, data: &Value) -> bool {
-    let Some(current) = issue_updated_at(updated_at) else {
-        return false;
+fn changed_since_drop(
+    updated_at: &str,
+    created_at: i64,
+    data: &Value,
+) -> rusqlite::Result<bool> {
+    let current = issue_updated_at(updated_at).ok_or(rusqlite::Error::InvalidQuery)?;
+    let fields = data.as_object().ok_or(rusqlite::Error::InvalidQuery)?;
+    // Only genuine legacy absence permits the creation-time fallback.
+    let previous = match fields.get("source_updated_at") {
+        None if created_at > 0 => created_at,
+        Some(value) => value
+            .as_str()
+            .and_then(issue_updated_at)
+            .ok_or(rusqlite::Error::InvalidQuery)?,
+        None => return Err(rusqlite::Error::InvalidQuery),
     };
-    let previous = data["source_updated_at"]
-        .as_str()
-        .and_then(issue_updated_at)
-        .unwrap_or(created_at);
-    current > previous
+    Ok(current > previous)
 }
 
 // Recheck after remote calls; the caller holds update_transition when writing.
@@ -467,7 +475,7 @@ fn admit_scout_issue(a: &Ax, request: ScoutAdmission<'_>) -> rusqlite::Result<Op
     if let Some((_, old_state, created, raw)) = &previous {
         let old_data: Value =
             serde_json::from_str(raw).map_err(|_| rusqlite::Error::InvalidQuery)?;
-        if old_state != "drop" || !changed_since_drop(updated, *created, &old_data) {
+        if old_state != "drop" || !changed_since_drop(updated, *created, &old_data)? {
             return Ok(None);
         }
     }
@@ -520,7 +528,7 @@ fn scout_local_candidate(a: &Ax, repo: &str, num: i64, updated: &str) -> rusqlit
     };
     if !row["id"].is_null()
         && (row["st"] != "drop"
-            || !changed_since_drop(updated, row["t0"].as_i64().unwrap_or(0), &row["d"]))
+            || !changed_since_drop(updated, row["t0"].as_i64().unwrap_or(0), &row["d"])?)
     {
         return Ok(false);
     }
@@ -580,7 +588,7 @@ fn scout_local_candidates(
             if id.is_some() {
                 let state: String = row.get(2)?;
                 let created: i64 = row.get(3)?;
-                if state != "drop" || !changed_since_drop(updated, created, &data) {
+                if state != "drop" || !changed_since_drop(updated, created, &data)? {
                     return Ok(false);
                 }
             }
@@ -4514,6 +4522,62 @@ mod t {
             .unwrap();
         assert_eq!(admit(10, 2).unwrap(), None);
         assert_eq!(a.db.n("select count(*) from jobs", pa![]), 1);
+    }
+
+    #[test]
+    fn scout_drop_history_distinguishes_legacy_absence_from_corruption() {
+        let a = std::sync::Arc::new(crate::app::App::new(
+            crate::db::Db::mem(),
+            std::env::temp_dir(),
+            1,
+            "x".into(),
+        ));
+        let updated = "2026-01-02T00:00:00Z";
+        let issue = json!({
+            "number": 1, "updatedAt": updated,
+            "title": "Fixture", "url": "fixture",
+            "labels": [], "assignees": []
+        });
+        let issues = std::slice::from_ref(&issue);
+        let data = json!({"source_updated_at":updated});
+        a.db.run("insert into rp(full,ci) values('o/r','test')", pa![]);
+        a.db.replace_issue_snapshot("o/r", issues, 10).unwrap();
+        let id = a.db.jnew("o/r", 1, "fix", "", "", "drop", "", json!({}), None, 0.0);
+        a.db.run("update jobs set t0=1 where id=?", pa![id]);
+        record_scout_skip(&a, "o/r", 10, &issue, SCOUT_RELATED_PR, true).unwrap();
+        let admit = || {
+            admit_scout_issue(
+                &a,
+                ScoutAdmission {
+                    repo: "o/r",
+                    scan_at: 10,
+                    issue: &issue,
+                    capacity: 1,
+                    state: "vet",
+                    reason: "fixture",
+                    data: &data,
+                },
+            )
+        };
+        for invalid in [
+            json!([]),
+            Value::Null,
+            json!({"source_updated_at":null}),
+            json!({"source_updated_at":123}),
+            json!({"source_updated_at":"invalid"}),
+        ] {
+            a.db.run("update jobs set d=? where id=?", pa![invalid.to_string(), id]);
+            let decisions = scout_local_candidates(&a, "o/r", issues).unwrap();
+            assert!(decisions[&1].is_err());
+            assert!(admit().is_err());
+            assert_eq!(a.db.n("select count(*) from jobs", pa![]), 1);
+            assert_eq!(a.db.n("select count(*) from seen", pa![]), 1);
+        }
+        a.db.run("update jobs set d='{}' where id=?", pa![id]);
+        assert!(*scout_local_candidates(&a, "o/r", issues).unwrap()[&1].as_ref().unwrap());
+        assert!(admit().unwrap().is_some());
+        assert_eq!(a.db.n("select count(*) from jobs", pa![]), 2);
+        assert_eq!(a.db.n("select count(*) from seen", pa![]), 0);
     }
 
     #[test]
