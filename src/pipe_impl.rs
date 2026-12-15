@@ -9081,18 +9081,34 @@ fn pick_inventory(a: &Ax) -> rusqlite::Result<Vec<Value>> {
 
 /// The scheduler's order, shared by `pick` and the read-only queue view.
 fn pick_order(a: &Ax, c: &mut [Value], at: i64) {
-    let active_repos = a.act.lock().unwrap().iter().filter_map(|entry| entry.split_once(' ').map(|(repo,_)|repo.to_string())).collect::<Vec<_>>();
-    c.sort_by(|x,y| {
-        let left=pick_rank(x,at); let right=pick_rank(y,at);
-        (left.0,left.1,left.2).cmp(&(right.0,right.1,right.2))
-            .then_with(|| {
-                // Only balance new ordinary fixes within the same priority.
-                // Resumed work, submissions and reviews keep their precedence.
-                if left.0!=3 { return std::cmp::Ordering::Equal; }
-                let count=|row:&Value| active_repos.iter().filter(|repo| Some(repo.as_str())==row["repo"].as_str()).count();
-                count(x).cmp(&count(y)).then_with(||x["repo_last_admitted"].as_i64().unwrap_or(0).cmp(&y["repo_last_admitted"].as_i64().unwrap_or(0)))
-            })
-            .then_with(||left.partial_cmp(&right).unwrap_or(std::cmp::Ordering::Equal))
+    // Snapshot active counts once; do not scan the reservation set for each
+    // comparison or hold its mutex during sorting.
+    let mut active_repos = std::collections::BTreeMap::<String, usize>::new();
+    for entry in a.act.lock().unwrap().iter() {
+        if let Some((repo, _)) = entry.split_once(' ') {
+            *active_repos.entry(repo.to_owned()).or_default() += 1;
+        }
+    }
+    // Compute the rank and fairness once per job. JSON numbers are finite;
+    // normalize signed zero to retain the old partial_cmp equality, then
+    // map IEEE bits to an unsigned key with the same numeric order.
+    c.sort_by_cached_key(|row| {
+        let (phase, follow_up, issue, priority, created, id) = pick_rank(row, at);
+        let (active, admitted) = if phase == 3 {
+            (
+                row["repo"].as_str().and_then(|repo| active_repos.get(repo)).copied().unwrap_or(0),
+                row["repo_last_admitted"].as_i64().unwrap_or(0),
+            )
+        } else {
+            (0, 0)
+        };
+        let bits = if priority == 0.0 { 0 } else { priority.to_bits() };
+        let ordered = if bits & (1_u64 << 63) != 0 {
+            !bits
+        } else {
+            bits ^ (1_u64 << 63)
+        };
+        (phase, follow_up, issue, active, admitted, ordered, created, id)
     });
 }
 
@@ -9256,6 +9272,17 @@ pub(crate) fn queue_explain(a: &Ax, limit: usize) -> rusqlite::Result<Value> {
 
 /// Selects eligible work, reserving the final admission under update_transition.
 async fn pick(a: &Ax, h: &str, allow_hunt: bool) -> Option<(i64, String)> {
+    pick_with(a, h, allow_hunt, |repo, host| async move {
+        red(a, &repo, &host).await
+    })
+    .await
+}
+
+async fn pick_with<F, Fut>(a: &Ax, h: &str, allow_hunt: bool, mut remote_red: F) -> Option<(i64, String)>
+where
+    F: FnMut(String, String) -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
     if a.drain.load(std::sync::atomic::Ordering::Relaxed) {
         return None;
     }
@@ -9271,9 +9298,6 @@ async fn pick(a: &Ax, h: &str, allow_hunt: bool) -> Option<(i64, String)> {
         // Durable Hunter results are reconciled locally by lanes(), not
         // assigned a worker or subjected to a new provider reservation.
         if j["kind"] == "hunt" && d.get("hunter_result").is_some() {
-            continue;
-        }
-        if !matches!(a.db.schedule_eligible(id,&r,now()),Ok(true)) || crate::ai::rbud(a,Some(id)).is_some() {
             continue;
         }
         let pin = j["st"] == "submit"
@@ -9301,7 +9325,9 @@ async fn pick(a: &Ax, h: &str, allow_hunt: bool) -> Option<(i64, String)> {
         if rr["ci"].as_str().unwrap_or("").trim().is_empty() && !pin {
             continue;
         }
-        if !pin && red(a, &r, h).await {
+        // Cheap local exclusions precede budget/dependency queries and any
+        // remote CI observation. Admission independently rechecks live gates.
+        if !matches!(a.db.schedule_eligible(id,&r,now()),Ok(true)) || crate::ai::rbud(a,Some(id)).is_some() {
             continue;
         }
         if !pin && j["kind"] == "fix" {
@@ -9313,6 +9339,11 @@ async fn pick(a: &Ax, h: &str, allow_hunt: bool) -> Option<(i64, String)> {
                     continue;
                 }
             }
+        }
+        // A quota-blocked fix cannot be admitted; don't spend a GitHub
+        // observation on it. Keep the final transactional quota/CI gates.
+        if !pin && remote_red(r.clone(), h.to_owned()).await {
+            continue;
         }
         if admit(a, &r, h, id) {
             return Some((id, r));
