@@ -9039,6 +9039,10 @@ pub(crate) fn queue_explain(a: &Ax, limit: usize) -> rusqlite::Result<Value> {
     let mut oldest_job_age_ms: Option<i64> = None;
     let mut blocked_counts = std::collections::BTreeMap::<String, usize>::new();
     let mut repo_capacity = std::collections::BTreeMap::<String, bool>::new();
+    // One preliminary quota observation per repository in this read-only view.
+    // Never reuse it across views or in the transactional admission gate.
+    let mut repo_quotas = std::collections::BTreeMap::<String, Option<bool>>::new();
+    let mut repo_budgets = std::collections::BTreeMap::<String, Option<String>>::new();
     // Every row is evaluated, so "no eligible job" is never claimed from a
     // truncated page; only the listing is limited.
     for (position, j) in rows.iter().enumerate() {
@@ -9056,7 +9060,7 @@ pub(crate) fn queue_explain(a: &Ax, limit: usize) -> rusqlite::Result<Value> {
         let dependencies = dependencies_by_job.remove(&id).unwrap_or_default();
         let pending: Vec<Value> = dependencies.iter().filter(|x| x["satisfied"] != 1).map(|x| x["prerequisite"].clone()).collect();
         if !pending.is_empty() { blocked.push(json!({"reason":"dependencies_pending","jobs":pending})); }
-        if let Some(reason) = crate::ai::rbud(a, Some(id)) { blocked.push(json!({"reason":"budget","detail":reason})); }
+        if let Some(reason) = crate::ai::queue_budget(a, id, &repo, &mut repo_budgets) { blocked.push(json!({"reason":"budget","detail":reason})); }
         if assigned.contains(&id) { blocked.push(json!({"reason":"assigned"})); }
         if j["kind"] == "hunt" {
             if a.hold("hunter") { blocked.push(json!({"reason":"hunter_paused"})); }
@@ -9073,10 +9077,10 @@ pub(crate) fn queue_explain(a: &Ax, limit: usize) -> rusqlite::Result<Value> {
                 _ => blocked.push(json!({"reason":"repository_unknown"})),
             }
             if j["kind"] == "fix" {
-                match pick_quota_available(a, &repo) {
-                    Ok(false) => blocked.push(json!({"reason":"repository_quota"})),
-                    Err(_) => blocked.push(json!({"reason":"repository_quota_unavailable"})),
-                    Ok(true) => {}
+                match *repo_quotas.entry(repo.clone()).or_insert_with(|| pick_quota_available(a, &repo).ok()) {
+                    Some(false) => blocked.push(json!({"reason":"repository_quota"})),
+                    None => blocked.push(json!({"reason":"repository_quota_unavailable"})),
+                    Some(true) => {}
                 }
             }
             if rr.first().is_some_and(|r| r["on_"] == 1 && r["ci"].as_str().is_some_and(|ci| !ci.trim().is_empty())) {
