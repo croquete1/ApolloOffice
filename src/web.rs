@@ -1118,6 +1118,15 @@ fn issue_backlog(a: &Ax) -> (Vec<Value>, Vec<Value>) {
         &format!("{ISSUE_STATE_CTE} select repo,status,count(*) n from issue_state group by repo,status order by repo,status"),
         pa![],
     );
+    // Index the grouped counters once instead of scanning every repository's
+    // counters again for each enabled repository.
+    let mut counts_by_repo: std::collections::HashMap<&str, Vec<&Value>> =
+        std::collections::HashMap::new();
+    for count in &counts {
+        if let Some(repo) = count["repo"].as_str() {
+            counts_by_repo.entry(repo).or_default().push(count);
+        }
+    }
     let repos = a.db.all(
         "select full,ci from rp where on_=1 and iss=1 order by full",
         pa![],
@@ -1139,7 +1148,7 @@ fn issue_backlog(a: &Ax) -> (Vec<Value>, Vec<Value>) {
             "done": 0,
             "scan": a.db.kg(&format!("iscan:{repo}")),
         });
-        for count in counts.iter().filter(|x| x["repo"].as_str() == Some(repo)) {
+        for count in counts_by_repo.get(repo).into_iter().flatten() {
             let status = count["status"].as_str().unwrap_or("");
             let n = count["n"].as_i64().unwrap_or(0);
             item["open"] = json!(item["open"].as_i64().unwrap_or(0) + n);
@@ -1160,7 +1169,8 @@ fn pr_steward_state(a: &Ax) -> Value {
     let repos =
         a.db.all("select full from rp where on_=1 order by full", pa![]);
     let mut summaries = Vec::with_capacity(repos.len());
-    let mut prs = Vec::new();
+    const PREVIEW_LIMIT: usize = 40;
+    let mut prs: Vec<(i64, String, Value)> = Vec::with_capacity(PREVIEW_LIMIT);
     let mut total = 0_i64;
     let mut review_requested = 0_i64;
     let mut ci_failed = 0_i64;
@@ -1171,9 +1181,13 @@ fn pr_steward_state(a: &Ax) -> Value {
     let mut states = crate::steward::state_counts(&[]);
     for row in repos {
         let repo = row["full"].as_str().unwrap_or("");
-        let report = a.db.kg(&format!("steward:{repo}"));
+        let mut report = a.db.kg(&format!("steward:{repo}"));
+        let report_prs = report
+            .get_mut("prs")
+            .and_then(Value::as_array_mut)
+            .map(std::mem::take)
+            .unwrap_or_default();
         let summary = &report["summary"];
-        let report_prs = report["prs"].as_array().cloned().unwrap_or_default();
         let report_total = summary["total"].as_i64().unwrap_or(report_prs.len() as i64);
         let report_blocked = summary["blocked"].as_i64().unwrap_or(report_total);
         let report_states = if summary["states"].is_object() {
@@ -1206,8 +1220,27 @@ fn pr_steward_state(a: &Ax) -> Value {
             "states": report_states,
             "error": a.db.kg(&format!("steward:error:{repo}")),
         }));
+        // Retain only the best preview candidates. Insert after equal
+        // priorities to preserve the stable sort's original encounter order.
         for pr in report_prs {
-            prs.push(json!({
+            let priority = pr["priority"].as_i64().unwrap_or(9);
+            if prs.len() == PREVIEW_LIMIT
+                && prs.last().is_some_and(|(rank, _, _)| priority >= *rank)
+            {
+                continue;
+            }
+            let index = prs.partition_point(|(rank, _, _)| *rank <= priority);
+            if prs.len() == PREVIEW_LIMIT {
+                let _ = prs.pop();
+            }
+            prs.insert(index, (priority, repo.to_owned(), pr));
+        }
+    }
+    // Project fields only for the final bounded preview, not every PR.
+    let prs: Vec<Value> = prs
+        .into_iter()
+        .map(|(_, repo, pr)| {
+            json!({
                 "repo": repo,
                 "num": pr["number"],
                 "title": pr["title"],
@@ -1215,11 +1248,9 @@ fn pr_steward_state(a: &Ax) -> Value {
                 "state": pr["state"],
                 "priority": pr["priority"],
                 "next_action": pr["next_action"],
-            }));
-        }
-    }
-    prs.sort_by_key(|pr| pr["priority"].as_i64().unwrap_or(9));
-    prs.truncate(40);
+            })
+        })
+        .collect();
     json!({
         "total": total,
         "review_requested": review_requested,
@@ -4778,6 +4809,127 @@ mod t {
         assert_eq!(state["prs"].as_array().unwrap().len(), 40);
         assert_eq!(state["repos"][0]["total"], 112);
         assert_eq!(state["repos"][0]["states"]["revisao_pendente"], 18);
+    }
+
+    #[test]
+    fn issue_backlog_groups_full_counts_without_leaking_other_repositories() {
+        let db = crate::db::Db::mem();
+        db.run(
+            "insert into rp(full,ci,on_,iss) values
+             ('o/b','',1,1),('o/a','true',1,1),('o/empty','true',1,1),
+             ('o/off','true',0,1),('o/noissues','true',1,0)",
+            pa![],
+        );
+        for number in 1..=82 {
+            db.run(
+                "insert into github_issues(repo,num,title,url,updated)
+                 values('o/a',?,'issue','','2026-01-01')",
+                pa![number],
+            );
+        }
+        db.run(
+            "insert into github_issues(repo,num,title,url,updated,skip_reason,is_open)
+             values ('o/a',83,'filtered','','2026-01-02','skip',1),
+             ('o/a',84,'closed','','2026-01-03','',0),
+             ('o/b',1,'waiting','','2026-01-01','',1),
+             ('o/b',2,'blocked','','2026-01-02','',1),
+             ('o/off',1,'disabled','','2026-01-01','',1),
+             ('o/noissues',1,'disabled intake','','2026-01-01','',1)",
+            pa![],
+        );
+        db.run(
+            "insert into jobs(repo,num,kind,st) values('o/b',2,'fix','drop')",
+            pa![],
+        );
+        db.ks("iscan:o/b", &json!({"at":123}));
+        let a = std::sync::Arc::new(crate::app::App::new(
+            db,
+            std::env::temp_dir(),
+            1,
+            "x".into(),
+        ));
+
+        let (rows, summary) = issue_backlog(&a);
+        assert_eq!(rows.len(), 80);
+        assert_eq!(summary.len(), 3);
+        assert_eq!(summary[0]["repo"], "o/a");
+        assert_eq!(summary[0]["open"], 83);
+        assert_eq!(summary[0]["waiting"], 82);
+        assert_eq!(summary[0]["filtered"], 1);
+        assert_eq!(summary[0]["blocked"], 0);
+        assert_eq!(summary[0]["intake_ready"], true);
+        assert!(summary[0]["scan"].is_null());
+        assert_eq!(summary[1]["repo"], "o/b");
+        assert_eq!(summary[1]["open"], 2);
+        assert_eq!(summary[1]["waiting"], 1);
+        assert_eq!(summary[1]["blocked"], 1);
+        assert_eq!(summary[1]["filtered"], 0);
+        assert_eq!(summary[1]["intake_ready"], false);
+        assert_eq!(summary[1]["scan"], json!({"at":123}));
+        assert_eq!(summary[2]["repo"], "o/empty");
+        assert_eq!(summary[2]["open"], 0);
+        assert_eq!(summary[2]["waiting"], 0);
+        assert!(rows
+            .iter()
+            .all(|row| row["repo"] == "o/a" || row["repo"] == "o/b"));
+    }
+
+    #[test]
+    fn steward_preview_matches_stable_sort_across_repositories() {
+        let db = crate::db::Db::mem();
+        db.run(
+            "insert into rp(full,on_) values('o/b',1),('o/a',1),('o/off',0)",
+            pa![],
+        );
+        let a = std::sync::Arc::new(crate::app::App::new(
+            db,
+            std::env::temp_dir(),
+            1,
+            "x".into(),
+        ));
+
+        for n in [0, 39, 40, 41, 160] {
+            let mut expected = Vec::new();
+            for repo in ["o/a", "o/b"] {
+                let rows: Vec<Value> = (0..n)
+                    .map(|number| {
+                        let priority = match number % 6 {
+                            0 => json!(-1),
+                            1 => json!(1),
+                            2 => json!("invalid"),
+                            3 => Value::Null,
+                            4 => json!(9),
+                            _ => json!(0.5),
+                        };
+                        json!({
+                            "number":number,"title":format!("PR {number}"),
+                            "url":"https://example.test","state":"draft",
+                            "priority":priority,"next_action":"review"
+                        })
+                    })
+                    .collect();
+                for pr in &rows {
+                    expected.push(json!({
+                        "repo":repo,"num":pr["number"],"title":pr["title"],
+                        "url":pr["url"],"state":pr["state"],
+                        "priority":pr["priority"],"next_action":pr["next_action"]
+                    }));
+                }
+                a.db.ks(&format!("steward:{repo}"), &json!({"prs":rows}));
+            }
+            a.db.ks(
+                "steward:o/off",
+                &json!({"prs":[{"number":999,"priority":-100}]}),
+            );
+            expected.sort_by_key(|pr| pr["priority"].as_i64().unwrap_or(9));
+            expected.truncate(40);
+
+            let state = pr_steward_state(&a);
+            assert_eq!(state["prs"], json!(expected));
+            assert_eq!(state["total"], 2 * n);
+            assert_eq!(state["blocked"], 2 * n);
+            assert_eq!(state["states"]["draft"], 2 * n);
+        }
     }
 
     #[test]
