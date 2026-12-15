@@ -52,11 +52,25 @@ jobs:
         if: runner.os == 'Linux'
         run: cargo fmt --all -- --check
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        with:
+          # Exact-hit caches are immutable; include the audit tool version so
+          # a successful main run can seed its installed binary. Windows keeps
+          # its existing key. Bump this key when the audit version changes.
+          key: ${{ runner.os == 'Linux' && 'cargo-audit-0.23.0-v1' || '' }}
+          save-if: ${{ runner.os != 'Linux' || (github.event_name == 'push' && github.ref == 'refs/heads/main') }}
       - name: Dependency advisories (RustSec)
         if: runner.os == 'Linux'
         timeout-minutes: 10
+        shell: bash
         run: |
+          set -euo pipefail
           cargo install cargo-audit --version 0.23.0 --locked
+          # Query the installed executable's top-level version, not the
+          # cargo subcommand parser. Print it even when validation fails.
+          audit_bin="$CARGO_HOME/bin/cargo-audit"
+          audit_version="$("$audit_bin" --version)"
+          printf '%s\n' "$audit_version"
+          [[ "$audit_version" == 'cargo-audit 0.23.0' ]]
           cargo audit --deny warnings --ignore RUSTSEC-2026-0543
       - name: Clippy
         if: runner.os == 'Linux'
