@@ -161,13 +161,71 @@ pub async fn login(a: &App) -> String {
         .unwrap_or_default()
 }
 
+fn normalize_repository_metadata(v: &Value) -> Result<Value, String> {
+    let private = v["private"]
+        .as_bool()
+        .ok_or("Missing or invalid repository visibility")?;
+    let fork = v["fork"]
+        .as_bool()
+        .ok_or("Missing or invalid repository fork flag")?;
+    let archived = v["archived"]
+        .as_bool()
+        .ok_or("Missing or invalid repository archive flag")?;
+    let main = v["default_branch"]
+        .as_str()
+        .filter(|s| !s.is_empty() && !s.chars().any(|c| c.is_control() || c.is_whitespace()))
+        .ok_or("Missing or invalid repository default branch")?;
+    let full = v["full_name"]
+        .as_str()
+        .filter(|s| {
+            let Some((owner, name)) = s.split_once('/') else {
+                return false;
+            };
+            [owner, name].iter().all(|part| {
+                !part.is_empty()
+                    && *part != "."
+                    && *part != ".."
+                    && part
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+            })
+        })
+        .ok_or("Missing or invalid repository identity")?;
+    // Permissions may legitimately be absent; never infer permission to push.
+    let push = match v.get("permissions") {
+        None | Some(Value::Null) => false,
+        Some(Value::Object(p)) => match p.get("push") {
+            None => false,
+            Some(value) => value
+                .as_bool()
+                .ok_or("Invalid repository push permission")?,
+        },
+        _ => return Err("Invalid repository permissions".into()),
+    };
+    Ok(
+        json!({"push": push, "main": main, "private": private, "fork": fork,
+        "arch": archived, "full": full}),
+    )
+}
+
 pub async fn meta(a: &App, r: &str) -> Result<Value, String> {
+    meta_with(a, r, |endpoint| async move {
+        ghj(&["api", &endpoint], 60).await
+    })
+    .await
+}
+
+async fn meta_with<F, Fut>(a: &App, r: &str, fetch: F) -> Result<Value, String>
+where
+    F: FnOnce(String) -> Fut,
+    Fut: std::future::Future<Output = Result<Value, String>>,
+{
     let k = format!("meta:{r}");
     if let Some(v) = cg(a, &k, 600_000) {
         return Ok(v);
     }
-    let v = ghj(&["api", &format!("repos/{r}")], 60).await?;
-    let o = json!({"push": v["permissions"]["push"].as_bool().unwrap_or(false), "main": v["default_branch"].as_str().unwrap_or("main"), "private": v["private"].as_bool().unwrap_or(false), "fork": v["fork"].as_bool().unwrap_or(false), "arch": v["archived"].as_bool().unwrap_or(false), "full": v["full_name"].as_str().unwrap_or(r)});
+    let v = fetch(format!("repos/{r}")).await?;
+    let o = normalize_repository_metadata(&v)?;
     cs(a, &k, &o);
     Ok(o)
 }
@@ -490,6 +548,92 @@ mod issue_listing_tests {
         assert!(!cache_is_fresh(i64::MIN, i64::MAX, 10));
         assert!(!cache_is_fresh(100, 100, 0));
         assert!(!cache_is_fresh(100, 100, -1));
+    }
+
+    fn repository_metadata() -> Value {
+        json!({"private": true, "fork": false, "archived": false,
+            "default_branch": "release/stable", "full_name": "Owner/Repo",
+            "permissions": {"push": true}})
+    }
+
+    #[test]
+    fn repository_metadata_never_invents_public_visibility_or_identity() {
+        let v = repository_metadata();
+        let normalized = normalize_repository_metadata(&v).unwrap();
+        assert_eq!(normalized["private"], true);
+        assert_eq!(normalized["main"], "release/stable");
+        assert_eq!(normalized["full"], "Owner/Repo");
+        assert_eq!(normalized["push"], true);
+        for field in ["private", "fork", "archived", "default_branch", "full_name"] {
+            let mut malformed = v.clone();
+            malformed.as_object_mut().unwrap().remove(field);
+            assert!(
+                normalize_repository_metadata(&malformed).is_err(),
+                "{field}"
+            );
+            malformed[field] = Value::Null;
+            assert!(
+                normalize_repository_metadata(&malformed).is_err(),
+                "{field}"
+            );
+        }
+        for (field, value) in [
+            ("private", json!("false")),
+            ("archived", json!(0)),
+            ("fork", json!([])),
+            ("full_name", json!("owner/repo/other")),
+            ("full_name", json!("owner/..")),
+            ("default_branch", json!("")),
+            ("default_branch", json!("main\nother")),
+            ("permissions", json!({"push": "true"})),
+        ] {
+            let mut malformed = v.clone();
+            malformed[field] = value;
+            assert!(
+                normalize_repository_metadata(&malformed).is_err(),
+                "{field}"
+            );
+        }
+        let mut no_permission = v;
+        no_permission.as_object_mut().unwrap().remove("permissions");
+        assert_eq!(
+            normalize_repository_metadata(&no_permission).unwrap()["push"],
+            false
+        );
+        no_permission["private"] = json!(false);
+        assert_eq!(
+            normalize_repository_metadata(&no_permission).unwrap()["private"],
+            false
+        );
+    }
+
+    #[tokio::test]
+    async fn malformed_repository_metadata_is_not_cached() {
+        let a = App::new(
+            crate::db::Db::mem(),
+            std::env::temp_dir(),
+            47301,
+            "apollo-office".into(),
+        );
+        let mut invalid = repository_metadata();
+        invalid.as_object_mut().unwrap().remove("private");
+        assert!(meta_with(&a, "Owner/Repo", |_| async { Ok(invalid) })
+            .await
+            .is_err());
+        assert!(cg(&a, "meta:Owner/Repo", 600_000).is_none());
+        let good = meta_with(&a, "Owner/Repo", |endpoint| async move {
+            assert_eq!(endpoint, "repos/Owner/Repo");
+            Ok(repository_metadata())
+        })
+        .await
+        .unwrap();
+        assert_eq!(good["private"], true);
+        let cached = meta_with(&a, "Owner/Repo", |_| async {
+            Err("cached value should avoid another CLI invocation".into())
+        })
+        .await
+        .unwrap();
+        assert_eq!(cached, good);
     }
 
     fn issue(number: i64) -> Value {

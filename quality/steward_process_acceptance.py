@@ -63,7 +63,7 @@ def fake_gh():
             return 0
         return out({"login": "tester", "id": 1, "name": "Tester"})
     if args == ["api", "repos/o/r"]:
-        return out({"full_name": "o/r", "default_branch": "main", "permissions": {"push": True}})
+        return out({"full_name": "o/r", "default_branch": "main", "private": False, "fork": False, "archived": False, "permissions": {"push": True}})
     if args == ["api", "repos/o/r/branches/main"]:
         return out({"name": "main", "commit": {"sha": BASE}})
     if any(arg.endswith(("/update-branch", "/merge")) for arg in args):

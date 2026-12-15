@@ -42,8 +42,19 @@ def fake_gh():
     if args[:2] == ["api", "user"]:
         print(json.dumps({"login": "tester", "id": 1, "name": "Tester"}))
         return 0
+    # A cooldown-only repository sorts before o/r, whose completed receipt
+    # proves that Watcher has already visited it in the same scan.
+    if args == ["api", "repos/a/skipped"]:
+        (root / f"cooldown-only-meta-{uuid.uuid4().hex}").touch()
+        print(json.dumps({"full_name": "a/skipped", "default_branch": "main",
+                          "private": False, "fork": False, "archived": False,
+                          "permissions": {"push": True}}))
+        return 0
+    if args[:5] == ["pr", "view", "99", "-R", "a/skipped"]:
+        (root / f"cooldown-only-view-{uuid.uuid4().hex}").touch()
+        return 99
     if args == ["api", "repos/o/r"]:
-        print(json.dumps({"full_name": "o/r", "default_branch": "main", "permissions": {"push": True}}))
+        print(json.dumps({"full_name": "o/r", "default_branch": "main", "private": False, "fork": False, "archived": False, "permissions": {"push": True}}))
         return 0
     scout_phase = os.environ.get("SCOUT_PAGINATION_PHASE")
     if scout_phase:
@@ -560,6 +571,9 @@ def pagination_scenario(source_binary):
             db.execute("insert into kv(k,v) values('hold',?)", (json.dumps(dict.fromkeys(roles, True)),))
             db.execute("update hs set on_=0")
             db.execute("insert into rp(full,on_,hunt,iss,auto_merge) values('o/r',1,0,0,0)")
+            # Separate repository: no due PR can legitimately warm its cache.
+            db.execute("insert into rp(full,on_,hunt,iss,auto_merge) values('a/skipped',1,0,0,0)")
+            db.execute("insert into prs(repo,num,st,upd,merged,d) values('a/skipped',99,'merged',strftime('%Y-%m-%dT%H:%M:%SZ','now'),strftime('%Y-%m-%dT%H:%M:%SZ','now'),'{}')")
             for number in (1001, 1002):
                 db.execute("insert into prs(repo,num,st,upd,d) values('o/r',?,'open',?,?)",
                            (number, old, json.dumps({"seen": True, "comment_seen_at": old,
@@ -575,7 +589,10 @@ def pagination_scenario(source_binary):
             # spending two full paginated reads on a hint they cannot use.
             age = 7 * 3_600_000 if phase == "due" else 1000
             seed = int(time.time() * 1000) - age
+            cooldown_receipt = int(time.time() * 1000)
             with closing(db_connection(root)) as db, db:
+                db.execute("insert into kv(k,v) values('wm:a/skipped#99',?) on conflict(k) do update set v=excluded.v",
+                           (json.dumps(cooldown_receipt),))
                 for number in (1001, 1002):
                     db.execute("insert into kv(k,v) values(?,?) on conflict(k) do update set v=excluded.v",
                                (f"ws:o/r#{number}", json.dumps(seed)))
@@ -601,9 +618,14 @@ def pagination_scenario(source_binary):
             assert not list(root.glob(f"pagination-{phase}-legacy-list-*")), phase
             assert not list(root.glob(f"pagination-{phase}-mutation-*")), phase
             with closing(db_connection(root)) as db:
-                assert db.execute("select num,st from prs order by num").fetchall() == [(1001, "open"), (1002, "open")]
+                assert db.execute("select num,st from prs where repo='o/r' order by num").fetchall() == [(1001, "open"), (1002, "open")]
+                assert db.execute("select st from prs where repo='a/skipped' and num=99").fetchone() == ("merged",)
+                saved = db.execute("select v from kv where k='wm:a/skipped#99'").fetchone()
+                assert json.loads(saved[0]) == cooldown_receipt, phase
                 assert db.execute("select count(*) from jobs").fetchone() == (0,)
-            print(f"Watcher pagination: {phase}, PR 1001/1002 handled without truncation or mutation", flush=True)
+            assert not list(root.glob("cooldown-only-meta-*")), phase
+            assert not list(root.glob("cooldown-only-view-*")), phase
+            print(f"Watcher pagination: {phase}, PR 1001/1002 handled; cooldown-only repo: 0 metadata/view CLI calls", flush=True)
 
 
 def scout_pagination_scenario(source_binary):
