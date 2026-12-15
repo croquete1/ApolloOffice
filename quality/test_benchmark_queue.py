@@ -170,6 +170,42 @@ class QueueBenchmarkTests(unittest.TestCase):
         self.assertEqual(result["candidate"]["seed_sha256"], "seed")
         self.assertEqual(result["candidate"]["ledger_sha256"], "new-schema")
 
+    def test_comparison_rejects_unbalanced_or_incomplete_evidence(self):
+        def run():
+            return {"sha256": "binary", "memory": {}, "seed_sha256": "seed",
+                    "ledger_sha256": "ledger", "fingerprints": dict.fromkeys(PATHS, "same"),
+                    "observations": {path: {"wall_ms": [1.0, 2.0], "process_cpu_ms": [0, 1],
+                                            "body_bytes": [100, 100]} for path in PATHS}}
+        good = {"baseline": [run(), run()], "candidate": [run(), run()]}
+        self.assertEqual(compare(good, samples=2, rounds=2)["candidate"]["runs"], 2)
+
+        for mutate in (
+                lambda r: r["baseline"].pop(),
+                lambda r: r["candidate"][0]["fingerprints"].pop(PATHS[0]),
+                lambda r: r["candidate"][0]["fingerprints"].update({PATHS[0]: ""}),
+                lambda r: r["candidate"][0]["observations"].pop(PATHS[0]),
+                lambda r: r["candidate"][0]["observations"][PATHS[0]].pop("process_cpu_ms"),
+                lambda r: r["candidate"][0]["observations"][PATHS[0]]["wall_ms"].pop(),
+                lambda r: r["candidate"][0]["observations"][PATHS[0]]["wall_ms"].append(3.0),
+                lambda r: r["candidate"][0]["observations"][PATHS[0]]["wall_ms"].__setitem__(0, 0),
+                lambda r: r["candidate"][0]["observations"][PATHS[0]]["wall_ms"].__setitem__(0, True),
+                lambda r: r["candidate"][0]["observations"][PATHS[0]]["process_cpu_ms"].__setitem__(0, -1),
+                lambda r: r["candidate"][0]["observations"][PATHS[0]]["process_cpu_ms"].__setitem__(0, float("inf")),
+                lambda r: r["candidate"][0]["observations"][PATHS[0]]["body_bytes"].__setitem__(0, 0),
+                lambda r: r["candidate"][0]["observations"][PATHS[0]]["body_bytes"].__setitem__(0, 1.5),
+                lambda r: r["candidate"][0]["observations"][PATHS[0]]["body_bytes"].__setitem__(0, 9 * 1024 * 1024)):
+            with self.subTest(mutation=mutate):
+                bad = copy.deepcopy(good)
+                mutate(bad)
+                with self.assertRaises(ValueError):
+                    compare(bad, samples=2, rounds=2)
+
+        with self.assertRaisesRegex(ValueError, "unbalanced"):
+            compare(good, samples=3, rounds=2)
+        with self.assertRaisesRegex(ValueError, "unbalanced"):
+            compare(good, samples=2, rounds=3)
+        self.assertEqual(compare({"candidate": [run()]})["candidate"]["runs"], 1)
+
     def test_cost_history_fixture_links_every_job_and_preserves_cohorts(self):
         with closing(sqlite3.connect(":memory:")) as db:
             db.executescript(
