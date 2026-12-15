@@ -4287,6 +4287,158 @@ pub async fn h(State(a): State<Ax>, req: Request<Body>) -> Response<Body> {
 mod t {
     use super::*;
 
+    async fn dashboard_socket(
+        port: u16,
+        cookie: &str,
+        origin: &str,
+    ) -> (String, tokio::io::BufReader<tokio::net::TcpStream>) {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+        let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .unwrap();
+        let request = format!(
+            "GET /api/ws HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: {origin}\r\nCookie: ao={cookie}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+        );
+        stream.write_all(request.as_bytes()).await.unwrap();
+        let mut stream = tokio::io::BufReader::new(stream);
+        let mut status = String::new();
+        stream.read_line(&mut status).await.unwrap();
+        let mut size = status.len();
+        loop {
+            let mut line = String::new();
+            assert!(stream.read_line(&mut line).await.unwrap() > 0);
+            size += line.len();
+            assert!(size <= 16 * 1024, "oversized handshake");
+            if line == "\r\n" {
+                break;
+            }
+        }
+        (status, stream)
+    }
+
+    async fn dashboard_wire_state(
+        stream: &mut tokio::io::BufReader<tokio::net::TcpStream>,
+        expected: &str,
+    ) -> Value {
+        use tokio::io::AsyncReadExt;
+        loop {
+            // Server text frames are unmasked. Bound fixture reads and accept
+            // all three payload length encodings, including large dashboards.
+            let mut header = [0; 2];
+            stream.read_exact(&mut header).await.unwrap();
+            assert_eq!(header[0], 0x81);
+            assert_eq!(header[1] & 0x80, 0);
+            let length = match header[1] {
+                126 => u64::from(stream.read_u16().await.unwrap()),
+                127 => stream.read_u64().await.unwrap(),
+                n => u64::from(n),
+            };
+            assert!(length <= 8 * 1024 * 1024);
+            let mut body = vec![0; length as usize];
+            stream.read_exact(&mut body).await.unwrap();
+            let state: Value = serde_json::from_slice(&body).unwrap();
+            assert!(state["t"].as_i64().is_some_and(|at| at > 0));
+            if state["me"] == expected {
+                return state;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn dashboard_websocket_transport_shares_authenticated_state() {
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+                .await
+                .unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let a = std::sync::Arc::new(crate::app::App::new(
+                crate::db::Db::mem(),
+                std::env::temp_dir(),
+                port,
+                std::env::temp_dir(),
+            ));
+            a.db.run(
+                "insert into ses(id,exp) values(?,?)",
+                pa!["dashboard-fixture", now() + 60_000],
+            );
+            a.db.ks("name", &json!("wire-first"));
+            let router = axum::Router::new().fallback(h).with_state(a.clone());
+            let server = tokio::spawn(async move {
+                axum::serve(listener, router).await.unwrap();
+            });
+            let origin = format!("http://127.0.0.1:{port}");
+            let (status, _) = dashboard_socket(port, "invalid", &origin).await;
+            assert!(status.starts_with("HTTP/1.1 401 "));
+            let (status, _) =
+                dashboard_socket(port, "dashboard-fixture", "https://invalid.example").await;
+            assert!(status.starts_with("HTTP/1.1 403 "));
+            assert!(a.dashboard_stream.sender.lock().unwrap().upgrade().is_none());
+
+            let mut sockets = Vec::new();
+            for _ in 0..10 {
+                let (status, mut socket) =
+                    dashboard_socket(port, "dashboard-fixture", &origin).await;
+                assert!(status.starts_with("HTTP/1.1 101 "));
+                let frame = dashboard_wire_state(&mut socket, "wire-first").await;
+                assert_eq!(frame["v"], crate::app::V);
+                assert!(frame["w"].is_object());
+                sockets.push(socket);
+            }
+            {
+                let sender = a.dashboard_stream.sender.lock().unwrap().upgrade().unwrap();
+                assert_eq!(sender.receiver_count(), 10);
+            }
+            let direct: Value = a
+                .hc
+                .get(format!("{origin}/api/state"))
+                .header("Cookie", "ao=dashboard-fixture")
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            assert_eq!(direct["me"], "wire-first");
+            assert_eq!(direct["v"], crate::app::V);
+
+            // Leave one client unread while the others consume the update.
+            // It must not prevent the shared producer from reaching them.
+            a.db.ks("name", &json!("wire-second"));
+            crate::app::chg();
+            for socket in sockets.iter_mut().skip(1) {
+                let frame = dashboard_wire_state(socket, "wire-second").await;
+                assert_eq!(frame["v"], direct["v"]);
+                assert_eq!(frame["w"].as_object().unwrap().len(), WS.len());
+            }
+            dashboard_wire_state(&mut sockets[0], "wire-second").await;
+            drop(sockets);
+            loop {
+                let retired = a
+                    .dashboard_stream
+                    .sender
+                    .lock()
+                    .unwrap()
+                    .upgrade()
+                    .is_none();
+                if retired {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            a.db.ks("name", &json!("wire-reconnect"));
+            let (status, mut socket) =
+                dashboard_socket(port, "dashboard-fixture", &origin).await;
+            assert!(status.starts_with("HTTP/1.1 101 "));
+            dashboard_wire_state(&mut socket, "wire-reconnect").await;
+            drop(socket);
+            server.abort();
+        })
+        .await
+        .expect("WebSocket transport acceptance timed out");
+    }
+
     async fn dashboard_name(
         receiver: &mut tokio::sync::watch::Receiver<Option<Message>>,
         expected: &str,
