@@ -57,6 +57,30 @@ class SummaryTests(unittest.TestCase):
         self.assertIsNone(legacy["pre_request_latency_ms"]["p95"])
         self.assertEqual(legacy["unknown_split_latency_samples"], 1)
 
+    def test_sequenced_latency_must_fit_observation_window(self):
+        def row(index, start, end, total, **fields):
+            return good(start, session_id="a" * 32, requested_duration_s=60,
+                        requested_interval_s=10, sample_index=index,
+                        completed_elapsed_s=end, terminal=end >= 60,
+                        request_ms=total, **fields)
+
+        result = summarize(stream(
+            row(0, 0, 0.1, 90, pre_request_ms=50, http_exchange_ms=30),
+            row(1, 10, 10.001, 2, pre_request_ms=1, http_exchange_ms=1),
+            row(2, 20, 20.001, 2.01, pre_request_ms=1, http_exchange_ms=1.01),
+            row(3, 30, 30.1, 5000, pre_request_ms=1000, http_exchange_ms=4000),
+            row(4, 60, 60.1, None),
+        ), 10, 60)
+        self.assertEqual(result["statuses"]["ok"], 5)
+        self.assertTrue(result["duration_reached"])
+        self.assertEqual(result["request_latency_ms"], {"samples": 2, "p50": 2, "p95": 90})
+        self.assertEqual(result["unknown_request_latency_samples"], 3)
+        self.assertEqual(result["http_exchange_latency_ms"], {"samples": 2, "p50": 1, "p95": 30})
+        self.assertEqual(result["unknown_split_latency_samples"], 3)
+        legacy = summarize(stream(good(0, request_ms=5000)), 10, 60)
+        self.assertEqual(legacy["request_latency_ms"]["samples"], 1)
+        self.assertEqual(legacy["unknown_request_latency_samples"], 0)
+
     def test_idle_uses_known_eligibility_pause_and_role(self):
         result = summarize(stream(good(0, eligible_observed=2, paused=False, roles={"fixer": "idle"}),
                                   good(60, eligible_observed=2, paused=True, roles={"fixer": "idle"}),
