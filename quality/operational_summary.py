@@ -141,7 +141,13 @@ def summarize(stream, interval, duration, *, expected_commit=None, expected_dige
             successful_gaps += success_gap > 2 * interval
         last_ok = ok_at
         latency = item.get("request_ms")
-        if number(latency):
+        # A sequenced collector measures the request inside the outer
+        # observation window. Both endpoints are rounded to milliseconds;
+        # allow 1 ms combined endpoint rounding plus request rounding.
+        # Legacy streams lack completion timestamps, so preserve their
+        # descriptive latency semantics without claiming window validation.
+        if (number(latency) and
+                (not sequenced or latency <= (last_completed - elapsed) * 1000 + 1.002)):
             latencies.append(latency)
             pre_request, exchange = item.get("pre_request_ms"), item.get("http_exchange_ms")
             # Both components belong to the same observation. Allow only the
@@ -258,6 +264,7 @@ def summarize(stream, interval, duration, *, expected_commit=None, expected_dige
         "largest_inter_sample_gap_s": max_gap if rows > 1 else None,
         "gaps_over_twice_interval": gaps,
         "request_latency_ms": latency_summary(latencies),
+        "unknown_request_latency_samples": counts["ok"] - len(latencies),
         "pre_request_latency_ms": latency_summary(pre_request_latencies),
         "http_exchange_latency_ms": latency_summary(exchange_latencies),
         "unknown_split_latency_samples": counts["ok"] - len(exchange_latencies),
