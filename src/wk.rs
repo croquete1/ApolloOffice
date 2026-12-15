@@ -240,11 +240,7 @@ fn issue_updated_at(value: &str) -> Option<i64> {
         .map(|value| value.timestamp_millis())
 }
 
-fn changed_since_drop(
-    updated_at: &str,
-    created_at: i64,
-    data: &Value,
-) -> rusqlite::Result<bool> {
+fn changed_since_drop(updated_at: &str, created_at: i64, data: &Value) -> rusqlite::Result<bool> {
     let current = issue_updated_at(updated_at).ok_or(rusqlite::Error::InvalidQuery)?;
     let fields = data.as_object().ok_or(rusqlite::Error::InvalidQuery)?;
     // Only genuine legacy absence permits the creation-time fallback.
@@ -4542,7 +4538,8 @@ mod t {
         let data = json!({"source_updated_at":updated});
         a.db.run("insert into rp(full,ci) values('o/r','test')", pa![]);
         a.db.replace_issue_snapshot("o/r", issues, 10).unwrap();
-        let id = a.db.jnew("o/r", 1, "fix", "", "", "drop", "", json!({}), None, 0.0);
+        let id =
+            a.db.jnew("o/r", 1, "fix", "", "", "drop", "", json!({}), None, 0.0);
         a.db.run("update jobs set t0=1 where id=?", pa![id]);
         record_scout_skip(&a, "o/r", 10, &issue, SCOUT_RELATED_PR, true).unwrap();
         let admit = || {
@@ -4566,7 +4563,10 @@ mod t {
             json!({"source_updated_at":123}),
             json!({"source_updated_at":"invalid"}),
         ] {
-            a.db.run("update jobs set d=? where id=?", pa![invalid.to_string(), id]);
+            a.db.run(
+                "update jobs set d=? where id=?",
+                pa![invalid.to_string(), id],
+            );
             let decisions = scout_local_candidates(&a, "o/r", issues).unwrap();
             assert!(decisions[&1].is_err());
             assert!(admit().is_err());
@@ -4574,7 +4574,9 @@ mod t {
             assert_eq!(a.db.n("select count(*) from seen", pa![]), 1);
         }
         a.db.run("update jobs set d='{}' where id=?", pa![id]);
-        assert!(*scout_local_candidates(&a, "o/r", issues).unwrap()[&1].as_ref().unwrap());
+        assert!(*scout_local_candidates(&a, "o/r", issues).unwrap()[&1]
+            .as_ref()
+            .unwrap());
         assert!(admit().unwrap().is_some());
         assert_eq!(a.db.n("select count(*) from jobs", pa![]), 2);
         assert_eq!(a.db.n("select count(*) from seen", pa![]), 0);
