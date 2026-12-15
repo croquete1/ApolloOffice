@@ -1344,7 +1344,15 @@ pub(crate) async fn observed_pr_view(
     with_observation_slot(
         &GH_OBSERVATION_SLOTS,
         ghj(
-            &["pr", "view", &number.to_string(), "-R", repo, "--json", fields],
+            &[
+                "pr",
+                "view",
+                &number.to_string(),
+                "-R",
+                repo,
+                "--json",
+                fields,
+            ],
             60,
         ),
     )

@@ -3522,7 +3522,10 @@ where
             if p["st"] != "open" || watcher_gap(p, at) != 0 || !p["d"].is_object() {
                 return None;
             }
-            let repo = p["repo"].as_str().filter(|s| !s.trim().is_empty())?.to_string();
+            let repo = p["repo"]
+                .as_str()
+                .filter(|s| !s.trim().is_empty())?
+                .to_string();
             let number = p["num"].as_i64().filter(|n| *n > 0)?;
             let fields = watcher_fields(p);
             let started = std::time::Instant::now();
@@ -4058,7 +4061,9 @@ async fn watch1(a: &Ax, cursor: &mut WatcherDeliveryCursor) -> R<()> {
             a.held("watcher").await;
             let tag = format!("{}#{}", p["repo"].as_str().unwrap_or("?"), p["num"]);
             let read = if discard { None } else { read };
-            if let Err(error) = watch_pr(a, p.clone(), &me, &mut lu, &mut default_branches, read).await {
+            if let Err(error) =
+                watch_pr(a, p.clone(), &me, &mut lu, &mut default_branches, read).await
+            {
                 a.say(
                     "watcher",
                     &format!(
@@ -6313,8 +6318,10 @@ mod watcher_evidence_inventory_tests {
         use std::cell::Cell;
         let at = 1_767_225_600_000;
         let rows: Vec<_> = (1..=4)
-            .map(|n| json!({"repo":"fixture/repo","num":n,"st":"open",
-                "upd":"2026-01-01T00:00:00Z","d":{"auto_merge":n==2}}))
+            .map(|n| {
+                json!({"repo":"fixture/repo","num":n,"st":"open",
+                "upd":"2026-01-01T00:00:00Z","d":{"auto_merge":n==2}})
+            })
             .collect();
         let active = Cell::new(0);
         let peak = Cell::new(0);
@@ -6343,7 +6350,10 @@ mod watcher_evidence_inventory_tests {
         assert_eq!(calls.get(), 4);
         for (row, read) in rows.iter().zip(reads) {
             let n = row["num"].as_i64().unwrap();
-            let result = read.unwrap().take_if_fresh("fixture/repo", n, watcher_fields(row)).unwrap();
+            let result = read
+                .unwrap()
+                .take_if_fresh("fixture/repo", n, watcher_fields(row))
+                .unwrap();
             if n == 3 {
                 assert!(result.is_err());
             } else {
@@ -6375,11 +6385,18 @@ mod watcher_evidence_inventory_tests {
             result: Ok(json!({"number":7})),
         };
         let now = std::time::Instant::now();
-        assert!(make(now).take_if_fresh("other/repo", 7, watcher_fields(&row)).is_none());
-        assert!(make(now).take_if_fresh("fixture/repo", 8, watcher_fields(&row)).is_none());
-        assert!(make(now).take_if_fresh("fixture/repo", 7, "other-fields").is_none());
+        assert!(make(now)
+            .take_if_fresh("other/repo", 7, watcher_fields(&row))
+            .is_none());
+        assert!(make(now)
+            .take_if_fresh("fixture/repo", 8, watcher_fields(&row))
+            .is_none());
+        assert!(make(now)
+            .take_if_fresh("fixture/repo", 7, "other-fields")
+            .is_none());
         assert!(make(now - std::time::Duration::from_secs(30))
-            .take_if_fresh("fixture/repo", 7, watcher_fields(&row)).is_none());
+            .take_if_fresh("fixture/repo", 7, watcher_fields(&row))
+            .is_none());
     }
 
     #[tokio::test]

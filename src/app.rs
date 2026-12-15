@@ -76,6 +76,7 @@ pub struct App {
     pub port: u16,
     pub me: PathBuf,
     pub lv: Mutex<Lv>,
+    pub(crate) dashboard_stream: crate::web::DashboardStream,
     pub hc: reqwest::Client,
     pub act: Mutex<HashSet<String>>,
     // Serializes npm-cache maintenance with new work admission per host.
@@ -352,6 +353,7 @@ impl App {
             port,
             me,
             lv: Mutex::new(lv),
+            dashboard_stream: crate::web::DashboardStream::default(),
             hc: reqwest::Client::builder()
                 .user_agent(concat!("ApolloOffice/", env!("CARGO_PKG_VERSION")))
                 .timeout(std::time::Duration::from_secs(30))
