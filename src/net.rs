@@ -525,7 +525,17 @@ mod gpu_telemetry_tests {
         for valid in ["0", "5000\n", " 42\r\n", "18446744073709551615"] {
             assert!(valid_github_rate_response(valid), "{valid:?}");
         }
-        for invalid in ["", "null", "-1", "+1", "1.5", "1\n2", "18446744073709551616", "{}", "true"] {
+        for invalid in [
+            "",
+            "null",
+            "-1",
+            "+1",
+            "1.5",
+            "1\n2",
+            "18446744073709551616",
+            "{}",
+            "true",
+        ] {
             assert!(!valid_github_rate_response(invalid), "{invalid:?}");
         }
     }

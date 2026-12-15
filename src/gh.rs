@@ -162,9 +162,15 @@ pub async fn login(a: &App) -> String {
 }
 
 fn normalize_repository_metadata(v: &Value) -> Result<Value, String> {
-    let private = v["private"].as_bool().ok_or("Missing or invalid repository visibility")?;
-    let fork = v["fork"].as_bool().ok_or("Missing or invalid repository fork flag")?;
-    let archived = v["archived"].as_bool().ok_or("Missing or invalid repository archive flag")?;
+    let private = v["private"]
+        .as_bool()
+        .ok_or("Missing or invalid repository visibility")?;
+    let fork = v["fork"]
+        .as_bool()
+        .ok_or("Missing or invalid repository fork flag")?;
+    let archived = v["archived"]
+        .as_bool()
+        .ok_or("Missing or invalid repository archive flag")?;
     let main = v["default_branch"]
         .as_str()
         .filter(|s| !s.is_empty() && !s.chars().any(|c| c.is_control() || c.is_whitespace()))
@@ -179,7 +185,9 @@ fn normalize_repository_metadata(v: &Value) -> Result<Value, String> {
                 !part.is_empty()
                     && *part != "."
                     && *part != ".."
-                    && part.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+                    && part
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
             })
         })
         .ok_or("Missing or invalid repository identity")?;
@@ -188,16 +196,23 @@ fn normalize_repository_metadata(v: &Value) -> Result<Value, String> {
         None | Some(Value::Null) => false,
         Some(Value::Object(p)) => match p.get("push") {
             None => false,
-            Some(value) => value.as_bool().ok_or("Invalid repository push permission")?,
+            Some(value) => value
+                .as_bool()
+                .ok_or("Invalid repository push permission")?,
         },
         _ => return Err("Invalid repository permissions".into()),
     };
-    Ok(json!({"push": push, "main": main, "private": private, "fork": fork,
-        "arch": archived, "full": full}))
+    Ok(
+        json!({"push": push, "main": main, "private": private, "fork": fork,
+        "arch": archived, "full": full}),
+    )
 }
 
 pub async fn meta(a: &App, r: &str) -> Result<Value, String> {
-    meta_with(a, r, |endpoint| async move { ghj(&["api", &endpoint], 60).await }).await
+    meta_with(a, r, |endpoint| async move {
+        ghj(&["api", &endpoint], 60).await
+    })
+    .await
 }
 
 async fn meta_with<F, Fut>(a: &App, r: &str, fetch: F) -> Result<Value, String>
@@ -552,9 +567,15 @@ mod issue_listing_tests {
         for field in ["private", "fork", "archived", "default_branch", "full_name"] {
             let mut malformed = v.clone();
             malformed.as_object_mut().unwrap().remove(field);
-            assert!(normalize_repository_metadata(&malformed).is_err(), "{field}");
+            assert!(
+                normalize_repository_metadata(&malformed).is_err(),
+                "{field}"
+            );
             malformed[field] = Value::Null;
-            assert!(normalize_repository_metadata(&malformed).is_err(), "{field}");
+            assert!(
+                normalize_repository_metadata(&malformed).is_err(),
+                "{field}"
+            );
         }
         for (field, value) in [
             ("private", json!("false")),
@@ -568,30 +589,50 @@ mod issue_listing_tests {
         ] {
             let mut malformed = v.clone();
             malformed[field] = value;
-            assert!(normalize_repository_metadata(&malformed).is_err(), "{field}");
+            assert!(
+                normalize_repository_metadata(&malformed).is_err(),
+                "{field}"
+            );
         }
         let mut no_permission = v;
         no_permission.as_object_mut().unwrap().remove("permissions");
-        assert_eq!(normalize_repository_metadata(&no_permission).unwrap()["push"], false);
+        assert_eq!(
+            normalize_repository_metadata(&no_permission).unwrap()["push"],
+            false
+        );
         no_permission["private"] = json!(false);
-        assert_eq!(normalize_repository_metadata(&no_permission).unwrap()["private"], false);
+        assert_eq!(
+            normalize_repository_metadata(&no_permission).unwrap()["private"],
+            false
+        );
     }
 
     #[tokio::test]
     async fn malformed_repository_metadata_is_not_cached() {
-        let a = App::new(crate::db::Db::mem(), std::env::temp_dir(), 47301, "apollo-office".into());
+        let a = App::new(
+            crate::db::Db::mem(),
+            std::env::temp_dir(),
+            47301,
+            "apollo-office".into(),
+        );
         let mut invalid = repository_metadata();
         invalid.as_object_mut().unwrap().remove("private");
-        assert!(meta_with(&a, "Owner/Repo", |_| async { Ok(invalid) }).await.is_err());
+        assert!(meta_with(&a, "Owner/Repo", |_| async { Ok(invalid) })
+            .await
+            .is_err());
         assert!(cg(&a, "meta:Owner/Repo", 600_000).is_none());
         let good = meta_with(&a, "Owner/Repo", |endpoint| async move {
             assert_eq!(endpoint, "repos/Owner/Repo");
             Ok(repository_metadata())
-        }).await.unwrap();
+        })
+        .await
+        .unwrap();
         assert_eq!(good["private"], true);
         let cached = meta_with(&a, "Owner/Repo", |_| async {
             Err("cached value should avoid another CLI invocation".into())
-        }).await.unwrap();
+        })
+        .await
+        .unwrap();
         assert_eq!(cached, good);
     }
 
