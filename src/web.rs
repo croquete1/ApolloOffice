@@ -4506,8 +4506,10 @@ mod t {
 
     #[tokio::test]
     async fn dashboard_external_change_detects_commits_not_rollbacks_or_reads() {
-        let root = std::env::temp_dir()
-            .join(format!("apollo-dashboard-version-{}", rand::random::<u64>()));
+        let root = std::env::temp_dir().join(format!(
+            "apollo-dashboard-version-{}",
+            rand::random::<u64>()
+        ));
         std::fs::create_dir(&root).unwrap();
         let _cleanup = crate::test_support::TempDirGuard::new(root.clone());
         let database = root.join("office.db");
@@ -4523,13 +4525,19 @@ mod t {
         a.db.0
             .lock()
             .unwrap()
-            .execute("insert into kv(k,v) values('dashboard-version-fixture','1')", [])
+            .execute(
+                "insert into kv(k,v) values('dashboard-version-fixture','1')",
+                [],
+            )
             .unwrap();
         assert_eq!(dashboard_data_version(&a.db), Some(initial));
         {
             let tx = writer.transaction().unwrap();
-            tx.execute("update kv set v='2' where k='dashboard-version-fixture'", [])
-                .unwrap();
+            tx.execute(
+                "update kv set v='2' where k='dashboard-version-fixture'",
+                [],
+            )
+            .unwrap();
             tx.rollback().unwrap();
         }
         assert_eq!(dashboard_data_version(&a.db), Some(initial));
@@ -4538,7 +4546,10 @@ mod t {
             assert_eq!(dashboard_data_version(&a.db), None);
         }
         writer
-            .execute("update kv set v='3' where k='dashboard-version-fixture'", [])
+            .execute(
+                "update kv set v='3' where k='dashboard-version-fixture'",
+                [],
+            )
             .unwrap();
         assert_ne!(dashboard_data_version(&a.db), Some(initial));
         tokio::time::timeout(
