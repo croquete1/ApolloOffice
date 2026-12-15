@@ -736,6 +736,44 @@ open(os.path.join(d, "finished"), "w").write("0")
         assert!(unknown["oldest_unassigned_job_age_ms"].is_null());
     }
 
+    #[test]
+    fn queue_quota_observations_are_per_repository_and_refresh_per_view() {
+        let db=crate::db::Db::mem();
+        db.run("insert into rp(full,ci,on_,maxo,maxd) values('o/a','true',0,1,0),('o/b','true',0,0,0),('o/invalid','true',0,-1,0)",pa![]);
+        for repo in ["o/a","o/b","o/invalid","o/missing"] {
+            for number in [1,2] {
+                db.jnew(repo,number,"fix","fixture","","ready","",json!({}),None,0.0);
+            }
+        }
+        let a=std::sync::Arc::new(crate::app::App::new(db,std::env::temp_dir(),1,"x".into()));
+        let reasons=|view:&Value,repo:&str,reason:&str| {
+            view["jobs"].as_array().unwrap().iter().filter(|j|j["repo"]==repo &&
+                j["blocked"].as_array().unwrap().iter().any(|b|b["reason"]==reason)).count()
+        };
+        let initial=queue_explain(&a,50).unwrap();
+        assert_eq!(reasons(&initial,"o/a","repository_quota"),0);
+        assert_eq!(reasons(&initial,"o/b","repository_quota"),0);
+        assert_eq!(reasons(&initial,"o/invalid","repository_quota_unavailable"),2);
+        assert_eq!(reasons(&initial,"o/missing","repository_quota_unavailable"),2);
+        a.db.run("insert into prs(repo,num,st) values('o/a',1,'open')",pa![]);
+        let limited=queue_explain(&a,50).unwrap();
+        assert_eq!(reasons(&limited,"o/a","repository_quota"),2);
+        assert_eq!(reasons(&limited,"o/b","repository_quota"),0);
+        assert_eq!(queue_explain(&a,0).unwrap()["blocked_counts"]["repository_quota"],2);
+        assert!(!pick_quota_available(&a,"o/a").unwrap());
+        a.db.run("update prs set st='merged' where repo='o/a' and num=1",pa![]);
+        let refreshed=queue_explain(&a,50).unwrap();
+        assert_eq!(reasons(&refreshed,"o/a","repository_quota"),0);
+        assert!(pick_quota_available(&a,"o/a").unwrap());
+        // A ready lane reservation still consumes capacity on a new view.
+        let reserved=refreshed["jobs"].as_array().unwrap().iter()
+            .find(|j|j["repo"]=="o/a").unwrap()["id"].as_i64().unwrap();
+        a.lk.lock().unwrap().insert(reserved);
+        let reserved_view=queue_explain(&a,50).unwrap();
+        assert_eq!(reasons(&reserved_view,"o/a","repository_quota"),2);
+        assert!(!pick_quota_available(&a,"o/a").unwrap());
+    }
+
     #[tokio::test]
     async fn queue_view_explains_each_job_in_the_real_scheduler_order() {
         let db=crate::db::Db::mem();
