@@ -31,6 +31,11 @@ case "$#" in
     exit 1
     ;;
 esac
+if [[ "${PERF_WEBSOCKET:-false}" == true ]]; then
+  [[ "$comparison" == historical ]] || { echo "WebSocket pinned pair is not incremental" >&2; exit 1; }
+  baseline="$(cat quality/websocket-performance-baseline.txt)"
+  comparison=websocket_pre_merge
+fi
 [[ "$baseline" =~ ^[0-9a-f]{40}$ && "$candidate" != "$baseline" ]]
 [[ "$(git cat-file -t "$baseline")" == commit ]]
 git merge-base --is-ancestor "$baseline" "$candidate"
@@ -65,13 +70,19 @@ baseline_hash="$(sha256sum "$baseline_bin" | cut -d' ' -f1)"
 run_pair() {
   local scenario="$1"
   shift
+  local script="$root/quality/benchmark_queue.py"
+  local options=(--samples 7 --rounds 2 --include-cost)
+  if [[ "$scenario" == websocket ]]; then
+    script="$root/quality/benchmark_websocket.py"
+    options=(--rounds 2 --updates 3)
+  fi
   sudo unshare --net -- bash -c '
     set -euo pipefail
     ip link set lo up
     uid="$1"; gid="$2"; shift 2
     exec setpriv --reuid "$uid" --regid "$gid" --clear-groups -- env -i PATH=/usr/bin:/bin python3 "$@"
-  ' _ "$(id -u)" "$(id -g)" "$root/quality/benchmark_queue.py" "$candidate_bin" \
-      --baseline "$baseline_bin" --samples 7 --rounds 2 --include-cost "$@" > "$work/$scenario.json"
+  ' _ "$(id -u)" "$(id -g)" "$script" "$candidate_bin" \
+      --baseline "$baseline_bin" "${options[@]}" "$@" > "$work/$scenario.json"
   python3 - "$work/$scenario.json" "$scenario" "$baseline" "$candidate" "$baseline_tree" "$candidate_tree" "$baseline_hash" "$candidate_hash" "$version" "$comparison" "${pr_head:-}" <<'PY'
 import json
 import platform
@@ -100,5 +111,8 @@ PY
 # using the same runner, alternating order and identical fixtures.
 run_pair control --jobs 100 --history 1000 --cost-rows 1000 --repos 10 --dashboard-rows 80
 run_pair representative --jobs 500 --history 10000 --cost-rows 20000 --repos 20 --dashboard-rows 10000
+if [[ "$comparison" == websocket_pre_merge ]]; then
+  run_pair websocket
+fi
 [[ "$(sha256sum "$candidate_bin" | cut -d' ' -f1)" == "$candidate_hash" ]]
 git diff --exit-code HEAD --
