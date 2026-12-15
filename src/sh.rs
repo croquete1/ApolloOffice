@@ -3328,7 +3328,10 @@ mod t {
             r#"{"total_count":1,"check_runs":[{"id":1,"conclusion":"failure","conclusion":"success"}]}"#,
             r#"{"total_count":1,"check_runs":[],"check_runs":[{"id":1}]}"#,
         ] {
-            assert!(counted_pages(output, "check_runs", None).is_err(), "{output}");
+            assert!(
+                counted_pages(output, "check_runs", None).is_err(),
+                "{output}"
+            );
         }
         assert!(counted_pages(
             r#"{"total_count":1,"sha":"old","sha":"wanted","state":"success","statuses":[{"id":1}]}"#,
