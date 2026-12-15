@@ -62,6 +62,19 @@ class SampleTests(unittest.TestCase):
             self.assertIsNone(observe({**base, **bad}))
         self.assertIsNone(observe(None))
 
+    def test_unspawned_success_cannot_authorize_cli_or_pagination_evidence(self):
+        cli = {"generation": "1" * 32, "attempts": 6, "api_attempts": 5,
+               "paginated_api_attempts": 4, "completed": 5, "spawned": 3, "failed": 1,
+               "pagination": {"parsed_streams": 1, "parsed_page_documents": 2,
+                              "rejected_streams": 0}}
+        state = {"t": 123, "ops": {"gh_cli": cli}}
+        self.assertIsNone(project(state)["gh_cli"])
+        self.assertIsNone(project(state)["gh_pagination"])
+        cli["failed"] = 2
+        observed = project(state)
+        self.assertEqual(observed["gh_cli"]["failed"], 2)
+        self.assertEqual(observed["gh_pagination"], cli["pagination"])
+
     def test_pagination_projection_keeps_only_validated_counters(self):
         cli = {"generation": "1" * 32, "attempts": 6, "api_attempts": 5,
                "paginated_api_attempts": 4, "completed": 5, "spawned": 5, "failed": 1}
