@@ -4954,58 +4954,118 @@ fn rbw(j: &Job, c: &str) -> String {
 }
 
 async fn taken(a: &Ax, j: &Job) -> R<String> {
+    taken_with(
+        j,
+        || crate::gh::login(a),
+        || async {
+            ghj(
+                &[
+                    "issue",
+                    "view",
+                    &j.num.to_string(),
+                    "-R",
+                    &j.repo,
+                    "--json",
+                    "state,assignees,comments",
+                ],
+                60,
+            )
+            .await
+        },
+        || crate::gh::refs(&j.repo, j.num),
+    )
+    .await
+}
+
+// Inject remote observations, not the decision. A failed identity or
+// incomplete thread is not evidence that an issue is available to Fixer.
+async fn taken_with<M, I, F, MF, IF, FF>(
+    j: &Job,
+    identity: M,
+    issue: I,
+    related: F,
+) -> R<String>
+where
+    M: FnOnce() -> MF,
+    I: FnOnce() -> IF,
+    F: FnOnce() -> FF,
+    MF: std::future::Future<Output = String>,
+    IF: std::future::Future<Output = Result<Value, String>>,
+    FF: std::future::Future<Output = Result<Vec<crate::gh::Rf>, String>>,
+{
     if j.kind != "fix" || j.own() || j.num == 0 {
         return Ok(String::new());
     }
-    let me = crate::gh::login(a).await;
-    let is = ghj(
-        &[
-            "issue",
-            "view",
-            &j.num.to_string(),
-            "-R",
-            &j.repo,
-            "--json",
-            "state,assignees,comments",
-        ],
-        60,
-    )
-    .await
-    .map_err(X::E)?;
-    if is["state"] != "OPEN" {
-        return Ok("someone was faster: issue is closed".into());
+    let me = identity().await;
+    if me.trim().is_empty() {
+        return Err(X::Defer("GitHub identity unavailable; race check deferred".into()));
     }
-    let oa: Vec<String> = is["assignees"]
-        .as_array()
-        .cloned()
-        .unwrap_or_default()
-        .iter()
-        .filter_map(|x| x["login"].as_str().map(String::from))
-        .filter(|x| *x != me)
-        .collect();
-    if !oa.is_empty() {
-        return Ok(format!("someone was faster: assigned to {}", oa.join(", ")));
+    let thread = issue().await.map_err(X::Defer)?;
+    if let Some(reason) = race_issue_claim(j, &me, &thread)? {
+        return Ok(reason);
     }
-    let cl = Regex::new(r"(?i)\b(i'?m (now )?(working|taking|looking into|on it|fixing)|i am (now )?(working|taking|fixing)|i'?ll (take|fix|work|handle|open a pr|send a pr)|i will (take|fix|work|handle)|working on (this|it|a fix)|claim(ed|ing)? (this|it|#[0-9]+)|assign (this |it )?(to )?me|pr (is )?(coming|incoming|soon|on the way)|on it\b)").unwrap();
-    let va = j.d["va"].as_i64().unwrap_or(j.t0);
-    for c in is["comments"].as_array().cloned().unwrap_or_default() {
-        let by = c["author"]["login"].as_str().unwrap_or("");
-        let t = chrono::DateTime::parse_from_rfc3339(c["createdAt"].as_str().unwrap_or(""))
-            .map(|d| d.timestamp_millis())
-            .unwrap_or(0);
-        if by != me && t > va && cl.is_match(c["body"].as_str().unwrap_or("")) {
-            return Ok(format!("someone was faster: {by} claimed it in a comment"));
-        }
-    }
-    let lv: Vec<String> = crate::gh::live(crate::gh::refs(&j.repo, j.num).await.map_err(X::E)?)
+    let lv: Vec<String> = crate::gh::live(related().await.map_err(X::Defer)?)
         .into_iter()
-        .filter(|p| p.by != me)
+        .filter(|p| !p.by.eq_ignore_ascii_case(&me))
         .map(|p| format!("{}#{}", p.rp, p.n))
         .collect();
     if !lv.is_empty() {
         return Ok(format!("someone was faster: {}", lv.join(", ")));
     }
     Ok(String::new())
+}
+
+fn race_issue_claim(j: &Job, me: &str, thread: &Value) -> R<Option<String>> {
+    match thread["state"].as_str() {
+        Some("CLOSED") => return Ok(Some("someone was faster: issue is closed".into())),
+        Some("OPEN") => {}
+        _ => return Err(X::Defer("Invalid issue state during race check".into())),
+    }
+    let assignees = thread["assignees"]
+        .as_array()
+        .ok_or_else(|| X::Defer("Issue assignees unavailable during race check".into()))?;
+    let mut others = Vec::new();
+    for assignee in assignees {
+        let login = assignee["login"]
+            .as_str()
+            .filter(|login| !login.trim().is_empty())
+            .ok_or_else(|| X::Defer("Invalid issue assignee during race check".into()))?;
+        if !login.eq_ignore_ascii_case(me) {
+            others.push(login);
+        }
+    }
+    if !others.is_empty() {
+        return Ok(Some(format!("someone was faster: assigned to {}", others.join(", "))));
+    }
+    let comments = thread["comments"]
+        .as_array()
+        .ok_or_else(|| X::Defer("Issue comments unavailable during race check".into()))?;
+    let cl = Regex::new(r"(?i)\b(i'?m (now )?(working|taking|looking into|on it|fixing)|i am (now )?(working|taking|fixing)|i'?ll (take|fix|work|handle|open a pr|send a pr)|i will (take|fix|work|handle)|working on (this|it|a fix)|claim(ed|ing)? (this|it|#[0-9]+)|assign (this |it )?(to )?me|pr (is )?(coming|incoming|soon|on the way)|on it\b)").unwrap();
+    let va = j.d["va"].as_i64().unwrap_or(j.t0);
+    for comment in comments {
+        let body = comment["body"]
+            .as_str()
+            .ok_or_else(|| X::Defer("Invalid issue comment body during race check".into()))?;
+        let at = comment["createdAt"]
+            .as_str()
+            .and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok())
+            .map(|at| at.timestamp_millis())
+            .ok_or_else(|| X::Defer("Invalid issue comment timestamp during race check".into()))?;
+        // A deleted author can legitimately be null; never treat it as us.
+        let by = match comment.get("author") {
+            Some(Value::Null) => "",
+            Some(author) => author["login"]
+                .as_str()
+                .filter(|login| !login.trim().is_empty())
+                .ok_or_else(|| X::Defer("Invalid issue comment author during race check".into()))?,
+            None => return Err(X::Defer("Issue comment author unavailable during race check".into())),
+        };
+        if !by.eq_ignore_ascii_case(me) && at > va && cl.is_match(body) {
+            let by = if by.is_empty() { "unknown author" } else { by };
+            return Ok(Some(format!("someone was faster: {by} claimed it in a comment")));
+        }
+    }
+    Ok(None)
 }
 
 async fn race(a: &Ax, j: &Job, at: &str) -> R<()> {
