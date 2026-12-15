@@ -53,22 +53,33 @@ async fn serve(
     if parts.get(1) != Some(&"repos") || parts.get(2) != Some(&"fixture") {
         return StatusCode::NOT_FOUND.into_response();
     }
-    *fixture
-        .counts
-        .lock()
-        .unwrap()
-        .entry(repo.to_owned())
-        .or_default() += 1;
+    let request_number = {
+        let mut counts = fixture.counts.lock().unwrap();
+        let number = counts.entry(repo.to_owned()).or_default();
+        *number += 1;
+        *number
+    };
     let (value, paginate) = match parts.as_slice() {
         ["", "repos", "fixture", _, "issues", number, "timeline"] => {
             if repo == "scout-failure" && *number == "8" && second {
-                return (StatusCode::FORBIDDEN, Json(json!({"message":"fixture rate limit"})))
+                return (
+                    StatusCode::FORBIDDEN,
+                    Json(json!({"message":"fixture rate limit"})),
+                )
                     .into_response();
             }
             (json!([{"event":"commented"}]), true)
         }
         ["", "repos", "fixture", _, "pulls"] => {
-            (json!([pr(if second { 43 } else { 42 })]), true)
+            let mut row = pr(if second { 43 } else { 42 });
+            // The final inventory may differ even though all pages were read
+            // successfully. Drift must invalidate the observation, not renew it.
+            if (repo == "scout-drift" && request_number >= 9)
+                || (repo == "guard-drift" && (15..=16).contains(&request_number))
+            {
+                row["title"] = json!("Changed during scan");
+            }
+            (json!([row]), true)
         }
         ["", "repos", "fixture", _, "pulls", number] => {
             let Ok(number) = number.parse::<i64>() else {
@@ -78,7 +89,10 @@ async fn serve(
         }
         ["", "repos", "fixture", _, "pulls", number, "files"] => {
             if repo == "guard-failure" && *number == "42" && second {
-                return (StatusCode::FORBIDDEN, Json(json!({"message":"fixture rate limit"})))
+                return (
+                    StatusCode::FORBIDDEN,
+                    Json(json!({"message":"fixture rate limit"})),
+                )
                     .into_response();
             }
             let name = if second {
@@ -127,19 +141,36 @@ async fn child() {
     assert_eq!(batch[&8].as_ref().unwrap()[0].n, 43);
     assert!(batch[&9].as_ref().unwrap().is_empty());
 
-    let partial = refs_batch("fixture/scout-failure", &numbers)
-        .await
-        .unwrap();
+    let partial = refs_batch("fixture/scout-failure", &numbers).await.unwrap();
     assert!(partial[&7].is_ok());
     assert!(partial[&8].is_err());
     assert!(partial[&9].is_ok());
+    let drift = refs_batch("fixture/scout-drift", &numbers).await;
+    assert!(matches!(drift, Err(ref reason) if reason.contains("inventory changed")));
 
-    let app = App::new(
-        crate::db::Db::mem(),
-        std::env::temp_dir(),
-        47307,
-        "apollo-office".into(),
+    let make_app = || {
+        App::new(
+            crate::db::Db::mem(),
+            std::env::temp_dir(),
+            47307,
+            "apollo-office".into(),
+        )
+    };
+    let app = make_app();
+    // Two independent cold caches are a control for the shared-cache path.
+    // They exercise exactly the same API reads and classification logic.
+    let independent_a = make_app();
+    let independent_b = make_app();
+    let (a, b) = tokio::join!(
+        twins(&independent_a, "fixture/guard-independent", "src/a.rs"),
+        twins(&independent_b, "fixture/guard-independent", "src/b.rs")
     );
+    for (result, number) in [(a, 42), (b, 43)] {
+        let (hit, miss) = result.unwrap();
+        assert_eq!(hit.len(), 1);
+        assert_eq!(hit[0]["number"], number);
+        assert_eq!(miss.len(), 1);
+    }
     let (left, right) = tokio::join!(
         twins(&app, "fixture/guard", "src/a.rs"),
         twins(&app, "fixture/guard", "src/b.rs")
@@ -153,8 +184,27 @@ async fn child() {
     let (hit, miss) = twins(&app, "fixture/guard", "src/common.rs").await.unwrap();
     assert_eq!(hit.len(), 2);
     assert!(miss.is_empty());
-    assert!(twins(&app, "fixture/guard-failure", "src/a.rs").await.is_err());
-    assert!(cg(&app, "overlap_inventory:fixture/guard-failure", OVERLAP_CACHE_MS).is_none());
+    assert!(twins(&app, "fixture/guard-failure", "src/a.rs")
+        .await
+        .is_err());
+    assert!(cg(
+        &app,
+        "overlap_inventory:fixture/guard-failure",
+        OVERLAP_CACHE_MS
+    )
+    .is_none());
+
+    let key = "overlap_inventory:fixture/guard-drift";
+    twins(&app, "fixture/guard-drift", "src/a.rs").await.unwrap();
+    let original = cg(&app, key, OVERLAP_CACHE_MS).unwrap();
+    let drift = twins(&app, "fixture/guard-drift", "src/a.rs").await;
+    assert!(matches!(drift, Err(ref reason) if reason.contains("inventory changed")));
+    assert_eq!(cg(&app, key, OVERLAP_CACHE_MS), Some(original.clone()));
+    let (hit, miss) = twins(&app, "fixture/guard-drift", "src/b.rs").await.unwrap();
+    assert_eq!(hit.len(), 1);
+    assert_eq!(hit[0]["number"], 43);
+    assert_eq!(miss.len(), 1);
+    assert_eq!(cg(&app, key, OVERLAP_CACHE_MS), Some(original));
 }
 
 #[tokio::test]
@@ -241,15 +291,19 @@ os.execv(os.environ["APOLLO_FIXTURE_REAL_GH"], [os.environ["APOLLO_FIXTURE_REAL_
     );
     // Each inventory has two pages. Timelines have two pages per issue.
     // Individual Scout: 3 * (2 + 2 + 2). Batch: 2 + 6 + 2.
-    // Guard: cold 12, concurrent follower 4, subsequent warm scan 4.
+    // Guard: two independent cold scans 24; shared cold + follower 16,
+    // subsequent warm scan 4. Drift: cold 12, rejected warm 4, recovery 4.
     // A failed file page prevents its trailing detail and final inventory.
     let observed = counts.lock().unwrap().clone();
     assert_eq!(
         observed,
         BTreeMap::from([
             ("guard".into(), 20),
+            ("guard-drift".into(), 20),
             ("guard-failure".into(), 9),
+            ("guard-independent".into(), 24),
             ("scout-batch".into(), 10),
+            ("scout-drift".into(), 10),
             ("scout-failure".into(), 10),
             ("scout-single".into(), 18),
         ])
