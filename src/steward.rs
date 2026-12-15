@@ -312,16 +312,49 @@ fn check_state(pr: &Value) -> &'static str {
 // Index only positive PR numbers, exactly as the previous pairwise
 // assessment did. Keep the row index separate from the number so even
 // repeated or malformed identifiers retain the same advisory semantics.
-type RelationIndex<'a> = BTreeMap<&'a str, Vec<(usize, i64)>>;
+struct RelationIndex<'a> {
+    by_key: BTreeMap<&'a str, usize>,
+    postings: Vec<Vec<(usize, i64)>>,
+}
+
+impl<'a> RelationIndex<'a> {
+    fn push(&mut self, keys: impl IntoIterator<Item = &'a str>, rows: Vec<(usize, i64)>) {
+        let slot = self.postings.len();
+        self.postings.push(rows);
+        for key in keys {
+            self.by_key.insert(key, slot);
+        }
+    }
+}
 
 fn relation_index<'a>(keys: &'a [BTreeSet<String>], numbers: &[i64]) -> RelationIndex<'a> {
-    let mut index: RelationIndex<'a> = BTreeMap::new();
+    let mut by_key: BTreeMap<&str, Vec<(usize, i64)>> = BTreeMap::new();
     for (i, (keys, &number)) in keys.iter().zip(numbers).enumerate() {
         if number > 0 {
             for key in keys {
-                index.entry(key.as_str()).or_default().push((i, number));
+                by_key.entry(key.as_str()).or_default().push((i, number));
             }
         }
+    }
+    let mut index = RelationIndex {
+        by_key: BTreeMap::new(),
+        postings: Vec::new(),
+    };
+    // Only consolidate long, exactly equal postings. The map verifies full
+    // equality, not merely a hash or a matching length. Short sparse lists
+    // avoid hashing and keep the original inexpensive construction path.
+    const MIN_SHARED_POSTING: usize = 32;
+    let mut shared: std::collections::HashMap<Vec<(usize, i64)>, Vec<&str>> =
+        std::collections::HashMap::new();
+    for (key, rows) in by_key {
+        if rows.len() >= MIN_SHARED_POSTING {
+            shared.entry(rows).or_default().push(key);
+        } else {
+            index.push([key], rows);
+        }
+    }
+    for (rows, keys) in shared {
+        index.push(keys, rows);
     }
     index
 }
@@ -333,24 +366,34 @@ fn related_numbers(
     index: &RelationIndex<'_>,
     positive: usize,
 ) -> BTreeSet<i64> {
-    let buckets: Vec<_> = keys[i]
+    let mut slots: Vec<_> = keys[i]
         .iter()
-        .filter_map(|key| index.get(key.as_str()))
+        .filter_map(|key| index.by_key.get(key.as_str()).copied())
         .collect();
     // A common key already covers every valid target; visiting any other
     // bucket cannot add evidence to this report.
-    if let Some(bucket) = buckets.iter().find(|bucket| bucket.len() == positive) {
-        return bucket
+    if let Some(&slot) = slots
+        .iter()
+        .find(|&&slot| index.postings[slot].len() == positive)
+    {
+        return index.postings[slot]
             .iter()
             .filter_map(|&(j, number)| (j != i).then_some(number))
             .collect();
     }
-    let visits = buckets
-        .iter()
-        .fold(0_usize, |total, bucket| total.saturating_add(bucket.len()));
-    // In a dense, multi-key inventory, avoid repeatedly inserting the same
-    // targets. Retain the old bounded pairwise search for that row.
-    if visits > keys.len() {
+    let visits = |slots: &[usize]| {
+        slots.iter().fold(0_usize, |total, &slot| {
+            total.saturating_add(index.postings[slot].len())
+        })
+    };
+    // Deduplicate only when the original visit budget would be exceeded.
+    // Equal long postings can otherwise trigger a needless dense fallback.
+    if visits(&slots) > keys.len() {
+        slots.sort_unstable();
+        slots.dedup();
+    }
+    // Distinct dense postings still use the previous pairwise predicate.
+    if visits(&slots) > keys.len() {
         return keys
             .iter()
             .zip(numbers)
@@ -360,9 +403,9 @@ fn related_numbers(
             })
             .collect();
     }
-    buckets
-        .into_iter()
-        .flatten()
+    slots
+        .iter()
+        .flat_map(|&slot| index.postings[slot].iter())
         .filter_map(|&(j, number)| (j != i).then_some(number))
         .collect()
 }
@@ -3046,6 +3089,40 @@ mod tests {
         assert_eq!(assess(&[pr.clone()])[0]["checks"], "pendente");
         pr["statusCheckRollup"][0]["conclusion"] = json!("FAILURE");
         assert_eq!(assess(&[pr])[0]["checks"], "falhou");
+    }
+
+    #[test]
+    fn relation_postings_share_only_equal_long_target_rows() {
+        let keys: Vec<BTreeSet<String>> = (0..96)
+            .map(|i| {
+                let mut keys = BTreeSet::from([format!("unique-{i}")]);
+                if i < 48 {
+                    keys.extend(["a".into(), "b".into()]);
+                } else {
+                    keys.insert("c".into());
+                }
+                keys
+            })
+            .collect();
+        let numbers: Vec<i64> = (1..=96).collect();
+        let index = relation_index(&keys, &numbers);
+        assert_eq!(index.by_key["a"], index.by_key["b"]);
+        assert_ne!(index.by_key["a"], index.by_key["c"]);
+        assert_ne!(index.by_key["unique-0"], index.by_key["unique-1"]);
+        for i in 0..keys.len() {
+            let expected: BTreeSet<_> = keys
+                .iter()
+                .zip(&numbers)
+                .enumerate()
+                .filter_map(|(j, (other, &number))| {
+                    (j != i && !keys[i].is_disjoint(other)).then_some(number)
+                })
+                .collect();
+            assert_eq!(
+                related_numbers(i, &keys, &numbers, &index, numbers.len()),
+                expected
+            );
+        }
     }
 
     #[test]
