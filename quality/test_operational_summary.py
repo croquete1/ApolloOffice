@@ -81,6 +81,28 @@ class SummaryTests(unittest.TestCase):
         self.assertEqual(legacy["request_latency_ms"]["samples"], 1)
         self.assertEqual(legacy["unknown_request_latency_samples"], 0)
 
+    def test_impossible_queue_evidence_does_not_count_as_idle_or_blocked(self):
+        fields = {"paused": False, "roles": {"fixer": "idle"}, "role_hold": {"fixer": False}}
+        result = summarize(stream(
+            good(0, **fields, waiting=99, eligible_observed=3, unassigned_observed=2,
+                 blocked={"budget": 2}, job_age_known=1, oldest_unassigned_job_age_ms=100),
+            good(10, **fields, eligible_observed=1, unassigned_observed=3,
+                 blocked={"budget": 2, "paused": 2, "repository_quota": 3}),
+            good(20, **fields, eligible_observed=2),
+            good(30, **fields, unassigned_observed=0, blocked={"budget": 1})
+        ), 10, 60)
+        self.assertEqual(result["eligible_observed"], {"samples": 2, "max": 2})
+        self.assertEqual(result["eligibility_and_pause_samples"], 2)
+        self.assertEqual(result["unheld_idle_or_sleep_with_observed_eligible_queue"]["fixer"],
+                         {"known_samples": 2, "matching_samples": 2})
+        self.assertEqual(result["blocked_observations"]["budget"],
+                         {"samples": 1, "min": 2, "max": 2})
+        self.assertEqual(result["blocked_observations"]["paused"],
+                         {"samples": 1, "min": 2, "max": 2})
+        self.assertEqual(result["blocked_observations"]["repository_quota"]["samples"], 0)
+        self.assertEqual(result["job_age_known"]["samples"], 0)
+        self.assertEqual(result["waiting"]["max"], 99)
+
     def test_idle_uses_known_eligibility_pause_and_role(self):
         result = summarize(stream(good(0, eligible_observed=2, paused=False, roles={"fixer": "idle"}),
                                   good(60, eligible_observed=2, paused=True, roles={"fixer": "idle"}),
