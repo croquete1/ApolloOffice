@@ -1523,6 +1523,9 @@ struct GhCounters {
     completed: u64,
     spawned: u64,
     failed: u64,
+    parsed_streams: u64,
+    parsed_page_documents: u64,
+    rejected_streams: u64,
 }
 
 impl GhCounters {
@@ -1533,6 +1536,17 @@ impl GhCounters {
             if args.contains(&"--paginate") {
                 self.paginated_api_attempts = self.paginated_api_attempts.saturating_add(1);
             }
+        }
+    }
+
+    // Only the two pagination parsers report here, after a successful CLI
+    // process. These are JSON documents, not HTTP requests or all CLI calls.
+    fn record_pagination(&mut self, pages: Option<u64>) {
+        if let Some(pages) = pages {
+            self.parsed_streams = self.parsed_streams.saturating_add(1);
+            self.parsed_page_documents = self.parsed_page_documents.saturating_add(pages);
+        } else {
+            self.rejected_streams = self.rejected_streams.saturating_add(1);
         }
     }
 
@@ -1565,6 +1579,11 @@ pub(crate) fn gh_observation() -> Value {
         "completed": c.completed,
         "spawned": c.spawned,
         "failed": c.failed,
+        "pagination": {
+            "parsed_streams": c.parsed_streams,
+            "parsed_page_documents": c.parsed_page_documents,
+            "rejected_streams": c.rejected_streams,
+        },
     })
 }
 
@@ -1636,6 +1655,14 @@ pub async fn ghj(a: &[&str], t: u64) -> Result<Value, String> {
     serde_json::from_str(&o).map_err(|e| format!("gh json: {e}"))
 }
 
+fn record_pagination<T>(result: Result<(T, u64), String>) -> Result<T, String> {
+    gh_counters()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .record_pagination(result.as_ref().ok().map(|(_, pages)| *pages));
+    result.map(|(value, _)| value)
+}
+
 pub async fn apip(p: &str) -> Result<Vec<Value>, String> {
     // --paginate emits a stream of JSON arrays on old and new gh versions.
     // --slurp is unavailable in the distro's installed gh 2.46.
@@ -1650,7 +1677,7 @@ pub async fn apip(p: &str) -> Result<Vec<Value>, String> {
         180,
     )
     .await?;
-    api_pages(&o)
+    record_pagination(api_pages(&o))
 }
 
 fn unique_ids(rows: &[Value]) -> Result<(), String> {
@@ -1676,8 +1703,13 @@ pub async fn apip_unique(p: &str) -> Result<Vec<Value>, String> {
 
 /// Counted REST objects (check-runs and combined commit status) have a
 /// different response shape from list endpoints. Every page must agree.
-fn counted_pages(output: &str, field: &str, expected_sha: Option<&str>) -> Result<Value, String> {
+fn counted_pages(
+    output: &str,
+    field: &str,
+    expected_sha: Option<&str>,
+) -> Result<(Value, u64), String> {
     let mut rows = Vec::new();
+    let mut page_count = 0u64;
     let mut total = None;
     let mut state = None;
     for (pages, page) in serde_json::Deserializer::from_str(output)
@@ -1685,6 +1717,7 @@ fn counted_pages(output: &str, field: &str, expected_sha: Option<&str>) -> Resul
         .enumerate()
     {
         let page = page.map_err(|e| format!("gh counted page JSON: {e}"))?;
+        page_count = page_count.saturating_add(1);
         let count = page["total_count"].as_u64().ok_or("missing total_count")?;
         if total.is_some_and(|prior| prior != count) {
             return Err("total_count changed during pagination".into());
@@ -1722,7 +1755,7 @@ fn counted_pages(output: &str, field: &str, expected_sha: Option<&str>) -> Resul
     if let Some(value) = state {
         result["state"] = serde_json::json!(value);
     }
-    Ok(result)
+    Ok((result, page_count))
 }
 
 pub async fn apip_counted(
@@ -1741,22 +1774,24 @@ pub async fn apip_counted(
         180,
     )
     .await?;
-    counted_pages(&o, field, expected_sha)
+    record_pagination(counted_pages(&o, field, expected_sha))
 }
 
-fn api_pages(output: &str) -> Result<Vec<Value>, String> {
+fn api_pages(output: &str) -> Result<(Vec<Value>, u64), String> {
     if output.trim().is_empty() {
         return Err("gh paginated response is empty".into());
     }
     let mut rows = Vec::new();
+    let mut page_count = 0u64;
     for page in serde_json::Deserializer::from_str(output).into_iter::<Value>() {
         let page = page.map_err(|e| format!("gh paginated json: {e}"))?;
         let Value::Array(items) = page else {
             return Err("gh paginated response must contain arrays".into());
         };
         rows.extend(items);
+        page_count = page_count.saturating_add(1);
     }
-    Ok(rows)
+    Ok((rows, page_count))
 }
 
 // owner/name with GitHub's allowed characters; rejects paths and queries.
@@ -3180,9 +3215,12 @@ mod t {
     fn paginated_api_accepts_old_cli_streams_without_hiding_invalid_pages() {
         assert_eq!(
             api_pages("[{\"id\":1}]\n[]\n[{\"id\":2}]").unwrap(),
-            vec![serde_json::json!({"id":1}), serde_json::json!({"id":2})]
+            (
+                vec![serde_json::json!({"id":1}), serde_json::json!({"id":2})],
+                3
+            )
         );
-        assert!(api_pages("[]").unwrap().is_empty());
+        assert_eq!(api_pages("[]").unwrap(), (Vec::new(), 1));
         assert!(api_pages("").is_err());
         assert!(api_pages("  ").is_err());
         assert!(api_pages("[{\"id\":1}]\n[{broken").is_err());
@@ -3360,6 +3398,24 @@ mod tests {
         assert_eq!(c.attempts, u64::MAX);
     }
 
+    #[test]
+    fn pagination_counters_count_only_whole_parsed_streams() {
+        let mut counters = super::GhCounters::default();
+        for output in ["[] []", "[{\"id\":1}]", "[] {broken", ""] {
+            let result = super::api_pages(output);
+            counters.record_pagination(result.as_ref().ok().map(|(_, pages)| *pages));
+        }
+        let result =
+            super::counted_pages(r#"{"total_count":0,"check_runs":[]}"#, "check_runs", None);
+        counters.record_pagination(result.as_ref().ok().map(|(_, pages)| *pages));
+        assert_eq!(counters.parsed_streams, 3);
+        assert_eq!(counters.parsed_page_documents, 4);
+        assert_eq!(counters.rejected_streams, 2);
+        counters.parsed_page_documents = u64::MAX;
+        counters.record_pagination(Some(2));
+        assert_eq!(counters.parsed_page_documents, u64::MAX);
+    }
+
     #[tokio::test]
     async fn spawn_evidence_distinguishes_missing_executable_from_process_failure() {
         let missing = std::env::current_exe().unwrap().join("not-an-executable");
@@ -3445,12 +3501,13 @@ mod counted_pagination_tests {
     fn counted_pages_require_complete_unique_stable_inventory() {
         let good = r#"{"total_count":2,"check_runs":[{"id":1}]} {"total_count":2,"check_runs":[{"id":2}]}"#;
         assert_eq!(
-            counted_pages(good, "check_runs", None).unwrap()["check_runs"]
+            counted_pages(good, "check_runs", None).unwrap().0["check_runs"]
                 .as_array()
                 .unwrap()
                 .len(),
             2
         );
+        assert_eq!(counted_pages(good, "check_runs", None).unwrap().1, 2);
         for bad in [
             r#"{"total_count":2,"check_runs":[{"id":1}]}"#,
             r#"{"total_count":2,"check_runs":[{"id":1}]} {"total_count":2,"check_runs":[{"id":1}]}"#,

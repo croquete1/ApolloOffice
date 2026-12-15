@@ -15,8 +15,10 @@ import uuid
 import warnings
 from pathlib import Path
 
+from operational_counters import GH_COUNTERS
 from operational_deadline import request_deadline
 from operational_json import loads
+from operational_pagination import project_pagination
 from operational_peer_session import PeerReference, authorize, resolve_peer
 
 MAX_BYTES = 8 * 1024 * 1024
@@ -41,8 +43,6 @@ def version(value):
     return value if isinstance(value, str) and re.fullmatch(r"[0-9]{1,6}\.[0-9]{1,6}\.[0-9]{1,6}", value) else None
 
 
-GH_COUNTERS = ("attempts", "api_attempts", "paginated_api_attempts", "completed", "spawned", "failed")
-
 
 def gh_observation(value):
     value = obj(value)
@@ -63,6 +63,8 @@ def project(state):
     if not isinstance(state, dict) or not isinstance(state.get("ops"), dict) or count(state.get("t")) is None:
         raise ValueError("invalid state envelope")
     ops = state["ops"]
+    gh_raw = obj(ops.get("gh_cli"))
+    gh = gh_observation(gh_raw)
     queue = obj(ops.get("queue_diagnostics"))
     blocked = obj(queue.get("blocked_counts"))
     workers = obj(state.get("w"))
@@ -86,7 +88,8 @@ def project(state):
     return {
         "source_time_ms": state["t"],
         "daemon_version": version(state.get("v")),
-        "gh_cli": gh_observation(ops.get("gh_cli")),
+        "gh_cli": gh,
+        "gh_pagination": project_pagination(gh_raw.get("pagination"), gh),
         "job_age_known": count(queue.get("job_age_known")),
         "oldest_unassigned_job_age_ms": count(queue.get("oldest_unassigned_job_age_ms")),
         "waiting": count(ops.get("waiting")),

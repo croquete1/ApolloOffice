@@ -4,10 +4,15 @@ use crate::sh::{apip, ghj};
 use serde_json::{json, Value};
 use std::time::{Duration, Instant};
 
+fn cache_is_fresh(at: i64, stored: i64, ttl: i64) -> bool {
+    at.checked_sub(stored)
+        .is_some_and(|age| (0..ttl).contains(&age))
+}
+
 pub fn cg(a: &App, k: &str, ttl: i64) -> Option<Value> {
     let c = a.cache.lock().unwrap();
     c.get(k)
-        .filter(|(t, _)| now() - t < ttl)
+        .filter(|(t, _)| cache_is_fresh(now(), *t, ttl))
         .map(|(_, v)| v.clone())
 }
 
@@ -474,6 +479,18 @@ fn normalize_open_issues(rows: Vec<Value>) -> Result<Vec<Value>, String> {
 #[cfg(test)]
 mod issue_listing_tests {
     use super::*;
+
+    #[test]
+    fn cache_expiry_rejects_future_timestamps_and_overflow() {
+        assert!(cache_is_fresh(100, 100, 10));
+        assert!(cache_is_fresh(109, 100, 10));
+        assert!(!cache_is_fresh(110, 100, 10));
+        assert!(!cache_is_fresh(99, 100, 10));
+        assert!(!cache_is_fresh(i64::MAX, i64::MIN, 10));
+        assert!(!cache_is_fresh(i64::MIN, i64::MAX, 10));
+        assert!(!cache_is_fresh(100, 100, 0));
+        assert!(!cache_is_fresh(100, 100, -1));
+    }
 
     fn issue(number: i64) -> Value {
         json!({"number":number,"state":"open","title":"Bug","body":null,"html_url":format!("https://github.com/o/r/issues/{number}"),
@@ -1117,9 +1134,8 @@ const OVERLAP_CACHE_MS: i64 = 900_000;
 
 fn cached_overlap_paths(entry: &Value, identity: &Value, at: i64) -> Option<Vec<Value>> {
     let verified = entry["verified_at"].as_i64()?;
-    let age = at.checked_sub(verified)?;
     if entry["schema"] != 2
-        || !(0..OVERLAP_CACHE_MS).contains(&age)
+        || !cache_is_fresh(at, verified, OVERLAP_CACHE_MS)
         || entry["identity"] != *identity
     {
         return None;

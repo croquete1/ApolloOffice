@@ -62,6 +62,22 @@ class SampleTests(unittest.TestCase):
             self.assertIsNone(observe({**base, **bad}))
         self.assertIsNone(observe(None))
 
+    def test_pagination_projection_keeps_only_validated_counters(self):
+        cli = {"generation": "1" * 32, "attempts": 6, "api_attempts": 5,
+               "paginated_api_attempts": 4, "completed": 5, "spawned": 5, "failed": 1}
+        pages = {"parsed_streams": 2, "parsed_page_documents": 7, "rejected_streams": 1}
+        def observe(value):
+            return project({"t": 123, "ops": {"gh_cli": value}})
+        result = observe({**cli, "pagination": {**pages, "url": "private-token"}})
+        self.assertEqual(result["gh_cli"], cli)
+        self.assertEqual(result["gh_pagination"], pages)
+        self.assertNotIn("private-token", json.dumps(result))
+        self.assertIsNone(observe(cli)["gh_pagination"])
+        self.assertIsNone(observe({**cli, "pagination": {**pages, "parsed_page_documents": 1}})
+                          ["gh_pagination"])
+        self.assertIsNone(observe({**cli, "generation": "invalid", "pagination": pages})
+                          ["gh_pagination"])
+
     def test_invalid_envelope(self):
         for value in (None, [], {}, {"t": True, "ops": {}}, {"t": 1, "ops": []}):
             with self.subTest(value=value), self.assertRaises(ValueError):
