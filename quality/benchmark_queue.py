@@ -165,7 +165,20 @@ def seed_cost_history(db, jobs, history, repos, at):
     db.execute("update job_phase_log set t=(select t0 from jobs where jobs.id=job_phase_log.job)")
 
 
-def semantic_cost(payload, jobs, history):
+def expected_cost_history(history, cost_rows):
+    """Independent expected job, PR, paid-receipt and subscription counts."""
+    expected = {age: [0, 0, 0, 0] for age in (1, 40, 120)}
+    for i in range(history):
+        _, age = history_group(i)
+        expected[age][0] += 1
+        expected[age][1] += int(i % 2 == 0)
+    for i in range(cost_rows):
+        _, age = history_group(i % history)
+        expected[age][2 + i % 2] += 1
+    return expected
+
+
+def semantic_cost(payload, jobs, expected):
     metrics = dict(payload["ops_metrics"])
     generated = metrics.pop("generated_at")
     for name, age, days in (("current", 1, 30), ("baseline", 40, 60)):
@@ -176,15 +189,29 @@ def semantic_cost(payload, jobs, history):
         expected_start = generated - (30 if name == "current" else 90) * DAY
         if (start, end, window["days"]) != (expected_start, expected_end, days):
             raise ValueError("metrics window mismatch")
-        count = sum(history_group(i)[1] == age for i in range(history))
-        prs = sum(history_group(i)[1] == age for i in range(0, history, 2))
+        count, prs, paid, sub = expected[age]
         total = window["total"]
         if (total["jobs"] != count + (jobs if name == "current" else 0)
                 or total["prs"]["opened"] != prs or total["validated_fixes"] != prs
                 or total["first_pass"]["samples"] != count
+                or total["first_pass"]["accepted"] != count
                 or total["cost"]["validated_with_complete_cost"] != prs
                 or total["cost"]["validated_with_unknown_cost"] != 0):
             raise ValueError("cost history fixture was not fully evaluated")
+        consumption = window["consumption_by_repo_model"]
+        if (sum(row["receipts"] for row in consumption) != paid + sub
+                or any(row["unknown_receipts"] != 0 for row in consumption)):
+            raise ValueError("cost receipt coverage mismatch")
+        for field, receipt_field, receipts in (
+                ("paid_usd_per_validated_fix", "known_paid_usd", paid),
+                ("subscription_value_usd_per_validated_fix", "known_subscription_value_usd", sub)):
+            amounts = [row[receipt_field] for row in consumption if row[receipt_field] is not None]
+            amount = total["cost"][field]
+            if (type(amount) not in (int, float) or not math.isfinite(amount)
+                    or amount != receipts * 0.125 / prs
+                    or any(type(x) not in (int, float) or not math.isfinite(x) or x < 0 for x in amounts)
+                    or math.fsum(amounts) != receipts * 0.125):
+                raise ValueError("cost amount mismatch")
     # Compare every metric, not just the coverage assertions above. Only the
     # moving window timestamps are omitted after validating their boundaries.
     return hashlib.sha256(json.dumps(metrics, sort_keys=True,
@@ -230,10 +257,11 @@ def ledger_fingerprint(db, *, seeded_fields_only=False, include_cost=False):
 def run_fixture(source, *, jobs, history, cost_rows, repos, samples, day, at,
                 include_cost=False):
     paths = (*PATHS, COST_PATH) if include_cost else PATHS
+    expected_costs = expected_cost_history(history, cost_rows) if include_cost else None
 
     def semantic(path, payload):
         if path == COST_PATH:
-            return semantic_cost(payload, jobs, history)
+            return semantic_cost(payload, jobs, expected_costs)
         return semantic_queue(path, payload, jobs)
 
     # Reuse the repository's isolated process and child-cleanup harness.
