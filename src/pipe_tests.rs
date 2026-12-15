@@ -8960,6 +8960,56 @@ print(json.dumps({"type":"turn.completed","usage":{"input_tokens":10,"output_tok
         std::fs::remove_dir_all(dd).unwrap();
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn staged_green_requires_passing_named_results_before_commit() {
+        for (report, accepted) in [
+            ("sum discovered", false),
+            ("sum ignored", false),
+            ("ok 1 - sum_extra", false),
+            ("ok 1 - other\nsum", false),
+            ("ok 1 - sum", true),
+        ] {
+            let (a, id, dd, repo) = staged_fixture();
+            let _cleanup = TempDirGuard::new(dd);
+            let mut job = a.db.jg(id).unwrap();
+            let names = vec!["sum".to_string()];
+            let tc = "bash t/run.sh";
+            let script = format!(
+                "source ./add.sh\nif [ \"$(add 2 3)\" = 5 ]; then printf '%s\\n' {}; else echo 'not ok 1 - sum'; exit 1; fi\n",
+                q(report)
+            );
+            std::fs::write(repo.join("t/sum_test.sh"), script).unwrap();
+            assert!(red_fixture_commit(&a, &mut job, tc, &names, "t")
+                .await
+                .unwrap()
+                .is_none());
+            let red = head_sha(&repo);
+            let base = job.s("base");
+            std::fs::write(repo.join("add.sh"), "add() { echo $(( $1 + $2 )); }\n").unwrap();
+            let feedback = green_commit(
+                &a,
+                &mut job,
+                &["t/sum_test.sh".to_string()],
+                &red,
+                tc,
+                &names,
+                "fix",
+            )
+            .await
+            .unwrap();
+            if accepted {
+                assert!(feedback.is_none(), "{report}: {feedback:?}");
+                assert_ne!(head_sha(&repo), red);
+                assert_eq!(count_above(&repo, &base), "2");
+            } else {
+                assert!(feedback.as_deref().is_some_and(|s| s.contains("ran and passed")));
+                assert_eq!(head_sha(&repo), red, "{report}: GREEN must not commit");
+                assert_eq!(count_above(&repo, &base), "1");
+            }
+        }
+    }
+
     // B2: a test command that mutates production after classification must not get
     // that production change committed into the RED (test-only) commit.
     #[cfg(unix)]
