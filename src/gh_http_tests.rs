@@ -195,12 +195,16 @@ async fn child() {
     .is_none());
 
     let key = "overlap_inventory:fixture/guard-drift";
-    twins(&app, "fixture/guard-drift", "src/a.rs").await.unwrap();
+    twins(&app, "fixture/guard-drift", "src/a.rs")
+        .await
+        .unwrap();
     let original = cg(&app, key, OVERLAP_CACHE_MS).unwrap();
     let drift = twins(&app, "fixture/guard-drift", "src/a.rs").await;
     assert!(matches!(drift, Err(ref reason) if reason.contains("inventory changed")));
     assert_eq!(cg(&app, key, OVERLAP_CACHE_MS), Some(original.clone()));
-    let (hit, miss) = twins(&app, "fixture/guard-drift", "src/b.rs").await.unwrap();
+    let (hit, miss) = twins(&app, "fixture/guard-drift", "src/b.rs")
+        .await
+        .unwrap();
     assert_eq!(hit.len(), 1);
     assert_eq!(hit[0]["number"], 43);
     assert_eq!(miss.len(), 1);

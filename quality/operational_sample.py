@@ -37,6 +37,25 @@ def count(value):
     return value if type(value) is int and value >= 0 else None
 
 
+def queue_counts(eligible, unassigned, blocked):
+    """Preserve partial observations, but reject contradictory queue evidence.
+
+    Every eligible job is unassigned. A blocked job can have several reasons,
+    so individual reasons, not their sum, are bounded by the ineligible count.
+    The separately sampled waiting count is not an authority for these totals.
+    """
+    eligible, unassigned = count(eligible), count(unassigned)
+    if eligible is not None and unassigned is not None and eligible > unassigned:
+        return None, None, {}
+    limit = (unassigned - eligible if unassigned is not None and eligible is not None
+             else unassigned)
+    reasons = {k: count(v) for k, v in obj(blocked).items() if k in BLOCKS}
+    return eligible, unassigned, {
+        k: v if v is not None and (limit is None or v <= limit) else None
+        for k, v in reasons.items()
+    }
+
+
 def version(value):
     # The API exposes Cargo's version, not a commit or binary attestation.
     # Accept only bounded numeric release versions, never arbitrary strings.
@@ -64,7 +83,8 @@ def project(state):
     gh_raw = obj(ops.get("gh_cli"))
     gh = gh_observation(gh_raw)
     queue = obj(ops.get("queue_diagnostics"))
-    blocked = obj(queue.get("blocked_counts"))
+    eligible, unassigned, blocked = queue_counts(
+        queue.get("eligible_total"), queue.get("unassigned_total"), queue.get("blocked_counts"))
     workers = obj(state.get("w"))
     delivery = obj(state.get("delivery"))
     hosts = obj(state.get("hst"))
@@ -88,13 +108,13 @@ def project(state):
         "daemon_version": version(state.get("v")),
         "gh_cli": gh,
         "gh_pagination": project_pagination(gh_raw.get("pagination"), gh),
-        "job_age_known": count(queue.get("job_age_known")),
-        "oldest_unassigned_job_age_ms": count(queue.get("oldest_unassigned_job_age_ms")),
+        "job_age_known": count(queue.get("job_age_known")) if unassigned is not None else None,
+        "oldest_unassigned_job_age_ms": count(queue.get("oldest_unassigned_job_age_ms")) if unassigned is not None else None,
         "waiting": count(ops.get("waiting")),
-        "eligible_observed": count(queue.get("eligible_total")),
-        "unassigned_observed": count(queue.get("unassigned_total")),
+        "eligible_observed": eligible,
+        "unassigned_observed": unassigned,
         "paused": ops.get("paused") if type(ops.get("paused")) is bool else None,
-        "blocked": {k: count(blocked[k]) for k in BLOCKS if k in blocked},
+        "blocked": blocked,
         "roles": {k: obj(workers.get(k)).get("st") if obj(workers.get(k)).get("st") in ("idle", "sleep", "work") else None for k in ROLES},
         "role_hold": {k: obj(workers.get(k)).get("hold") if type(obj(workers.get(k)).get("hold")) is bool else None for k in ROLES},
         "delivery": {k: count(delivery.get(k)) for k in ("published_fixes", "open_fixes", "merged_fixes")},

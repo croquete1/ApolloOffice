@@ -10,7 +10,7 @@ from operational_json import loads
 from operational_freshness import SourceClock
 from operational_peer_evidence import PeerEvidence
 from operational_pagination import PaginationObservations
-from operational_sample import BLOCKS, GH_COUNTERS, ROLES, gh_observation, version
+from operational_sample import BLOCKS, GH_COUNTERS, ROLES, gh_observation, queue_counts, version
 
 STATUSES = ("ok", "unavailable", "http_error", "response_too_large", "authentication_lost")
 MAX_LINE = 64 * 1024
@@ -156,14 +156,16 @@ def summarize(stream, interval, duration, *, expected_commit=None, expected_dige
                     and pre_request + exchange <= latency + 0.002):
                 pre_request_latencies.append(pre_request)
                 exchange_latencies.append(exchange)
-        queue, ready = item.get("waiting"), item.get("eligible_observed")
+        queue = item.get("waiting")
+        ready, unassigned, blocked = queue_counts(
+            item.get("eligible_observed"), item.get("unassigned_observed"), item.get("blocked"))
         if count(queue):
             waiting.append(queue)
         if count(ready):
             eligible.append(ready)
         for field, targets in (("blocked", block_values), ("delivery", delivery_values),
                                ("host_telemetry", hosts)):
-            observed = item.get(field)
+            observed = blocked if field == "blocked" else item.get(field)
             if not isinstance(observed, dict):
                 continue
             for key, values in targets.items():
@@ -201,7 +203,6 @@ def summarize(stream, interval, duration, *, expected_commit=None, expected_dige
         if observed_version is not None:
             versions[observed_version] = versions.get(observed_version, 0) + 1
         age_count, age_max = item.get("job_age_known"), item.get("oldest_unassigned_job_age_ms")
-        unassigned = item.get("unassigned_observed")
         if count(age_count) and count(unassigned) and age_count <= unassigned:
             if age_count == 0 and age_max is None:
                 age_known.append(0)
