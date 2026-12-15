@@ -96,6 +96,7 @@ pub struct App {
     pub sem: Mutex<HashMap<String, usize>>,
     pub runs: Mutex<HashMap<String, Rn>>,
     pub cache: Mutex<HashMap<String, (i64, Value)>>,
+    pub(crate) metadata_flights: crate::gh::MetadataFlights,
     pub(crate) head_observations: Mutex<HashMap<String, crate::gh::HeadObservation>>,
     // Keep a provider unavailable until its failed cooldown write is repaired.
     pending_provider_failures: Mutex<HashMap<String, (String, i64)>>,
@@ -369,6 +370,7 @@ impl App {
             sem: Mutex::new(HashMap::new()),
             runs: Mutex::new(HashMap::new()),
             cache: Mutex::new(HashMap::new()),
+            metadata_flights: crate::gh::MetadataFlights::default(),
             head_observations: Mutex::new(HashMap::new()),
             pending_provider_failures: Mutex::new(provider_holds),
             codex_usage: Mutex::new(json!({"status":"loading"})),
