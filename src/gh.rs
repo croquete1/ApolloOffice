@@ -133,22 +133,49 @@ pub(crate) fn head_observation_is_current(a: &App, repo: &str, generation: u64) 
     with_current_head_observation(a, repo, generation, || ()).is_some()
 }
 
+fn normalize_user_identity(v: &Value) -> Result<Value, String> {
+    let login = v["login"]
+        .as_str()
+        .filter(|login| {
+            let name = login.strip_suffix("[bot]").unwrap_or(login);
+            !name.is_empty()
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        })
+        .ok_or("Missing or invalid GitHub login")?;
+    let id = v["id"]
+        .as_i64()
+        .filter(|id| *id > 0)
+        .ok_or("Missing or invalid GitHub user ID")?;
+    let name = match v.get("name") {
+        None | Some(Value::Null) => login,
+        Some(Value::String(name)) if !name.chars().any(char::is_control) => {
+            if name.trim().is_empty() {
+                login
+            } else {
+                name.as_str()
+            }
+        }
+        _ => return Err("Invalid GitHub display name".into()),
+    };
+    Ok(json!({"login": login, "name": name, "mail": format!("{id}+{login}@users.noreply.github.com")}))
+}
+
 pub async fn me(a: &App) -> Result<Value, String> {
+    me_with(a, || async { ghj(&["api", "user"], 60).await }).await
+}
+
+async fn me_with<F, Fut>(a: &App, fetch: F) -> Result<Value, String>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<Value, String>>,
+{
     if let Some(v) = cg(a, "me", 3_600_000) {
         return Ok(v);
     }
-    let v = ghj(&["api", "user"], 60).await?;
-    let l = v["login"].as_str().unwrap_or("").to_string();
-    if l.is_empty() {
-        return Err("gh is not logged in".into());
-    }
-    let id = v["id"].as_i64().unwrap_or(0);
-    let nm = v["name"]
-        .as_str()
-        .filter(|x| !x.trim().is_empty())
-        .unwrap_or(&l)
-        .to_string();
-    let o = json!({"login": l, "name": nm, "mail": format!("{id}+{l}@users.noreply.github.com")});
+    let v = fetch().await?;
+    let o = normalize_user_identity(&v)?;
     cs(a, "me", &o);
     Ok(o)
 }
@@ -548,6 +575,60 @@ mod issue_listing_tests {
         assert!(!cache_is_fresh(i64::MIN, i64::MAX, 10));
         assert!(!cache_is_fresh(100, 100, 0));
         assert!(!cache_is_fresh(100, 100, -1));
+    }
+
+    #[test]
+    fn github_user_identity_requires_positive_id_and_safe_login() {
+        let v = json!({"login":"worker_1","id":9,"name":"Operador Técnico"});
+        let normalized = normalize_user_identity(&v).unwrap();
+        assert_eq!(normalized["login"], "worker_1");
+        assert_eq!(normalized["name"], "Operador Técnico");
+        assert_eq!(normalized["mail"], "9+worker_1@users.noreply.github.com");
+        for bad in [Value::Null, json!(0), json!(-1), json!("9"), json!(1.5)] {
+            let mut invalid = v.clone();
+            invalid["id"] = bad;
+            assert!(normalize_user_identity(&invalid).is_err());
+        }
+        let mut missing = v.clone();
+        missing.as_object_mut().unwrap().remove("id");
+        assert!(normalize_user_identity(&missing).is_err());
+        for login in ["", " worker", "a@b", "a/b", "a\n", "[bot]", "a[bot][bot]"] {
+            let mut invalid = v.clone();
+            invalid["login"] = json!(login);
+            assert!(normalize_user_identity(&invalid).is_err());
+        }
+        for name in [json!("a\nb"), json!("a\u{0}b"), json!(42)] {
+            let mut invalid = v.clone();
+            invalid["name"] = name;
+            assert!(normalize_user_identity(&invalid).is_err());
+        }
+        let bot = normalize_user_identity(&json!({"login":"app[bot]","id":123})).unwrap();
+        assert_eq!(bot["name"], "app[bot]");
+        assert_eq!(bot["mail"], "123+app[bot]@users.noreply.github.com");
+        let blank = normalize_user_identity(&json!({"login":"user","id":1,"name":" "})).unwrap();
+        assert_eq!(blank["name"], "user");
+    }
+
+    #[tokio::test]
+    async fn malformed_user_identity_cannot_populate_cache() {
+        let a = App::new(
+            crate::db::Db::mem(),
+            std::env::temp_dir(),
+            47303,
+            "apollo-office".into(),
+        );
+        assert!(me_with(&a, || async { Ok(json!({"login":"worker"})) })
+            .await
+            .is_err());
+        assert!(cg(&a, "me", 3_600_000).is_none());
+        let good = me_with(&a, || async { Ok(json!({"login":"worker","id":9})) })
+            .await
+            .unwrap();
+        assert_eq!(good["mail"], "9+worker@users.noreply.github.com");
+        let cached = me_with(&a, || async { Err("cache unexpectedly missed".into()) })
+            .await
+            .unwrap();
+        assert_eq!(cached, good);
     }
 
     fn repository_metadata() -> Value {
