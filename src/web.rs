@@ -1222,7 +1222,7 @@ fn pr_steward_state(a: &Ax) -> Value {
             }
             let index = prs.partition_point(|(rank, _, _)| *rank <= priority);
             if prs.len() == PREVIEW_LIMIT {
-                prs.pop();
+                let _ = prs.pop();
             }
             prs.insert(index, (priority, repo.to_owned(), pr));
         }
