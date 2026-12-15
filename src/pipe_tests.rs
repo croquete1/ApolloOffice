@@ -6737,7 +6737,7 @@ else:
         assert!(!checkout_reuse(Some(&forbidden), url).unwrap());
         for ambiguous in [
             format!("{config}{config}"),
-            format!("core.hookspath\n/tmp/hooks\0remote.origin.url\nhttps://wrong.example/r.git\0"),
+            "core.hookspath\n/tmp/hooks\0remote.origin.url\nhttps://wrong.example/r.git\0".to_string(),
             format!("user.name\nFixture\nremote.origin.url\n{url}\0"),
             format!("remote.origin.url\n{url}"),
             format!("{config}user.name\n\u{fffd}\0"),
