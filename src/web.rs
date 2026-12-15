@@ -1118,6 +1118,15 @@ fn issue_backlog(a: &Ax) -> (Vec<Value>, Vec<Value>) {
         &format!("{ISSUE_STATE_CTE} select repo,status,count(*) n from issue_state group by repo,status order by repo,status"),
         pa![],
     );
+    // Index the grouped counters once instead of scanning every repository's
+    // counters again for each enabled repository.
+    let mut counts_by_repo: std::collections::HashMap<&str, Vec<&Value>> =
+        std::collections::HashMap::new();
+    for count in &counts {
+        if let Some(repo) = count["repo"].as_str() {
+            counts_by_repo.entry(repo).or_default().push(count);
+        }
+    }
     let repos = a.db.all(
         "select full,ci from rp where on_=1 and iss=1 order by full",
         pa![],
@@ -1139,7 +1148,7 @@ fn issue_backlog(a: &Ax) -> (Vec<Value>, Vec<Value>) {
             "done": 0,
             "scan": a.db.kg(&format!("iscan:{repo}")),
         });
-        for count in counts.iter().filter(|x| x["repo"].as_str() == Some(repo)) {
+        for count in counts_by_repo.get(repo).into_iter().flatten() {
             let status = count["status"].as_str().unwrap_or("");
             let n = count["n"].as_i64().unwrap_or(0);
             item["open"] = json!(item["open"].as_i64().unwrap_or(0) + n);
@@ -4800,6 +4809,69 @@ mod t {
         assert_eq!(state["prs"].as_array().unwrap().len(), 40);
         assert_eq!(state["repos"][0]["total"], 112);
         assert_eq!(state["repos"][0]["states"]["revisao_pendente"], 18);
+    }
+
+    #[test]
+    fn issue_backlog_groups_full_counts_without_leaking_other_repositories() {
+        let db = crate::db::Db::mem();
+        db.run(
+            "insert into rp(full,ci,on_,iss) values
+             ('o/b','',1,1),('o/a','true',1,1),('o/empty','true',1,1),
+             ('o/off','true',0,1),('o/noissues','true',1,0)",
+            pa![],
+        );
+        for number in 1..=82 {
+            db.run(
+                "insert into github_issues(repo,num,title,url,updated)
+                 values('o/a',?,'issue','','2026-01-01')",
+                pa![number],
+            );
+        }
+        db.run(
+            "insert into github_issues(repo,num,title,url,updated,skip_reason,is_open)
+             values ('o/a',83,'filtered','','2026-01-02','skip',1),
+             ('o/a',84,'closed','','2026-01-03','',0),
+             ('o/b',1,'waiting','','2026-01-01','',1),
+             ('o/b',2,'blocked','','2026-01-02','',1),
+             ('o/off',1,'disabled','','2026-01-01','',1),
+             ('o/noissues',1,'disabled intake','','2026-01-01','',1)",
+            pa![],
+        );
+        db.run(
+            "insert into jobs(repo,num,kind,st) values('o/b',2,'fix','drop')",
+            pa![],
+        );
+        db.ks("iscan:o/b", &json!({"at":123}));
+        let a = std::sync::Arc::new(crate::app::App::new(
+            db,
+            std::env::temp_dir(),
+            1,
+            "x".into(),
+        ));
+
+        let (rows, summary) = issue_backlog(&a);
+        assert_eq!(rows.len(), 80);
+        assert_eq!(summary.len(), 3);
+        assert_eq!(summary[0]["repo"], "o/a");
+        assert_eq!(summary[0]["open"], 83);
+        assert_eq!(summary[0]["waiting"], 82);
+        assert_eq!(summary[0]["filtered"], 1);
+        assert_eq!(summary[0]["blocked"], 0);
+        assert_eq!(summary[0]["intake_ready"], true);
+        assert!(summary[0]["scan"].is_null());
+        assert_eq!(summary[1]["repo"], "o/b");
+        assert_eq!(summary[1]["open"], 2);
+        assert_eq!(summary[1]["waiting"], 1);
+        assert_eq!(summary[1]["blocked"], 1);
+        assert_eq!(summary[1]["filtered"], 0);
+        assert_eq!(summary[1]["intake_ready"], false);
+        assert_eq!(summary[1]["scan"], json!({"at":123}));
+        assert_eq!(summary[2]["repo"], "o/empty");
+        assert_eq!(summary[2]["open"], 0);
+        assert_eq!(summary[2]["waiting"], 0);
+        assert!(rows
+            .iter()
+            .all(|row| row["repo"] == "o/a" || row["repo"] == "o/b"));
     }
 
     #[test]
