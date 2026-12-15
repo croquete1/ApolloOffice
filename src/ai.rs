@@ -166,6 +166,24 @@ pub fn rbud(a: &Ax, j: Option<i64>) -> Option<String> {
     }
 }
 
+/// Reuse a repository budget only within one read-only queue diagnosis.
+/// The job identity is still rechecked; dispatch always uses the live gate.
+pub(crate) fn queue_budget(
+    a: &Ax,
+    id: i64,
+    repo: &str,
+    observed: &mut std::collections::BTreeMap<String, Option<String>>,
+) -> Option<String> {
+    match job_repo(a, id) {
+        Ok(current) if current == repo => observed
+            .entry(current)
+            .or_insert_with(|| repo_budget(a, repo))
+            .clone(),
+        Ok(_) => Some("provider repository context changed".into()),
+        Err(reason) => Some(reason),
+    }
+}
+
 /// Repository of a provider job. A failed read is reported as a database
 /// condition, never as a missing job or a changed repository.
 fn job_repo(a: &Ax, id: i64) -> Result<String, String> {
@@ -202,10 +220,14 @@ fn repo_budget(a: &Ax, r: &str) -> Option<String> {
             ))
         }
     };
-    let Some(b) = rows.first().and_then(|row| row["bud"].as_f64()) else {
+    let Some(b) = rows
+        .first()
+        .and_then(|row| row["bud"].as_f64())
+        .filter(|b| b.is_finite() && *b >= 0.0)
+    else {
         return Some(format!("{r}: budget configuration unavailable"));
     };
-    if b <= 0.0 {
+    if b == 0.0 {
         return None;
     }
     match a.db.try_usd(Some(r)) {
@@ -1661,6 +1683,51 @@ mod t {
             Ok(Err(X::Defer(reason))) if reason == "provider job context unavailable"
         ));
         assert_eq!(a.db.kg(key), cooldown);
+    }
+
+    #[test]
+    fn queue_budget_cache_preserves_job_context_and_rejects_negative_limits() {
+        let a = std::sync::Arc::new(crate::app::App::new(
+            crate::db::Db::mem(),
+            std::env::temp_dir(),
+            1,
+            "x".into(),
+        ));
+        a.db.run(
+            "insert into rp(full,bud) values('o/a',-1),('o/b',0)",
+            crate::pa![],
+        );
+        let id = a.db.jnew(
+            "o/a",
+            1,
+            "fix",
+            "fixture",
+            "",
+            "ready",
+            "",
+            json!({}),
+            None,
+            0.0,
+        );
+        assert!(rbud(&a, Some(id)).is_some());
+        assert!(owner_admission(&a, Some(id), Some("o/a")).is_err());
+        let mut observed = std::collections::BTreeMap::new();
+        assert!(queue_budget(&a, id, "o/a", &mut observed).is_some());
+        a.db.run("update rp set bud=0 where full='o/a'", crate::pa![]);
+        assert!(queue_budget(&a, id, "o/a", &mut observed).is_some());
+        assert!(rbud(&a, Some(id)).is_none());
+        assert!(queue_budget(&a, id, "o/a", &mut Default::default()).is_none());
+        a.db.run("update jobs set repo='o/b' where id=?", crate::pa![id]);
+        assert_eq!(
+            queue_budget(&a, id, "o/a", &mut observed).as_deref(),
+            Some("provider repository context changed")
+        );
+        assert!(queue_budget(&a, id, "o/b", &mut observed).is_none());
+        a.db.run("delete from jobs where id=?", crate::pa![id]);
+        assert_eq!(
+            queue_budget(&a, id, "o/b", &mut observed).as_deref(),
+            Some("provider job context unavailable")
+        );
     }
 
     #[test]
