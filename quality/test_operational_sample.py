@@ -39,6 +39,29 @@ class SampleTests(unittest.TestCase):
         self.assertNotIn("secret-host", json.dumps(observed))
         self.assertIsNone(project({"t": 1, "ops": {}})["host_telemetry"]["fresh"])
 
+    def test_queue_projection_rejects_contradictory_counts(self):
+        def observe(eligible, unassigned, blocked):
+            return project({"t": 123, "ops": {"waiting": 99, "queue_diagnostics": {
+                "eligible_total": eligible, "unassigned_total": unassigned,
+                "blocked_counts": blocked, "job_age_known": 1,
+                "oldest_unassigned_job_age_ms": 50}}})
+
+        invalid = observe(3, 2, {"budget": 1})
+        self.assertIsNone(invalid["eligible_observed"])
+        self.assertIsNone(invalid["unassigned_observed"])
+        self.assertIsNone(invalid["job_age_known"])
+        self.assertEqual(invalid["blocked"], {})
+        self.assertEqual(invalid["waiting"], 99)
+
+        valid = observe(1, 3, {"budget": 2, "paused": 2, "repository_quota": 3,
+                               "private": 100, "retry_cooldown": True})
+        self.assertEqual(valid["eligible_observed"], 1)
+        self.assertEqual(valid["unassigned_observed"], 3)
+        self.assertEqual(valid["blocked"], {"budget": 2, "paused": 2,
+                         "repository_quota": None, "retry_cooldown": None})
+        self.assertEqual(observe(2, None, {"budget": 7})["eligible_observed"], 2)
+        self.assertEqual(observe(None, 0, {"budget": 1})["blocked"], {"budget": None})
+
     def test_version_age_and_hold_projection(self):
         state = {"t": 123, "v": "0.10.16", "ops": {"queue_diagnostics": {
             "unassigned_total": 3, "job_age_known": 2, "oldest_unassigned_job_age_ms": 50}},
