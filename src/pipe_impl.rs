@@ -323,15 +323,22 @@ async fn pull(a: &Ax, j: &Job, url: &str, br: &str, dst: &str) -> R<()> {
 
 pub fn cfg_ok(l: &str, url: &str) -> Result<(), String> {
     let ok = Regex::new(r"^(core\.(repositoryformatversion|filemode|bare|logallrefupdates|ignorecase|precomposeunicode|symlinks)|remote\.origin\.(url|fetch|promisor|partialclonefilter)|branch\.[^=]*\.(remote|merge)|user\.(name|email)|extensions\.(objectformat|partialclone)|gc\.[a-z]+|maintenance\.[a-z]+|fetch\.[a-z]+|init\.[a-z]+)$").unwrap();
+    let mut origin = false;
     for x in l.lines().map(|x| x.trim()).filter(|x| !x.is_empty()) {
         let (k, v) = x.split_once('=').unwrap_or((x, ""));
         let k = k.to_lowercase();
         if !ok.is_match(&k) {
             return Err(format!("unexpected git config {k}"));
         }
-        if k == "remote.origin.url" && v != url {
-            return Err("origin points somewhere else".into());
+        if k == "remote.origin.url" {
+            if origin || v != url {
+                return Err("origin identity is ambiguous or points somewhere else".into());
+            }
+            origin = true;
         }
+    }
+    if !origin {
+        return Err("origin identity is missing".into());
     }
     Ok(())
 }
@@ -977,6 +984,72 @@ async fn job_network_probe(a: &Ax, j: &Job) -> R<()> {
     protect_job_probe_result(j, result)
 }
 
+// A failed transport or incomplete observation is not permission to erase a
+// checkout. Inspect existence and local config in one supervised worker call.
+fn checkout_inventory_script(dir: &str, marker: &str) -> String {
+    format!(
+        r#"_ao_checkout="{dir}"
+if [ -L "$_ao_checkout" ] || [ -L "$_ao_checkout/.git" ]; then exit 1; fi
+if [ -d "$_ao_checkout/.git" ]; then
+    cd "$_ao_checkout" &&
+        printf '%s\n' '{marker}:present' &&
+        git config --local --no-includes --list &&
+        printf '%s\n' '{marker}:end'
+else
+    _ao_parent=$_ao_checkout
+    while [ ! -e "$_ao_parent" ] && [ ! -L "$_ao_parent" ]; do
+        _ao_next=${{_ao_parent%/*}}
+        [ -n "$_ao_next" ] || _ao_next=/
+        [ "$_ao_next" != "$_ao_parent" ] || exit 1
+        _ao_parent=$_ao_next
+    done
+    [ -d "$_ao_parent" ] && [ -r "$_ao_parent" ] && [ -x "$_ao_parent" ] || exit 1
+    [ ! -e "$_ao_checkout/.git" ] && [ ! -L "$_ao_checkout/.git" ] || exit 1
+    printf '%s\n' '{marker}:absent' '{marker}:end'
+fi"#
+    )
+}
+
+fn checkout_inventory_result(out: &Out, marker: &str) -> R<Option<String>> {
+    let absent = format!("{marker}:absent");
+    let present = format!("{marker}:present");
+    let end = format!("{marker}:end");
+    if out.c == 0 {
+        let lines: Vec<_> = out.o.lines().collect();
+        match lines.as_slice() {
+            [first, last] if *first == absent && *last == end => return Ok(None),
+            [first, config @ .., last] if *first == present && *last == end => {
+                if !config.is_empty() {
+                    return Ok(Some(config.join("\n")));
+                }
+            }
+            _ => {}
+        }
+    }
+    Err(X::Defer(
+        "Checkout inventory unavailable or incomplete; checkout preserved".into(),
+    ))
+}
+
+fn cleanup_checkout_script(dir: &str) -> String {
+    format!(
+        r#"cd "{dir}" && {{
+    {{ git rebase --abort; git merge --abort; git cherry-pick --abort; }} 2>/dev/null
+    git reset -q --hard && git clean -fdq && test -d .git
+}}"#
+    )
+}
+
+fn checkout_head(value: String) -> R<String> {
+    if crate::db::valid_git_sha(&value) {
+        Ok(value)
+    } else {
+        Err(X::Defer(
+            "Worker checkout HEAD unavailable or invalid; checkout preserved".into(),
+        ))
+    }
+}
+
 async fn prep(a: &Ax, j: &mut Job) -> R<()> {
     job_network_probe(a, j).await?;
     if j.d["rp"] == true {
@@ -1036,29 +1109,47 @@ async fn prep(a: &Ax, j: &mut Job) -> R<()> {
     let base = hbid(a, &j.h());
     let url = format!("{}{}.git", gitb(), j.repo);
     let pb = public(a, j).await?;
-    crate::sh::hx_repo(a, &j.h(), &j.repo,
+    let stopped = crate::sh::hx_repo(
+        a,
+        &j.h(),
+        &j.repo,
         &format!("pkill -f \"{d}/\" 2>/dev/null; true"),
         60,
     )
     .await;
-    let ex = crate::sh::hx_repo(a, &j.h(), &j.repo, &format!("test -d \"{d}/.git\""), 60).await.c == 0;
-    let ex = ex && {
-        let l = crate::sh::hx_repo(a, &j.h(), &j.repo,
-            &format!("cd \"{d}\" && git config --local --list"),
-            60,
+    if stopped.c != 0 {
+        return Err(X::Defer(
+            "Worker cleanup transport unavailable; checkout preserved".into(),
+        ));
+    }
+    let marker = format!("APOLLO_CHECKOUT_{}", hex::encode(rand::random::<[u8; 16]>()));
+    let inventory = crate::sh::hx_repo(
+        a,
+        &j.h(),
+        &j.repo,
+        &checkout_inventory_script(&d, &marker),
+        60,
+    )
+    .await;
+    let config = checkout_inventory_result(&inventory, &marker)?;
+    kill(a, j)?;
+    if config.as_deref().is_some_and(|text| cfg_ok(text, &url).is_ok()) {
+        let reset = crate::sh::hx_repo(
+            a,
+            &j.h(),
+            &j.repo,
+            &cleanup_checkout_script(&d),
+            1200,
         )
         .await;
-        l.c == 0 && cfg_ok(&l.o, &format!("{}{}.git", gitb(), j.repo)).is_ok()
-    };
-    if ex {
-        let r = crate::sh::hx_repo(a, &j.h(), &j.repo, &format!("cd \"{d}\" && {{ git rebase --abort; git merge --abort; git cherry-pick --abort; }} 2>/dev/null; git reset -q --hard && git clean -fdq"), 1200).await;
-        if r.c != 0 {
-            crate::sh::hx_repo(a, &j.h(), &j.repo, &format!("rm -rf \"{d}\""), 600).await;
+        if reset.c != 0 {
+            return Err(X::Defer(
+                "Checkout cleanup failed; reconcile before replacing the checkout".into(),
+            ));
         }
     } else {
-        crate::sh::hx_repo(a, &j.h(), &j.repo, &format!("rm -rf \"{d}\""), 600).await;
-    }
-    if crate::sh::hx_repo(a, &j.h(), &j.repo, &format!("test -d \"{d}/.git\""), 60).await.c != 0 {
+        // Only a complete observation can authorize the existing fresh-clone
+        // path (absent checkout or observed unsafe local configuration).
         a.say(
             "repro",
             &format!("[{}] cloning {}", j.h(), j.repo),
@@ -1085,26 +1176,18 @@ async fn prep(a: &Ax, j: &mut Job) -> R<()> {
         }
     }
     pull(a, j, &url, &mn, &format!("refs/remotes/origin/{mn}")).await?;
-    ok(
-        a,
-        j,
-        &format!(
-            "mkdir -p .git/info && printf '%s\\n' {} > .git/info/exclude",
-            ART.iter().map(|x| q(x)).collect::<Vec<_>>().join(" ")
-        ),
-        60,
-    )
-    .await?;
     let me = crate::gh::me(a).await.map_err(X::E)?;
+    kill(a, j)?;
     ok(
         a,
         j,
         &format!(
-            "git config user.name {} && git config user.email {}",
+            "mkdir -p .git/info && printf '%s\\n' {} > .git/info/exclude && git config user.name {} && git config user.email {}",
+            ART.iter().map(|x| q(x)).collect::<Vec<_>>().join(" "),
             q(me["name"].as_str().unwrap_or("")),
             q(me["mail"].as_str().unwrap_or(""))
         ),
-        60,
+        120,
     )
     .await?;
     let br = if j.kind == "fix" || j.kind == "hunt" {
@@ -1133,14 +1216,15 @@ async fn prep(a: &Ax, j: &mut Job) -> R<()> {
     } else {
         let src = format!("{}{}.git", gitb(), j.s("head"));
         pull(a, j, &src, &br, "refs/ao/head").await?;
-        ok(
-            a,
-            j,
-            &format!("git checkout -q -B {} refs/ao/head", q(&br)),
-            1800,
-        )
-        .await?;
-        let actual=ok(a,j,"git rev-parse HEAD",60).await?;
+        let actual = checkout_head(
+            ok(
+                a,
+                j,
+                &format!("git checkout -q -B {} refs/ao/head && git rev-parse HEAD", q(&br)),
+                1800,
+            )
+            .await?,
+        )?;
         check_review_checkout(j,&actual)?;
         next["old"]=json!(actual);
     }
@@ -1198,9 +1282,13 @@ async fn prep(a: &Ax, j: &mut Job) -> R<()> {
                 &format!("{}\n{}", r.o, r.e),
             ));
         }
-        ok(a, j, "git checkout -q -- . 2>/dev/null; true", 60).await?;
     }
-    let bs = ok(a, j, "git rev-parse HEAD", 60).await?;
+    let head_command = if su.is_empty() {
+        "git rev-parse HEAD"
+    } else {
+        "git checkout -q -- . 2>/dev/null; git rev-parse HEAD"
+    };
+    let bs = checkout_head(ok(a, j, head_command, 60).await?)?;
     next["br"] = json!(br);
     next["mn"] = json!(mn);
     next["base"] = json!(bs);

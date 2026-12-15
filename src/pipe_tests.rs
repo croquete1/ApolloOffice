@@ -6697,6 +6697,109 @@ else:
     }
 
     #[test]
+    fn checkout_inventory_requires_complete_success_and_exact_origin() {
+        let url = "https://github.com/o/r.git";
+        let marker = "APOLLO_CHECKOUT_fixture";
+        let present = format!("{marker}:present\nremote.origin.url={url}\n{marker}:end\n");
+        let absent = format!("{marker}:absent\n{marker}:end\n");
+        let out = |code, text: &str| Out {
+            c: code,
+            o: text.to_string(),
+            e: String::new(),
+        };
+        let config = checkout_inventory_result(&out(0, &present), marker)
+            .unwrap()
+            .unwrap();
+        assert!(cfg_ok(&config, url).is_ok());
+        assert!(checkout_inventory_result(&out(0, &absent), marker)
+            .unwrap()
+            .is_none());
+        for (code, text) in [
+            (-1, absent.as_str()),
+            (255, present.as_str()),
+            (0, ""),
+            (0, "APOLLO_CHECKOUT_fixture:absent\n"),
+            (0, "APOLLO_CHECKOUT_fixture:present\nAPOLLO_CHECKOUT_fixture:end\n"),
+            (0, "wrong:absent\nwrong:end\n"),
+            (0, "APOLLO_CHECKOUT_fixture:absent\nunexpected\nAPOLLO_CHECKOUT_fixture:end\n"),
+        ] {
+            assert!(matches!(
+                checkout_inventory_result(&out(code, text), marker),
+                Err(X::Defer(_))
+            ));
+        }
+        assert!(cfg_ok("", url).is_err());
+        assert!(cfg_ok("core.filemode=true", url).is_err());
+        assert!(cfg_ok(&format!("{config}\n{config}"), url).is_err());
+        assert!(checkout_head("not-a-sha".into()).is_err());
+        assert_eq!(checkout_head("a".repeat(40)).unwrap(), "a".repeat(40));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn checkout_inventory_and_cleanup_execute_real_git_without_escaping_target() {
+        let root = std::env::temp_dir().join(format!(
+            "apollo-checkout-inventory-{}",
+            hex::encode(rand::random::<[u8; 16]>())
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let _cleanup = TempDirGuard::new(root.clone());
+        let target = root.join("nested").join("checkout");
+        let marker = "APOLLO_CHECKOUT_fixture";
+        let url = "https://github.com/o/r.git";
+        let script = checkout_inventory_script(target.to_str().unwrap(), marker);
+        let bash = |command: &str| {
+            let result = std::process::Command::new("/bin/bash")
+                .args(["-c", command])
+                .current_dir(&root)
+                .env_remove("GIT_DIR")
+                .env_remove("GIT_WORK_TREE")
+                .env_remove("GIT_CONFIG")
+                .env_remove("GIT_CONFIG_COUNT")
+                .env_remove("GIT_CONFIG_PARAMETERS")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .output()
+                .unwrap();
+            Out {
+                c: result.status.code().unwrap_or(-1),
+                o: String::from_utf8(result.stdout).unwrap(),
+                e: String::from_utf8(result.stderr).unwrap(),
+            }
+        };
+        assert!(checkout_inventory_result(&bash(&script), marker)
+            .unwrap()
+            .is_none());
+        std::fs::create_dir_all(&target).unwrap();
+        let target_q = q(target.to_str().unwrap());
+        let init = format!(
+            "git -C {target_q} init -q && git -C {target_q} remote add origin {} && git -C {target_q} -c user.name=Fixture -c user.email=fixture@example.invalid commit --allow-empty -qm initial",
+            q(url)
+        );
+        let result = bash(&init);
+        assert_eq!(result.c, 0, "{}", result.e);
+        let config = checkout_inventory_result(&bash(&script), marker)
+            .unwrap()
+            .unwrap();
+        assert!(cfg_ok(&config, url).is_ok());
+        let sentinel = root.join("outside.txt");
+        std::fs::write(&sentinel, "preserve").unwrap();
+        std::fs::write(target.join("untracked.txt"), "remove").unwrap();
+        let reset = bash(&cleanup_checkout_script(target.to_str().unwrap()));
+        assert_eq!(reset.c, 0, "{}", reset.e);
+        assert!(!target.join("untracked.txt").exists());
+        assert_eq!(std::fs::read_to_string(&sentinel).unwrap(), "preserve");
+        let missing = root.join("missing");
+        let reset = bash(&cleanup_checkout_script(missing.to_str().unwrap()));
+        assert_ne!(reset.c, 0);
+        assert_eq!(std::fs::read_to_string(&sentinel).unwrap(), "preserve");
+        std::fs::rename(target.join(".git"), target.join("git-backup")).unwrap();
+        std::fs::write(target.join(".git"), "invalid git marker").unwrap();
+        assert!(checkout_inventory_result(&bash(&script), marker).is_err());
+        assert!(target.join("git-backup").is_dir());
+    }
+
+    #[test]
     fn gitcfg() {
         let u = "https://github.com/o/r.git";
         let l = "core.repositoryformatversion=0\ncore.filemode=true\nremote.origin.url=https://github.com/o/r.git\nremote.origin.fetch=+refs/heads/*:refs/remotes/origin/*\nremote.origin.promisor=true\nremote.origin.partialclonefilter=blob:none\nbranch.main.remote=origin\nbranch.main.merge=refs/heads/main\nuser.name=T\nuser.email=t@t\nextensions.partialclone=origin\n";
