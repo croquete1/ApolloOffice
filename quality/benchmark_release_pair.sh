@@ -1,0 +1,79 @@
+#!/usr/bin/env bash
+# Build the pinned ancestor using the same Rust toolchain as the candidate.
+# Only execute the two binaries under the existing unprivileged network fixture.
+set -euo pipefail
+export GIT_NO_REPLACE_OBJECTS=1
+root="$(git rev-parse --show-toplevel)"
+cd "$root"
+baseline="$(cat quality/performance-baseline.txt)"
+candidate="$(git rev-parse HEAD)"
+[[ "$baseline" =~ ^[0-9a-f]{40}$ ]]
+[[ "${1:-}" == "$candidate" && "$candidate" != "$baseline" ]]
+[[ "$(git rev-parse --is-shallow-repository)" == false ]]
+[[ "$(git cat-file -t "$baseline")" == commit ]]
+git merge-base --is-ancestor "$baseline" "$candidate"
+git diff --exit-code HEAD --
+candidate_tree="$(git rev-parse HEAD^{tree})"
+baseline_tree="$(git rev-parse "$baseline^{tree}")"
+version="$(cat quality/rust-version.txt)"
+[[ "$(git show "$baseline:quality/rust-version.txt")" == "$version" ]]
+[[ "$(rustc --version)" == "rustc $version "* ]]
+candidate_bin="$root/target/release/apollo-office"
+[[ -f "$candidate_bin" && -x "$candidate_bin" ]]
+candidate_hash="$(sha256sum "$candidate_bin" | cut -d' ' -f1)"
+df -h "$root"
+work="$(mktemp -d "${RUNNER_TEMP:-/tmp}/apollo-perf-pair.XXXXXX")"
+cleanup() {
+  rm -rf -- "$work"
+  df -h "$root"
+}
+trap cleanup EXIT
+mkdir "$work/source"
+git archive "$baseline" | tar -xf - -C "$work/source"
+# Candidate CI has already built its release. Use separate build storage,
+# never overwrite the candidate or its cached artefacts. No network downloads.
+(
+  cd "$work/source"
+  CARGO_TARGET_DIR="$work/target" cargo build --release --locked --offline
+)
+baseline_bin="$work/target/release/apollo-office"
+[[ -f "$baseline_bin" && -x "$baseline_bin" ]]
+baseline_hash="$(sha256sum "$baseline_bin" | cut -d' ' -f1)"
+[[ "$(sha256sum "$candidate_bin" | cut -d' ' -f1)" == "$candidate_hash" ]]
+run_pair() {
+  local scenario="$1"
+  shift
+  sudo unshare --net -- bash -c '
+    set -euo pipefail
+    ip link set lo up
+    uid="$1"; gid="$2"; shift 2
+    exec setpriv --reuid "$uid" --regid "$gid" --clear-groups -- env -i PATH=/usr/bin:/bin python3 "$@"
+  ' _ "$(id -u)" "$(id -g)" "$root/quality/benchmark_queue.py" "$candidate_bin" \
+      --baseline "$baseline_bin" --samples 7 --rounds 2 --include-cost "$@" > "$work/$scenario.json"
+  python3 - "$work/$scenario.json" "$scenario" "$baseline" "$candidate" "$baseline_tree" "$candidate_tree" "$baseline_hash" "$candidate_hash" "$version" <<'PY'
+import json
+import platform
+import sys
+from pathlib import Path
+
+path, scenario, base, candidate, base_tree, candidate_tree, base_hash, candidate_hash, rust = sys.argv[1:]
+report = json.loads(Path(path).read_text())
+measured = report["measurements"]
+if (set(measured) != {"baseline", "candidate"}
+        or measured["baseline"]["sha256"] != base_hash
+        or measured["candidate"]["sha256"] != candidate_hash):
+    raise SystemExit("measured executable identity mismatch")
+report["provenance"] = {
+    "scenario": scenario, "baseline_commit": base, "candidate_checkout_commit": candidate,
+    "baseline_tree": base_tree, "candidate_tree": candidate_tree,
+    "rust_version": rust, "machine": platform.machine(), "kernel": platform.release(),
+}
+print(json.dumps(report, indent=2, allow_nan=False))
+PY
+}
+# Small control and populated dashboard + linked historical costs, measured
+# using the same runner, alternating order and identical fixtures.
+run_pair control --jobs 100 --history 1000 --cost-rows 1000 --repos 10 --dashboard-rows 80
+run_pair representative --jobs 500 --history 10000 --cost-rows 20000 --repos 20 --dashboard-rows 10000
+[[ "$(sha256sum "$candidate_bin" | cut -d' ' -f1)" == "$candidate_hash" ]]
+git diff --exit-code HEAD --
