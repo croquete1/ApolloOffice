@@ -9152,6 +9152,28 @@ fn queue_repo_configs(a: &Ax, rows: &[Value]) -> rusqlite::Result<std::collectio
     Ok(configs)
 }
 
+// Fetch the attempt summaries for the displayed prefix in one observation.
+// The LEFT JOIN preserves zero attempts and NULL durations/outcomes. The
+// most recent outcome is still selected by id, not by attempt number.
+fn queue_attempts(a: &Ax, rows: &[Value]) -> rusqlite::Result<std::collections::BTreeMap<i64, Value>> {
+    let mut summaries = std::collections::BTreeMap::new();
+    if rows.is_empty() { return Ok(summaries); }
+    let ids = rows.iter().map(|row| row["id"].as_i64().ok_or(rusqlite::Error::InvalidQuery)).collect::<rusqlite::Result<Vec<_>>>()?;
+    let found = a.db.try_all(
+        "select ids.value job,count(f.id) n,sum(case when f.finished>=f.started then f.finished-f.started end) fixer_ms,
+         (select outcome from fix_attempts where job=ids.value order by id desc limit 1) last_outcome
+         from json_each(?) ids left join fix_attempts f on f.job=ids.value group by ids.value order by ids.value",
+        pa![json!(ids).to_string()])?;
+    for row in found {
+        let id = row["job"].as_i64().ok_or(rusqlite::Error::InvalidQuery)?;
+        if summaries.insert(id,row).is_some() { return Err(rusqlite::Error::InvalidQuery); }
+    }
+    if summaries.len()!=ids.len() || ids.iter().any(|id|!summaries.contains_key(id)) {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
+    Ok(summaries)
+}
+
 /// F15.2: read-only explanation of the queue in the scheduler's own order.
 /// Remote checks (worker CI state, host skips) are decided at admission and
 /// are reported as such, never guessed.
@@ -9168,6 +9190,9 @@ pub(crate) fn queue_explain(a: &Ax, limit: usize) -> rusqlite::Result<Value> {
     rows.retain(|j| !(j["kind"] == "hunt" && j["d"].get("hunter_result").is_some()));
     let mut dependencies_by_job = queue_dependencies(a, &rows)?;
     let repo_configs = queue_repo_configs(a, &rows)?;
+    let requested = rows.iter().map(|j| Ok((j["id"].as_i64().ok_or(rusqlite::Error::InvalidQuery)?,j["repo"].as_str().unwrap_or("")))).collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut job_budgets = crate::ai::queue_budgets(a, &requested);
+    let mut attempt_summaries = queue_attempts(a, &rows[..limit.min(rows.len())])?;
     let mut next = Value::Null;
     let mut jobs = Vec::new();
     let mut eligible_total = 0usize;
@@ -9179,7 +9204,6 @@ pub(crate) fn queue_explain(a: &Ax, limit: usize) -> rusqlite::Result<Value> {
     // One preliminary quota observation per repository in this read-only view.
     // Never reuse it across views or in the transactional admission gate.
     let mut repo_quotas = std::collections::BTreeMap::<String, Option<bool>>::new();
-    let mut repo_budgets = std::collections::BTreeMap::<String, Option<String>>::new();
     // Every row is evaluated, so "no eligible job" is never claimed from a
     // truncated page; only the listing is limited.
     for (position, j) in rows.iter().enumerate() {
@@ -9197,7 +9221,7 @@ pub(crate) fn queue_explain(a: &Ax, limit: usize) -> rusqlite::Result<Value> {
         let dependencies = dependencies_by_job.remove(&id).unwrap_or_default();
         let pending: Vec<Value> = dependencies.iter().filter(|x| x["satisfied"] != 1).map(|x| x["prerequisite"].clone()).collect();
         if !pending.is_empty() { blocked.push(json!({"reason":"dependencies_pending","jobs":pending})); }
-        if let Some(reason) = crate::ai::queue_budget(a, id, &repo, &mut repo_budgets) { blocked.push(json!({"reason":"budget","detail":reason})); }
+        if let Some(reason) = job_budgets.remove(&id).ok_or(rusqlite::Error::InvalidQuery)? { blocked.push(json!({"reason":"budget","detail":reason})); }
         if assigned.contains(&id) { blocked.push(json!({"reason":"assigned"})); }
         if j["kind"] == "hunt" {
             if a.hold("hunter") { blocked.push(json!({"reason":"hunter_paused"})); }
@@ -9246,11 +9270,7 @@ pub(crate) fn queue_explain(a: &Ax, limit: usize) -> rusqlite::Result<Value> {
             }
         }
         if position >= limit { continue; }
-        let attempts = a.db.try_all(
-            "select count(*) n, sum(case when finished>=started then finished-started end) fixer_ms,
-             (select outcome from fix_attempts where job=? order by id desc limit 1) last_outcome
-             from fix_attempts where job=?", pa![id, id])?;
-        let attempts = attempts.first().cloned().unwrap_or(Value::Null);
+        let attempts = attempt_summaries.remove(&id).ok_or(rusqlite::Error::InvalidQuery)?;
         jobs.push(json!({"id":id,"repo":repo,"kind":j["kind"],"st":j["st"],"title":j["title"],
             "priority":pick_rank(j, at).0,"manual_priority":j["manual_priority"],
             "eligible":eligible,"blocked":blocked,

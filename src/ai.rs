@@ -167,14 +167,14 @@ pub fn rbud(a: &Ax, j: Option<i64>) -> Option<String> {
 }
 
 /// Reuse a repository budget only within one read-only queue diagnosis.
-/// The job identity is still rechecked; dispatch always uses the live gate.
-pub(crate) fn queue_budget(
+/// A separately observed job identity is required before using the budget.
+fn queue_budget_from_context(
     a: &Ax,
-    id: i64,
     repo: &str,
+    current: Result<String, String>,
     observed: &mut std::collections::BTreeMap<String, Option<String>>,
 ) -> Option<String> {
-    match job_repo(a, id) {
+    match current {
         Ok(current) if current == repo => observed
             .entry(current)
             .or_insert_with(|| repo_budget(a, repo))
@@ -182,6 +182,59 @@ pub(crate) fn queue_budget(
         Ok(_) => Some("provider repository context changed".into()),
         Err(reason) => Some(reason),
     }
+}
+
+/// Recheck all requested identities in one observation, independently of
+/// the earlier scheduler inventory. Missing, changed or malformed identities
+/// still block the affected job. A failed statement blocks every requested
+/// job; it must never turn an unavailable budget into an eligible job.
+/// No observation escapes the current diagnostic or authorizes admission.
+pub(crate) fn queue_budgets(
+    a: &Ax,
+    jobs: &[(i64, &str)],
+) -> std::collections::BTreeMap<i64, Option<String>> {
+    use std::collections::BTreeMap;
+
+    if jobs.is_empty() {
+        return BTreeMap::new();
+    }
+    let ids: Vec<_> = jobs.iter().map(|&(id, _)| id).collect();
+    let contexts = a
+        .db
+        .try_all(
+            "select j.id,j.repo from json_each(?) ids join jobs j on j.id=ids.value order by j.id",
+            crate::pa![json!(ids).to_string()],
+        )
+        .and_then(|rows| {
+            let mut contexts = BTreeMap::new();
+            for row in rows {
+                let id = row["id"].as_i64().ok_or(rusqlite::Error::InvalidQuery)?;
+                if contexts.insert(id, row).is_some() {
+                    return Err(rusqlite::Error::InvalidQuery);
+                }
+            }
+            Ok(contexts)
+        });
+    let mut budgets = BTreeMap::new();
+    jobs.iter()
+        .map(|&(id, repo)| {
+            let current = match &contexts {
+                Ok(rows) => match rows.get(&id) {
+                    None => Err("provider job context unavailable".into()),
+                    Some(row) => row["repo"].as_str().map(str::to_owned).ok_or_else(|| {
+                        format!(
+                            "provider job context read failed; waiting for database recovery: {}",
+                            rusqlite::Error::InvalidQuery
+                        )
+                    }),
+                },
+                Err(error) => Err(format!(
+                    "provider job context read failed; waiting for database recovery: {error}"
+                )),
+            };
+            (id, queue_budget_from_context(a, repo, current, &mut budgets))
+        })
+        .collect()
 }
 
 /// Repository of a provider job. A failed read is reported as a database
@@ -1712,22 +1765,90 @@ mod t {
         assert!(rbud(&a, Some(id)).is_some());
         assert!(owner_admission(&a, Some(id), Some("o/a")).is_err());
         let mut observed = std::collections::BTreeMap::new();
-        assert!(queue_budget(&a, id, "o/a", &mut observed).is_some());
+        assert!(queue_budgets(&a, &[(id, "o/a")])[&id].is_some());
+        assert!(
+            queue_budget_from_context(&a, "o/a", job_repo(&a, id), &mut observed).is_some()
+        );
         a.db.run("update rp set bud=0 where full='o/a'", crate::pa![]);
-        assert!(queue_budget(&a, id, "o/a", &mut observed).is_some());
+        assert!(
+            queue_budget_from_context(&a, "o/a", job_repo(&a, id), &mut observed).is_some()
+        );
         assert!(rbud(&a, Some(id)).is_none());
-        assert!(queue_budget(&a, id, "o/a", &mut Default::default()).is_none());
+        assert!(queue_budgets(&a, &[(id, "o/a")])[&id].is_none());
         a.db.run("update jobs set repo='o/b' where id=?", crate::pa![id]);
         assert_eq!(
-            queue_budget(&a, id, "o/a", &mut observed).as_deref(),
+            queue_budgets(&a, &[(id, "o/a")])[&id].as_deref(),
             Some("provider repository context changed")
         );
-        assert!(queue_budget(&a, id, "o/b", &mut observed).is_none());
+        assert!(queue_budgets(&a, &[(id, "o/b")])[&id].is_none());
         a.db.run("delete from jobs where id=?", crate::pa![id]);
         assert_eq!(
-            queue_budget(&a, id, "o/b", &mut observed).as_deref(),
+            queue_budgets(&a, &[(id, "o/b")])[&id].as_deref(),
             Some("provider job context unavailable")
         );
+    }
+
+    #[test]
+    fn batched_queue_budget_context_isolates_bad_rows_and_fails_closed_on_read_error() {
+        let a = std::sync::Arc::new(crate::app::App::new(
+            crate::db::Db::mem(),
+            std::env::temp_dir(),
+            1,
+            "x".into(),
+        ));
+        a.db.run(
+            "insert into rp(full,bud) values('o/a',0),('o/b',0)",
+            crate::pa![],
+        );
+        let make = |number| {
+            a.db.jnew(
+                "o/a", number, "fix", "fixture", "", "ready", "", json!({}), None, 0.0,
+            )
+        };
+        let good = make(1);
+        let changed = make(2);
+        let malformed = make(3);
+        let missing = make(4);
+        a.db.run("update jobs set repo='o/b' where id=?", crate::pa![changed]);
+        a.db.run("update jobs set repo=null where id=?", crate::pa![malformed]);
+        a.db.run("delete from jobs where id=?", crate::pa![missing]);
+        let requested = [
+            (good, "o/a"),
+            (changed, "o/a"),
+            (malformed, "o/a"),
+            (missing, "o/a"),
+        ];
+        let result = queue_budgets(&a, &requested);
+        assert!(result[&good].is_none());
+        assert_eq!(
+            result[&changed].as_deref(),
+            Some("provider repository context changed")
+        );
+        assert!(result[&malformed]
+            .as_deref()
+            .unwrap()
+            .contains("context read failed"));
+        assert_eq!(
+            result[&missing].as_deref(),
+            Some("provider job context unavailable")
+        );
+        a.db.0
+            .lock()
+            .unwrap()
+            .execute_batch("alter table jobs rename to unavailable_jobs")
+            .unwrap();
+        assert!(queue_budgets(&a, &requested).values().all(|reason| reason
+            .as_deref()
+            .is_some_and(|text| text.contains("context read failed"))));
+        assert!(queue_budgets(&a, &[]).is_empty());
+        a.db.0
+            .lock()
+            .unwrap()
+            .execute_batch("alter table unavailable_jobs rename to jobs")
+            .unwrap();
+        assert!(queue_budgets(&a, &[(good, "o/a"), (changed, "o/b")])
+            .values()
+            .all(Option::is_none));
     }
 
     #[test]
