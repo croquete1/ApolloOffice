@@ -3539,13 +3539,12 @@ async fn green_commit(a: &Ax, j: &mut Job, red_files: &[String], test_commit: &s
     if !f.is_empty() {
         return Ok(Some(format!("Tests still reported as failing with the fix: {}. Output:\n{}", f.join(", "), crate::sh::last(&o, 3000))));
     }
-    // Positive proof (B1): the frozen RED tests must actually appear in the GREEN
-    // output. Replacing or disabling the runner (so nothing runs) is rejected here
-    // even though exit is 0. Quiet runners that print no per-test name are a known
-    // limitation and should set rp.tests / a verbose command.
-    let missing: Vec<String> = ts.iter().filter(|t| !o.contains(&bare(t))).cloned().collect();
+    // Apply the same positive proof as final verification before creating
+    // the GREEN commit. Discovery, skipped tests and similar names are not
+    // passing results; quiet runners must expose the exact name and status.
+    let missing = missing_named_checks(ts, &o);
     if !missing.is_empty() {
-        return Ok(Some(format!("Could not confirm the regression test(s) ran with the fix: {} did not appear in the output. Do not disable, replace or skip the test runner. Output:\n{}", missing.join(", "), crate::sh::last(&o, 3000))));
+        return Ok(Some(format!("Could not confirm the regression test(s) ran and passed with the fix: {}. Use a verbose runner that reports exact test names and status. Do not disable, replace or skip the test runner. Output:\n{}", missing.join(", "), crate::sh::last(&o, 3000))));
     }
     commit_scope(a, j, &post, &format!("fix: {}", one_line(title))).await
 }
