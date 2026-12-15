@@ -172,7 +172,7 @@ def scenario(source_binary):
         print("F05 scheduler daemon: rollback, cross-row readback, SIGKILL restart, preserved review/rebase intents and deadlines, no replay", flush=True)
 
 def lane_deferral_scenario(source_binary):
-    """Run two real jobs through a single lane with a failing GitHub probe."""
+    """Run real deferred jobs through a lane under a large blocked backlog."""
     with acceptance_directory(prefix="apollo-lane-deferral-") as directory:
         root = Path(directory)
         binary = root / "apollo-office"
@@ -191,6 +191,12 @@ def lane_deferral_scenario(source_binary):
                        env=env, cwd=root, check=True, capture_output=True, timeout=20)
         at = int(time.time() * 1000)
         candidates = {}
+        blocked_jobs = 2000
+        # Both durable cooldown and unresolved dependency gates must exclude
+        # the backlog. The positive controls retain the original two jobs.
+        blocked_first = 100
+        blocked_end = blocked_first + blocked_jobs
+        predecessor = blocked_end
         for job, name in ((1, "a"), (2, "b")):
             checkout = root / "data" / "work" / f"fixture__{name}"
             checkout.mkdir(parents=True, exist_ok=True)
@@ -215,7 +221,7 @@ def lane_deferral_scenario(source_binary):
             db.execute("insert into hs(id,ssh,ln,ci,dk,on_) values('local','',1,1,0,1) "
                        "on conflict(id) do update set ssh='',ln=1,ci=1,dk=0,on_=1")
             db.executemany("insert into rp(full,on_,ci,hunt,maxo,maxd,bud) values(?,1,'true',0,0,0,0)",
-                           [("fixture/a",), ("fixture/b",)])
+                           [("fixture/a",), ("fixture/b",), ("fixture/cold",)])
             for job, name in ((1, "a"), (2, "b")):
                 data = {"h": "local", "br": "candidate", "rp": True,
                         "ap": True, "base": candidates[job][1]}
@@ -223,6 +229,23 @@ def lane_deferral_scenario(source_binary):
                            "values(?,?,?,'fix','ready',?,?,?)",
                            (job, f"fixture/{name}", job, json.dumps(data), at + job, at + job))
                 db.execute("insert into job_schedule(job,retry_after) values(?,0)", (job,))
+            db.execute("insert into jobs(id,repo,num,kind,st,d,t0,t1) "
+                       "values(?,'fixture/cold',?,'fix','done','{}',?,?)",
+                       (predecessor, predecessor, at - 10000, at - 10000))
+            db.executemany("insert into jobs(id,repo,num,kind,st,d,t0,t1) "
+                           "values(?,'fixture/cold',?,'fix','ready',?,?,?)",
+                           ((job, job, '{"h":"local","rp":true,"ap":true}',
+                             at - 10000, at - 10000)
+                            for job in range(blocked_first, blocked_end)))
+            db.executemany("insert into job_schedule(job,manual_priority,retry_after,retry_reason) "
+                           "values(?,0,?,?)",
+                           ((job, at + 7_200_000 if job % 2 == 0 else 0,
+                             "fixture cooldown" if job % 2 == 0 else "")
+                            for job in range(blocked_first, blocked_end)))
+            # The predecessor is done but has no merged PR. A completed local
+            # state alone must never satisfy the dependency.
+            db.executemany("insert into job_dependencies(job,prerequisite) values(?,?)",
+                           ((job, predecessor) for job in range(blocked_first, blocked_end) if job % 2))
             # This audit is committed with the real admission receipt. It
             # distinguishes a lane actually running from a queued state alone.
             db.execute("create table lane_admission_audit(job integer, admitted integer)")
@@ -235,9 +258,27 @@ def lane_deferral_scenario(source_binary):
         def state():
             with closing(db_connection(root)) as db:
                 rows = db.execute("select j.id,j.st,j.d,s.retry_after,s.retry_reason,s.admitted_at "
-                                  "from jobs j join job_schedule s on s.job=j.id order by j.id").fetchall()
+                                  "from jobs j join job_schedule s on s.job=j.id "
+                                  "where j.id in (1,2) order by j.id").fetchall()
                 admissions = db.execute("select job,admitted from lane_admission_audit order by rowid").fetchall()
                 return rows, admissions
+
+        def backlog():
+            with closing(db_connection(root)) as db:
+                rows = db.execute(
+                    "select j.id,j.st,j.d,j.t0,j.t1,j.why,s.manual_priority,s.retry_after,"
+                    "s.retry_reason,s.admitted_at from jobs j join job_schedule s on s.job=j.id "
+                    "where j.id>=? and j.id<? order by j.id", (blocked_first, blocked_end)
+                ).fetchall()
+                deps = db.execute(
+                    "select job,prerequisite from job_dependencies where job>=? and job<? order by job",
+                    (blocked_first, blocked_end)
+                ).fetchall()
+            assert len(rows) == blocked_jobs and len(deps) == blocked_jobs // 2
+            assert all(row[1] == "ready" and row[-1] == 0 for row in rows)
+            return rows, deps
+
+        original_backlog = backlog()
 
         def check_waiting(rows, expected_counts):
             assert len(rows) == 2, rows
@@ -268,6 +309,7 @@ def lane_deferral_scenario(source_binary):
             wait_for(root, process, both_deferred, "both jobs deferred through single lane")
         first, admissions = state()
         assert [row[0] for row in admissions] == [1, 2], admissions
+        assert backlog() == original_backlog, "blocked backlog changed during first dispatches"
         check_waiting(first, (1, 1))
         assert admissions[1][1] < first[0][3], "B must use the lane before A's retry deadline"
 
@@ -307,7 +349,10 @@ def lane_deferral_scenario(source_binary):
             assert final_admissions[-1][1] >= deadline, final_admissions
             assert final[0] == after[0], "A must not be replayed before its deadline"
             check_waiting(final, (2, 2))
-        print("F05 lane daemon: A deferred, B admitted on the same lane, SIGKILL and due A readmission; natural B deadline without explicit wake; trees preserved", flush=True)
+            assert backlog() == original_backlog, "blocked backlog changed during restart or retry"
+        print(f"F05/P4 lane daemon: {blocked_jobs} blocked jobs preserved; A deferred, B admitted on "
+              "the same lane, SIGKILL and due A readmission; natural B deadline without explicit "
+              "wake; trees preserved", flush=True)
 
 
 def publication_recovery_scenario(source_binary, unknown_number=False):
