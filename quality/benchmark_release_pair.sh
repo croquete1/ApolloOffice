@@ -32,9 +32,12 @@ case "$#" in
     ;;
 esac
 if [[ "${PERF_WEBSOCKET:-false}" == true ]]; then
-  [[ "$comparison" == historical ]] || { echo "WebSocket pinned pair is not incremental" >&2; exit 1; }
-  baseline="$(cat quality/websocket-performance-baseline.txt)"
-  comparison=websocket_pre_merge
+  if [[ "$comparison" == incremental ]]; then
+    comparison=websocket_incremental
+  else
+    baseline="$(cat quality/websocket-performance-baseline.txt)"
+    comparison=websocket_pre_merge
+  fi
 fi
 [[ "$baseline" =~ ^[0-9a-f]{40}$ && "$candidate" != "$baseline" ]]
 [[ "$(git cat-file -t "$baseline")" == commit ]]
@@ -111,7 +114,7 @@ PY
 # using the same runner, alternating order and identical fixtures.
 run_pair control --jobs 100 --history 1000 --cost-rows 1000 --repos 10 --dashboard-rows 80
 run_pair representative --jobs 500 --history 10000 --cost-rows 20000 --repos 20 --dashboard-rows 10000
-if [[ "$comparison" == websocket_pre_merge ]]; then
+if [[ "$comparison" == websocket_pre_merge || "$comparison" == websocket_incremental ]]; then
   run_pair websocket
 fi
 [[ "$(sha256sum "$candidate_bin" | cut -d' ' -f1)" == "$candidate_hash" ]]

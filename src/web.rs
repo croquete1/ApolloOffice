@@ -3126,6 +3126,44 @@ impl DashboardStream {
     }
 }
 
+// The SQLite change counter is connection-relative. It only detects commits
+// from other connections, so it supplements (never replaces) CHG and the
+// periodic rebuild for clock-derived state and missed in-process events.
+fn dashboard_data_version(db: &crate::db::Db, wait_for_snapshot: bool) -> Option<i64> {
+    let conn = if wait_for_snapshot {
+        // Already on the blocking snapshot executor. Do not lose the
+        // change baseline just because another database user holds the lock.
+        db.0.lock().ok()?
+    } else {
+        // Background probes must not queue behind a busy database.
+        db.0.try_lock().ok()?
+    };
+    conn.pragma_query_value(None, "data_version", |row| row.get(0))
+        .ok()
+}
+
+async fn dashboard_external_change(a: &Ax, previous: Option<i64>) {
+    let Some(previous) = previous else {
+        std::future::pending::<()>().await;
+        return;
+    };
+    let period = std::time::Duration::from_millis(250);
+    let mut probe = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+    probe.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        probe.tick().await;
+        let office = a.clone();
+        let observed =
+            tokio::task::spawn_blocking(move || dashboard_data_version(&office.db, false))
+                .await
+                .ok()
+                .flatten();
+        if observed.is_some_and(|version| version != previous) {
+            return;
+        }
+    }
+}
+
 async fn dashboard_frames(a: Ax, sender: std::sync::Arc<DashboardSender>) {
     let mut last = String::new();
     let quit = a.quit.notified();
@@ -3142,25 +3180,34 @@ async fn dashboard_frames(a: Ax, sender: std::sync::Arc<DashboardSender>) {
         n.as_mut().enable();
         let office = a.clone();
         let result = tokio::task::spawn_blocking(move || {
+            // Observe before reading state, so an external commit during the
+            // snapshot is not silently treated as already represented.
+            let version = dashboard_data_version(&office.db, true);
             let mut value = state(&office);
             value["t"] = json!(0);
             let comparison = value.to_string();
-            (value, comparison)
+            let frame = if comparison != last {
+                value["t"] = json!(now());
+                Some(Message::Text(value.to_string().into()))
+            } else {
+                None
+            };
+            (comparison, frame, version)
         })
         .await;
-        let Ok((mut value, comparison)) = result else {
+        let Ok((comparison, frame, version)) = result else {
             // Dropping the producer closes its receivers; reconnect can retry.
             return;
         };
-        if comparison != last {
-            value["t"] = json!(now());
-            let _ = sender.send_replace(Some(Message::Text(value.to_string().into())));
-            last = comparison;
+        last = comparison;
+        if let Some(frame) = frame {
+            let _ = sender.send_replace(Some(frame));
         }
         tokio::select! {
             _ = &mut quit => return,
             _ = sender.closed() => {},
             _ = &mut n => tokio::time::sleep(std::time::Duration::from_millis(200)).await,
+            _ = dashboard_external_change(&a, version) => {},
             _ = tokio::time::sleep(std::time::Duration::from_secs(2)) => {},
         }
     }
@@ -4463,6 +4510,81 @@ mod t {
         })
         .await
         .expect("dashboard did not publish the expected state");
+    }
+
+    #[tokio::test]
+    async fn dashboard_external_change_detects_commits_not_rollbacks_or_reads() {
+        let root = std::env::temp_dir().join(format!(
+            "apollo-dashboard-version-{}",
+            rand::random::<u64>()
+        ));
+        std::fs::create_dir(&root).unwrap();
+        let _cleanup = crate::test_support::TempDirGuard::new(root.clone());
+        let database = root.join("office.db");
+        let a = std::sync::Arc::new(crate::app::App::new(
+            crate::db::Db::open(&database).unwrap(),
+            root.clone(),
+            1,
+            root.clone(),
+        ));
+        let mut writer = rusqlite::Connection::open(&database).unwrap();
+        let initial = dashboard_data_version(&a.db, false).unwrap();
+        assert_eq!(dashboard_data_version(&a.db, false), Some(initial));
+        a.db.0
+            .lock()
+            .unwrap()
+            .execute(
+                "insert into kv(k,v) values('dashboard-version-fixture','1')",
+                [],
+            )
+            .unwrap();
+        assert_eq!(dashboard_data_version(&a.db, false), Some(initial));
+        {
+            let tx = writer.transaction().unwrap();
+            tx.execute(
+                "update kv set v='2' where k='dashboard-version-fixture'",
+                [],
+            )
+            .unwrap();
+            tx.rollback().unwrap();
+        }
+        assert_eq!(dashboard_data_version(&a.db, false), Some(initial));
+        let snapshot = {
+            let locked = a.db.0.lock().unwrap();
+            assert_eq!(dashboard_data_version(&a.db, false), None);
+            let office = a.clone();
+            let (started, ready) = std::sync::mpsc::channel();
+            let snapshot = tokio::task::spawn_blocking(move || {
+                started.send(()).unwrap();
+                dashboard_data_version(&office.db, true)
+            });
+            ready
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap();
+            assert!(!snapshot.is_finished());
+            drop(locked);
+            snapshot
+        };
+        assert_eq!(
+            tokio::time::timeout(std::time::Duration::from_secs(5), snapshot)
+                .await
+                .unwrap()
+                .unwrap(),
+            Some(initial)
+        );
+        writer
+            .execute(
+                "update kv set v='3' where k='dashboard-version-fixture'",
+                [],
+            )
+            .unwrap();
+        assert_ne!(dashboard_data_version(&a.db, false), Some(initial));
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            dashboard_external_change(&a, Some(initial)),
+        )
+        .await
+        .expect("external SQLite commit was not observed");
     }
 
     #[tokio::test]
