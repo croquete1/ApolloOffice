@@ -299,9 +299,21 @@ mod tests {
             ("temp 60 70", 1, "telemetry_invalid"),
             ("disk 100", 1, "telemetry_invalid"),
             ("disk NaN 20", 1, "telemetry_invalid"),
-            ("gpu 0,8192,1024,60,10\ngpu 0,8192,2048,70,20", 1, "telemetry_invalid"),
-            ("gpu 0,8192,1024,60,10\ngpu 0,8192,2048,96,20", 0, "critical_pressure"),
-            ("gpu 0,8192,2048,96,20\ngpu 0,8192,1024,60,10", 0, "critical_pressure"),
+            (
+                "gpu 0,8192,1024,60,10\ngpu 0,8192,2048,70,20",
+                1,
+                "telemetry_invalid",
+            ),
+            (
+                "gpu 0,8192,1024,60,10\ngpu 0,8192,2048,96,20",
+                0,
+                "critical_pressure",
+            ),
+            (
+                "gpu 0,8192,2048,96,20\ngpu 0,8192,1024,60,10",
+                0,
+                "critical_pressure",
+            ),
             ("temp invalid\ndisk 100 0", 0, "disk_critical"),
         ] {
             let sample = crate::net::hw(&format!("cpu 8\nload 0\nmem 16000 8000\n{reading}"));

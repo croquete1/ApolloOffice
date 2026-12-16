@@ -4,7 +4,6 @@ No deployment, release, state changes or automatic P4 acceptance. The report
 describes observed coverage, not continuous uptime or authenticated offline data.
 """
 import argparse
-import hashlib
 import json
 import os
 from pathlib import Path
@@ -12,9 +11,10 @@ import subprocess
 import sys
 import time
 
+from operational_evidence import DigestReader, regular_file, validate_session
 from operational_peer_session import resolve_peer
 from operational_sample import collect, read_token
-from operational_summary import summarize
+from operational_summary import MAX_LINE, MAX_ROWS, summarize
 
 DURATION = 86400
 
@@ -64,20 +64,21 @@ def run(directory, port, token, interval, peer):
             output.flush()
             os.fsync(output.fileno())
     elapsed = time.monotonic() - started
-    # Analyze and hash the same private file handle. The digest is an integrity
-    # reference, not a signature, and cannot authenticate a modified bundle.
-    with samples.open("rb") as stream:
-        summary = summarize(stream, interval, DURATION,
+    # Bind the digest to the actual bytes analyzed, with no second pass.
+    # This is integrity evidence, not an offline authenticity signature.
+    with regular_file(samples, MAX_LINE * MAX_ROWS) as stream:
+        reader = DigestReader(stream)
+        summary = summarize(reader, interval, DURATION,
                             expected_commit=peer.source_commit, expected_digest=peer.digest)
-        stream.seek(0)
-        digest = hashlib.file_digest(stream, "sha256").hexdigest()
+        digest = reader.hexdigest()
+    validate_session(summary, elapsed, exit_code)
     checks = coverage_checks(summary, elapsed, exit_code, interval)
     complete = all(checks.values())
     report = {
         "schema": 1, "scope": "verified_local_observation_not_production_acceptance",
         "source_commit": peer.source_commit, "binary_sha256": peer.digest,
         "samples_sha256": digest, "collector_exit": exit_code,
-        "collection_elapsed_s": round(elapsed, 3),
+        "collection_elapsed_s": elapsed,
         "coverage_checks": checks, "coverage_complete": complete,
         "offline_authenticity_verified": False, "summary": summary,
     }

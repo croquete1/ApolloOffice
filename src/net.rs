@@ -1214,7 +1214,14 @@ mod gpu_telemetry_tests {
 
     #[test]
     fn malformed_optional_pressure_is_distinct_from_absence() {
-        for reading in ["temp bad", "temp 50 90", "temp NaN", "disk", "disk 100", "disk inf 20"] {
+        for reading in [
+            "temp bad",
+            "temp 50 90",
+            "temp NaN",
+            "disk",
+            "disk 100",
+            "disk inf 20",
+        ] {
             let sample = hw(&format!("cpu 8\nload 1\nmem 16000 8000\n{reading}"));
             assert_eq!(sample["pressure_invalid"], true, "{reading}");
             assert_eq!(sample["cpu"], 8.0);
