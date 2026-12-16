@@ -10,8 +10,9 @@ from unittest.mock import patch
 
 from ci_process_acceptance import (
     BOOTSTRAP, LANES, MAX_LOG_BYTES, capture_process_output, command,
-    replay_log, run_all, run_case,
+    replay_log, run_all, run_case, suite_workers,
 )
+from ci_scenario_workers import scenario_workers
 
 
 class ProcessAcceptanceTests(unittest.TestCase):
@@ -35,10 +36,27 @@ class ProcessAcceptanceTests(unittest.TestCase):
                 self.assertEqual(args[:4], ["sudo", "timeout", "--kill-after=10s", f"{seconds}s"])
                 self.assertEqual(args[4:13], ["unshare", "--net", "--pid", "--fork", "--kill-child",
                                              "--mount", "--propagation", "private", "--mount-proc"])
-                self.assertEqual(args[-6:], ["123", "456", "/source/" + name, "/bin/daemon", name, "/capacity"])
+                self.assertEqual(args[-7:], ["123", "456", "/source/" + name, "/bin/daemon", name, "/capacity", str(suite_workers(name))])
         self.assertIn('env -i PATH=/usr/bin:/bin', BOOTSTRAP)
         self.assertIn('size=8m,mode=0700,uid=$1,gid=$2,nosuid,nodev,noexec', BOOTSTRAP)
         self.assertIn('trap cleanup EXIT', BOOTSTRAP)
+        self.assertEqual(BOOTSTRAP.count('APOLLO_CI_SCENARIO_WORKERS="$7"'), 2)
+
+    def test_capacity_budget_preserves_all_suites(self):
+        expected_serial = {"watcher_inbox_acceptance.py", "vet_approval_process_acceptance.py",
+                           "watcher_process_acceptance.py", "provider_process_acceptance.py"}
+        self.assertEqual({name for name, _ in LANES[1]}, expected_serial)
+        for left, _ in LANES[0]:
+            for right, _ in LANES[1]:
+                self.assertEqual(suite_workers(left) + suite_workers(right), 3)
+        with self.assertRaises(ValueError):
+            suite_workers("unknown.py")
+        self.assertEqual(scenario_workers({}), 2)
+        for value in ("1", "2"):
+            self.assertEqual(scenario_workers({"APOLLO_CI_SCENARIO_WORKERS": value}), int(value))
+        for value in ("0", "3", "", " 1", "invalid"):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                scenario_workers({"APOLLO_CI_SCENARIO_WORKERS": value})
 
     def test_capture_boundary_and_combined_streams(self):
         for size in (0, 7, 8, 9, 200000):

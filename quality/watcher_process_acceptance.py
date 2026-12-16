@@ -924,7 +924,8 @@ if __name__ == "__main__":
     binary = Path(sys.argv[1]).resolve(strict=True)
     # Each case owns its temporary HOME, database, fake CLI and process group.
     # Keep the restart sequence inside each case serial.
-    with ThreadPoolExecutor(max_workers=2) as pool:
+    from ci_scenario_workers import scenario_workers
+    with ThreadPoolExecutor(max_workers=scenario_workers()) as pool:
         futures = [
             pool.submit(scenario, binary, True),
             pool.submit(scenario, binary, False),
