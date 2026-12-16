@@ -4,16 +4,14 @@ The signed manifest identifies the expected executable, not the authenticity
 of offline samples. No credentials, network, deployment or live DB writes.
 """
 import argparse
-from contextlib import contextmanager, closing
-import hashlib
+from contextlib import closing
 import json
-import os
 from pathlib import Path
 import sqlite3
-import stat
 import subprocess
 import sys
 
+from operational_evidence import DigestReader, regular_file, validate_session
 from operational_freshness import epoch
 from operational_json import loads
 from operational_peer_evidence import reference
@@ -26,39 +24,18 @@ MAX_REPORT = 1024 * 1024
 CLOCK_SPREAD_MS = 2000
 
 
-@contextmanager
-def regular_file(path, maximum):
-    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
-                 | getattr(os, "O_NOFOLLOW", 0))
-    with os.fdopen(fd, "rb") as stream:
-        before = os.fstat(stream.fileno())
-        if not stat.S_ISREG(before.st_mode) or not 0 < before.st_size <= maximum:
-            raise ValueError("invalid evidence file")
-        yield stream
-        after = os.fstat(stream.fileno())
-        if (before.st_size, before.st_mtime_ns, before.st_ctime_ns) != (
-                after.st_size, after.st_mtime_ns, after.st_ctime_ns):
-            raise ValueError("evidence changed while reading")
-
-
-class EvidenceReader:
-    """Hash the actual bytes consumed by the summary, not a second read."""
+class EvidenceReader(DigestReader):
+    """Add clock alignment to the byte-bound offline summary."""
 
     def __init__(self, stream):
-        self.stream = stream
-        self.digest = hashlib.sha256()
-        self.rows = 0
+        super().__init__(stream)
         self.unknown_clocks = 0
         self.low = self.high = None
 
     def readline(self, limit):
-        raw = self.stream.readline(limit)
+        raw = super().readline(limit)
         if not raw:
             return raw
-        self.rows += 1
-        if len(raw) > MAX_LINE or self.rows > MAX_ROWS:
-            raise ValueError("sample bounds exceeded")
-        self.digest.update(raw)
         item = loads(raw)
         if not isinstance(item, dict):
             raise ValueError("invalid sample")
@@ -143,19 +120,12 @@ def verify(directory, commit, digest, *, snapshot=None):
     with regular_file(directory / "samples.jsonl", MAX_LINE * MAX_ROWS) as stream:
         reader = EvidenceReader(stream)
         summary = summarize(reader, interval, DURATION, expected_commit=commit, expected_digest=digest)
-        raw_digest = reader.digest.hexdigest()
+        raw_digest = reader.hexdigest()
     if report["samples_sha256"] != raw_digest:
         raise ValueError("sample digest mismatch")
     if canonical(summary) != canonical(report["summary"]):
         raise ValueError("report summary differs from samples")
-    last = summary["last_completed_elapsed_s"]
-    if (last is None or elapsed + 0.002 < last
-            or not summary["session_bound"] or not summary["sequence_bound"]
-            or summary["terminal_sample_observed"] is not True):
-        raise ValueError("collection envelope does not match terminal session")
-    if ((report["collector_exit"] == 2) != (summary["statuses"]["authentication_lost"] == 1)
-            or (report["collector_exit"] == 0 and summary["duration_reached"] is not True)):
-        raise ValueError("collector exit does not match session")
+    validate_session(summary, elapsed, report["collector_exit"])
     checks = coverage_checks(summary, elapsed, report["collector_exit"], interval)
     complete = all(checks.values())
     if (canonical(checks) != canonical(report["coverage_checks"])
