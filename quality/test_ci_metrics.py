@@ -1,0 +1,256 @@
+"""Regression tests for the CI evidence reader and grouping rules."""
+import copy
+from datetime import datetime, timedelta, timezone
+import json
+import tempfile
+from pathlib import Path
+import subprocess
+import unittest
+from unittest.mock import patch
+
+from ci_metrics import CHECKOUT, COMMON, LINUX, MATRIX, PARALLEL, PERF, SERIAL, collect, decode_json, summarize
+
+
+def fixture(rid=1, event="push", layout="serial", perf=False, outcome="success"):
+    sha = f"{rid:040x}"
+    run = {"id": rid, "head_sha": sha, "event": event, "run_attempt": 1,
+           "path": ".github/workflows/ci.yml", "status": "completed", "conclusion": outcome,
+           "repository": {"full_name": "owner/repo"}}
+    start = datetime(2026, 12, 16, 9, tzinfo=timezone.utc)
+    def stamp(seconds):
+        return (start + timedelta(seconds=seconds)).isoformat().replace("+00:00", "Z")
+    def times(a, b):
+        return {"started_at": stamp(a), "completed_at": stamp(b)}
+    def step(name, i, conclusion="success"):
+        return {"name": name, "status": "completed", "conclusion": conclusion, **times(i * 10, (i + 1) * 10)}
+    checkout = (CHECKOUT,) if layout == "parallel" else ()
+    linux_names = COMMON + LINUX + ((PARALLEL,) if layout == "parallel" else SERIAL) + checkout
+    linux = [step(name, i) for i, name in enumerate(linux_names)]
+    linux.append(step(PERF, len(linux), "success" if perf else "skipped"))
+    windows = [step(name, i) for i, name in enumerate(COMMON + checkout)]
+    jobs = [{"name": name, "run_id": rid, "run_attempt": 1, "head_sha": sha,
+             "status": "completed" if outcome is not None else "in_progress", "conclusion": outcome,
+             **times(0, 300 if name == "test (ubuntu-latest)" else 100),
+             "steps": linux if name == "test (ubuntu-latest)" else windows} for name in sorted(MATRIX)]
+    return {"run": run, "jobs": {"total_count": len(jobs), "jobs": jobs}}
+
+
+def append_step(job, name, conclusion="success"):
+    start = datetime.fromisoformat(job["steps"][-1]["completed_at"].replace("Z", "+00:00"))
+    stamp = lambda dt: dt.isoformat().replace("+00:00", "Z")
+    job["steps"].append({"name": name, "status": "completed", "conclusion": conclusion,
+                         "started_at": stamp(start), "completed_at": stamp(start + timedelta(seconds=10))})
+
+
+class CiMetricsTests(unittest.TestCase):
+    def test_separates_event_layout_and_optional_workload(self):
+        records = [fixture(1), fixture(2), fixture(3, layout="parallel"),
+                   fixture(4, event="pull_request"), fixture(5, event="pull_request", perf=True)]
+        records[1]["jobs"]["jobs"][0]["completed_at"] = "2026-12-16T09:05:20Z"
+        result = summarize(records)
+        groups = result["successful_groups"]
+        self.assertEqual(len(groups), 4)
+        serial = next(g for g in groups if g["event"] == "push" and g["process_layout"] == "serial")
+        self.assertEqual(serial["count"], 2)
+        self.assertEqual(serial["ubuntu_seconds"], 310)
+        self.assertEqual(serial["process_seconds"], 70)
+
+    def test_unknown_benchmark_scenarios_are_never_pooled(self):
+        one = fixture(1, event="pull_request", perf=True)
+        two = fixture(2, event="pull_request", perf=True)
+        two["jobs"]["jobs"][0]["completed_at"] = "2026-12-16T09:10:00Z"
+        three = fixture(3, event="pull_request")
+        four = fixture(4, event="pull_request")
+        groups = summarize([one, two, three, four])["successful_groups"]
+        by_id = {g["benchmark_run_id"]: g for g in groups}
+        self.assertEqual(set(by_id), {None, 1, 2})
+        self.assertEqual(by_id[1]["ubuntu_seconds"], 300)
+        self.assertEqual(by_id[2]["ubuntu_seconds"], 600)
+        self.assertEqual(by_id[None]["run_ids"], [3, 4])
+
+    def test_json_rejects_duplicate_and_nonfinite_values(self):
+        for raw in (b'{"id":1,"id":2}', b'{"a":{"x":1,"x":2}}',
+                    b'{"x":NaN}', b'{"x":Infinity}', b'{"x":-Infinity}',
+                    b'{"x":1e309}'):
+            with self.subTest(raw=raw), self.assertRaises(ValueError):
+                decode_json(raw)
+        self.assertEqual(decode_json(b'{"x":1.5,"y":[true,null]}'),
+                         {"x": 1.5, "y": [True, None]})
+
+    @patch("ci_metrics.subprocess.run")
+    def test_transport_refuses_ambiguous_evidence_before_jobs(self, run):
+        raw = json.dumps(fixture()["run"]).encode()
+        raw = raw[:-1] + b', "id": 1}'
+        run.return_value = subprocess.CompletedProcess([], 0, stdout=raw, stderr=b"")
+        with self.assertRaises(ValueError):
+            collect("owner/repo", [1])
+        self.assertEqual(run.call_count, 1)
+
+    def test_offline_cli_rejects_ambiguous_evidence(self):
+        raw = json.dumps([fixture()])
+        raw = raw.replace('"id": 1,', '"id": 1, "id": 1,', 1)
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "evidence.json"
+            path.write_text(raw, encoding="utf-8")
+            from ci_metrics import main
+            with patch("sys.argv", ["ci_metrics.py", "--input", str(path)]), \
+                    patch("sys.stderr"), self.assertRaises(SystemExit) as caught:
+                main()
+            self.assertEqual(caught.exception.code, 1)
+
+    def test_windows_rustfmt_coverage_is_not_pooled(self):
+        missing = fixture(1, layout="parallel")
+        skipped = fixture(2, layout="parallel")
+        passed = fixture(3, layout="parallel")
+        for record, conclusion in ((skipped, "skipped"), (passed, "success")):
+            windows = record["jobs"]["jobs"][1]
+            append_step(windows, "Rustfmt", conclusion)
+        groups = summarize([missing, skipped, passed])["successful_groups"]
+        self.assertEqual({g["windows_rustfmt"]: g["run_ids"] for g in groups},
+                         {"not_recorded": [1], "skipped": [2], "success": [3]})
+        for status, conclusion in (("completed", "failure"), ("in_progress", None)):
+            broken = copy.deepcopy(passed)
+            broken["jobs"]["jobs"][1]["steps"][-1].update(status=status, conclusion=conclusion)
+            with self.assertRaises(ValueError):
+                summarize([broken])
+        broken = copy.deepcopy(passed)
+        broken["jobs"]["jobs"][1]["steps"][-1]["completed_at"] = "2026-12-16T09:10:00Z"
+        with self.assertRaises(ValueError):
+            summarize([broken])
+
+    def test_checkout_coverage_is_not_pooled(self):
+        older, newer = fixture(1), fixture(2)
+        for job in newer["jobs"]["jobs"]:
+            append_step(job, CHECKOUT)
+        groups = summarize([older, newer])["successful_groups"]
+        self.assertEqual({g["exact_checkout"]: g["run_ids"] for g in groups},
+                         {False: [1], True: [2]})
+
+    def test_first_pass_excludes_pending_and_cancelled_but_not_failure(self):
+        pending = fixture(4, outcome=None)
+        pending["run"]["status"] = "in_progress"
+        records = [fixture(1), fixture(2, outcome="failure"), fixture(3, outcome="cancelled"), pending]
+        rate = summarize(records)["first_attempts"]["push"]
+        self.assertEqual(rate["success_fraction"], 0.5)
+        self.assertEqual(rate["completed_not_cancelled"], 2)
+        self.assertEqual(rate["outcomes"], {"success": 1, "failure": 1, "cancelled": 1, "pending": 1})
+        self.assertIsNone(summarize([pending])["first_attempts"]["push"]["success_fraction"])
+
+    def test_rejects_mismatched_or_incomplete_success_evidence(self):
+        for change in ("sha", "attempt", "id", "missing_job", "duplicate_job", "missing_step",
+                       "skipped_step", "mixed_layout", "negative_duration", "pagination", "duplicate_run"):
+            with self.subTest(change=change):
+                record = fixture()
+                rows = record["jobs"]["jobs"]
+                if change == "sha": rows[0]["head_sha"] = "f" * 40
+                elif change == "attempt": rows[0]["run_attempt"] = 2
+                elif change == "id": rows[0]["run_id"] = 999
+                elif change == "missing_job": rows.pop(); record["jobs"]["total_count"] = 1
+                elif change == "duplicate_job": rows[1]["name"] = rows[0]["name"]
+                elif change == "missing_step": rows[0]["steps"].pop(0)
+                elif change == "skipped_step": rows[0]["steps"][0]["conclusion"] = "skipped"
+                elif change == "mixed_layout": rows[0]["steps"].append(dict(rows[0]["steps"][0], name=PARALLEL))
+                elif change == "negative_duration": rows[0]["completed_at"] = "2026-12-16T08:00:00Z"
+                elif change == "pagination": record["jobs"]["total_count"] = 3
+                with self.assertRaises(ValueError):
+                    summarize([record, copy.deepcopy(record)] if change == "duplicate_run" else [record])
+
+    def test_every_required_gate_on_each_platform_is_mandatory(self):
+        for layout in ("serial", "parallel"):
+            for index in (0, 1):
+                names = [s["name"] for s in fixture(layout=layout)["jobs"]["jobs"][index]["steps"] if s["name"] != PERF]
+                for name in names:
+                    with self.subTest(layout=layout, platform=index, gate=name):
+                        record = fixture(layout=layout)
+                        steps = record["jobs"]["jobs"][index]["steps"]
+                        step = next(s for s in steps if s["name"] == name)
+                        step["conclusion"] = "skipped"
+                        with self.assertRaises(ValueError):
+                            summarize([record])
+                        steps.remove(step)
+                        with self.assertRaises(ValueError):
+                            summarize([record])
+
+    def test_rejects_contradictory_outcomes_and_times(self):
+        for change in ("unknown_conclusion", "pending_success", "job_unknown", "bool_attempt", "bool_id",
+                       "duplicate_windows_step", "outside_job", "overlap", "push_perf", "perf_not_completed"):
+            with self.subTest(change=change):
+                record = fixture()
+                run = record["run"]
+                linux, windows = record["jobs"]["jobs"]
+                if change == "unknown_conclusion": run["conclusion"] = "typo"
+                elif change == "pending_success": run["status"] = "in_progress"
+                elif change == "job_unknown": windows["status"] = "invalid"
+                elif change == "bool_attempt": windows["run_attempt"] = True
+                elif change == "bool_id": windows["run_id"] = True
+                elif change == "duplicate_windows_step": windows["steps"].append(copy.deepcopy(windows["steps"][0]))
+                elif change == "outside_job": linux["steps"][0]["started_at"] = "2026-12-16T08:59:59Z"
+                elif change == "overlap":
+                    first, second = [next(s for s in linux["steps"] if s["name"] == name) for name in SERIAL[:2]]
+                    second["started_at"] = first["started_at"]
+                elif change == "push_perf": linux["steps"][-1]["conclusion"] = "success"
+                elif change == "perf_not_completed": linux["steps"][-1]["status"] = "in_progress"
+                with self.assertRaises(ValueError):
+                    summarize([record])
+
+    def test_matrix_wall_and_gate_medians(self):
+        one, two = fixture(), fixture(2)
+        two["jobs"]["jobs"][0]["completed_at"] = "2026-12-16T09:05:20Z"
+        group = summarize([one, two])["successful_groups"][0]
+        self.assertEqual(group["matrix_wall_seconds"], 310)
+        self.assertEqual(group["gate_median_seconds"]["ubuntu"][LINUX[0]], 10)
+        self.assertEqual(group["gate_median_seconds"]["windows"][COMMON[0]], 10)
+        self.assertNotIn(PERF, group["gate_median_seconds"]["ubuntu"])
+
+    def test_rejects_contradictory_extra_steps_and_completed_run(self):
+        for conclusion in ("failure", "cancelled", "neutral", None):
+            with self.subTest(conclusion=conclusion):
+                record = fixture()
+                windows = record["jobs"]["jobs"][1]
+                append_step(windows, "unexpected infrastructure", conclusion)
+                if conclusion is None:
+                    windows["steps"][-1]["status"] = "in_progress"
+                with self.assertRaises(ValueError):
+                    summarize([record])
+        record = fixture()
+        windows = record["jobs"]["jobs"][1]
+        append_step(windows, "unexpected overlap")
+        windows["steps"][-1]["started_at"] = windows["steps"][0]["started_at"]
+        with self.assertRaises(ValueError):
+            summarize([record])
+        record = fixture(outcome="failure")
+        record["jobs"]["jobs"][1].update(status="in_progress", conclusion=None)
+        with self.assertRaises(ValueError):
+            summarize([record])
+
+    def test_rejects_mixed_repositories_but_accepts_case_variants(self):
+        one, two = fixture(), fixture(2)
+        two["run"]["repository"]["full_name"] = "OWNER/Repo"
+        self.assertEqual(summarize([one, two])["repository"], "owner/repo")
+        two["run"]["repository"]["full_name"] = "other/repo"
+        with self.assertRaises(ValueError):
+            summarize([one, two])
+        with self.assertRaises(ValueError):
+            collect("../repo", [1])
+
+    @patch("ci_metrics.subprocess.run")
+    def test_collect_uses_exact_first_attempt_and_refuses_wrong_repository(self, run):
+        record = fixture()
+        def response(value):
+            return subprocess.CompletedProcess([], 0, stdout=json.dumps(value).encode(), stderr=b"")
+        run.side_effect = [response(record["run"]), response(record["jobs"])]
+        self.assertEqual(collect("owner/repo", [1]), [record])
+        self.assertEqual([call.args[0] for call in run.call_args_list], [
+            ["gh", "api", "--hostname", "github.com", "repos/owner/repo/actions/runs/1/attempts/1"],
+            ["gh", "api", "--hostname", "github.com", "repos/owner/repo/actions/runs/1/attempts/1/jobs?per_page=100"],
+        ])
+        record["run"]["repository"]["full_name"] = "other/repo"
+        run.reset_mock(side_effect=True)
+        run.return_value = response(record["run"])
+        with self.assertRaises(ValueError):
+            collect("owner/repo", [1])
+        self.assertEqual(run.call_count, 1)
+
+
+if __name__ == "__main__":
+    unittest.main()
