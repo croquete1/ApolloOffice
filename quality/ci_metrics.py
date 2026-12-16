@@ -6,8 +6,14 @@ import json
 import math
 from pathlib import Path
 import re
+import queue
 from statistics import median
 import subprocess
+import threading
+import time
+
+MAX_RESPONSE_BYTES = 4 * 1024 * 1024
+MAX_INPUT_BYTES = 64 * 1024 * 1024
 
 MATRIX = {"test (ubuntu-latest)", "test (windows-latest)"}
 PERF = "P4 release A/B acceptance (isolated network)"
@@ -240,16 +246,59 @@ def summarize(records):
             "runs": runs}
 
 
+def capture_response(args, *, limit, timeout):
+    """Bound retained stdout during reading; discard stderr without buffering."""
+    deadline = time.monotonic() + timeout
+    process = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    results = queue.Queue(maxsize=1)
+
+    def read():
+        try:
+            with process.stdout as stream:
+                raw = stream.read(limit + 1)
+            results.put((raw, None))
+        except OSError as error:
+            results.put((None, error))
+
+    # A reader thread allows the same deadline on Windows and POSIX pipes.
+    reader = threading.Thread(target=read, daemon=True)
+    try:
+        try:
+            reader.start()
+        except RuntimeError:
+            process.stdout.close()
+            raise
+        try:
+            raw, error = results.get(timeout=max(0, deadline - time.monotonic()))
+        except queue.Empty:
+            raise subprocess.TimeoutExpired(args, timeout) from None
+        if error is not None:
+            raise error
+        require(len(raw) <= limit, "CI evidence exceeds size limit")
+        code = process.wait(timeout=max(0, deadline - time.monotonic()))
+        require(code == 0, "GitHub CI evidence request failed")
+        return raw
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.wait(timeout=5)
+
+
 def collect(repo, ids):
     repository = repo_identity(repo)
     require(0 < len(ids) <= 200 and len(set(ids)) == len(ids)
             and all(type(i) is int and i > 0 for i in ids), "invalid run selection")
+    remaining = MAX_INPUT_BYTES
+
     def fetch(path):
-        # Read only; never print gh stderr, which can contain account context.
-        result = subprocess.run(["gh", "api", "--hostname", "github.com", path], capture_output=True, check=False, timeout=30)
-        require(result.returncode == 0, "GitHub CI evidence request failed")
-        require(len(result.stdout) <= 4 * 1024 * 1024, "CI evidence exceeds size limit")
-        return decode_json(result.stdout)
+        nonlocal remaining
+        require(remaining > 0, "CI evidence exceeds aggregate size limit")
+        limit = min(MAX_RESPONSE_BYTES, remaining)
+        raw = capture_response(["gh", "api", "--hostname", "github.com", path],
+                               limit=limit, timeout=30)
+        require(len(raw) <= limit, "CI evidence exceeds size limit")
+        remaining -= len(raw)
+        return decode_json(raw)
     records = []
     for rid in ids:
         path = f"repos/{repo}/actions/runs/{rid}/attempts/1"
@@ -271,8 +320,8 @@ def main():
         if args.input:
             require(not args.run, "--run requires --repo")
             with args.input.open("rb") as stream:
-                raw = stream.read(64 * 1024 * 1024 + 1)
-            require(len(raw) <= 64 * 1024 * 1024, "input too large")
+                raw = stream.read(MAX_INPUT_BYTES + 1)
+            require(len(raw) <= MAX_INPUT_BYTES, "input too large")
             records = decode_json(raw)
         else:
             records = collect(args.repo, args.run)

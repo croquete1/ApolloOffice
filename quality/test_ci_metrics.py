@@ -5,10 +5,11 @@ import json
 import tempfile
 from pathlib import Path
 import subprocess
+import sys
 import unittest
 from unittest.mock import patch
 
-from ci_metrics import CHECKOUT, COMMON, LINUX, MATRIX, PARALLEL, PERF, SERIAL, collect, decode_json, summarize
+from ci_metrics import CHECKOUT, COMMON, LINUX, MATRIX, PARALLEL, PERF, SERIAL, capture_response, collect, decode_json, summarize
 
 
 def fixture(rid=1, event="push", layout="serial", perf=False, outcome="success"):
@@ -77,11 +78,11 @@ class CiMetricsTests(unittest.TestCase):
         self.assertEqual(decode_json(b'{"x":1.5,"y":[true,null]}'),
                          {"x": 1.5, "y": [True, None]})
 
-    @patch("ci_metrics.subprocess.run")
+    @patch("ci_metrics.capture_response")
     def test_transport_refuses_ambiguous_evidence_before_jobs(self, run):
         raw = json.dumps(fixture()["run"]).encode()
         raw = raw[:-1] + b', "id": 1}'
-        run.return_value = subprocess.CompletedProcess([], 0, stdout=raw, stderr=b"")
+        run.return_value = raw
         with self.assertRaises(ValueError):
             collect("owner/repo", [1])
         self.assertEqual(run.call_count, 1)
@@ -233,11 +234,54 @@ class CiMetricsTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             collect("../repo", [1])
 
-    @patch("ci_metrics.subprocess.run")
+    def test_capture_bounds_real_subprocess_and_checks_exit(self):
+        def command(source):
+            return [sys.executable, "-c", source]
+
+        self.assertEqual(capture_response(command("print('x' * 63)"), limit=64, timeout=5),
+                         b"x" * 63 + b"\n")
+        for size in (65, 8 * 1024 * 1024):
+            with self.subTest(size=size), self.assertRaises(ValueError):
+                capture_response(command(f"import sys; sys.stdout.buffer.write(b'x' * {size})"),
+                                 limit=64, timeout=5)
+        with self.assertRaises(ValueError):
+            capture_response(command("import sys; print('ok'); sys.exit(7)"),
+                             limit=64, timeout=5)
+        self.assertEqual(capture_response(
+            command("import sys; sys.stderr.buffer.write(b'e' * 8388608); print('ok')"),
+            limit=64, timeout=5), b"ok\n")
+
+    def test_capture_deadline_applies_to_read_and_exit(self):
+        for source in ("import time; time.sleep(20)",
+                       "import os,time; os.close(1); time.sleep(20)"):
+            with self.subTest(source=source), self.assertRaises(subprocess.TimeoutExpired):
+                capture_response([sys.executable, "-c", source], limit=64, timeout=0.5)
+
+    @patch("ci_metrics.capture_response")
+    def test_collect_shares_budget_across_requests_and_stops_before_next_run(self, capture):
+        one = fixture()
+        run = json.dumps(one["run"]).encode()
+        jobs = json.dumps(one["jobs"]).encode()
+        capture.side_effect = [run, jobs]
+        with patch("ci_metrics.MAX_INPUT_BYTES", len(run) + len(jobs)):
+            with self.assertRaisesRegex(ValueError, "aggregate"):
+                collect("owner/repo", [1, 2])
+        self.assertEqual(capture.call_count, 2)
+        self.assertEqual([call.kwargs["limit"] for call in capture.call_args_list],
+                         [len(run) + len(jobs), len(jobs)])
+        capture.reset_mock(side_effect=True)
+        capture.side_effect = [run, jobs]
+        with patch("ci_metrics.MAX_INPUT_BYTES", len(run) + len(jobs) - 1):
+            with self.assertRaisesRegex(ValueError, "size limit"):
+                collect("owner/repo", [1])
+        self.assertEqual(capture.call_count, 2)
+        self.assertEqual(capture.call_args.kwargs["limit"], len(jobs) - 1)
+
+    @patch("ci_metrics.capture_response")
     def test_collect_uses_exact_first_attempt_and_refuses_wrong_repository(self, run):
         record = fixture()
         def response(value):
-            return subprocess.CompletedProcess([], 0, stdout=json.dumps(value).encode(), stderr=b"")
+            return json.dumps(value).encode()
         run.side_effect = [response(record["run"]), response(record["jobs"])]
         self.assertEqual(collect("owner/repo", [1]), [record])
         self.assertEqual([call.args[0] for call in run.call_args_list], [
