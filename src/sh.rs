@@ -3063,9 +3063,15 @@ mod t {
     async fn wait_for_pids(dir: &std::path::Path) -> Vec<u32> {
         for _ in 0..600 {
             let read = |name: &str| {
-                std::fs::read_to_string(dir.join(name))
-                    .ok()
-                    .and_then(|v| v.trim().parse::<u32>().ok())
+                match std::fs::read_to_string(dir.join(name)) {
+                    Ok(value) => {
+                        let pid = value.trim().parse::<u32>().expect("invalid PID marker");
+                        assert!(pid > 0, "invalid zero PID marker");
+                        Some(pid)
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+                    Err(error) => panic!("cannot read PID marker {name}: {error}"),
+                }
             };
             if let (Some(job), Some(child)) = (read("job.pid"), read("child.pid")) {
                 assert!(local_process_alive(job) && local_process_alive(child));
@@ -3116,7 +3122,7 @@ mod t {
             .spawn()
             .unwrap();
         let nested = format!(
-            "set -e; cd {}; echo $ > job.tmp; mv job.tmp job.pid; trap '' TERM; sleep 120 & echo $! > child.tmp; mv child.tmp child.pid; wait",
+            "set -e; cd {}; echo $BASHPID > job.tmp; mv job.tmp job.pid; trap '' TERM; sleep 120 & echo $! > child.tmp; mv child.tmp child.pid; wait",
             q(&dir.display().to_string())
         );
         let script = format!(
