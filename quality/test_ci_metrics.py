@@ -44,6 +44,40 @@ def append_step(job, name, conclusion="success"):
 
 
 class CiMetricsTests(unittest.TestCase):
+    def test_step_coverage_separates_infrastructure_and_optional_steps(self):
+        baseline, extra, skipped, identical = (fixture(i, layout="parallel") for i in range(1, 5))
+        append_step(extra["jobs"]["jobs"][0], "extra infrastructure")
+        append_step(skipped["jobs"]["jobs"][0], "extra infrastructure", "skipped")
+        groups = summarize([baseline, extra, skipped, identical],
+                           cohorts=["same=1,2,3,4"])["successful_groups"]
+        self.assertEqual(sorted(sorted(g["run_ids"]) for g in groups), [[1, 4], [2], [3]])
+        for group in groups:
+            self.assertEqual(len(group["step_coverage"]), 2)
+
+    @patch("ci_metrics.capture_response")
+    def test_collect_rejects_bad_cohort_without_network(self, capture):
+        with self.assertRaises(ValueError):
+            collect("owner/repo", [1, 2], cohorts=["partial=1"])
+        capture.assert_not_called()
+
+    @patch("ci_metrics.capture_response")
+    def test_collect_validates_run_before_jobs_and_jobs_before_next_run(self, capture):
+        record = fixture()
+        for field, value in (("run_attempt", 2), ("path", ".github/workflows/other.yml"),
+                             ("head_sha", "bad"), ("conclusion", "bad")):
+            with self.subTest(field=field):
+                capture.reset_mock(side_effect=True)
+                capture.side_effect = [json.dumps(dict(record["run"], **{field: value})).encode()]
+                with self.assertRaises(ValueError):
+                    collect("owner/repo", [1, 2])
+                self.assertEqual(capture.call_count, 1)
+        record["jobs"]["jobs"][0]["steps"].pop(0)
+        capture.reset_mock(side_effect=True)
+        capture.side_effect = [json.dumps(record["run"]).encode(), json.dumps(record["jobs"]).encode()]
+        with self.assertRaises(ValueError):
+            collect("owner/repo", [1, 2])
+        self.assertEqual(capture.call_count, 2)
+
     def test_explicit_cohorts_separate_same_layout_and_outcomes(self):
         old = fixture(1, layout="parallel")
         new = fixture(2, layout="parallel")
