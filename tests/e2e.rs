@@ -1,4 +1,5 @@
 use serde_json::{json, Value};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -153,12 +154,63 @@ fn repo_fixture_progress(root: &Path) -> String {
     )
 }
 
+// Serialize only the handoff from ephemeral-port selection to authenticated
+// readiness, including the public fixture's restart. The two pipelines still
+// run concurrently. This does not reserve ports against unrelated processes.
+static E2E_STARTUP: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+fn daemon_diagnostic(root: &Path) -> String {
+    const LIMIT: usize = 8192;
+    let mut raw = Vec::new();
+    if let Err(error) = std::fs::File::open(root.join("daemon.stderr"))
+        .and_then(|file| file.take((LIMIT + 1) as u64).read_to_end(&mut raw))
+    {
+        return format!("stderr unavailable: {error}");
+    }
+    let truncated = raw.len() > LIMIT;
+    raw.truncate(LIMIT);
+    format!(
+        "stderr (truncated={truncated}): {}",
+        String::from_utf8_lossy(&raw)
+    )
+}
+
+fn assert_daemon_running(server: &mut K, root: &Path) {
+    if let Some(status) = server.0.try_wait().unwrap() {
+        panic!(
+            "Apollo Office exited before expected progress ({status}); {}",
+            daemon_diagnostic(root)
+        );
+    }
+}
+
 struct K(Child);
 impl Drop for K {
     fn drop(&mut self) {
         let _ = self.0.kill();
         let _ = self.0.wait();
     }
+}
+
+#[test]
+fn daemon_diagnostic_is_bounded_and_reports_missing_log() {
+    let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!(
+        "e2e-diagnostic-{}-{}",
+        std::process::id(),
+        rand::random::<u64>()
+    ));
+    std::fs::create_dir_all(&root).unwrap();
+    let missing = daemon_diagnostic(&root);
+    let mut raw = b"startup failure: port occupied\n".to_vec();
+    raw.resize(8192, b'x');
+    raw.extend_from_slice(b"outside-bound");
+    std::fs::write(root.join("daemon.stderr"), raw).unwrap();
+    let diagnostic = daemon_diagnostic(&root);
+    std::fs::remove_dir_all(&root).unwrap();
+    assert!(missing.contains("stderr unavailable"));
+    assert!(diagnostic.contains("truncated=true"));
+    assert!(diagnostic.contains("startup failure: port occupied"));
+    assert!(!diagnostic.contains("outside-bound"));
 }
 
 #[test]
@@ -325,6 +377,7 @@ async fn full_run(pv: bool) {
     let gw = wrap(&t, "gh", &td.join("fake-gh.py"));
     let cw = wrap(&t, "claude", &td.join("fake-claude.py"));
     let gitw = wrap(&t, "git-f05", &td.join("fake-git-f05.py"));
+    let startup_guard = E2E_STARTUP.lock().await;
     let port = std::net::TcpListener::bind("127.0.0.1:0")
         .unwrap()
         .local_addr()
@@ -351,6 +404,7 @@ async fn full_run(pv: bool) {
         ),
     ];
     let spawn_server = || {
+        let log = std::fs::File::create(t.join("daemon.stderr")).unwrap();
         K(fixture_command(&t, exe)
             .args([
                 "--data",
@@ -361,7 +415,7 @@ async fn full_run(pv: bool) {
             ])
             .envs(envs.iter().cloned())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(Stdio::from(log))
             .spawn()
             .unwrap())
     };
@@ -378,17 +432,15 @@ async fn full_run(pv: bool) {
         .unwrap();
     let started = Instant::now();
     loop {
-        assert!(
-            server.0.try_wait().unwrap().is_none(),
-            "Apollo Office exited before becoming ready"
-        );
+        assert_daemon_running(&mut server, &t);
         if let Ok(response) = c.get(format!("{o}/api/state")).send().await {
             assert_eq!(response.status().as_u16(), 401);
             break;
         }
         assert!(
             started.elapsed() < Duration::from_secs(30),
-            "Apollo Office did not become ready"
+            "Apollo Office did not become ready; {}",
+            daemon_diagnostic(&t)
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
@@ -485,6 +537,7 @@ async fn full_run(pv: bool) {
             .as_u16(),
         403
     );
+    drop(startup_guard);
     let phase = e2e_timing(case, "readiness_auth", phase);
     let h = post(
         "/api/host",
@@ -579,7 +632,7 @@ async fn full_run(pv: bool) {
     };
     let interrupted_intent = if !pv {
         while !fk.join("push-receipt-fault").is_file() {
-            assert!(server.0.try_wait().unwrap().is_none());
+            assert_daemon_running(&mut server, &t);
             assert!(
                 t0.elapsed() < submission_timeout,
                 "push was never dispatched"
@@ -612,6 +665,7 @@ async fn full_run(pv: bool) {
         assert!(!fk.join("push-receipt-released").exists());
         // Child::kill is SIGKILL on Unix and TerminateProcess on Windows.
         // No graceful shutdown or persisted result may precede the restart.
+        let restart_guard = E2E_STARTUP.lock().await;
         server.0.kill().unwrap();
         assert!(!server.0.wait().unwrap().success());
         let (state, after) = read_job();
@@ -624,7 +678,7 @@ async fn full_run(pv: bool) {
         server = spawn_server();
         let restarted = Instant::now();
         loop {
-            assert!(server.0.try_wait().unwrap().is_none());
+            assert_daemon_running(&mut server, &t);
             if let Ok(response) = c
                 .get(format!("{o}/api/state"))
                 .header("cookie", &ck)
@@ -638,6 +692,7 @@ async fn full_run(pv: bool) {
             assert!(t0.elapsed() < submission_timeout);
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
+        drop(restart_guard);
         Some(intent)
     } else {
         None
