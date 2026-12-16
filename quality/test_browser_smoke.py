@@ -7,7 +7,7 @@ import zlib
 from pathlib import Path
 from unittest.mock import patch
 
-from browser_smoke import capture_screenshot
+from browser_smoke import capture_screenshot, validate_smoke_result
 
 
 def chunk(kind, payload):
@@ -57,6 +57,27 @@ class ScreenshotEvidenceTests(unittest.TestCase):
                         PNG[:20] + bytes([PNG[20] ^ 1]) + PNG[21:]):
             with self.subTest(payload=payload):
                 self.exercise(payload, 0, False)
+
+    def test_valid_crc_cannot_mask_invalid_compressed_raster(self):
+        header = chunk(b"IHDR", struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0))
+        for compressed in (b"not zlib", zlib.compress(b"\x00"), zlib.compress(b"\x05\x00\x00\x00"),
+                           zlib.compress(b"\x00" * 100), zlib.compress(b"\x00" * 4) + b"extra"):
+            with self.subTest(compressed=compressed):
+                self.exercise(b"\x89PNG\r\n\x1a\n" + header + chunk(b"IDAT", compressed)
+                              + chunk(b"IEND", b""), 0, False)
+
+    def test_raster_and_file_limits_preserve_previous_evidence(self):
+        for limit in ("MAX_PNG_BYTES", "MAX_RASTER_BYTES"):
+            with self.subTest(limit=limit), patch("browser_smoke." + limit, 3):
+                self.exercise(PNG, 0, False)
+
+    def test_smoke_requires_one_matching_current_server_verdict(self):
+        dom = '<html data-ao-smoke="PASS"></html>'
+        validate_smoke_result(dom, ["PASS"])
+        for value, reports in ((dom, []), (dom, ["FAIL"]), (dom, ["PASS", "PASS"]),
+                               ("<html></html>", ["PASS"]), (dom + dom, ["PASS"])):
+            with self.subTest(value=value, reports=reports), self.assertRaises(AssertionError):
+                validate_smoke_result(value, reports)
 
     def test_browser_failure_does_not_publish_even_valid_output(self):
         self.exercise(PNG, 1, False)
