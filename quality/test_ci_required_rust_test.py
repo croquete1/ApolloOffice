@@ -31,14 +31,20 @@ case "${11}" in
       list_error) exit 7;;
       *) printf '%s: test\\n\\n1 test, 0 benchmarks\\n' "$EXPECTED";;
     esac;;
-  --nocapture)
+  --format)
+    [ "${12}" = pretty ] && [ -z "${RUST_TEST_NOCAPTURE+x}" ] || exit 91
     case "$MODE" in
       empty) echo 'test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 0s';;
       ignored) echo 'test result: ok. 0 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0s';;
       failed) echo 'test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0s'; exit 3;;
       no_summary) echo 'no result';;
+      summary_only) echo 'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1s';;
+      wrong_test) printf 'running 1 test\\n test other ... ok\\n' | sed 's/^ //'; echo 'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1s';;
+      duplicate_test) printf 'running 1 test\\ntest %s ... ok\\ntest %s ... ok\\n' "$EXPECTED" "$EXPECTED"; echo 'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1s';;
+      wrong_order) printf 'test %s ... ok\\nrunning 1 test\\n' "$EXPECTED"; echo 'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1s';;
+      wrong_count) printf 'running 2 tests\\ntest %s ... ok\\n' "$EXPECTED"; echo 'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1s';;
       duplicate_result) printf '%s\\n' 'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;' 'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;';;
-      *) echo 'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1s';
+      *) printf 'running 1 test\\ntest %s ... ok\\n' "$EXPECTED"; echo 'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1s';
          if [ "$MODE" = transport_failure ]; then exit 9; fi;;
     esac;;
   *) exit 99;;
@@ -47,7 +53,8 @@ esac
             cargo.chmod(0o700)
             calls = root / "calls"
             env = {**os.environ, "PATH": str(root) + os.pathsep + os.environ["PATH"],
-                   "MODE": mode, "CALLS": str(calls), "EXPECTED": TEST}
+                   "MODE": mode, "CALLS": str(calls), "EXPECTED": TEST,
+                   "RUST_TEST_NOCAPTURE": "1"}
             result = subprocess.run(["bash", str(SCRIPT), name], env=env,
                                     capture_output=True, text=True, timeout=10)
             return result, calls.read_text().splitlines() if calls.exists() else []
@@ -57,7 +64,7 @@ esac
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(len(calls), 2)
         self.assertTrue(calls[0].endswith("--list"))
-        self.assertTrue(calls[1].endswith("--nocapture"))
+        self.assertTrue(calls[1].endswith("--format pretty"))
 
     def test_wrong_inventory_stops_before_execution(self):
         for mode in ("missing", "renamed", "duplicate", "list_error"):
@@ -68,7 +75,8 @@ esac
 
     def test_incomplete_or_failed_execution_cannot_pass(self):
         for mode in ("empty", "ignored", "failed", "no_summary", "duplicate_result",
-                     "transport_failure"):
+                     "transport_failure", "summary_only", "wrong_test", "duplicate_test",
+                     "wrong_order", "wrong_count"):
             with self.subTest(mode=mode):
                 result, calls = self.run_gate(mode)
                 self.assertNotEqual(result.returncode, 0)
