@@ -4558,7 +4558,9 @@ mod t {
                 started.send(()).unwrap();
                 dashboard_data_version(&office.db, true)
             });
-            ready.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+            ready
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap();
             assert!(!snapshot.is_finished());
             drop(locked);
             snapshot
