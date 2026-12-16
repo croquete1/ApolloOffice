@@ -87,6 +87,34 @@ class ProcessAcceptanceTests(unittest.TestCase):
                     self.assertIn(b"CI log limit exceeded", data[MAX_LOG_BYTES:])
                     self.assertLess(len(data), MAX_LOG_BYTES + 100)
 
+    def test_success_requires_unique_terminal_receipt_from_exact_suite(self):
+        name = "watcher_process_acceptance.py"
+        marker = f"APOLLO_CI_PROCESS_COMPLETE {name}\n".encode()
+        cases = (
+            (b"scenario diagnostic\n" + marker, 0, 0),
+            (b"", 0, 1),
+            (b"ordinary diagnostic\n", 0, 1),
+            (b"APOLLO_CI_PROCESS_COMPLETE provider_process_acceptance.py\n", 0, 1),
+            (marker + marker, 0, 1),
+            (marker + b"unexpected trailing output\n", 0, 1),
+            (marker.rstrip(b"\n"), 0, 1),
+            (marker, 124, 124),
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for payload, original_code, expected in cases:
+                with self.subTest(payload=payload, original_code=original_code), patch(
+                    "ci_process_acceptance.command",
+                    return_value=[sys.executable, "-c",
+                                  f"import sys; sys.stdout.buffer.write({payload!r}); sys.exit({original_code})"],
+                ):
+                    _, code, _, log = run_case(root, root / "binary", root, name, 10)
+                    self.assertEqual(code, expected)
+                    if original_code == 0 and expected != 0:
+                        self.assertIn(b"terminal suite receipt", log.read_bytes())
+                    else:
+                        self.assertEqual(log.read_bytes(), payload)
+
     def test_replay_disables_workflow_commands_and_restores_parser(self):
         with tempfile.TemporaryDirectory() as directory, redirect_stdout(io.StringIO()) as output:
             log = Path(directory) / "fixture.log"

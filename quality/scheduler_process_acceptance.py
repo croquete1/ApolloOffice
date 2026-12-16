@@ -913,3 +913,4 @@ if __name__ == "__main__":
     measured = benchmark(binary, jobs=100, history=1000, cost_rows=1000,
                          repos=10, samples=3, rounds=1)
     print("Queue HTTP benchmark: " + json.dumps(measured, allow_nan=False), flush=True)
+    print("APOLLO_CI_PROCESS_COMPLETE scheduler_process_acceptance.py", flush=True)
