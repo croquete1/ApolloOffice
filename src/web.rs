@@ -1559,7 +1559,8 @@ fn state(a: &Ax) -> Value {
     // Snapshot IDs before DB reads to avoid reversing the lock order.
     let admitted_ids: Vec<i64> = a.lk.lock().unwrap().iter().copied().collect();
     let active_submits: Vec<i64> = admitted_ids
-        .into_iter()
+        .iter()
+        .copied()
         .filter(|id| a.db.jg(*id).is_some_and(|job| job.st == "submit"))
         .collect();
     for x in a.db.all("select st, count(*) n, max(id) j from jobs where st in ('hunt','repro','fix','ci','review','gate','submit') group by st", pa![]) {
@@ -1590,17 +1591,14 @@ fn state(a: &Ax) -> Value {
     }
     // Distinguish an available agent from one that is deliberately paused,
     // waiting for admission or blocked by an environment failure.
-    let queued = a.db.all(
-        "select id, st from jobs where st in ('ready','submit')",
-        pa![],
+    // Count directly in SQLite instead of materializing a JSON object for
+    // every queued row. Use the same admission snapshot as active_submits;
+    // json_each binds the integer IDs without an unbounded placeholder list.
+    let waiting = a.db.n(
+        "select count(*) from jobs where st in ('ready','submit')
+         and id not in (select value from json_each(?))",
+        pa![json!(admitted_ids).to_string()],
     );
-    // An admitted job can remain in 'ready' or 'submit' during execution.
-    let admitted = a.lk.lock().unwrap();
-    let waiting = queued
-        .iter()
-        .filter(|job| !admitted.contains(&job["id"].as_i64().unwrap_or(0)))
-        .count() as i64;
-    std::mem::drop(admitted);
     let paused = o["man"] == true || o["pause"].as_str().is_some_and(|reason| !reason.is_empty());
     let blocked_hunts = crate::hunt_health::blocked_repos(a);
     // Diagnostics: a host may be ready or still running `ensure`; a repository
@@ -5379,6 +5377,37 @@ mod t {
             assert_eq!(state["blocked"], 2 * n);
             assert_eq!(state["states"]["draft"], 2 * n);
         }
+    }
+
+    #[test]
+    fn state_counts_only_unadmitted_ready_and_submit_jobs() {
+        let db = crate::db::Db::mem();
+        db.run("insert into rp(full,ci,on_) values('o/r','true',1)", pa![]);
+        let a = std::sync::Arc::new(crate::app::App::new(
+            db,
+            std::env::temp_dir(),
+            1,
+            "x".into(),
+        ));
+        assert_eq!(state(&a)["ops"]["waiting"], 0);
+        let mut ids = Vec::new();
+        for (num, st) in [(1, "ready"), (2, "submit"), (3, "ready"), (4, "done")] {
+            ids.push(a.db.jnew("o/r", num, "fix", "test", "", st, "", json!({}), None, 0.0));
+        }
+        assert_eq!(state(&a)["ops"]["waiting"], 3);
+        {
+            let mut admitted = a.lk.lock().unwrap();
+            admitted.extend([ids[0], ids[1], ids[3], i64::MAX]);
+        }
+        let admitted = a.lk.lock().unwrap().clone();
+        assert_eq!(state(&a)["ops"]["waiting"], 1);
+        assert_eq!(*a.lk.lock().unwrap(), admitted);
+        assert_eq!(a.db.jg(ids[0]).unwrap().st, "ready");
+        assert_eq!(a.db.jg(ids[1]).unwrap().st, "submit");
+        a.lk.lock().unwrap().insert(ids[2]);
+        assert_eq!(state(&a)["ops"]["waiting"], 0);
+        a.lk.lock().unwrap().remove(&ids[1]);
+        assert_eq!(state(&a)["ops"]["waiting"], 1);
     }
 
     #[test]
