@@ -152,6 +152,45 @@ class CiMetricsTests(unittest.TestCase):
         self.assertEqual(second["job_diagnostics"]["windows"]["step_outcomes"], {})
         self.assertEqual(result["first_attempts"]["push"]["completed_not_cancelled"], 1)
 
+    def test_gate_observations_distinguish_failure_skip_absence_and_missing_inventory(self):
+        passed = fixture(1, layout="parallel")
+        failed = fixture(2, layout="parallel", outcome="failure")
+        skipped = fixture(3, layout="parallel", outcome="failure")
+        absent = fixture(4, layout="parallel", outcome="failure")
+        missing = fixture(5, layout="parallel", outcome="cancelled")
+        gate = LINUX[-2]
+        for record, value in ((failed, "failure"), (skipped, "skipped")):
+            next(s for s in record["jobs"]["jobs"][0]["steps"] if s["name"] == gate)["conclusion"] = value
+        absent["jobs"]["jobs"][0]["steps"] = [
+            s for s in absent["jobs"]["jobs"][0]["steps"] if s["name"] != gate]
+        missing["jobs"]["jobs"][0].pop("steps")
+        result = summarize([passed, failed, skipped, absent, missing],
+                           cohorts=["one=1,2,3,4,5"])
+        group = next(g for g in result["gate_observation_groups"] if g["platform"] == "ubuntu")
+        observation = next(s for s in group["steps"] if s["name"] == gate)
+        self.assertEqual(observation, {
+            "name": gate, "outcomes": {"success": 1, "failure": 1, "skipped": 1},
+            "observed_runs": 3, "absent_from_recorded_inventory": 1, "inventory_not_recorded": 1,
+        })
+        self.assertEqual(group["run_count"], 5)
+        self.assertEqual(result["first_attempts"]["push"]["completed_not_cancelled"], 4)
+
+    def test_non_success_completed_job_time_is_observed_not_inferred(self):
+        one, two, pending = fixture(1, outcome="failure"), fixture(2, outcome="failure"), fixture(3, outcome=None)
+        pending["run"]["status"] = "in_progress"
+        two["jobs"]["jobs"][0]["completed_at"] = None
+        result = summarize([one, two, pending])
+        groups = {(g["run_outcome"], g["platform"]): g for g in result["non_success_groups"]}
+        self.assertEqual(groups["failure", "ubuntu"]["completed_job_timing"],
+                         {"observations": 1, "unavailable": 1, "sum_seconds": 300})
+        self.assertEqual(groups["failure", "windows"]["completed_job_timing"],
+                         {"observations": 2, "unavailable": 0, "sum_seconds": 200})
+        self.assertEqual(groups["pending", "ubuntu"]["completed_job_timing"],
+                         {"observations": 0, "unavailable": 1, "sum_seconds": None})
+        one["jobs"]["jobs"][0]["completed_at"] = "2026-12-16T08:59:59Z"
+        with self.assertRaises(ValueError):
+            summarize([one])
+
     def test_non_success_diagnostics_reject_ambiguous_observations(self):
         for kind in ("duplicate", "invalid_status", "success_with_failed_step"):
             with self.subTest(kind=kind):

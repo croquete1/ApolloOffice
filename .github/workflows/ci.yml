@@ -147,20 +147,37 @@ jobs:
           # remote context. Refuse pre-existing worker resources before arming
           # cleanup: production migration can remove old worker image tags.
           unset DOCKER_CONTEXT DOCKER_TLS DOCKER_TLS_VERIFY DOCKER_CERT_PATH DOCKER_API_VERSION
-          unset APOLLO_OFFICE_CI_DOCKER_PREFLIGHT
+          unset DOCKER_AUTH_CONFIG BUILDX_CONFIG BUILDX_BUILDER BUILDKIT_HOST
+          unset BUILDKIT_TLS_DIR BUILDKIT_TLS_SERVER_NAME APOLLO_OFFICE_CI_DOCKER_PREFLIGHT
           export DOCKER_HOST=unix:///var/run/docker.sock
-          python3 quality/ci_docker_cleanup.py --preflight
-          export APOLLO_OFFICE_CI_DOCKER_PREFLIGHT="$name"
+          # Public base images need no inherited registry credentials or helpers.
+          # Own the client config for the entire gate, including final cleanup.
+          config_dir="$(mktemp -d "${RUNNER_TEMP:?}/apollo-docker.XXXXXXXX")"
+          preflight_ok=0
           cleanup() {
             local status=$?
             trap - EXIT
-            if ! python3 quality/ci_docker_cleanup.py; then
-              echo "::error::CI Docker cleanup could not be verified"
+            if (( preflight_ok )); then
+              if ! python3 quality/ci_docker_cleanup.py; then
+                echo "::error::CI Docker cleanup could not be verified"
+                if (( status == 0 )); then status=1; fi
+              fi
+            fi
+            if ! rm -rf -- "$config_dir"; then
+              echo "::error::CI Docker client config cleanup failed"
               if (( status == 0 )); then status=1; fi
             fi
             exit "$status"
           }
           trap cleanup EXIT
+          export DOCKER_CONFIG="$config_dir"
+          export BUILDX_CONFIG="$config_dir/buildx"
+          # A nonempty auths map with no credentials also avoids automatic
+          # detection of a native credential store by the Docker CLI.
+          (umask 077; printf '%s\n' '{"auths":{"https://index.docker.io/v1/":{}}}' > "$DOCKER_CONFIG/config.json")
+          python3 quality/ci_docker_cleanup.py --preflight
+          export APOLLO_OFFICE_CI_DOCKER_PREFLIGHT="$name"
+          preflight_ok=1
           bash quality/run_required_rust_test.sh sh::t::real_docker_worker_lifecycle
           bash quality/run_required_rust_test.sh sh::t::real_docker_untrusted_repositories_are_isolated
           python3 quality/worker_node_acceptance.py

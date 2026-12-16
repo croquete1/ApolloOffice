@@ -176,6 +176,13 @@ def run_identity(run):
     return rid, sha, event, repository, outcome_of(run)
 
 
+def observed_completed_duration(job, outcome):
+    """Missing timestamps or unfinished jobs are not zero-duration observations."""
+    if outcome == "pending" or job.get("started_at") is None or job.get("completed_at") is None:
+        return None
+    return duration(job)
+
+
 def observed_non_success_jobs(jobs):
     """Report observed blockers, not inferred root causes or missing gate passes."""
     diagnostics = {}
@@ -183,13 +190,16 @@ def observed_non_success_jobs(jobs):
                            ("windows", "test (windows-latest)")):
         if name not in jobs:
             diagnostics[platform] = {"outcome": "not_recorded", "step_inventory": "not_recorded",
-                                     "step_outcomes": {}, "non_success_steps": {}}
+                                     "step_outcomes": {}, "non_success_steps": {},
+                                     "observed_steps": {}, "completed_job_seconds": None}
             continue
         job = jobs[name]
         outcome = outcome_of(job)
+        elapsed = observed_completed_duration(job, outcome)
         if "steps" not in job:
             diagnostics[platform] = {"outcome": outcome, "step_inventory": "not_recorded",
-                                     "step_outcomes": {}, "non_success_steps": {}}
+                                     "step_outcomes": {}, "non_success_steps": {},
+                                     "observed_steps": {}, "completed_job_seconds": elapsed}
             continue
         steps = step_inventory(job)
         observed = {name: outcome_of(step) for name, step in steps.items()}
@@ -199,6 +209,8 @@ def observed_non_success_jobs(jobs):
         diagnostics[platform] = {
             "outcome": outcome, "step_inventory": "recorded",
             "step_outcomes": dict(Counter(observed.values())),
+            "observed_steps": observed,
+            "completed_job_seconds": elapsed,
             "non_success_steps": {name: value for name, value in observed.items()
                                   if value not in {"success", "skipped", "pending"}},
         }
@@ -315,7 +327,10 @@ def summarize(records, *, cohorts=None):
     cohort_outcomes = defaultdict(Counter)
     groups = defaultdict(list)
     diagnostic_groups = defaultdict(lambda: {"runs": 0, "job_outcomes": Counter(),
-                                             "step_inventories": Counter(), "steps": Counter()})
+                                             "step_inventories": Counter(), "steps": Counter(),
+                                             "completed_job_seconds": []})
+    gate_groups = defaultdict(lambda: {"runs": 0, "inventories": Counter(),
+                                        "observations": defaultdict(Counter)})
     for run in runs:
         run["cohort"] = assignments[run["id"]]
         outcomes[run["event"]][run["outcome"]] += 1
@@ -326,8 +341,22 @@ def summarize(records, *, cohorts=None):
                 group["runs"] += 1
                 group["job_outcomes"][observed["outcome"]] += 1
                 group["step_inventories"][observed["step_inventory"]] += 1
+                if observed["completed_job_seconds"] is not None:
+                    group["completed_job_seconds"].append(observed["completed_job_seconds"])
                 for name, outcome in observed["non_success_steps"].items():
                     group["steps"][(name, outcome)] += 1
+        for index, platform in enumerate(("ubuntu", "windows")):
+            group = gate_groups[(run["event"], run["cohort"], platform)]
+            group["runs"] += 1
+            if run["outcome"] == "success":
+                inventory = "recorded"
+                observed_steps = dict(run["step_coverage"][index])
+            else:
+                job = run["job_diagnostics"][platform]
+                inventory, observed_steps = job["step_inventory"], job["observed_steps"]
+            group["inventories"][inventory] += 1
+            for name, conclusion in observed_steps.items():
+                group["observations"][name][conclusion] += 1
         if run["outcome"] == "success":
             # The API step name cannot prove which A/B scenario was selected.
             # Do not pool optional benchmarks without immutable scenario evidence.
@@ -341,8 +370,14 @@ def summarize(records, *, cohorts=None):
         return {"outcomes": dict(counts), "completed_not_cancelled": denominator,
                 "success_fraction": counts["success"] / denominator if denominator else None}
 
+    def gate_row(name, counts, group):
+        observed = sum(counts.values())
+        return {"name": name, "outcomes": dict(counts), "observed_runs": observed,
+                "absent_from_recorded_inventory": group["inventories"]["recorded"] - observed,
+                "inventory_not_recorded": group["inventories"]["not_recorded"]}
+
     rates = {event: rate(counts) for event, counts in sorted(outcomes.items())}
-    return {"scope": "selected first attempts; not repository-wide; cancellations separate; job wall time excludes queue; matrix wall spans first job start to last job end (including any stagger between starts); gate medians are not additive critical-path estimates; PR SHA is source identity, not merge checkout; coverage describes observed steps, not an authenticated workflow revision; optional benchmark runs are reported separately because the scenario is not proven; groups do not control runner or toolchain differences; caller-labelled cohorts are not authenticated configuration evidence; groups separate observed step names and outcomes on both platforms; identical inventories do not authenticate step implementation; without explicit cohorts, changes within the same process layout may be pooled; numbered step order is separated from unnumbered historical exports; recorded successful step times include infrastructure; unattributed job time is not necessarily idle; medians of components need not sum to job medians; non-success diagnostics describe observed job and step outcomes, not root causes; missing inventories are explicit; pending and cancelled runs are separated",
+    return {"scope": "selected first attempts; not repository-wide; cancellations separate; job wall time excludes queue; matrix wall spans first job start to last job end (including any stagger between starts); gate medians are not additive critical-path estimates; PR SHA is source identity, not merge checkout; coverage describes observed steps, not an authenticated workflow revision; optional benchmark runs are reported separately because the scenario is not proven; groups do not control runner or toolchain differences; caller-labelled cohorts are not authenticated configuration evidence; groups separate observed step names and outcomes on both platforms; identical inventories do not authenticate step implementation; without explicit cohorts, changes within the same process layout may be pooled; numbered step order is separated from unnumbered historical exports; recorded successful step times include infrastructure; unattributed job time is not necessarily idle; medians of components need not sum to job medians; non-success diagnostics describe observed job and step outcomes, not root causes; missing inventories are explicit; pending and cancelled runs are separated; gate observations count recorded outcomes across selected runs, not required coverage or inferred skips; completed job seconds of non-successful runs exclude missing or unfinished observations and are runner wall time, not billing or avoidable waste",
             "repository": runs[0]["repository"],
             "first_attempts": rates,
             "cohort_first_attempts": [
@@ -352,10 +387,22 @@ def summarize(records, *, cohorts=None):
                 {"event": event, "cohort": cohort, "run_outcome": outcome, "platform": platform,
                  "run_count": group["runs"], "job_outcomes": dict(group["job_outcomes"]),
                  "step_inventories": dict(group["step_inventories"]),
+                 "completed_job_timing": {
+                     "observations": len(group["completed_job_seconds"]),
+                     "unavailable": group["runs"] - len(group["completed_job_seconds"]),
+                     "sum_seconds": math.fsum(group["completed_job_seconds"])
+                                    if group["completed_job_seconds"] else None,
+                 },
                  "observed_non_success_steps": [
                      {"name": name, "outcome": conclusion, "run_count": count}
                      for (name, conclusion), count in sorted(group["steps"].items())]}
                 for (event, cohort, outcome, platform), group in sorted(diagnostic_groups.items())],
+            "gate_observation_groups": [
+                {"event": event, "cohort": cohort, "platform": platform,
+                 "run_count": group["runs"], "step_inventories": dict(group["inventories"]),
+                 "steps": [gate_row(name, counts, group)
+                           for name, counts in sorted(group["observations"].items())]}
+                for (event, cohort, platform), group in sorted(gate_groups.items())],
             "successful_groups": [
                 {"event": event, "process_layout": layout, "optional_benchmark": perf,
                  "windows_rustfmt": windows_fmt, "exact_checkout": exact_checkout,
