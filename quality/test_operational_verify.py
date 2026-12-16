@@ -24,7 +24,7 @@ class EvidenceVerificationTests(unittest.TestCase):
         self.bundle = self.root / "evidence"
         self.peer = SimpleNamespace(source_commit=COMMIT, digest=DIGEST)
 
-    def generate(self, drift=0, authentication_lost=False):
+    def generate(self, drift=0, authentication_lost=False, elapsed_override=None):
         def collector(port, token, duration, interval, *, peer, output):
             for i in range(25 if not authentication_lost else 2):
                 elapsed = i * 3600
@@ -44,7 +44,8 @@ class EvidenceVerificationTests(unittest.TestCase):
             return 2 if authentication_lost else 0
         with (patch("operational_run.collect", side_effect=collector),
               patch("operational_run.time.monotonic",
-                    side_effect=[100, 100 + (3600 if authentication_lost else DURATION)])):
+                    side_effect=[100, 100 + (elapsed_override if elapsed_override is not None
+                                             else (3600 if authentication_lost else DURATION))])):
             return run(self.bundle, 1234, "fixture-secret", 3600, self.peer)
 
     def change_report(self, update):
@@ -77,6 +78,13 @@ class EvidenceVerificationTests(unittest.TestCase):
         self.assertNotIn("fixture-secret", json.dumps(result))
         self.assertEqual(result["samples_sha256"], hashlib.sha256(
             (self.bundle / "samples.jsonl").read_bytes()).hexdigest())
+
+    def test_near_duration_boundary_round_trips_as_incomplete(self):
+        self.assertEqual(self.generate(elapsed_override=DURATION - 0.0004), 1)
+        result = verify(self.bundle, COMMIT, DIGEST)
+        self.assertTrue(result["report_matches_samples"])
+        self.assertFalse(result["coverage_complete"])
+        self.assertFalse(result["coverage_checks"]["duration_reached"])
 
     def test_independent_identity_and_report_tampering(self):
         self.generate()

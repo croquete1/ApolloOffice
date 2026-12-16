@@ -8,6 +8,7 @@ import unittest
 from unittest.mock import patch
 
 from operational_run import DURATION, run
+from operational_summary import summarize
 
 
 class BundleTests(unittest.TestCase):
@@ -54,11 +55,45 @@ class BundleTests(unittest.TestCase):
             self.execute()
         self.assertEqual((self.directory / "samples.jsonl").read_bytes(), raw)
 
-    def test_fake_duration_cannot_claim_coverage(self):
-        self.assertEqual(self.execute(elapsed=1), 1)
+    def test_fake_duration_cannot_publish_inconsistent_report(self):
+        with self.assertRaises(ValueError):
+            self.execute(elapsed=1)
+        self.assertTrue((self.directory / "samples.jsonl").exists())
+        self.assertFalse((self.directory / "report.json").exists())
+
+    def test_boundary_does_not_round_elapsed_into_complete_coverage(self):
+        self.assertEqual(self.execute(elapsed=DURATION - 0.0004), 1)
         report = json.loads((self.directory / "report.json").read_text())
-        self.assertFalse(report["coverage_complete"])
+        self.assertLess(report["collection_elapsed_s"], DURATION)
         self.assertFalse(report["coverage_checks"]["duration_reached"])
+
+    def test_exit_mismatch_does_not_publish_report(self):
+        def collect(*args, **kwargs):
+            self.fake_collect(*args, **kwargs)
+            return 2
+        with self.assertRaises(ValueError):
+            self.execute(collect)
+        self.assertFalse((self.directory / "report.json").exists())
+
+    def test_mutation_after_summary_does_not_publish_report(self):
+        for replace in (False, True):
+            with self.subTest(replace=replace):
+                self.directory = Path(self.temp.name) / str(replace)
+                def mutate(reader, *args, **kwargs):
+                    result = summarize(reader, *args, **kwargs)
+                    path = self.directory / "samples.jsonl"
+                    if replace:
+                        new = self.directory / "replacement"
+                        new.write_bytes(path.read_bytes())
+                        new.replace(path)
+                    else:
+                        with path.open("ab") as stream:
+                            stream.write(b"changed")
+                    return result
+                with patch("operational_run.summarize", side_effect=mutate):
+                    with self.assertRaises(ValueError):
+                        self.execute()
+                self.assertFalse((self.directory / "report.json").exists())
 
     def test_incomplete_authentication_retains_report(self):
         def collect(*args, **kwargs):
