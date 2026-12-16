@@ -18,8 +18,37 @@ def pinned_version(root):
     return version
 
 
-FORMAT_PATHS = ("*.rs", "Cargo.toml", "rustfmt.toml", ".rustfmt.toml",
-                "rust-toolchain", "rust-toolchain.toml", "quality/rust-version.txt")
+FORMAT_CONFIGS = ("rustfmt.toml", ".rustfmt.toml")
+# Git literal pathspecs match the repository root only. Match nested Cargo
+# manifests and formatter/toolchain configuration as well as root files.
+FORMAT_PATHS = tuple(":(glob)**/" + name for name in (
+    "*.rs", "Cargo.toml", *FORMAT_CONFIGS, "rust-toolchain", "rust-toolchain.toml",
+)) + ("quality/rust-version.txt",)
+
+
+def format_inventory(root):
+    # Check even when no formatting input is staged: assume-unchanged and
+    # skip-worktree can conceal the very difference we are checking for.
+    entries = subprocess.run(
+        ["git", "ls-files", "-v", "-z", "--", *FORMAT_PATHS],
+        cwd=root, check=True, capture_output=True,
+    ).stdout.split(b"\0")
+    if any(entry[:1].islower() or entry.startswith(b"S ") for entry in entries):
+        raise ValueError("Formatting inputs have hidden index flags; clear flags and review/restage explicitly")
+    tracked = {entry[2:] for entry in entries if entry}
+    paths = {Path(os.fsdecode(path)) for path in tracked}
+    directories = {Path(".")}
+    for path in paths:
+        if path.suffix == ".rs" or path.name == "Cargo.toml":
+            directories.update(path.parents)
+    # Rustfmt can discover an ignored configuration beside a tracked module
+    # or above it. Inspect these exact paths, not generated target/cache trees.
+    for directory in directories:
+        for name in FORMAT_CONFIGS:
+            candidate = directory / name
+            if candidate not in paths and os.path.lexists(root / candidate):
+                raise ValueError("Untracked Rustfmt configuration affects formatting inputs; review and restage explicitly")
+    return tracked
 
 
 def require_staged_format_snapshot(root):
@@ -27,18 +56,10 @@ def require_staged_format_snapshot(root):
     staged = subprocess.run(
         ["git", "diff", "--cached", *options], cwd=root, check=True, capture_output=True,
     ).stdout
+    tracked = format_inventory(root)
     if not staged:
         return
-    # Git diff can hide worktree changes behind assume-unchanged or
-    # skip-worktree. Such a snapshot cannot certify the staged inputs.
-    entries = subprocess.run(
-        ["git", "ls-files", "-v", "-z", "--", *FORMAT_PATHS],
-        cwd=root, check=True, capture_output=True,
-    ).stdout.split(b"\0")
-    if any(entry[:1].islower() or entry.startswith(b"S ") for entry in entries):
-        raise ValueError("Formatting inputs have hidden index flags; clear flags and review/restage explicitly")
     # An ignored file removed from the index can still affect local Rustfmt.
-    tracked = {entry[2:] for entry in entries if entry}
     if any(path not in tracked and os.path.lexists(root / os.fsdecode(path))
            for path in staged.split(b"\0") if path):
         raise ValueError("Formatting input removed from the index still exists in the worktree; review and restage explicitly")
@@ -65,6 +86,8 @@ def preflight(root, apply=False):
     print(" ".join(actual), flush=True)
     subprocess.run([*prefix, "cargo", "fmt", "--version"], cwd=root, check=True)
     if apply:
+        # Refuse hidden inputs or local-only configuration before changing files.
+        format_inventory(root)
         subprocess.run([*prefix, "cargo", "fmt", "--all"], cwd=root, check=True)
     subprocess.run(
         [*prefix, "cargo", "fmt", "--all", "--", "--check"], cwd=root, check=True,
