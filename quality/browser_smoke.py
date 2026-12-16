@@ -93,7 +93,6 @@ class Handler(SimpleHTTPRequestHandler):
     state: dict = {}
     quota_mode = "normal"
     expected_mobile = False
-    result: str | None = None
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, directory=str(UI_DIR), **kwargs)
@@ -178,9 +177,11 @@ class Handler(SimpleHTTPRequestHandler):
     frame.onload = function () {
       (function wait() {
         var doc = frame.contentDocument, m = doc && doc.getElementById("aoMetricWorkers");
-        if ((m && m.textContent.trim() !== "—") || Date.now() - started > 4000) {
+        var ready = m && m.textContent.includes(window.__AO_SMOKE_ACTIVE__ ? "1 / 10" : "0 / 10");
+        if (ready || Date.now() - started > 4000) {
           var w = frame.contentWindow.innerWidth;
-          var found = w === 390 ? responsiveErrors(doc) : ["Viewport móvel de teste com " + w + " px"];
+          var found = !ready ? ["O dashboard do iframe móvel não carregou os dados"] :
+                      w === 390 ? responsiveErrors(doc) : ["Viewport móvel de teste com " + w + " px"];
           frame.remove();
           done(found);
         } else setTimeout(wait, 50);
@@ -396,8 +397,8 @@ class Handler(SimpleHTTPRequestHandler):
           })();
         }
         function pair(left) {
-          nextDraw(function () {
-            var a = rasterHash(cv);
+          nextDraw(function (firstDrew) {
+            var a = firstDrew ? rasterHash(cv) : "no-first-redraw";
             clockOffset += 10000;
             nextDraw(function (drew) {
               motion.still.push([a, drew ? rasterHash(cv) : "no-redraw"]);
@@ -445,7 +446,7 @@ class Handler(SimpleHTTPRequestHandler):
             self.end_headers()
             return self.wfile.write(data)
         if urlsplit(self.path).path == "/__ao_smoke_result":
-            Handler.result = parse_qs(urlsplit(self.path).query).get("value", [""])[0]
+            self.server.smoke_results.append(parse_qs(urlsplit(self.path).query).get("value", [""])[0])
             self.send_response(204)
             self.end_headers()
             return
@@ -468,13 +469,22 @@ def choose_browser() -> str:
     raise RuntimeError("Chrome/Chromium não está instalado neste ambiente.")
 
 
-def validate_png(image: Path) -> None:
-    """Reject absent, incomplete or structurally corrupt screenshot evidence."""
-    data = image.read_bytes()
+MAX_PNG_BYTES = 32 * 1024 * 1024
+MAX_RASTER_BYTES = 64 * 1024 * 1024
+
+
+def validate_png(image: Path, expected_size: tuple[int, int]) -> None:
+    """Validate bounded Chromium RGB/RGBA screenshot evidence, including raster data."""
+    with image.open("rb") as stream:
+        data = stream.read(MAX_PNG_BYTES + 1)
+    if len(data) > MAX_PNG_BYTES:
+        raise AssertionError("Screenshot PNG exceeds size limit")
     if not data.startswith(b"\x89PNG\r\n\x1a\n"):
         raise AssertionError("Invalid screenshot PNG signature")
     offset = 8
-    saw_data = False
+    compressed = []
+    data_closed = False
+    stride = height = 0
     while offset + 12 <= len(data):
         length, kind = struct.unpack_from(">I4s", data, offset)
         end = offset + 12 + length
@@ -485,14 +495,36 @@ def validate_png(image: Path) -> None:
         if zlib.crc32(kind + payload) != checksum:
             raise AssertionError("Invalid screenshot PNG checksum")
         if offset == 8:
-            if kind != b"IHDR" or length != 13 or not all(struct.unpack_from(">II", payload)):
+            if kind != b"IHDR" or length != 13:
                 raise AssertionError("Invalid screenshot PNG header")
+            width, height, depth, color, compression, filtering, interlace = struct.unpack(">IIBBBBB", payload)
+            if (not width or not height or depth != 8 or color not in (2, 6)
+                    or compression or filtering or interlace):
+                raise AssertionError("Unsupported screenshot PNG raster")
+            if (width, height) != expected_size:
+                raise AssertionError("Screenshot PNG dimensions differ from requested viewport")
+            stride = 1 + width * (3 if color == 2 else 4)
+            if stride * height > MAX_RASTER_BYTES:
+                raise AssertionError("Screenshot raster exceeds size limit")
         elif kind == b"IHDR":
             raise AssertionError("Duplicate screenshot PNG header")
-        if kind == b"IDAT" and length:
-            saw_data = True
+        if kind == b"IDAT":
+            if data_closed:
+                raise AssertionError("Nonconsecutive screenshot PNG data")
+            compressed.append(payload)
+        elif compressed:
+            data_closed = True
         if kind == b"IEND":
-            if length == 0 and saw_data and end == len(data):
+            if length == 0 and compressed and end == len(data):
+                expected = stride * height
+                decoder = zlib.decompressobj()
+                try:
+                    raster = decoder.decompress(b"".join(compressed), expected + 1)
+                except zlib.error as error:
+                    raise AssertionError("Invalid screenshot PNG compression") from error
+                if (len(raster) != expected or not decoder.eof or decoder.unused_data
+                        or decoder.unconsumed_tail or any(raster[i] > 4 for i in range(0, expected, stride))):
+                    raise AssertionError("Invalid screenshot PNG scanlines")
                 return
             break
         offset = end
@@ -500,6 +532,11 @@ def validate_png(image: Path) -> None:
 
 
 def capture_screenshot(browser: str, url: str, image: Path, viewport: str) -> None:
+    if not re.fullmatch(r"[1-9][0-9]{0,4},[1-9][0-9]{0,4}", viewport):
+        raise AssertionError("Invalid screenshot viewport")
+    width, height = map(int, viewport.split(","))
+    if (1 + width * 3) * height > MAX_RASTER_BYTES:
+        raise AssertionError("Screenshot viewport exceeds raster limit")
     image.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="apollo-browser-shot-") as profile, \
          tempfile.TemporaryDirectory(prefix=".apollo-capture-", dir=image.parent) as output:
@@ -512,9 +549,18 @@ def capture_screenshot(browser: str, url: str, image: Path, viewport: str) -> No
         result = subprocess.run(command, capture_output=True, text=True, timeout=45)
         if result.returncode != 0 or not fresh.is_file():
             raise AssertionError("Captura Chromium falhou: " + result.stderr[-1800:])
-        validate_png(fresh)
+        validate_png(fresh, (width, height))
         os.replace(fresh, image)
     print(f"Screenshot: {image} ({viewport})")
+
+
+def validate_smoke_result(dom: str, reports: list[str]) -> None:
+    """Require one DOM verdict corroborated by the current loopback server."""
+    smoke = re.findall(r'data-ao-smoke="([^"]+)"', dom)
+    if smoke != ["PASS"] or reports != ["PASS"]:
+        raise AssertionError("Verificação da interface falhou: " +
+                             (smoke[0] if smoke and smoke[0] != "PASS" else
+                              "veredicto ausente, duplicado ou divergente"))
 
 
 def run_case(browser: str, active: bool, screenshot: Path | None = None,
@@ -522,8 +568,8 @@ def run_case(browser: str, active: bool, screenshot: Path | None = None,
              telemetry: str = "", codex: dict | None = None) -> None:
     Handler.state = fixture(active, telemetry, codex)
     Handler.expected_mobile = int(viewport.split(",")[0]) <= 600
-    Handler.result = None
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    server.smoke_results = []
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     suffix = query or ("?ui=modern" if modern else (
@@ -547,10 +593,7 @@ def run_case(browser: str, active: bool, screenshot: Path | None = None,
             if console_errors:
                 raise AssertionError("Erros de JavaScript no Chromium: " + " | ".join(console_errors[-8:]))
             dom = result.stdout
-            smoke = re.search(r'data-ao-smoke="([^"]+)"', dom)
-            if not smoke or smoke.group(1) != "PASS":
-                raise AssertionError("Verificação da interface falhou: " +
-                                     (smoke.group(1) if smoke else "verificação não executada"))
+            validate_smoke_result(dom, server.smoke_results)
             for role in ROLES:
                 if f'data-role="{role}"' not in dom:
                     raise AssertionError("Posto em falta: " + role)
