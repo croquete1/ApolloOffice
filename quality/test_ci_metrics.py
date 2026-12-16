@@ -112,6 +112,61 @@ class CiMetricsTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     summarize([record])
 
+    def test_non_success_diagnostics_attribute_observed_steps_by_platform_and_cohort(self):
+        one, two, cancelled = (fixture(i, layout="parallel", outcome=outcome)
+                               for i, outcome in ((1, "failure"), (2, "failure"), (3, "cancelled")))
+        gate = "Real Docker worker lifecycle (isolated hosted runner)"
+        for record in (one, two):
+            linux, windows = record["jobs"]["jobs"]
+            windows["conclusion"] = "success"
+            next(s for s in linux["steps"] if s["name"] == gate)["conclusion"] = "failure"
+            next(s for s in linux["steps"] if s["name"] == LINUX[-1])["conclusion"] = "skipped"
+        cancelled["jobs"]["jobs"].pop()
+        cancelled["jobs"]["total_count"] = 1
+        cancelled["jobs"]["jobs"][0].pop("steps")
+        result = summarize([one, two, cancelled], cohorts=["candidate=1,2,3"])
+        groups = {(g["run_outcome"], g["platform"]): g for g in result["non_success_groups"]}
+        linux = groups["failure", "ubuntu"]
+        self.assertEqual(linux["observed_non_success_steps"],
+                         [{"name": gate, "outcome": "failure", "run_count": 2}])
+        self.assertEqual(groups["failure", "windows"]["job_outcomes"], {"success": 2})
+        self.assertEqual(groups["failure", "windows"]["observed_non_success_steps"], [])
+        self.assertEqual(groups["cancelled", "windows"]["job_outcomes"], {"not_recorded": 1})
+        self.assertEqual(groups["cancelled", "ubuntu"]["step_inventories"], {"not_recorded": 1})
+        self.assertEqual(result["runs"][0]["job_diagnostics"]["ubuntu"]["step_outcomes"]["skipped"], 2)
+        self.assertEqual(result["successful_groups"], [])
+        self.assertEqual(result["first_attempts"]["push"]["completed_not_cancelled"], 2)
+
+    def test_non_success_diagnostics_distinguish_pending_from_missing_and_unattributed_failure(self):
+        failed = fixture(1, outcome="failure")
+        pending = fixture(2, outcome=None)
+        pending["run"]["status"] = "in_progress"
+        pending["jobs"]["jobs"][0]["steps"][0].update(status="in_progress", conclusion=None)
+        pending["jobs"]["jobs"][1]["steps"] = []
+        result = summarize([failed, pending])
+        first, second = result["runs"]
+        self.assertEqual(first["job_diagnostics"]["ubuntu"]["non_success_steps"], {})
+        self.assertEqual(first["job_diagnostics"]["ubuntu"]["outcome"], "failure")
+        self.assertEqual(second["job_diagnostics"]["ubuntu"]["step_outcomes"]["pending"], 1)
+        self.assertEqual(second["job_diagnostics"]["windows"]["step_inventory"], "recorded")
+        self.assertEqual(second["job_diagnostics"]["windows"]["step_outcomes"], {})
+        self.assertEqual(result["first_attempts"]["push"]["completed_not_cancelled"], 1)
+
+    def test_non_success_diagnostics_reject_ambiguous_observations(self):
+        for kind in ("duplicate", "invalid_status", "success_with_failed_step"):
+            with self.subTest(kind=kind):
+                record = fixture(outcome="failure")
+                linux = record["jobs"]["jobs"][0]
+                if kind == "duplicate":
+                    linux["steps"].append(copy.deepcopy(linux["steps"][0]))
+                elif kind == "invalid_status":
+                    linux["steps"][0]["status"] = "unknown"
+                else:
+                    linux["conclusion"] = "success"
+                    linux["steps"][0]["conclusion"] = "failure"
+                with self.assertRaises(ValueError):
+                    summarize([record])
+
     def test_all_successful_steps_and_unattributed_job_time_are_reported(self):
         one, two = fixture(1, layout="parallel"), fixture(2, layout="parallel")
         for record in (one, two):
