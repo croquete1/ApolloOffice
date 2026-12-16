@@ -200,7 +200,11 @@ async fn lg(a: &Ax, r: &str, av: &[&str], tok: bool, t: u64) -> Out {
     } else {
         vec![("GIT_TERMINAL_PROMPT".into(), "0".into())]
     };
-    let mut v: Vec<String> = vec!["--git-dir".into(), m.display().to_string()];
+    let mut v: Vec<String> = vec![
+        "--no-replace-objects".into(),
+        "--git-dir".into(),
+        m.display().to_string(),
+    ];
     v.extend(av.iter().map(|x| x.to_string()));
     crate::sh::run(
         &crate::sh::tool("git"),
@@ -314,7 +318,7 @@ async fn mirror_bundle_fetch(a: &Ax, repo: &str, file: &str, source: &str, sha: 
     if fetched.c != 0 {
         return false;
     }
-    let kind = lg(a, repo, &["--no-replace-objects", "cat-file", "-t", sha], false, 60).await;
+    let kind = lg(a, repo, &["cat-file", "-t", sha], false, 60).await;
     kind.c == 0 && kind.e.trim().is_empty() && kind.o.trim() == "commit"
 }
 
@@ -1831,7 +1835,7 @@ async fn run_t(a: &Ax, j: &Job, at: &str, c: &str, named: &[String]) -> R<(i32, 
     let nonce = hex::encode(rand::random::<[u8; 16]>());
     // Group the whole script behind x()'s directory check. Emit the receipt
     // only after checkout, output collection, identity and cleanup succeed.
-    let script = format!("({VERIFY_LOG_SETUP}; git checkout -q {} || exit 1; expected=$(git rev-parse --verify HEAD) || exit 1; {{ to 3600 bash -c {}\n}} > \"$ao_t_log\" 2>&1; e=$?; {evidence} tail -c 30000 \"$ao_t_log\" || exit 1; actual=$(git rev-parse --verify HEAD) || exit 1; test \"$actual\" = \"$expected\" && git diff --cached --quiet || exit 1; git checkout -q -f -- . && git clean -fdq || exit 1; printf '\\n[ci-exit:{nonce}:%s]\\n' \"$e\")", q(at), q(c));
+    let script = format!("({VERIFY_LOG_SETUP}; {CI_OBJECT_GUARD}; git checkout -q {} || exit 1; {CI_TRACKED_GUARD}; expected=$(git rev-parse --verify HEAD) || exit 1; {{ to 3600 bash -c {}\n}} > \"$ao_t_log\" 2>&1; e=$?; {evidence} tail -c 30000 \"$ao_t_log\" || exit 1; actual=$(git rev-parse --verify HEAD) || exit 1; test \"$actual\" = \"$expected\" && git diff --cached --quiet || exit 1; git checkout -q -f -- . && git clean -fdq || exit 1; {CI_OBJECT_GUARD}; {CI_TRACKED_GUARD}; printf '\\n[ci-exit:{nonce}:%s]\\n' \"$e\")", q(at), q(c));
     verification_run_result(x(a, j, &script, 3700).await, &nonce)
 }
 
@@ -2228,6 +2232,14 @@ fn unslot(a: &Ax, h: &str) {
     wake_ci_slots();
 }
 
+// Do not accept the same commit name with a different replacement tree.
+const CI_OBJECT_GUARD: &str = r#"export GIT_NO_REPLACE_OBJECTS=1; unset GIT_REPLACE_REF_BASE; _ao_replacements=$(git --no-replace-objects for-each-ref --format='%(refname)' refs/replace 2>&1) || exit 1; [ -z "$_ao_replacements" ] || { printf '%s\n' 'CI replacement refs present or unreadable' >&2; exit 1; }"#;
+const CI_TRACKED_GUARD: &str = r#"_ao_tracked=$(git --no-replace-objects status --porcelain=v1 --untracked-files=no --ignore-submodules=none 2>&1) || exit 1; [ -z "$_ao_tracked" ] || { printf '%s\n' 'CI tracked checkout is not clean' >&2; exit 1; }"#;
+
+fn ci_run_script(directory: &str, command: &str, nonce: &str) -> String {
+    format!("cd {} || exit 1; {CI_OBJECT_GUARD}; {CI_TRACKED_GUARD}; {{ to {CIT} bash -c {}\n}} 2>&1; e=$?; git checkout -q -f -- . && git clean -fdq || exit 1; {CI_OBJECT_GUARD}; {CI_TRACKED_GUARD}; printf '\\n[ci-exit:{nonce}:%s]\\n' \"$e\"", q(directory), q(command))
+}
+
 async fn cirun(a: &Ax, j: &Job, c: &str) -> (i32, String) {
     let id = j.id;
     let ax = a.clone();
@@ -2241,7 +2253,7 @@ async fn cirun(a: &Ax, j: &Job, c: &str) -> (i32, String) {
         }
     };
     let nonce = hex::encode(rand::random::<[u8; 16]>());
-    let script = format!("cd {} || exit 1; {{ to {CIT} bash -c {}\n}} 2>&1; e=$?; git checkout -q -f -- . && git clean -fdq || exit 1; printf '\\n[ci-exit:{nonce}:%s]\\n' \"$e\"", q(&dir(a, j)), q(c));
+    let script = ci_run_script(&dir(a, j), c, &nonce);
     let r = crate::sh::hxl_repo(a, &j.h(), &j.repo, &script, CIT + 120, Some(&ln)).await;
     a.lv.lock().unwrap().cil.remove(&id);
     ci_run_result(r.c, r.o, &nonce)
@@ -2467,8 +2479,12 @@ fn parse_ci_snapshot(output: &str) -> R<(String, String)> {
     }
 }
 
+fn ci_snapshot_script() -> String {
+    format!("{CI_OBJECT_GUARD}; git --no-replace-objects rev-parse HEAD 'HEAD^{{tree}}'")
+}
+
 async fn ci_snapshot(a: &Ax, j: &Job) -> R<(String, String)> {
-    parse_ci_snapshot(&ok(a, j, "git rev-parse HEAD 'HEAD^{tree}'", 60).await?)
+    parse_ci_snapshot(&ok(a, j, &ci_snapshot_script(), 60).await?)
 }
 
 fn require_ci_snapshot(expected: &(String, String), actual: &(String, String)) -> R<()> {
@@ -2491,8 +2507,8 @@ fn ci_command_digest(command: &str) -> String {
     hex::encode(Sha256::digest(command.as_bytes()))
 }
 
-// Entries predating infrastructure classification must be revalidated.
-const BASELINE_EVIDENCE_VERSION: i64 = 2;
+// Entries predating canonical-object CI validation must be revalidated.
+const BASELINE_EVIDENCE_VERSION: i64 = 3;
 
 // Legacy or malformed cache rows are not evidence of known baseline failures.
 fn baseline_ci_cache(row: &Value, expected: &(String, String), command: &str) -> Option<(bool, Vec<String>)> {
@@ -2834,7 +2850,7 @@ async fn ci0(a: &Ax, j: &mut Job) -> R<String> {
         if !crate::db::valid_git_sha(&bs) {
             return drop("CI baseline commit identity invalid; fresh validation required");
         }
-        let baseline_tree = ok(a, j, &format!("git rev-parse {}", q(&format!("{bs}^{{tree}}"))), 60).await?;
+        let baseline_tree = ok(a, j, &format!("{CI_OBJECT_GUARD}; git --no-replace-objects rev-parse {}", q(&format!("{bs}^{{tree}}"))), 60).await?;
         if !crate::db::valid_git_sha(&baseline_tree) {
             return drop("CI baseline tree identity invalid; fresh validation required");
         }
@@ -3656,7 +3672,7 @@ async fn changed_paths(a: &Ax, j: &Job) -> R<Vec<String>> {
 /// Run a command in the current working tree (no checkout), returning (exit, output).
 async fn run_wt(a: &Ax, j: &Job, c: &str) -> R<(i32, String)> {
     let nonce = hex::encode(rand::random::<[u8; 16]>());
-    let script = format!("({{ to 3600 bash -c {}\n}} 2>&1; e=$?; printf '\\n[ci-exit:{nonce}:%s]\\n' \"$e\")", q(c));
+    let script = format!("({CI_OBJECT_GUARD}; {{ to 3600 bash -c {}\n}} 2>&1; e=$?; {CI_OBJECT_GUARD}; printf '\\n[ci-exit:{nonce}:%s]\\n' \"$e\")", q(c));
     verification_run_result(x(a, j, &script, 3700).await, &nonce)
 }
 
@@ -7704,8 +7720,7 @@ async fn mergecheck(a: &Ax, j: &mut Job) -> R<()> {
     let feedback = review(a, j, &mut report).await?;
     if !feedback.is_empty() { return drop(format!("Reviewer reprovou: {}", crate::sh::head(&feedback, 700))); }
 
-    let actual_head = ok(a, j, "git rev-parse HEAD", 60).await?;
-    let tree = ok(a, j, "git rev-parse HEAD^{tree}", 60).await?;
+    let (actual_head, tree) = ci_snapshot(a, j).await?;
     let fresh = ghj(&["api", &format!("repos/{}/pulls/{number}", j.repo)], 45).await.map_err(X::E)?;
     if actual_head != head || j.d["ci_tree"] != tree || fresh["head"]["sha"] != head || fresh["base"]["sha"] != base
         || fresh["state"] != "open" || fresh["draft"] != false {

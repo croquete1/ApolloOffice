@@ -2962,6 +2962,76 @@ open(os.path.join(d, "finished"), "w").write("0")
         assert_eq!(baseline_ci_cache(&cached, &baseline, command), Some((false, vec![])));
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn canonical_ci_guards_reject_replacements_and_dirty_tracked_state() {
+        let root = std::env::temp_dir().join(format!(
+            "apollo-ci-objects-{}",
+            hex::encode(rand::random::<[u8; 16]>())
+        ));
+        std::fs::create_dir(&root).unwrap();
+        let _cleanup = TempDirGuard::new(root.clone());
+        let run = |script: &str| {
+            std::process::Command::new("/bin/bash")
+                .args(["-c", script])
+                .current_dir(&root)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env_remove("GIT_DIR")
+                .env_remove("GIT_WORK_TREE")
+                .env_remove("GIT_INDEX_FILE")
+                .env_remove("GIT_CONFIG")
+                .env_remove("GIT_CONFIG_COUNT")
+                .env_remove("GIT_CONFIG_PARAMETERS")
+                .env_remove("GIT_NO_REPLACE_OBJECTS")
+                .env_remove("GIT_REPLACE_REF_BASE")
+                .output()
+                .unwrap()
+        };
+        let ok = |script: &str| {
+            let out = run(script);
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+            String::from_utf8(out.stdout).unwrap().trim().to_string()
+        };
+        let first = ok("git init -q && printf first > tracked && git add tracked && git -c user.name=Fixture -c user.email=fixture@example.invalid commit -qm first && git rev-parse HEAD");
+        let tree = ok("git rev-parse HEAD^{tree}");
+        let second = ok("printf second > tracked && git add tracked && git -c user.name=Fixture -c user.email=fixture@example.invalid commit -qm second && git rev-parse HEAD");
+        let other_tree = ok("git rev-parse HEAD^{tree}");
+        ok(&format!("git checkout -q --detach {first}"));
+        let snapshot = ci_snapshot_script();
+        assert_eq!(parse_ci_snapshot(&ok(&snapshot)).unwrap(), (first.clone(), tree.clone()));
+        let ci = |command: &str| {
+            run(&format!("{}{}", crate::sh::PRE, ci_run_script(root.to_str().unwrap(), command, "fixture")))
+        };
+        ok(&format!("git replace {first} {second}"));
+        assert_eq!(ok("git rev-parse HEAD"), first);
+        assert_eq!(ok("git rev-parse HEAD^{tree}"), other_tree);
+        assert_eq!(ok(&format!("{}git rev-parse HEAD^{{tree}}", crate::sh::PRE)), tree);
+        assert!(!run(&snapshot).status.success());
+        let blocked = ci("echo CI_STARTED");
+        assert!(!blocked.status.success());
+        assert!(!String::from_utf8_lossy(&blocked.stdout).contains("CI_STARTED"));
+        ok(&format!("git replace -d {first}"));
+        std::fs::write(root.join("tracked"), "dirty").unwrap();
+        let blocked = ci("echo CI_STARTED");
+        assert!(!blocked.status.success());
+        assert!(!String::from_utf8_lossy(&blocked.stdout).contains("CI_STARTED"));
+        std::fs::write(root.join("tracked"), "first").unwrap();
+        let replaced = ci(&format!("git replace {first} {second}"));
+        assert!(!replaced.status.success());
+        assert!(!String::from_utf8_lossy(&replaced.stdout).contains("[ci-exit:"));
+        ok(&format!("git replace -d {first}"));
+        let staged = ci("printf staged > tracked; git add tracked");
+        assert!(!staged.status.success());
+        assert!(!String::from_utf8_lossy(&staged.stdout).contains("[ci-exit:"));
+        ok(&format!("git reset -q --hard {first}"));
+        let valid = ci("echo CI_STARTED");
+        assert!(valid.status.success(), "{}", String::from_utf8_lossy(&valid.stderr));
+        let output = String::from_utf8(valid.stdout).unwrap();
+        assert!(output.contains("CI_STARTED"));
+        assert_eq!(ci_run_result(0, output, "fixture").0, 0);
+    }
+
     #[test]
     fn ci_snapshot_requires_exact_head_and_tree_across_attempts() {
         let head = "a".repeat(40);
