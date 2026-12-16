@@ -5382,44 +5382,128 @@ mod t {
     #[test]
     fn state_queue_summary_matches_detailed_blockers_without_listing() {
         let db = crate::db::Db::mem();
-        db.run("insert into rp(full,ci,on_,bud) values('o/off','true',0,0)", pa![]);
+        db.run(
+            "insert into rp(full,ci,on_,bud) values('o/off','true',0,0)",
+            pa![],
+        );
         let a = std::sync::Arc::new(crate::app::App::new(
             db,
             std::env::temp_dir(),
             1,
             "x".into(),
         ));
-        let oldest = a.db.jnew("o/off", 1, "fix", "old", "", "ready", "", json!({}), None, 0.0);
-        let cooling = a.db.jnew("o/off", 2, "fix", "cooling", "", "ready", "", json!({}), None, 0.0);
-        let assigned = a.db.jnew("o/off", 3, "fix", "assigned", "", "ready", "", json!({}), None, 0.0);
-        let pinned = a.db.jnew("o/off", 4, "fix", "pinned", "", "submit", "", json!({}), None, 0.0);
-        let settled = a.db.jnew("o/off", 0, "hunt", "settled", "", "ready", "", json!({"hunter_result":{}}), None, 0.0);
+        let oldest = a.db.jnew(
+            "o/off",
+            1,
+            "fix",
+            "old",
+            "",
+            "ready",
+            "",
+            json!({}),
+            None,
+            0.0,
+        );
+        let cooling = a.db.jnew(
+            "o/off",
+            2,
+            "fix",
+            "cooling",
+            "",
+            "ready",
+            "",
+            json!({}),
+            None,
+            0.0,
+        );
+        let assigned = a.db.jnew(
+            "o/off",
+            3,
+            "fix",
+            "assigned",
+            "",
+            "ready",
+            "",
+            json!({}),
+            None,
+            0.0,
+        );
+        let pinned = a.db.jnew(
+            "o/off",
+            4,
+            "fix",
+            "pinned",
+            "",
+            "submit",
+            "",
+            json!({}),
+            None,
+            0.0,
+        );
+        let settled = a.db.jnew(
+            "o/off",
+            0,
+            "hunt",
+            "settled",
+            "",
+            "ready",
+            "",
+            json!({"hunter_result":{}}),
+            None,
+            0.0,
+        );
         let created = crate::db::now() - 60_000;
         a.db.run("update jobs set t0=? where id=?", pa![created, oldest]);
         a.db.run("update jobs set t0=0 where id=?", pa![cooling]);
         a.db.set_job_schedule(cooling, None, &[oldest]).unwrap();
-        a.db.run("update job_schedule set retry_after=?,retry_reason='cooldown' where job=?", pa![crate::db::now()+600_000, cooling]);
+        a.db.run(
+            "update job_schedule set retry_after=?,retry_reason='cooldown' where job=?",
+            pa![crate::db::now() + 600_000, cooling],
+        );
         a.lk.lock().unwrap().insert(assigned);
         let detailed = crate::pipe::queue_explain(&a, 50).unwrap();
         let summary = crate::pipe::queue_summary(&a).unwrap();
         let diagnostics = state(&a)["ops"]["queue_diagnostics"].clone();
-        for key in ["unassigned_total", "eligible_total", "blocked_counts", "job_age_known"] {
+        for key in [
+            "unassigned_total",
+            "eligible_total",
+            "blocked_counts",
+            "job_age_known",
+        ] {
             assert_eq!(summary[key], detailed[key], "{key}");
             assert_eq!(diagnostics[key], detailed[key], "{key}");
         }
         assert_eq!(summary["unassigned_total"], 3);
         assert_eq!(summary["job_age_known"], 2);
-        assert_eq!(summary["oldest_unassigned_job_age_ms"], summary["generated_at"].as_i64().unwrap() - created);
+        assert_eq!(
+            summary["oldest_unassigned_job_age_ms"],
+            summary["generated_at"].as_i64().unwrap() - created
+        );
         assert_eq!(summary["blocked_counts"]["retry_cooldown"], 1);
         assert_eq!(summary["blocked_counts"]["dependencies_pending"], 1);
         assert_eq!(summary["blocked_counts"]["repository_disabled"], 2);
         assert!(summary.get("jobs").is_none());
         assert!(summary.get("next").is_none());
         assert_eq!(detailed["reconciling_hunter_results"], 1);
-        assert!(detailed["jobs"].as_array().unwrap().iter().any(|j| j["id"] == pinned));
-        assert!(detailed["jobs"].as_array().unwrap().iter().all(|j| j["id"] != settled));
+        assert!(detailed["jobs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|j| j["id"] == pinned));
+        assert!(detailed["jobs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|j| j["id"] != settled));
         // Both views must still fail closed on unreadable job metadata.
-        a.db.0.lock().unwrap().execute("update jobs set d=? where id=?", rusqlite::params!["{bad", oldest]).unwrap();
+        a.db.0
+            .lock()
+            .unwrap()
+            .execute(
+                "update jobs set d=? where id=?",
+                rusqlite::params!["{bad", oldest],
+            )
+            .unwrap();
         assert!(crate::pipe::queue_summary(&a).is_err());
         assert!(crate::pipe::queue_explain(&a, 50).is_err());
     }
