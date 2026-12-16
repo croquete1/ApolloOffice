@@ -503,7 +503,8 @@ if __name__ == "__main__":
     binary = Path(sys.argv[1]).resolve(strict=True)
     # Each scenario owns a disposable HOME, DB, CLI and daemon process.
     # Preserve its restart order; bound parallelism across independent cases.
-    with ThreadPoolExecutor(max_workers=2) as pool:
+    from ci_scenario_workers import scenario_workers
+    with ThreadPoolExecutor(max_workers=scenario_workers()) as pool:
         futures = [
             pool.submit(scenario, binary, "cc", "codex"),
             pool.submit(scenario, binary, "codex", "cc"),
