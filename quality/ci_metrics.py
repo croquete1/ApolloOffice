@@ -3,6 +3,7 @@ import argparse
 from collections import Counter, defaultdict
 from datetime import datetime
 import json
+import math
 from pathlib import Path
 import re
 from statistics import median
@@ -42,6 +43,27 @@ CONCLUSIONS = {"action_required", "cancelled", "failure", "neutral", "skipped",
 def require(condition, message):
     if not condition:
         raise ValueError(message)
+
+
+def decode_json(raw):
+    """Reject ambiguous objects and non-finite numeric input before inspection."""
+    def unique_object(pairs):
+        result = {}
+        for key, value in pairs:
+            require(key not in result, "duplicate CI JSON key")
+            result[key] = value
+        return result
+
+    def finite_float(value):
+        number = float(value)
+        require(math.isfinite(number), "non-finite CI JSON number")
+        return number
+
+    def invalid_constant(value):
+        raise ValueError("non-finite CI JSON constant: " + value)
+
+    return json.loads(raw, object_pairs_hook=unique_object, parse_float=finite_float,
+                      parse_constant=invalid_constant)
 
 
 def repo_identity(value):
@@ -190,18 +212,23 @@ def summarize(records):
     for run in runs:
         outcomes[run["event"]][run["outcome"]] += 1
         if run["outcome"] == "success":
-            groups[(run["event"], run["layout"], run["perf"], run["windows_rustfmt"], run["exact_checkout"])].append(run)
+            # The API step name cannot prove which A/B scenario was selected.
+            # Do not pool optional benchmarks without immutable scenario evidence.
+            benchmark_id = run["id"] if run["perf"] else 0
+            groups[(run["event"], run["layout"], run["perf"], run["windows_rustfmt"],
+                    run["exact_checkout"], benchmark_id)].append(run)
     rates = {}
     for event, counts in sorted(outcomes.items()):
         denominator = sum(n for k, n in counts.items() if k not in {"pending", "cancelled"})
         rates[event] = {"outcomes": dict(counts), "completed_not_cancelled": denominator,
                         "success_fraction": counts["success"] / denominator if denominator else None}
-    return {"scope": "selected first attempts; not repository-wide; cancellations separate; job wall time excludes queue; matrix wall spans first job start to last job end (including any stagger between starts); gate medians are not additive critical-path estimates; PR SHA is source identity, not merge checkout; coverage describes observed steps, not an authenticated workflow revision; groups do not control runner or toolchain differences",
+    return {"scope": "selected first attempts; not repository-wide; cancellations separate; job wall time excludes queue; matrix wall spans first job start to last job end (including any stagger between starts); gate medians are not additive critical-path estimates; PR SHA is source identity, not merge checkout; coverage describes observed steps, not an authenticated workflow revision; optional benchmark runs are reported separately because the scenario is not proven; groups do not control runner or toolchain differences",
             "repository": runs[0]["repository"],
             "first_attempts": rates,
             "successful_groups": [
                 {"event": event, "process_layout": layout, "optional_benchmark": perf,
                  "windows_rustfmt": windows_fmt, "exact_checkout": exact_checkout,
+                 "benchmark_run_id": benchmark_id or None,
                  "count": len(rows), "run_ids": [r["id"] for r in rows],
                  **{key: median(r[key] for r in rows) for key in
                     ("ubuntu_seconds", "windows_seconds", "process_seconds", "matrix_wall_seconds")},
@@ -209,7 +236,7 @@ def summarize(records):
                      platform: {gate: median(r["gate_seconds"][platform][gate] for r in rows)
                                 for gate in rows[0]["gate_seconds"][platform]}
                      for platform in ("ubuntu", "windows")}}
-                for (event, layout, perf, windows_fmt, exact_checkout), rows in sorted(groups.items())],
+                for (event, layout, perf, windows_fmt, exact_checkout, benchmark_id), rows in sorted(groups.items())],
             "runs": runs}
 
 
@@ -222,7 +249,7 @@ def collect(repo, ids):
         result = subprocess.run(["gh", "api", "--hostname", "github.com", path], capture_output=True, check=False, timeout=30)
         require(result.returncode == 0, "GitHub CI evidence request failed")
         require(len(result.stdout) <= 4 * 1024 * 1024, "CI evidence exceeds size limit")
-        return json.loads(result.stdout)
+        return decode_json(result.stdout)
     records = []
     for rid in ids:
         path = f"repos/{repo}/actions/runs/{rid}/attempts/1"
@@ -246,7 +273,7 @@ def main():
             with args.input.open("rb") as stream:
                 raw = stream.read(64 * 1024 * 1024 + 1)
             require(len(raw) <= 64 * 1024 * 1024, "input too large")
-            records = json.loads(raw)
+            records = decode_json(raw)
         else:
             records = collect(args.repo, args.run)
         print(json.dumps(summarize(records), indent=2, allow_nan=False))

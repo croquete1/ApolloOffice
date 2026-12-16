@@ -2,11 +2,13 @@
 import copy
 from datetime import datetime, timedelta, timezone
 import json
+import tempfile
+from pathlib import Path
 import subprocess
 import unittest
 from unittest.mock import patch
 
-from ci_metrics import CHECKOUT, COMMON, LINUX, MATRIX, PARALLEL, PERF, SERIAL, collect, summarize
+from ci_metrics import CHECKOUT, COMMON, LINUX, MATRIX, PARALLEL, PERF, SERIAL, collect, decode_json, summarize
 
 
 def fixture(rid=1, event="push", layout="serial", perf=False, outcome="success"):
@@ -52,6 +54,49 @@ class CiMetricsTests(unittest.TestCase):
         self.assertEqual(serial["count"], 2)
         self.assertEqual(serial["ubuntu_seconds"], 310)
         self.assertEqual(serial["process_seconds"], 70)
+
+    def test_unknown_benchmark_scenarios_are_never_pooled(self):
+        one = fixture(1, event="pull_request", perf=True)
+        two = fixture(2, event="pull_request", perf=True)
+        two["jobs"]["jobs"][0]["completed_at"] = "2026-12-16T09:10:00Z"
+        three = fixture(3, event="pull_request")
+        four = fixture(4, event="pull_request")
+        groups = summarize([one, two, three, four])["successful_groups"]
+        by_id = {g["benchmark_run_id"]: g for g in groups}
+        self.assertEqual(set(by_id), {None, 1, 2})
+        self.assertEqual(by_id[1]["ubuntu_seconds"], 300)
+        self.assertEqual(by_id[2]["ubuntu_seconds"], 600)
+        self.assertEqual(by_id[None]["run_ids"], [3, 4])
+
+    def test_json_rejects_duplicate_and_nonfinite_values(self):
+        for raw in (b'{"id":1,"id":2}', b'{"a":{"x":1,"x":2}}',
+                    b'{"x":NaN}', b'{"x":Infinity}', b'{"x":-Infinity}',
+                    b'{"x":1e309}'):
+            with self.subTest(raw=raw), self.assertRaises(ValueError):
+                decode_json(raw)
+        self.assertEqual(decode_json(b'{"x":1.5,"y":[true,null]}'),
+                         {"x": 1.5, "y": [True, None]})
+
+    @patch("ci_metrics.subprocess.run")
+    def test_transport_refuses_ambiguous_evidence_before_jobs(self, run):
+        raw = json.dumps(fixture()["run"]).encode()
+        raw = raw[:-1] + b', "id": 1}'
+        run.return_value = subprocess.CompletedProcess([], 0, stdout=raw, stderr=b"")
+        with self.assertRaises(ValueError):
+            collect("owner/repo", [1])
+        self.assertEqual(run.call_count, 1)
+
+    def test_offline_cli_rejects_ambiguous_evidence(self):
+        raw = json.dumps([fixture()])
+        raw = raw.replace('"id": 1,', '"id": 1, "id": 1,', 1)
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "evidence.json"
+            path.write_text(raw, encoding="utf-8")
+            from ci_metrics import main
+            with patch("sys.argv", ["ci_metrics.py", "--input", str(path)]), \
+                    patch("sys.stderr"), self.assertRaises(SystemExit) as caught:
+                main()
+            self.assertEqual(caught.exception.code, 1)
 
     def test_windows_rustfmt_coverage_is_not_pooled(self):
         missing = fixture(1, layout="parallel")
