@@ -91,7 +91,8 @@ fn capacity(profile: &str, configured: i64, telemetry: &Value, at: i64) -> (i64,
     }
     // Optional sensors may be absent on supported hosts. An explicitly
     // malformed observation is different: do not infer full headroom from it.
-    if (!telemetry["disk"].is_null() && disk.is_none())
+    if telemetry["pressure_invalid"] == true
+        || (!telemetry["disk"].is_null() && disk.is_none())
         || (!telemetry["temp"].is_null() && cpu_temp.is_none())
     {
         return (nominal.min(1), "telemetry_invalid");
@@ -290,10 +291,46 @@ mod tests {
             assert_eq!(status(&a)["hosts"][0]["reason"], reason);
         }
 
+        // Exercise the real transport parser, not only manually constructed
+        // JSON. Invalid optional readings previously disappeared before the
+        // admission gate could distinguish them from unsupported sensors.
+        for (reading, expected, reason) in [
+            ("temp invalid", 1, "telemetry_invalid"),
+            ("temp 60 70", 1, "telemetry_invalid"),
+            ("disk 100", 1, "telemetry_invalid"),
+            ("disk NaN 20", 1, "telemetry_invalid"),
+            ("gpu 0,8192,1024,60,10\ngpu 0,8192,2048,70,20", 1, "telemetry_invalid"),
+            ("gpu 0,8192,1024,60,10\ngpu 0,8192,2048,96,20", 0, "critical_pressure"),
+            ("gpu 0,8192,2048,96,20\ngpu 0,8192,1024,60,10", 0, "critical_pressure"),
+            ("temp invalid\ndisk 100 0", 0, "disk_critical"),
+        ] {
+            let sample = crate::net::hw(&format!("cpu 8\nload 0\nmem 16000 8000\n{reading}"));
+            a.lv.lock().unwrap().hst.insert("local".into(), sample);
+            assert_eq!(host_capacity(&a, "local", 4), (expected, reason));
+            assert_eq!(ci_capacity(&a, "local", 4, true), expected);
+            assert_eq!(ci_capacity(&a, "local", 4, false), 1);
+            assert!(!crate::pipe::admit(&a, "o/c", "local", third), "{reading}");
+            assert_eq!(*a.act.lock().unwrap(), running);
+            assert_eq!(*a.lk.lock().unwrap(), locked);
+            assert_eq!(a.db.jg(third).unwrap().st, "ready");
+            assert_eq!(
+                a.db.n(
+                    "select count(*) from job_schedule where job=? and admitted_at>0",
+                    crate::pa![third]
+                ),
+                0
+            );
+            let diagnostic = status(&a);
+            assert_eq!(diagnostic["hosts"][0]["effective_lanes"], expected);
+            assert_eq!(diagnostic["hosts"][0]["effective_ci"], expected);
+            assert_eq!(diagnostic["hosts"][0]["reason"], reason);
+        }
+
         // Recovery uses the same scheduler admission path, without restart.
+        // Unsupported optional sensors remain legitimate, unlike bad data.
         a.lv.lock().unwrap().hst.insert(
             "local".into(),
-            json!({"t":crate::db::now(),"cpu":8,"load":0,"mem":[16000,8000],"temp":60}),
+            crate::net::hw("cpu 8\nload 0\nmem 16000 8000"),
         );
         assert!(crate::pipe::admit(&a, "o/c", "local", third));
         assert_eq!(a.act.lock().unwrap().len(), 3);

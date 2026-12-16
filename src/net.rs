@@ -14,16 +14,41 @@ if command -v nvidia-smi >/dev/null 2>&1 && command -v timeout >/dev/null 2>&1; 
     timeout 5s nvidia-smi --query-gpu=index,memory.total,memory.used,temperature.gpu,utilization.gpu --format=csv,noheader,nounits 2>/dev/null | awk 'NR<=16 {print "gpu " $0}'
 fi"#;
 
-fn hw(o: &str) -> serde_json::Value {
+pub(crate) fn hw(o: &str) -> serde_json::Value {
     let mut v = serde_json::json!({"t": now()});
-    let mut gpus = Vec::new();
-    let mut gpu_ids = std::collections::HashSet::new();
+    let mut gpus: Vec<serde_json::Value> = Vec::new();
+    let mut gpu_ids: HashMap<u64, usize> = HashMap::new();
     let mut numeric_keys = std::collections::HashSet::new();
+    let mut pressure_invalid = false;
     for l in o.lines() {
         let (k, x) = l.split_once(' ').unwrap_or((l, ""));
         if k == "gpu" {
             if let Some(gpu) = gpu_sample(x) {
-                if gpu_ids.insert(gpu["index"].as_u64().unwrap_or(u64::MAX)) {
+                let Some(index) = gpu["index"].as_u64() else {
+                    continue;
+                };
+                if let Some(&i) = gpu_ids.get(&index) {
+                    let previous = &mut gpus[i];
+                    if *previous != gpu {
+                        // Conflicting rows are not independent devices. Keep
+                        // the strongest thermal warning, not arbitrary VRAM
+                        // or utilization evidence from the first row.
+                        pressure_invalid = true;
+                        let hottest = previous["temperature_c"]
+                            .as_f64()
+                            .into_iter()
+                            .chain(gpu["temperature_c"].as_f64())
+                            .reduce(f64::max);
+                        *previous = serde_json::json!({
+                            "index": index,
+                            "temperature_c": hottest,
+                            "vram_total_mib": null,
+                            "vram_used_mib": null,
+                            "utilization_percent": null
+                        });
+                    }
+                } else {
+                    gpu_ids.insert(index, gpus.len());
                     gpus.push(gpu);
                 }
             }
@@ -33,24 +58,35 @@ fn hw(o: &str) -> serde_json::Value {
             v[k] = serde_json::json!(x.trim());
             continue;
         }
-        if matches!(k, "cpu" | "load" | "temp" | "mem" | "disk") && !numeric_keys.insert(k) {
+        let expected = match k {
+            "cpu" | "load" | "temp" => 1,
+            "mem" | "disk" => 2,
+            _ => continue,
+        };
+        if !numeric_keys.insert(k) {
             return serde_json::json!({"t":null});
         }
-        let Ok(ns) = x
+        let parsed = x
             .split_whitespace()
             .map(str::parse::<f64>)
-            .collect::<Result<Vec<_>, _>>()
-        else {
-            continue;
-        };
-        if !ns.iter().all(|n| n.is_finite()) {
-            continue;
-        }
-        match k {
-            "cpu" | "load" | "temp" if ns.len() == 1 => v[k] = serde_json::json!(ns[0]),
-            "mem" | "disk" if ns.len() == 2 => v[k] = serde_json::json!(ns),
+            .collect::<Result<Vec<_>, _>>();
+        match parsed {
+            Ok(ns) if ns.len() == expected && ns.iter().all(|n| n.is_finite()) => {
+                v[k] = if expected == 1 {
+                    serde_json::json!(ns[0])
+                } else {
+                    serde_json::json!(ns)
+                };
+            }
+            // An optional sensor that did report malformed data is not the
+            // same as an absent sensor. Preserve this distinction without
+            // exposing bogus numeric values to existing dashboard consumers.
+            _ if matches!(k, "temp" | "disk") => pressure_invalid = true,
             _ => {}
         }
+    }
+    if pressure_invalid {
+        v["pressure_invalid"] = serde_json::json!(true);
     }
     if !gpus.is_empty() {
         v["gpu"] = serde_json::json!(gpus);
@@ -1168,15 +1204,48 @@ mod gpu_telemetry_tests {
         for key in ["cpu", "load", "temp", "mem", "disk"] {
             assert!(v[key].is_null());
         }
+        assert_eq!(v["pressure_invalid"], true);
         let valid = hw("cpu 8\nload 1.5\nmem 16000 8000");
+        assert!(valid["pressure_invalid"].is_null());
         assert_eq!(valid["cpu"], 8.0);
         assert_eq!(valid["load"], 1.5);
         assert_eq!(valid["mem"][1], 8000.0);
     }
 
     #[test]
+    fn malformed_optional_pressure_is_distinct_from_absence() {
+        for reading in ["temp bad", "temp 50 90", "temp NaN", "disk", "disk 100", "disk inf 20"] {
+            let sample = hw(&format!("cpu 8\nload 1\nmem 16000 8000\n{reading}"));
+            assert_eq!(sample["pressure_invalid"], true, "{reading}");
+            assert_eq!(sample["cpu"], 8.0);
+            assert!(sample["temp"].is_null());
+            assert!(sample["disk"].is_null());
+        }
+        let sample = hw("cpu 8\nload 1\nmem 16000 8000");
+        assert!(sample["pressure_invalid"].is_null());
+    }
+
+    #[test]
+    fn conflicting_gpu_rows_preserve_highest_temperature_without_false_vram() {
+        let cool = "gpu 0,8192,1024,55,23";
+        let hot = "gpu 0,8192,4096,96,99";
+        for (first, second) in [(cool, hot), (hot, cool)] {
+            let sample = hw(&format!("cpu 8\n{first}\n{second}\ngpu 1,16384,8192,60,99"));
+            assert_eq!(sample["pressure_invalid"], true);
+            let gpu = sample["gpu"].as_array().unwrap();
+            assert_eq!(gpu.len(), 2);
+            assert_eq!(gpu[0]["temperature_c"], 96.0);
+            assert!(gpu[0]["vram_total_mib"].is_null());
+            assert!(gpu[0]["vram_used_mib"].is_null());
+            assert!(gpu[0]["utilization_percent"].is_null());
+            assert_eq!(gpu[1]["vram_used_mib"], 8192);
+        }
+    }
+
+    #[test]
     fn gpu_metrics_are_optional_bounded_and_per_device() {
-        let v = hw("cpu 8\ngpu 0,8192,1024,55,23\ngpu 1,16384,8192,N/A,99\ngpu 0,8192,4096,70,100");
+        let v = hw("cpu 8\ngpu 0,8192,1024,55,23\ngpu 1,16384,8192,N/A,99\ngpu 0,8192,1024,55,23");
+        assert!(v["pressure_invalid"].is_null());
         let gpu = v["gpu"].as_array().unwrap();
         assert_eq!(gpu.len(), 2);
         assert_eq!(gpu[0]["vram_used_mib"], 1024);
