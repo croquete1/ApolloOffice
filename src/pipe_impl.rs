@@ -2242,6 +2242,13 @@ fn ci_run_script(directory: &str, command: &str, nonce: &str) -> String {
 
 async fn cirun(a: &Ax, j: &Job, c: &str) -> (i32, String) {
     let id = j.id;
+    struct CiLogGuard(Ax, i64);
+    impl Drop for CiLogGuard {
+        fn drop(&mut self) {
+            self.0.lv.lock().unwrap().cil.remove(&self.1);
+        }
+    }
+    let _log_guard = CiLogGuard(a.clone(), id);
     let ax = a.clone();
     let ln = move |l: &str| {
         if !l.trim().is_empty() {
@@ -2255,7 +2262,6 @@ async fn cirun(a: &Ax, j: &Job, c: &str) -> (i32, String) {
     let nonce = hex::encode(rand::random::<[u8; 16]>());
     let script = ci_run_script(&dir(a, j), c, &nonce);
     let r = crate::sh::hxl_repo(a, &j.h(), &j.repo, &script, CIT + 120, Some(&ln)).await;
-    a.lv.lock().unwrap().cil.remove(&id);
     ci_run_result(r.c, r.o, &nonce)
 }
 
