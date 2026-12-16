@@ -20,11 +20,34 @@ SERIAL = (
     "Scheduler cancellation restart acceptance (isolated network)",
     "Provider failover process acceptance (isolated network)",
 )
+COMMON = (
+    "Control Room frontend tests (Node.js)",
+    "Read pinned development toolchain",
+    "Confirm development toolchain",
+    "Rust tests (bounded execution)",
+)
+LINUX = (
+    "Rustfmt", "Independent acceptance and optional adapter tests",
+    "Dependency advisories (RustSec)", "Clippy", "Release build",
+    "Control Room browser smoke test (Chromium)", "Upload Control Room visual reference",
+    "Real Docker worker lifecycle (isolated hosted runner)",
+    "Real SSH worker transport (isolated loopback)",
+)
+CHECKOUT = "Confirm exact CI checkout"
+STATUSES = {"queued", "in_progress", "completed", "requested", "waiting", "pending"}
+CONCLUSIONS = {"action_required", "cancelled", "failure", "neutral", "skipped",
+               "stale", "startup_failure", "success", "timed_out"}
 
 
 def require(condition, message):
     if not condition:
         raise ValueError(message)
+
+
+def repo_identity(value):
+    require(isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", value)
+            and all(part not in {".", ".."} for part in value.split("/")), "invalid repository")
+    return value.lower()
 
 
 def instant(value):
@@ -38,43 +61,67 @@ def duration(row):
     return elapsed
 
 
+def outcome_of(row):
+    status, conclusion = row["status"], row["conclusion"]
+    require(isinstance(status, str) and status in STATUSES, "unknown status")
+    if status == "completed":
+        require(isinstance(conclusion, str) and conclusion in CONCLUSIONS, "unknown completed conclusion")
+        return conclusion
+    require(conclusion is None, "unfinished evidence has a conclusion")
+    return "pending"
+
+
+def step_inventory(job):
+    steps = {}
+    require(isinstance(job["steps"], list), "invalid step inventory")
+    for step in job["steps"]:
+        name = step["name"]
+        require(isinstance(name, str) and name and name not in steps, "invalid or duplicate step name")
+        steps[name] = step
+    return steps
+
+
+def successful_steps(job, steps, required):
+    begin, end = instant(job["started_at"]), instant(job["completed_at"])
+    for name in required:
+        require(name in steps and outcome_of(steps[name]) == "success", "missing or unsuccessful gate: " + name)
+        step = steps[name]
+        require(begin <= instant(step["started_at"]) <= instant(step["completed_at"]) <= end,
+                "step outside job duration: " + name)
+
+
 def inspect_run(record):
     run, payload = record["run"], record["jobs"]
     rid, sha, event = run["id"], run["head_sha"], run["event"]
+    repository = repo_identity(run["repository"]["full_name"])
     require(type(rid) is int and rid > 0 and isinstance(sha, str)
             and re.fullmatch(r"[0-9a-f]{40}", sha), "invalid run identity")
     require(type(run["run_attempt"]) is int and run["run_attempt"] == 1 and run["path"] == ".github/workflows/ci.yml"
             and event in {"push", "pull_request"}, "not an Apollo CI first attempt")
     rows = payload["jobs"]
-    require(isinstance(rows, list) and payload["total_count"] == len(rows) <= 2,
-            "incomplete or unexpected matrix inventory")
+    require(isinstance(rows, list) and type(payload["total_count"]) is int
+            and payload["total_count"] == len(rows) <= 2, "incomplete or unexpected matrix inventory")
     jobs = {}
     for job in rows:
         name = job["name"]
         require(name in MATRIX and name not in jobs, "unexpected or duplicate job")
-        require(job["run_id"] == rid and job["run_attempt"] == 1 and job["head_sha"] == sha,
+        require(type(job["run_id"]) is int and job["run_id"] == rid
+                and type(job["run_attempt"]) is int and job["run_attempt"] == 1 and job["head_sha"] == sha,
                 "job identity differs from run attempt")
+        outcome_of(job)
         jobs[name] = job
-    result = {"id": rid, "sha": sha, "event": event, "outcome": "pending"}
-    require(run["status"] in {"queued", "in_progress", "completed", "requested", "waiting", "pending"},
-            "unknown run status")
-    if run["status"] != "completed":
-        return result
-    outcome = run["conclusion"]
-    require(isinstance(outcome, str) and outcome, "completed run has no conclusion")
-    result["outcome"] = outcome
+    outcome = outcome_of(run)
+    result = {"id": rid, "sha": sha, "event": event, "repository": repository, "outcome": outcome}
     if outcome != "success":
         return result
-    require(set(jobs) == MATRIX and all(j["status"] == "completed" and j["conclusion"] == "success"
-                                        for j in jobs.values()), "successful run lacks two successful jobs")
-    linux = jobs["test (ubuntu-latest)"]
-    steps = {}
-    for step in linux["steps"]:
-        name = step["name"]
-        require(name not in steps, "duplicate Linux step name")
-        steps[name] = step
-    require(PERF in steps and steps[PERF]["conclusion"] in {"success", "skipped"},
+    require(set(jobs) == MATRIX and all(outcome_of(j) == "success" for j in jobs.values()),
+            "successful run lacks two successful jobs")
+    linux, windows = jobs["test (ubuntu-latest)"], jobs["test (windows-latest)"]
+    steps, windows_steps = step_inventory(linux), step_inventory(windows)
+    require(PERF in steps and outcome_of(steps[PERF]) in {"success", "skipped"},
             "unknown optional benchmark coverage")
+    perf = steps[PERF]["conclusion"] == "success"
+    require(event == "pull_request" or not perf, "optional benchmark on unexpected event")
     if PARALLEL in steps:
         require(not any(name in steps for name in SERIAL), "mixed process gate layout")
         process = (PARALLEL,)
@@ -82,19 +129,23 @@ def inspect_run(record):
     else:
         process = SERIAL
         layout = "serial"
-    require(all(name in steps and steps[name]["status"] == "completed"
-                and steps[name]["conclusion"] == "success" for name in process),
-            "missing or unsuccessful process acceptance")
-    result.update(layout=layout, perf=steps[PERF]["conclusion"] == "success",
-                  ubuntu_seconds=duration(linux), windows_seconds=duration(jobs["test (windows-latest)"]),
+    checkout = (CHECKOUT,) if layout == "parallel" or CHECKOUT in steps or CHECKOUT in windows_steps else ()
+    successful_steps(linux, steps, COMMON + LINUX + process + checkout + ((PERF,) if perf else ()))
+    successful_steps(windows, windows_steps, COMMON + checkout)
+    intervals = sorted((instant(steps[name]["started_at"]), instant(steps[name]["completed_at"])) for name in process)
+    require(all(left[1] <= right[0] for left, right in zip(intervals, intervals[1:])),
+            "overlapping serial process gates")
+    result.update(layout=layout, perf=perf,
+                  ubuntu_seconds=duration(linux), windows_seconds=duration(windows),
                   process_seconds=sum(duration(steps[name]) for name in process))
     return result
 
 
 def summarize(records):
-    require(0 < len(records) <= 200, "select 1 to 200 explicit CI runs")
+    require(isinstance(records, list) and 0 < len(records) <= 200, "select 1 to 200 explicit CI runs")
     runs = [inspect_run(record) for record in records]
     require(len({r["id"] for r in runs}) == len(runs), "duplicate run IDs")
+    require(len({r["repository"] for r in runs}) == 1, "mixed repositories")
     outcomes = defaultdict(Counter)
     groups = defaultdict(list)
     for run in runs:
@@ -107,6 +158,7 @@ def summarize(records):
         rates[event] = {"outcomes": dict(counts), "completed_not_cancelled": denominator,
                         "success_fraction": counts["success"] / denominator if denominator else None}
     return {"scope": "selected first attempts; not repository-wide; cancellations separate; job wall time excludes queue; PR SHA is source identity, not merge checkout; groups do not control runner or toolchain differences",
+            "repository": runs[0]["repository"],
             "first_attempts": rates,
             "successful_groups": [
                 {"event": event, "process_layout": layout, "optional_benchmark": perf,
@@ -118,9 +170,9 @@ def summarize(records):
 
 
 def collect(repo, ids):
-    require(re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo), "invalid repository")
-    require(0 < len(ids) <= 200 and len(set(ids)) == len(ids) and all(i > 0 for i in ids),
-            "invalid run selection")
+    repository = repo_identity(repo)
+    require(0 < len(ids) <= 200 and len(set(ids)) == len(ids)
+            and all(type(i) is int and i > 0 for i in ids), "invalid run selection")
     def fetch(path):
         # Read only; never print gh stderr, which can contain account context.
         result = subprocess.run(["gh", "api", "--hostname", "github.com", path], capture_output=True, check=False, timeout=30)
@@ -131,7 +183,7 @@ def collect(repo, ids):
     for rid in ids:
         path = f"repos/{repo}/actions/runs/{rid}/attempts/1"
         run = fetch(path)
-        require(run["id"] == rid and run["repository"]["full_name"].lower() == repo.lower(),
+        require(type(run["id"]) is int and run["id"] == rid and repo_identity(run["repository"]["full_name"]) == repository,
                 "response does not identify requested run and repository")
         records.append({"run": run, "jobs": fetch(path + "/jobs?per_page=100")})
     return records

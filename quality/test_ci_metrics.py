@@ -1,11 +1,12 @@
 """Regression tests for the CI evidence reader and grouping rules."""
 import copy
+from datetime import datetime, timedelta, timezone
 import json
 import subprocess
 import unittest
 from unittest.mock import patch
 
-from ci_metrics import MATRIX, PARALLEL, PERF, SERIAL, collect, summarize
+from ci_metrics import CHECKOUT, COMMON, LINUX, MATRIX, PARALLEL, PERF, SERIAL, collect, summarize
 
 
 def fixture(rid=1, event="push", layout="serial", perf=False, outcome="success"):
@@ -13,14 +14,22 @@ def fixture(rid=1, event="push", layout="serial", perf=False, outcome="success")
     run = {"id": rid, "head_sha": sha, "event": event, "run_attempt": 1,
            "path": ".github/workflows/ci.yml", "status": "completed", "conclusion": outcome,
            "repository": {"full_name": "owner/repo"}}
-    times = {"started_at": "2026-12-16T09:00:00Z", "completed_at": "2026-12-16T09:00:10Z"}
-    def step(name, conclusion="success"):
-        return {"name": name, "status": "completed", "conclusion": conclusion, **times}
-    steps = [step(name) for name in ((PARALLEL,) if layout == "parallel" else SERIAL)]
-    steps.append(step(PERF, "success" if perf else "skipped"))
+    start = datetime(2026, 12, 16, 9, tzinfo=timezone.utc)
+    def stamp(seconds):
+        return (start + timedelta(seconds=seconds)).isoformat().replace("+00:00", "Z")
+    def times(a, b):
+        return {"started_at": stamp(a), "completed_at": stamp(b)}
+    def step(name, i, conclusion="success"):
+        return {"name": name, "status": "completed", "conclusion": conclusion, **times(i * 10, (i + 1) * 10)}
+    checkout = (CHECKOUT,) if layout == "parallel" else ()
+    linux_names = COMMON + LINUX + ((PARALLEL,) if layout == "parallel" else SERIAL) + checkout
+    linux = [step(name, i) for i, name in enumerate(linux_names)]
+    linux.append(step(PERF, len(linux), "success" if perf else "skipped"))
+    windows = [step(name, i) for i, name in enumerate(COMMON + checkout)]
     jobs = [{"name": name, "run_id": rid, "run_attempt": 1, "head_sha": sha,
-             "status": "completed", "conclusion": outcome, **times,
-             "steps": steps if name == "test (ubuntu-latest)" else []} for name in sorted(MATRIX)]
+             "status": "completed" if outcome is not None else "in_progress", "conclusion": outcome,
+             **times(0, 300 if name == "test (ubuntu-latest)" else 100),
+             "steps": linux if name == "test (ubuntu-latest)" else windows} for name in sorted(MATRIX)]
     return {"run": run, "jobs": {"total_count": len(jobs), "jobs": jobs}}
 
 
@@ -28,13 +37,13 @@ class CiMetricsTests(unittest.TestCase):
     def test_separates_event_layout_and_optional_workload(self):
         records = [fixture(1), fixture(2), fixture(3, layout="parallel"),
                    fixture(4, event="pull_request"), fixture(5, event="pull_request", perf=True)]
-        records[1]["jobs"]["jobs"][0]["completed_at"] = "2026-12-16T09:00:30Z"
+        records[1]["jobs"]["jobs"][0]["completed_at"] = "2026-12-16T09:05:20Z"
         result = summarize(records)
         groups = result["successful_groups"]
         self.assertEqual(len(groups), 4)
         serial = next(g for g in groups if g["event"] == "push" and g["process_layout"] == "serial")
         self.assertEqual(serial["count"], 2)
-        self.assertEqual(serial["ubuntu_seconds"], 20)
+        self.assertEqual(serial["ubuntu_seconds"], 310)
         self.assertEqual(serial["process_seconds"], 70)
 
     def test_first_pass_excludes_pending_and_cancelled_but_not_failure(self):
@@ -65,6 +74,54 @@ class CiMetricsTests(unittest.TestCase):
                 elif change == "pagination": record["jobs"]["total_count"] = 3
                 with self.assertRaises(ValueError):
                     summarize([record, copy.deepcopy(record)] if change == "duplicate_run" else [record])
+
+    def test_every_required_gate_on_each_platform_is_mandatory(self):
+        for layout in ("serial", "parallel"):
+            for index in (0, 1):
+                names = [s["name"] for s in fixture(layout=layout)["jobs"]["jobs"][index]["steps"] if s["name"] != PERF]
+                for name in names:
+                    with self.subTest(layout=layout, platform=index, gate=name):
+                        record = fixture(layout=layout)
+                        steps = record["jobs"]["jobs"][index]["steps"]
+                        step = next(s for s in steps if s["name"] == name)
+                        step["conclusion"] = "skipped"
+                        with self.assertRaises(ValueError):
+                            summarize([record])
+                        steps.remove(step)
+                        with self.assertRaises(ValueError):
+                            summarize([record])
+
+    def test_rejects_contradictory_outcomes_and_times(self):
+        for change in ("unknown_conclusion", "pending_success", "job_unknown", "bool_attempt", "bool_id",
+                       "duplicate_windows_step", "outside_job", "overlap", "push_perf", "perf_not_completed"):
+            with self.subTest(change=change):
+                record = fixture()
+                run = record["run"]
+                linux, windows = record["jobs"]["jobs"]
+                if change == "unknown_conclusion": run["conclusion"] = "typo"
+                elif change == "pending_success": run["status"] = "in_progress"
+                elif change == "job_unknown": windows["status"] = "invalid"
+                elif change == "bool_attempt": windows["run_attempt"] = True
+                elif change == "bool_id": windows["run_id"] = True
+                elif change == "duplicate_windows_step": windows["steps"].append(copy.deepcopy(windows["steps"][0]))
+                elif change == "outside_job": linux["steps"][0]["started_at"] = "2026-12-16T08:59:59Z"
+                elif change == "overlap":
+                    first, second = [next(s for s in linux["steps"] if s["name"] == name) for name in SERIAL[:2]]
+                    second["started_at"] = first["started_at"]
+                elif change == "push_perf": linux["steps"][-1]["conclusion"] = "success"
+                elif change == "perf_not_completed": linux["steps"][-1]["status"] = "in_progress"
+                with self.assertRaises(ValueError):
+                    summarize([record])
+
+    def test_rejects_mixed_repositories_but_accepts_case_variants(self):
+        one, two = fixture(), fixture(2)
+        two["run"]["repository"]["full_name"] = "OWNER/Repo"
+        self.assertEqual(summarize([one, two])["repository"], "owner/repo")
+        two["run"]["repository"]["full_name"] = "other/repo"
+        with self.assertRaises(ValueError):
+            summarize([one, two])
+        with self.assertRaises(ValueError):
+            collect("../repo", [1])
 
     @patch("ci_metrics.subprocess.run")
     def test_collect_uses_exact_first_attempt_and_refuses_wrong_repository(self, run):

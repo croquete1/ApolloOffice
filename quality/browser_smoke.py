@@ -7,11 +7,13 @@ import json
 import os
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
 import threading
 import time
+import zlib
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
@@ -466,17 +468,52 @@ def choose_browser() -> str:
     raise RuntimeError("Chrome/Chromium não está instalado neste ambiente.")
 
 
+def validate_png(image: Path) -> None:
+    """Reject absent, incomplete or structurally corrupt screenshot evidence."""
+    data = image.read_bytes()
+    if not data.startswith(b"\x89PNG\r\n\x1a\n"):
+        raise AssertionError("Invalid screenshot PNG signature")
+    offset = 8
+    saw_data = False
+    while offset + 12 <= len(data):
+        length, kind = struct.unpack_from(">I4s", data, offset)
+        end = offset + 12 + length
+        if end > len(data):
+            break
+        payload = data[offset + 8:end - 4]
+        checksum = struct.unpack_from(">I", data, end - 4)[0]
+        if zlib.crc32(kind + payload) != checksum:
+            raise AssertionError("Invalid screenshot PNG checksum")
+        if offset == 8:
+            if kind != b"IHDR" or length != 13 or not all(struct.unpack_from(">II", payload)):
+                raise AssertionError("Invalid screenshot PNG header")
+        elif kind == b"IHDR":
+            raise AssertionError("Duplicate screenshot PNG header")
+        if kind == b"IDAT" and length:
+            saw_data = True
+        if kind == b"IEND":
+            if length == 0 and saw_data and end == len(data):
+                return
+            break
+        offset = end
+    raise AssertionError("Incomplete screenshot PNG")
+
+
 def capture_screenshot(browser: str, url: str, image: Path, viewport: str) -> None:
     image.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix="apollo-browser-shot-") as profile:
+    with tempfile.TemporaryDirectory(prefix="apollo-browser-shot-") as profile, \
+         tempfile.TemporaryDirectory(prefix=".apollo-capture-", dir=image.parent) as output:
+        fresh = Path(output) / "capture.png"
         command = [browser, "--headless=new", "--no-sandbox", "--disable-gpu",
                    "--disable-dev-shm-usage", "--disable-background-networking",
                    "--no-first-run", "--no-default-browser-check", f"--user-data-dir={profile}",
                    "--virtual-time-budget=1500", f"--window-size={viewport}",
-                   f"--screenshot={image}", url]
+                   f"--screenshot={fresh}", url]
         result = subprocess.run(command, capture_output=True, text=True, timeout=45)
-        if result.returncode != 0 or not image.is_file() or image.stat().st_size == 0:
+        if result.returncode != 0 or not fresh.is_file():
             raise AssertionError("Captura Chromium falhou: " + result.stderr[-1800:])
+        validate_png(fresh)
+        os.replace(fresh, image)
     print(f"Screenshot: {image} ({viewport})")
 
 
