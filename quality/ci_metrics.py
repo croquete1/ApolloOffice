@@ -79,7 +79,9 @@ def repo_identity(value):
 
 
 def instant(value):
-    require(isinstance(value, str) and value.endswith("Z"), "expected UTC timestamp")
+    require(isinstance(value, str) and re.fullmatch(
+        r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,6})?Z", value),
+        "expected UTC timestamp")
     return datetime.fromisoformat(value[:-1] + "+00:00")
 
 
@@ -380,7 +382,7 @@ def main():
         else:
             records = collect(args.repo, args.run, cohorts=args.cohort)
         print(json.dumps(summarize(records, cohorts=args.cohort), indent=2, allow_nan=False))
-    except (ValueError, KeyError, TypeError, OSError, subprocess.SubprocessError) as error:
+    except (ValueError, KeyError, TypeError, OSError, RecursionError, subprocess.SubprocessError) as error:
         parser.exit(1, f"CI evidence rejected: {type(error).__name__}\n")
 
 

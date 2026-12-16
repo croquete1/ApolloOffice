@@ -44,6 +44,30 @@ def append_step(job, name, conclusion="success"):
 
 
 class CiMetricsTests(unittest.TestCase):
+    def test_timestamp_requires_complete_utc_datetime(self):
+        from ci_metrics import instant
+        for value in ("2026-12-16Z", "2026-12-16X09:00:00Z",
+                      "2026-12-16T09:00Z", "2026-12-16T09:00:00+00:00Z"):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                instant(value)
+        self.assertEqual(instant("2026-12-16T09:00:00.123Z").microsecond, 123000)
+        record = fixture()
+        for job in record["jobs"]["jobs"]:
+            for row in [job, *job["steps"]]:
+                row.update(started_at="2026-12-16Z", completed_at="2026-12-16Z")
+        with self.assertRaises(ValueError):
+            summarize([record])
+
+    def test_offline_cli_rejects_excessive_json_nesting(self):
+        from ci_metrics import main
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "deep.json"
+            path.write_text("[" * 10000 + "]" * 10000, encoding="utf-8")
+            with patch("sys.argv", ["ci_metrics.py", "--input", str(path)]), \
+                    patch("sys.stderr"), self.assertRaises(SystemExit) as caught:
+                main()
+            self.assertEqual(caught.exception.code, 1)
+
     def test_step_coverage_separates_infrastructure_and_optional_steps(self):
         baseline, extra, skipped, identical = (fixture(i, layout="parallel") for i in range(1, 5))
         append_step(extra["jobs"]["jobs"][0], "extra infrastructure")
