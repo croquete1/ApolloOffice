@@ -26,7 +26,7 @@ class EvidenceVerificationTests(unittest.TestCase):
         self.peer = SimpleNamespace(source_commit=COMMIT, digest=DIGEST)
 
     def generate(self, drift=0, authentication_lost=False, elapsed_override=None,
-                 telemetry=None):
+                 telemetry=None, source_timestamp=None):
         def collector(port, token, duration, interval, *, peer, output):
             for i in range(25 if not authentication_lost else 2):
                 elapsed = i * 3600
@@ -41,7 +41,9 @@ class EvidenceVerificationTests(unittest.TestCase):
                        "configured_binary_sha256": peer.digest,
                        "observed_epoch_ms": epoch}
                 if status == "ok":
-                    row.update(peer_evidence="accepted_socket_before_request", source_time_ms=epoch)
+                    row.update(peer_evidence="accepted_socket_before_request",
+                               source_time_ms=epoch if source_timestamp is None
+                               else source_timestamp(i, epoch))
                     if telemetry is not None:
                         row.update(telemetry(i))
                 output.write(json.dumps(row) + "\n")
@@ -101,6 +103,25 @@ class EvidenceVerificationTests(unittest.TestCase):
         result = verify(self.bundle, COMMIT, DIGEST)
         self.assertFalse(result["observed_stability"]["checks"]["all_samples_successful"])
         self.assertFalse(result["observed_stability"]["all_checks_pass"])
+
+    def test_repeated_source_timestamp_is_coverage_not_strict_stability(self):
+        def repeated(i, epoch):
+            return epoch - 3600 * 1000 if i == 12 else epoch
+        self.assertEqual(self.generate(telemetry=self.telemetry,
+                                       source_timestamp=repeated), 0)
+        result = verify(self.bundle, COMMIT, DIGEST, expected_version="1.2.3")
+        self.assertTrue(result["coverage_complete"])
+        self.assertEqual(result["summary"]["source_clock_observations"]
+                         ["repeated_source_timestamp_pairs"], 1)
+        stable = result["observed_stability"]
+        self.assertFalse(stable["checks"]["source_clock_progress"])
+        self.assertTrue(all(v for k, v in stable["checks"].items()
+                            if k != "source_clock_progress"))
+        self.assertFalse(stable["all_checks_pass"])
+        self.bundle = self.root / "advancing"
+        self.assertEqual(self.generate(telemetry=self.telemetry), 0)
+        self.assertTrue(verify(self.bundle, COMMIT, DIGEST, expected_version="1.2.3")
+                        ["observed_stability"]["all_checks_pass"])
 
     def test_constant_wrong_version_is_not_signed_reference_stability(self):
         self.assertEqual(self.generate(telemetry=self.telemetry), 0)

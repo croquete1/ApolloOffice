@@ -93,6 +93,7 @@ def observed_stability(summary, coverage_complete, clock, *, expected_version=No
     generations = summary["daemon_generation_observations"]
     counters = summary["gh_cli_observed_intervals"]
     versions = summary["daemon_versions"]
+    source = summary["source_clock_observations"]
     checks = {
         "coverage_complete": coverage_complete,
         "all_samples_successful": successful >= 2 and successful == summary["samples"],
@@ -110,6 +111,12 @@ def observed_stability(summary, coverage_complete, clock, *, expected_version=No
             and sum(versions.values()) == successful
             and summary["daemon_version_unknown_samples"] == 0,
         "clock_aligned": clock["estimated_window"] is not None,
+        # Coverage allows a bounded-age repeated timestamp. Strict sampled
+        # stability additionally requires advancing source observations.
+        "source_clock_progress": successful >= 2
+            and source["adjacent_comparable_pairs"] == successful - 1
+            and source["repeated_source_timestamp_pairs"] == 0
+            and source["regressed_source_timestamp_pairs"] == 0,
     }
     # A constant but wrong version is not a successful signed-reference check.
     # Programmatic callers without a reference retain the sampled-only verdict.
