@@ -283,6 +283,69 @@ fn bundle_ref_observation(out: &Out, reference: &str) -> R<Option<String>> {
     Err(X::Defer("Bundle ref observation unavailable or ambiguous".into()))
 }
 
+// Keep the mirror's job ref separate from object import. In particular,
+// fetch with a forced destination follows a symbolic ref and can overwrite
+ // an unrelated mirror ref before its identity is checked.
+async fn mirror_bundle_ref(a: &Ax, repo: &str, reference: &str) -> R<Option<String>> {
+    let symbolic = lg(a, repo, &["symbolic-ref", "-q", reference], false, 60).await;
+    if symbolic.c != 1 || !symbolic.o.trim().is_empty() || !symbolic.e.trim().is_empty() {
+        return Err(X::Defer("Mirror bundle ref is symbolic or unavailable".into()));
+    }
+    let observed = lg(
+        a,
+        repo,
+        &["for-each-ref", "--format=%(refname) %(objectname)", "--", reference],
+        false,
+        60,
+    )
+    .await;
+    bundle_ref_observation(&observed, reference)
+}
+
+async fn mirror_bundle_fetch(a: &Ax, repo: &str, file: &str, source: &str, sha: &str) -> bool {
+    let fetched = lg(
+        a,
+        repo,
+        &["fetch", "-q", "--no-tags", "--no-write-fetch-head", "--", file, source],
+        false,
+        600,
+    )
+    .await;
+    if fetched.c != 0 {
+        return false;
+    }
+    let kind = lg(a, repo, &["--no-replace-objects", "cat-file", "-t", sha], false, 60).await;
+    kind.c == 0 && kind.e.trim().is_empty() && kind.o.trim() == "commit"
+}
+
+async fn mirror_bundle_cas(
+    a: &Ax,
+    repo: &str,
+    reference: &str,
+    sha: &str,
+    previous: Option<&str>,
+) -> R<()> {
+    if mirror_bundle_ref(a, repo, reference).await?.as_deref() != previous {
+        return Err(X::Defer("Mirror bundle ref changed; reconcile before retry".into()));
+    }
+    let prior = previous.unwrap_or("0000000000000000000000000000000000000000");
+    let updated = lg(
+        a,
+        repo,
+        &["update-ref", "--no-deref", reference, sha, prior],
+        false,
+        60,
+    )
+    .await;
+    if updated.c != 0 || !updated.e.trim().is_empty() {
+        return Err(X::Defer("Mirror bundle ref update unconfirmed; reconcile before retry".into()));
+    }
+    if mirror_bundle_ref(a, repo, reference).await?.as_deref() != Some(sha) {
+        return Err(X::Defer("Mirror bundle ref readback mismatch; reconcile before retry".into()));
+    }
+    Ok(())
+}
+
 fn bundle_import_script(
     encoded: &str,
     src: &str,
@@ -6662,6 +6725,7 @@ async fn submit(a: &Ax, j: &mut Job) -> R<(String, i64)> {
     let url = format!("{}{}.git", gitb(), hr);
     let br = j.s("br");
     let pr = format!("refs/ao/push/{}", j.id);
+    let previous = mirror_bundle_ref(a, &j.repo, &pr).await?;
     let _ = lg(
         a,
         &j.repo,
@@ -6708,29 +6772,15 @@ async fn submit(a: &Ax, j: &mut Job) -> R<(String, i64)> {
             60,
         )
         .await;
-        if heads.c != 0 || heads.o.trim() != format!("{sha} {source}") {
+        if heads.c != 0 || !heads.e.trim().is_empty() || heads.o.trim() != format!("{sha} {source}") {
             continue;
         }
         kill(a, j)?;
-        let f = lg(
-            a,
-            &j.repo,
-            &[
-                "fetch",
-                "-q",
-                "--no-tags",
-                bfs,
-                &format!("+{source}:{pr}"),
-            ],
-            false,
-            600,
-        )
-        .await;
-        if f.c == 0
-            && lok(a, &j.repo, &["rev-parse", "--verify", &pr], false, 60)
-                .await
-                .is_ok_and(|observed| observed == sha)
-        {
+        if mirror_bundle_fetch(a, &j.repo, bfs, &source, &sha).await {
+            // Once the ref update is attempted, an uncertain outcome must
+            // not fall through to a second import or publication.
+            kill(a, j)?;
+            mirror_bundle_cas(a, &j.repo, &pr, &sha, previous.as_deref()).await?;
             got = true;
             break;
         }

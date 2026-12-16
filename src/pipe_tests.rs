@@ -6791,6 +6791,63 @@ else:
         assert!(!std::fs::read_dir(&root).unwrap().any(|entry| entry.unwrap().file_name().to_string_lossy().starts_with("ao-bundle.")));
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn private_bundle_mirror_import_preserves_other_refs_and_requires_exact_cas() {
+        let root = std::env::temp_dir().join(format!(
+            "apollo-mirror-bundle-{}",
+            hex::encode(rand::random::<[u8; 16]>())
+        ));
+        std::fs::create_dir(&root).unwrap();
+        let _cleanup = TempDirGuard::new(root.clone());
+        let source = root.join("source");
+        std::fs::create_dir(&source).unwrap();
+        let bash = |command: &str| {
+            std::process::Command::new("/bin/bash")
+                .args(["-c", command])
+                .current_dir(&source)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .output()
+                .unwrap()
+        };
+        let first = bash("git init -q && git -c user.name=Fixture -c user.email=fixture@example.invalid commit --allow-empty -qm initial && git rev-parse HEAD");
+        assert!(first.status.success());
+        let first = String::from_utf8(first.stdout).unwrap().trim().to_string();
+        let second = bash("git -c user.name=Fixture -c user.email=fixture@example.invalid commit --allow-empty -qm next && git update-ref refs/heads/candidate HEAD && git bundle create -q candidate.bundle refs/heads/candidate && git rev-parse HEAD");
+        assert!(second.status.success());
+        let second = String::from_utf8(second.stdout).unwrap().trim().to_string();
+        let file = source.join("candidate.bundle");
+        let file = file.to_str().unwrap();
+        let a = std::sync::Arc::new(crate::app::App::new(
+            crate::db::Db::open(&root.join("office.db")).unwrap(),
+            root.clone(),
+            1,
+            root.clone(),
+        ));
+        let repo = "fixture/private-bundle";
+        let reference = "refs/ao/push/1";
+        let source_ref = "refs/heads/candidate";
+        assert_eq!(mirror_bundle_ref(&a, repo, reference).await.unwrap(), None);
+        assert!(mirror_bundle_fetch(&a, repo, file, source_ref, &second).await);
+        assert!(!mir(&a, repo).join("FETCH_HEAD").exists());
+        assert_eq!(mirror_bundle_ref(&a, repo, reference).await.unwrap(), None);
+        mirror_bundle_cas(&a, repo, reference, &first, None).await.unwrap();
+        assert!(mirror_bundle_cas(&a, repo, reference, &second, None).await.is_err());
+        assert_eq!(mirror_bundle_ref(&a, repo, reference).await.unwrap().as_deref(), Some(first.as_str()));
+        mirror_bundle_cas(&a, repo, reference, &second, Some(&first)).await.unwrap();
+        assert_eq!(mirror_bundle_ref(&a, repo, reference).await.unwrap().as_deref(), Some(second.as_str()));
+        assert_eq!(lg(&a, repo, &["update-ref", "refs/ao/sentinel", &first], false, 60).await.c, 0);
+        let symbolic = "refs/ao/push/2";
+        assert_eq!(lg(&a, repo, &["symbolic-ref", symbolic, "refs/ao/sentinel"], false, 60).await.c, 0);
+        assert!(mirror_bundle_ref(&a, repo, symbolic).await.is_err());
+        assert!(mirror_bundle_fetch(&a, repo, file, source_ref, &second).await);
+        assert!(mirror_bundle_cas(&a, repo, symbolic, &second, Some(&first)).await.is_err());
+        assert_eq!(lok(&a, repo, &["rev-parse", "refs/ao/sentinel"], false, 60).await.unwrap(), first);
+        assert_eq!(lok(&a, repo, &["symbolic-ref", symbolic], false, 60).await.unwrap(), "refs/ao/sentinel");
+        assert!(!mir(&a, repo).join("FETCH_HEAD").exists());
+    }
+
     #[test]
     fn checkout_inventory_requires_complete_success_and_exact_origin() {
         let url = "https://github.com/o/r.git";
