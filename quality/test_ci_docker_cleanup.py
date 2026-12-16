@@ -72,6 +72,50 @@ class CleanupTests(unittest.TestCase):
             cleanup(NAME, "1", fake)
         self.assertIn(NAME + "-work", fake.resources["volumes"])
 
+    def test_unpause_timeout_still_attempts_removal(self):
+        class StalledUnpause(FakeDocker):
+            def __call__(self, argv, **kwargs):
+                if argv[1:] == ["unpause", NAME]:
+                    self.calls.append(tuple(argv[1:]))
+                    raise subprocess.TimeoutExpired(argv, kwargs["timeout"])
+                return super().__call__(argv, **kwargs)
+
+        fake = StalledUnpause()
+        cleanup(NAME, "1", fake)
+        self.assertIn(("rm", "-f", NAME), fake.calls)
+        self.assertNotIn(NAME, fake.resources["containers"])
+
+    def test_mutation_deadline_reserves_final_inventory(self):
+        elapsed = [0]
+
+        class SlowDocker(FakeDocker):
+            def __call__(self, argv, **kwargs):
+                # Simulate each Docker call consuming its entire allowance.
+                elapsed[0] += kwargs["timeout"]
+                return super().__call__(argv, **kwargs)
+
+        fake = SlowDocker()
+        with self.assertRaisesRegex(RuntimeError, "still present"):
+            cleanup(NAME, "1", fake, clock=lambda: elapsed[0])
+        self.assertLessEqual(elapsed[0], 210)
+        self.assertEqual(fake.calls[-3:], list(inventory_commands().values()))
+
+    def test_final_inventory_deadline_cannot_report_success(self):
+        elapsed = [0]
+
+        class SlowReadback(FakeDocker):
+            def __call__(self, argv, **kwargs):
+                args = tuple(argv[1:])
+                if args in inventory_commands().values() and args in self.calls:
+                    elapsed[0] += kwargs["timeout"]
+                    raise subprocess.TimeoutExpired(argv, kwargs["timeout"])
+                return super().__call__(argv, **kwargs)
+
+        fake = SlowReadback()
+        with self.assertRaisesRegex(RuntimeError, "final inventory unavailable"):
+            cleanup(NAME, "1", fake, clock=lambda: elapsed[0])
+        self.assertEqual(elapsed[0], 90)
+
     def test_idempotent_cleanup(self):
         fake = FakeDocker()
         cleanup(NAME, "1", fake)
