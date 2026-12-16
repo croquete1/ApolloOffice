@@ -114,7 +114,7 @@ def memory_kib(pid):
     return {"rss_kib": fields["VmRSS"], "peak_rss_kib": fields["VmHWM"]}
 
 
-def seed(db, jobs, history, cost_rows, repos, day, at):
+def seed(db, jobs, history, cost_rows, repos, day, at, *, admission_history=False):
     db.execute("insert into ses(id,exp) values(?,?)", (TOKEN, at + 3_600_000))
     db.execute("insert into kv(k,v) values('hold',?) on conflict(k) do update set v=excluded.v",
                (json.dumps(dict.fromkeys(ROLES, True)),))
@@ -125,11 +125,24 @@ def seed(db, jobs, history, cost_rows, repos, day, at):
     db.executemany("insert into jobs(id,repo,num,kind,st,title,d,t0,t1) "
                    "values(?,?,?,'fix',?,'Fixture','{}',?,?)",
                    ((i + 1, names[i % repos], i + 1,
-                     "ready" if i < jobs else "done", at - 60000, at - 60000)
+                     "ready" if i < jobs else "done",
+                     at - 120000 if admission_history and i >= jobs else at - 60000,
+                     at - 10000 if admission_history and i >= jobs else at - 60000)
                     for i in range(jobs + history)))
     db.executemany("insert into cost(day,repo,w,md,sub,usd,state,usage_complete) "
                    "values(?,?,'fixer','fixture',0,0.001,'settled',1)",
                    ((day, names[i % repos]) for i in range(cost_rows)))
+
+
+def seed_admission_history(db, jobs, history, at):
+    """Cover active scheduling fields and retained, per-repo admission history."""
+    db.executemany(
+        "insert into job_schedule(job,manual_priority,retry_after,retry_reason,admitted_at) "
+        "values(?,?,0,'',?)",
+        ((i + 1, i % 4 if i < jobs else None,
+          0 if i < jobs else at - 30000 - i % 1000)
+         for i in range(jobs + history)),
+    )
 
 
 def dashboard_fixture(rows, repos, at):
@@ -295,7 +308,7 @@ def semantic_cost(payload, jobs, expected):
                                      separators=(",", ":"), allow_nan=False).encode()).hexdigest()
 
 
-def ledger_fingerprint(db, *, seeded_fields_only=False, include_cost=False):
+def ledger_fingerprint(db, *, seeded_fields_only=False, include_cost=False, admission_history=False):
     """Hash every persisted job and cost row, not just row counts.
 
     Stream in primary-key order so large fixtures need no additional inventory
@@ -318,6 +331,9 @@ def ledger_fingerprint(db, *, seeded_fields_only=False, include_cost=False):
             "job_phase_log": "id,job,st,t,origin",
         })
         order.update({"prs": "repo,num", "fix_attempts": "id", "job_phase_log": "id"})
+    if admission_history:
+        fields["job_schedule"] = "job,manual_priority,retry_after,retry_reason,admitted_at"
+        order["job_schedule"] = "job"
     for table, order_by in order.items():
         columns = fields[table] if seeded_fields_only else "*"
         cursor = db.execute(f"select {columns} from {table} order by {order_by}")
@@ -375,7 +391,8 @@ def write_fixture_gh(root):
 
 
 def run_fixture(source, *, jobs, history, cost_rows, repos, samples, day, at,
-                include_cost=False, dashboard_rows=0, websocket_measure=None):
+                include_cost=False, dashboard_rows=0, websocket_measure=None,
+                admission_history=False):
     paths = (*PATHS, COST_PATH) if include_cost else PATHS
     expected_costs = expected_cost_history(history, cost_rows) if include_cost else None
     groups = dashboard_fixture(dashboard_rows, repos, at)
@@ -409,13 +426,18 @@ def run_fixture(source, *, jobs, history, cost_rows, repos, samples, day, at,
         subprocess.run([str(binary), "--data", str(root / "data"), "status"],
                        env=env, cwd=root, check=True, capture_output=True, timeout=30)
         with closing(db_connection(root)) as db, db:
-            seed(db, jobs, history, cost_rows, repos, day, at)
+            seed(db, jobs, history, cost_rows, repos, day, at,
+                 admission_history=admission_history)
+            if admission_history:
+                seed_admission_history(db, jobs, history, at)
             if include_cost:
                 seed_cost_history(db, jobs, history, repos, at)
             seed_dashboard(db, groups, at)
             fixture_controls(db, groups)
-            before_ledger = ledger_fingerprint(db, include_cost=include_cost)
-            seed_hash = ledger_fingerprint(db, seeded_fields_only=True, include_cost=include_cost)
+            before_ledger = ledger_fingerprint(db, include_cost=include_cost,
+                                               admission_history=admission_history)
+            seed_hash = ledger_fingerprint(db, seeded_fields_only=True, include_cost=include_cost,
+                                           admission_history=admission_history)
             before_dashboard = dashboard_ledger(db) if groups else None
             if before_dashboard is not None:
                 seed_hash = hashlib.sha256((seed_hash + before_dashboard).encode()).hexdigest()
@@ -463,7 +485,8 @@ def run_fixture(source, *, jobs, history, cost_rows, repos, samples, day, at,
             expected = {"ready": jobs, **({"done": history} if history else {})}
             if counts != expected or db.execute("select count(*) from cost").fetchone() != (cost_rows,):
                 raise RuntimeError("fixture jobs or cost ledger changed")
-            if ledger_fingerprint(db, include_cost=include_cost) != before_ledger:
+            if ledger_fingerprint(db, include_cost=include_cost,
+                                  admission_history=admission_history) != before_ledger:
                 raise RuntimeError("fixture job or cost row contents changed")
             if before_dashboard is not None and dashboard_ledger(db) != before_dashboard:
                 raise RuntimeError("fixture dashboard inventory changed")
@@ -555,11 +578,15 @@ def compare(runs, paths=PATHS, *, samples=None, rounds=None):
 
 
 def benchmark(candidate, baseline=None, *, jobs=500, history=10000, cost_rows=20000,
-              repos=20, samples=7, rounds=2, include_cost=False, dashboard_rows=0):
-    if not (1 <= repos <= jobs <= 2000 and 0 <= history <= 50000
+              repos=20, samples=7, rounds=2, include_cost=False, dashboard_rows=0,
+              admission_history=False):
+    max_jobs = 20000 if admission_history else 2000
+    if not (1 <= repos <= jobs <= max_jobs and 0 <= history <= 50000
             and 0 <= cost_rows <= 100000 and 3 <= samples <= 20 and 1 <= rounds <= 5
             and 0 <= dashboard_rows <= 10000):
         raise ValueError("fixture or sample count outside bounds")
+    if admission_history and (history == 0 or include_cost):
+        raise ValueError("admission history requires historical jobs and a queue-only comparison")
     if include_cost and not (6 <= history <= cost_rows):
         raise ValueError("cost history requires at least six historical jobs and one receipt per job")
     if baseline is not None and rounds < 2:
@@ -576,14 +603,16 @@ def benchmark(candidate, baseline=None, *, jobs=500, history=10000, cost_rows=20
             runs[name].append(run_fixture(sources[name], jobs=jobs, history=history,
                                           cost_rows=cost_rows, repos=repos, samples=samples,
                                           day=day, at=at, include_cost=include_cost,
-                                          dashboard_rows=dashboard_rows))
+                                          dashboard_rows=dashboard_rows,
+                                          admission_history=admission_history))
     return {"fixture": {"jobs": jobs, "history": history, "cost_rows": cost_rows,
                         "repos": repos, "samples_per_endpoint": samples, "rounds": rounds,
-                        "include_cost": include_cost, "dashboard_rows_per_inventory": dashboard_rows},
+                        "include_cost": include_cost, "dashboard_rows_per_inventory": dashboard_rows,
+                        "admission_history": admission_history},
             "measurements": compare(runs, (*PATHS, COST_PATH) if include_cost else PATHS,
                                     samples=samples, rounds=rounds),
             "scope": "authenticated loopback HTTP; synthetic queue, optional linked PR history and dashboard inventories; "
-                     "process CPU excludes children; RSS high-water includes startup; "
+                     "optional retained admission history; process CPU excludes children; RSS high-water includes startup; "
                      "not production or full agent lifecycle"}
 
 
@@ -598,6 +627,8 @@ def main():
                         help="also measure /api/cost with linked historical PRs and receipts")
     parser.add_argument("--dashboard-rows", type=int, default=0,
                         help="also seed this many issues and Steward PRs in enabled repositories")
+    parser.add_argument("--admission-history", action="store_true",
+                        help="seed scheduling rows and retained admissions; queue-only dense workload")
     args = vars(parser.parse_args())
     args["candidate"] = args["candidate"].resolve(strict=True)
     if args["baseline"] is not None:

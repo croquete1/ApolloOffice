@@ -1,8 +1,11 @@
 """Summarize closed phase intervals from a disposable SQLite snapshot."""
 import argparse
+from contextlib import closing
 import json
+import os
 from pathlib import Path
 import sqlite3
+import stat
 import sys
 
 DAY_MS = 86_400_000
@@ -56,17 +59,49 @@ def summarize(conn, start, end):
             "excluded": excluded, "phases": phases}
 
 
+def snapshot_identity(snapshot):
+    info = snapshot.lstat()
+    if (not stat.S_ISREG(info.st_mode) or info.st_size <= 0
+            or any(os.path.lexists(str(snapshot) + suffix)
+                   for suffix in ("-wal", "-shm", "-journal"))):
+        raise ValueError("use a standalone disposable SQLite backup, not a live database")
+    return (info.st_dev, info.st_ino, info.st_mode, info.st_size,
+            info.st_mtime_ns, info.st_ctime_ns)
+
+
+def summarize_snapshot(snapshot, start, end):
+    """Use the same guarded read for standalone and bundled observations."""
+    snapshot = snapshot.resolve(strict=True)
+    before = snapshot_identity(snapshot)
+    # A clean WAL-mode database can have no sidecars until SQLite opens it.
+    # Reject that format before opening a connection; use a rollback-journal
+    # backup for offline inspection so the reader cannot create WAL/SHM files.
+    with snapshot.open("rb") as stream:
+        header = stream.read(100)
+    if (len(header) != 100 or header[:16] != b"SQLite format 3\x00"
+            or header[18:20] != b"\x01\x01" or snapshot_identity(snapshot) != before):
+        raise ValueError("use a stable rollback-journal SQLite backup")
+    with closing(sqlite3.connect(snapshot.as_uri() + "?mode=ro", uri=True, timeout=5)) as conn:
+        conn.execute("pragma query_only=on")
+        conn.execute("pragma trusted_schema=off")
+        conn.execute("begin")
+        result = summarize(conn, start, end)
+        if snapshot_identity(snapshot) != before:
+            raise ValueError("phase snapshot changed while reading")
+    if snapshot_identity(snapshot) != before:
+        raise ValueError("phase snapshot changed while reading")
+    return result
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--snapshot", type=Path, required=True)
+    parser.add_argument("--snapshot", type=Path, required=True,
+                        help="standalone disposable rollback-journal SQLite backup")
     parser.add_argument("--from-ms", type=int, required=True)
     parser.add_argument("--to-ms", type=int, required=True)
     args = parser.parse_args()
     try:
-        uri = args.snapshot.resolve(strict=True).as_uri() + "?mode=ro"
-        with sqlite3.connect(uri, uri=True, timeout=5) as conn:
-            conn.execute("pragma query_only=on")
-            result = summarize(conn, args.from_ms, args.to_ms)
+        result = summarize_snapshot(args.snapshot, args.from_ms, args.to_ms)
     except (OSError, sqlite3.Error, ValueError):
         print("invalid or unreadable phase snapshot/window", file=sys.stderr)
         return 2
