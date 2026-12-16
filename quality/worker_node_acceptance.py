@@ -16,6 +16,21 @@ def shell_constant(path, name):
     return matches[0]
 
 
+def worker_image_size(name):
+    """Measure the image actually used by the disposable container."""
+    def inspect(*args):
+        return subprocess.run(["docker", *args], text=True, check=True,
+                              capture_output=True, timeout=30).stdout.strip()
+
+    image_id = inspect("inspect", "-f", "{{.Image}}", name)
+    if not re.fullmatch(r"sha256:[0-9a-f]{64}", image_id):
+        raise RuntimeError("Unexpected worker image ID")
+    size = inspect("image", "inspect", "-f", "{{.Size}}", image_id)
+    if not re.fullmatch(r"[1-9][0-9]{0,15}", size):
+        raise RuntimeError("Unexpected worker image size")
+    return int(size)
+
+
 def run_acceptance():
     name = os.environ.get("APOLLO_OFFICE_CONTAINER", "")
     if os.environ.get("APOLLO_OFFICE_REAL_DOCKER") != "1" or not re.fullmatch(r"apollo-ci-[0-9]+-[0-9]+", name):
@@ -27,6 +42,15 @@ def run_acceptance():
         return subprocess.run(["docker", "exec", "-i", name, "bash", "-s"],
                               input=script, text=True, check=True, capture_output=True, timeout=90).stdout
 
+    # Real proof: the build-only npm cache is absent, but the installed
+    # tools still run. Do not warm the persistent per-job npm cache here.
+    execute('set -eu\n'
+            'test ! -e /tmp/apollo-image-npm-cache\n'
+            'test ! -L /tmp/apollo-image-npm-cache\n'
+            'pnpm --version\n'
+            'yarn --version\n'
+            'python3 -m pytest --version\n')
+    print(f"CI Docker worker image size_bytes={worker_image_size(name)}", flush=True)
     root = execute("set -eu; mktemp -d /work/apollo-f01-node.XXXXXXXX\n").strip()
     if not re.fullmatch(r"/work/apollo-f01-node\.[a-zA-Z0-9]{8}", root):
         raise RuntimeError("Unexpected fixture directory")

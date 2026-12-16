@@ -97,6 +97,19 @@ def replay_log(log_path):
         print(f"\n::{token}::", flush=True)
 
 
+def completed_receipt(log_path, name):
+    """Require the final, unique suite completion marker in bounded evidence."""
+    marker = f"APOLLO_CI_PROCESS_COMPLETE {name}".encode("ascii")
+    with log_path.open("rb") as log:
+        data = log.read(MAX_LOG_BYTES + 1)
+    if len(data) > MAX_LOG_BYTES:
+        return False
+    lines = data.split(b"\n")
+    # Require a complete newline-terminated marker; do not infer completion
+    # from an empty log, a truncated marker, or another suite's receipt.
+    return lines[-2:] == [marker, b""] and lines.count(marker) == 1
+
+
 def run_case(root, binary, log_dir, name, seconds):
     started = time.monotonic()
     log_path = log_dir / (name + ".log")
@@ -111,6 +124,10 @@ def run_case(root, binary, log_dir, name, seconds):
             log.write(b"\n[CI log limit exceeded; fixture evidence is incomplete]\n")
             if code == 0:
                 code = 1
+    if code == 0 and not completed_receipt(log_path, name):
+        with log_path.open("ab") as log:
+            log.write(b"\n[CI terminal suite receipt missing, ambiguous or incomplete]\n")
+        code = 1
     return name, code, time.monotonic() - started, log_path
 
 

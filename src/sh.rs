@@ -1441,7 +1441,8 @@ RUN set -eux; \
     tar -xJf /tmp/node.tar.xz --strip-components=1 -C /usr/local; \
     rm -f /tmp/node.tar.xz; \
     test "$(node --version)" = v24.22.3; \
-    npm install --global npm@12.2.0; \
+    npm install --global npm@12.2.0 --cache /tmp/apollo-image-npm-cache; \
+    rm -rf /tmp/apollo-image-npm-cache; \
     test "$(npm --version)" = 12.2.0
 # Pin and verify fnm without changing the existing pinned Node/npm toolchain.
 RUN set -eu; \
@@ -1466,7 +1467,10 @@ RUN set -eu; \
     rm /tmp/fnm.zip; \
     fnm --version
 ENV FNM_DIR=/opt/apollo-fnm APOLLO_OFFICE_FNM=1
-RUN rustup component add rustfmt clippy && rustup target add wasm32-unknown-unknown && npm install -g pnpm yarn && pip3 install --break-system-packages pytest
+RUN rustup component add rustfmt clippy && rustup target add wasm32-unknown-unknown \
+    && npm install -g pnpm yarn --cache /tmp/apollo-image-npm-cache \
+    && rm -rf /tmp/apollo-image-npm-cache \
+    && pip3 install --break-system-packages --no-cache-dir pytest
 ENV CARGO_TERM_COLOR=never CARGO_INCREMENTAL=0 PIP_BREAK_SYSTEM_PACKAGES=1
 WORKDIR /work
 "#;
