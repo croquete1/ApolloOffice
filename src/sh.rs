@@ -2618,6 +2618,18 @@ mod t {
     }
 
     // Run only on an isolated, disposable Docker daemon (the hosted CI runner).
+    // Emit only fixed stage names and elapsed time outside libtest capture.
+    // Keep successful fixture stdout and other diagnostics captured.
+    #[cfg(target_os = "linux")]
+    fn ci_docker_timing(stage: &str, started: std::time::Instant) {
+        use std::io::Write as _;
+        let _ = writeln!(
+            std::io::stderr().lock(),
+            "CI Docker timing stage={stage} elapsed_ms={}",
+            started.elapsed().as_millis()
+        );
+    }
+
     #[cfg(target_os = "linux")]
     #[tokio::test]
     #[ignore = "requires disposable real Docker daemon"]
@@ -2642,7 +2654,7 @@ mod t {
         let host = ho(&a, "local").unwrap();
         let started = std::time::Instant::now();
         ensure_configured(&a, &host).await.unwrap();
-        eprintln!("CI Docker initial ensure: {:?}", started.elapsed());
+        ci_docker_timing("initial_ensure", started);
         let started = std::time::Instant::now();
         let first = hx(
             &a,
@@ -2651,7 +2663,7 @@ mod t {
             120,
         )
         .await;
-        eprintln!("CI Docker initial probe: {:?}", started.elapsed());
+        ci_docker_timing("initial_probe", started);
         assert_eq!(first.c, 0, "{}", first.all());
         let cache = first.o.trim();
         assert!(cache.starts_with("/tmp/apollo-npm-"));
@@ -2663,24 +2675,24 @@ mod t {
             300,
         )
         .await;
-        eprintln!("CI Docker Node 20 and cache: {:?}", started.elapsed());
+        ci_docker_timing("node20_cache", started);
         assert_eq!(next.c, 0, "{}", next.all());
         let started = std::time::Instant::now();
         let pause = hraw(&host, &format!("docker pause {name}"), 30).await;
         assert_eq!(pause.c, 0, "{}", pause.all());
         assert!(ensure_configured(&a, &host).await.is_err());
-        eprintln!("CI Docker pause rejection: {:?}", started.elapsed());
+        ci_docker_timing("pause_rejection", started);
         let started = std::time::Instant::now();
         let unpause = hraw(&host, &format!("docker unpause {name}"), 30).await;
         assert_eq!(unpause.c, 0, "{}", unpause.all());
-        eprintln!("CI Docker unpause: {:?}", started.elapsed());
+        ci_docker_timing("unpause", started);
         let started = std::time::Instant::now();
         let stop = hraw(&host, &format!("docker stop {name}"), 60).await;
         assert_eq!(stop.c, 0, "{}", stop.all());
-        eprintln!("CI Docker stop: {:?}", started.elapsed());
+        ci_docker_timing("stop", started);
         let started = std::time::Instant::now();
         ensure_configured(&a, &host).await.unwrap();
-        eprintln!("CI Docker restart ensure: {:?}", started.elapsed());
+        ci_docker_timing("restart_ensure", started);
         let started = std::time::Instant::now();
         let resumed = hx(
             &a,
@@ -2689,7 +2701,7 @@ mod t {
             60,
         )
         .await;
-        eprintln!("CI Docker resumed probe: {:?}", started.elapsed());
+        ci_docker_timing("resumed_probe", started);
         assert_eq!(resumed.c, 0, "{}", resumed.all());
     }
 
