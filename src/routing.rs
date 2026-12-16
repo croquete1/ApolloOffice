@@ -207,6 +207,9 @@ fn history_for_candidates(candidates: &[&str], rows: &[Value]) -> Vec<Value> {
 
 /// Comparable first-pass author outcomes, not final merged-PR success.
 /// Ambiguous duplicate first attempts are excluded rather than double counted.
+/// Keep the indexed time filters above the JSON classification, and repeat
+/// their bounds in the CASE to prevent evaluating it on historical jobs before
+/// the attempt join. The duplicate check still spans all retained attempts.
 fn author_history(a: &Ax, job: &crate::db::Job, at: i64) -> rusqlite::Result<Vec<Value>> {
     a.db.try_all(
         "select f.model,count(*) attempts,sum(f.outcome='accepted') accepted,max(f.finished) latest_finished
@@ -214,7 +217,7 @@ fn author_history(a: &Ax, job: &crate::db::Job, at: i64) -> rusqlite::Result<Vec
          where j.repo=?1 and j.kind='fix' and f.attempt=1 and f.job<>?4
          and f.started>0 and f.started>=?2 and f.finished>=f.started and f.finished<=?3
          and f.outcome in ('accepted','rejected','failed')
-         and case when json_valid(j.d) then
+         and case when f.started>=?2 and f.finished<=?3 and json_valid(j.d) then
              json_type(j.d)='object'
              and not exists(select 1 from json_each(j.d)
                  group by key having count(*)>1)
@@ -1158,6 +1161,52 @@ mod adaptive_tests {
         assert!(!independent_model("cc:sonnet", "claude-sonnet-5-5"));
         assert!(!independent_model("codex:", "codex:gpt-6"));
         assert!(independent_model("codex:", "cc:sonnet"));
+    }
+
+    #[test]
+    fn adaptive_history_window_keeps_boundaries_and_cross_window_duplicates() {
+        let a = std::sync::Arc::new(App::new(
+            crate::db::Db::mem(),
+            std::env::temp_dir(),
+            1,
+            "apollo-office".into(),
+        ));
+        let at = crate::db::now();
+        let lower = at - AUTHOR_HISTORY_WINDOW_MS;
+        let target = persisted_job(&a, json!({}));
+        let add = |job: i64, started: i64, finished: i64, outcome: &str| {
+            a.db.run(
+                "insert into fix_attempts(job,attempt,model,started,finished,outcome) values(?,1,'codex:',?,?,?)",
+                crate::pa![job, started, finished, outcome.to_string()],
+            );
+        };
+        let first = persisted_job(&a, json!({}));
+        add(first.id, lower, lower + 1, "accepted");
+        let last = persisted_job(&a, json!({}));
+        add(last.id, at - 1, at, "rejected");
+        let old = persisted_job(&a, json!({}));
+        add(old.id, lower - 1, lower, "accepted");
+        let future = persisted_job(&a, json!({}));
+        add(future.id, at - 1, at + 1, "accepted");
+        let ambiguous = persisted_job(&a, json!({}));
+        add(ambiguous.id, lower - 1, lower, "rejected");
+        add(ambiguous.id, lower, lower + 1, "accepted");
+        let corrupt = persisted_job(&a, json!({}));
+        add(corrupt.id, lower - 1, lower, "accepted");
+        a.db.0
+            .lock()
+            .unwrap()
+            .execute(
+                "update jobs set d=? where id=?",
+                rusqlite::params!["{bad", corrupt.id],
+            )
+            .unwrap();
+        let rows = author_history(&a, &target, at).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["model"], "codex:");
+        assert_eq!(rows[0]["attempts"], 2);
+        assert_eq!(rows[0]["accepted"], 1);
+        assert_eq!(rows[0]["latest_finished"], at);
     }
 
     #[test]
