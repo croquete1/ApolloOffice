@@ -1,6 +1,7 @@
 """Use actual SQLite backup files; never touch a live Apollo database."""
 from contextlib import closing
 import hashlib
+import io
 import os
 from pathlib import Path
 import sqlite3
@@ -70,17 +71,44 @@ class PrepareSnapshotTests(unittest.TestCase):
         self.assertEqual(sentinel.read_bytes(), b"sentinel")
 
     def test_changed_source_not_published(self):
-        original = preparation.shutil.copyfileobj
+        original = preparation.copy_exact
 
-        def changed(reader, writer, length):
-            original(reader, writer, length)
+        def changed(reader, writer, remaining):
+            original(reader, writer, remaining)
             before = self.source.stat()
             os.utime(self.source, ns=(before.st_atime_ns, before.st_mtime_ns + 2_000_000_000))
 
-        with patch.object(preparation.shutil, "copyfileobj", side_effect=changed):
+        with patch.object(preparation, "copy_exact", side_effect=changed):
             with self.assertRaises(ValueError):
                 preparation.prepare(self.source, self.output)
         self.assertFalse((self.output / "snapshot.sqlite").exists())
+
+    def test_growing_source_cannot_extend_pending_copy(self):
+        size = self.source.stat().st_size
+        original = preparation.copy_exact
+
+        def changed(reader, writer, remaining):
+            with self.source.open("ab") as stream:
+                stream.write(b"x" * (2 * size))
+            return original(reader, writer, remaining)
+
+        with patch.object(preparation, "copy_exact", side_effect=changed):
+            with self.assertRaisesRegex(ValueError, "grew"):
+                preparation.prepare(self.source, self.output)
+        self.assertEqual((self.output / ".snapshot.pending").stat().st_size, size)
+        self.assertFalse((self.output / "snapshot.sqlite").exists())
+
+    def test_copy_exact_checks_short_and_long_streams(self):
+        for data, size, error in ((b"ab", 3, "shrank"), (b"abcd", 3, "grew"),
+                                  (b"", -1, "invalid")):
+            with self.subTest(data=data, size=size):
+                target = io.BytesIO()
+                with self.assertRaisesRegex(ValueError, error):
+                    preparation.copy_exact(io.BytesIO(data), target, size)
+                self.assertLessEqual(target.tell(), max(0, size))
+        target = io.BytesIO()
+        preparation.copy_exact(io.BytesIO(b"abc"), target, 3)
+        self.assertEqual(target.getvalue(), b"abc")
 
     def test_missing_phase_schema_not_published(self):
         with closing(sqlite3.connect(self.source)) as conn:

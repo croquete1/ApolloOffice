@@ -3,7 +3,6 @@ import argparse
 from contextlib import closing
 import os
 from pathlib import Path
-import shutil
 import sqlite3
 import sys
 
@@ -13,6 +12,20 @@ from operational_phases import snapshot_identity
 def descriptor_identity(info):
     return (info.st_dev, info.st_ino, info.st_mode, info.st_size,
             info.st_mtime_ns, info.st_ctime_ns)
+
+
+def copy_exact(reader, writer, remaining):
+    """Never allocate disk beyond the initially observed backup size."""
+    if remaining < 0:
+        raise ValueError("invalid source backup size")
+    while remaining:
+        chunk = reader.read(min(remaining, 1024 * 1024))
+        if not chunk:
+            raise ValueError("source backup shrank during copying")
+        writer.write(chunk)
+        remaining -= len(chunk)
+    if reader.read(1):
+        raise ValueError("source backup grew during copying")
 
 
 def prepare(source, directory):
@@ -31,7 +44,7 @@ def prepare(source, directory):
         fd = os.open(pending, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         with os.fdopen(fd, "wb") as writer:
             writer.write(header)
-            shutil.copyfileobj(reader, writer, length=1024 * 1024)
+            copy_exact(reader, writer, before[3] - len(header))
             writer.flush()
             os.fsync(writer.fileno())
             if writer.tell() != before[3]:
