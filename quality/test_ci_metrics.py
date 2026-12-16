@@ -78,6 +78,152 @@ class CiMetricsTests(unittest.TestCase):
         for group in groups:
             self.assertEqual(len(group["step_coverage"]), 2)
 
+    def test_numbered_order_separates_equivalent_inventories(self):
+        old, one, two, shuffled = (fixture(i, layout="parallel") for i in range(1, 5))
+        for record in (one, two, shuffled):
+            for job in record["jobs"]["jobs"]:
+                for i, step in enumerate(job["steps"], 1):
+                    step["number"] = i
+        # Swap names but keep the valid chronological execution slots.
+        steps = two["jobs"]["jobs"][0]["steps"]
+        steps[0]["name"], steps[1]["name"] = steps[1]["name"], steps[0]["name"]
+        # The API array order is not authoritative when step numbers exist.
+        shuffled["jobs"]["jobs"][0]["steps"].reverse()
+        groups = summarize([old, one, two, shuffled])["successful_groups"]
+        self.assertEqual(sorted(sorted(g["run_ids"]) for g in groups), [[1], [2, 4], [3]])
+
+    def test_invalid_or_contradictory_step_numbering_is_rejected(self):
+        for kind in ("partial", "duplicate", "boolean", "zero", "reversed"):
+            with self.subTest(kind=kind):
+                record = fixture(layout="parallel")
+                steps = record["jobs"]["jobs"][0]["steps"]
+                for i, step in enumerate(steps, 1):
+                    step["number"] = i
+                if kind == "partial":
+                    steps[0].pop("number")
+                elif kind == "duplicate":
+                    steps[0]["number"] = steps[1]["number"]
+                elif kind == "boolean":
+                    steps[0]["number"] = True
+                elif kind == "zero":
+                    steps[0]["number"] = 0
+                else:
+                    steps[0]["number"], steps[1]["number"] = steps[1]["number"], steps[0]["number"]
+                with self.assertRaises(ValueError):
+                    summarize([record])
+
+    def test_non_success_diagnostics_attribute_observed_steps_by_platform_and_cohort(self):
+        one, two, cancelled = (fixture(i, layout="parallel", outcome=outcome)
+                               for i, outcome in ((1, "failure"), (2, "failure"), (3, "cancelled")))
+        gate = "Real Docker worker lifecycle (isolated hosted runner)"
+        for record in (one, two):
+            linux, windows = record["jobs"]["jobs"]
+            windows["conclusion"] = "success"
+            next(s for s in linux["steps"] if s["name"] == gate)["conclusion"] = "failure"
+            next(s for s in linux["steps"] if s["name"] == LINUX[-1])["conclusion"] = "skipped"
+        cancelled["jobs"]["jobs"].pop()
+        cancelled["jobs"]["total_count"] = 1
+        cancelled["jobs"]["jobs"][0].pop("steps")
+        result = summarize([one, two, cancelled], cohorts=["candidate=1,2,3"])
+        groups = {(g["run_outcome"], g["platform"]): g for g in result["non_success_groups"]}
+        linux = groups["failure", "ubuntu"]
+        self.assertEqual(linux["observed_non_success_steps"],
+                         [{"name": gate, "outcome": "failure", "run_count": 2}])
+        self.assertEqual(groups["failure", "windows"]["job_outcomes"], {"success": 2})
+        self.assertEqual(groups["failure", "windows"]["observed_non_success_steps"], [])
+        self.assertEqual(groups["cancelled", "windows"]["job_outcomes"], {"not_recorded": 1})
+        self.assertEqual(groups["cancelled", "ubuntu"]["step_inventories"], {"not_recorded": 1})
+        self.assertEqual(result["runs"][0]["job_diagnostics"]["ubuntu"]["step_outcomes"]["skipped"], 2)
+        self.assertEqual(result["successful_groups"], [])
+        self.assertEqual(result["first_attempts"]["push"]["completed_not_cancelled"], 2)
+
+    def test_non_success_diagnostics_distinguish_pending_from_missing_and_unattributed_failure(self):
+        failed = fixture(1, outcome="failure")
+        pending = fixture(2, outcome=None)
+        pending["run"]["status"] = "in_progress"
+        pending["jobs"]["jobs"][0]["steps"][0].update(status="in_progress", conclusion=None)
+        pending["jobs"]["jobs"][1]["steps"] = []
+        result = summarize([failed, pending])
+        first, second = result["runs"]
+        self.assertEqual(first["job_diagnostics"]["ubuntu"]["non_success_steps"], {})
+        self.assertEqual(first["job_diagnostics"]["ubuntu"]["outcome"], "failure")
+        self.assertEqual(second["job_diagnostics"]["ubuntu"]["step_outcomes"]["pending"], 1)
+        self.assertEqual(second["job_diagnostics"]["windows"]["step_inventory"], "recorded")
+        self.assertEqual(second["job_diagnostics"]["windows"]["step_outcomes"], {})
+        self.assertEqual(result["first_attempts"]["push"]["completed_not_cancelled"], 1)
+
+    def test_gate_observations_distinguish_failure_skip_absence_and_missing_inventory(self):
+        passed = fixture(1, layout="parallel")
+        failed = fixture(2, layout="parallel", outcome="failure")
+        skipped = fixture(3, layout="parallel", outcome="failure")
+        absent = fixture(4, layout="parallel", outcome="failure")
+        missing = fixture(5, layout="parallel", outcome="cancelled")
+        gate = LINUX[-2]
+        for record, value in ((failed, "failure"), (skipped, "skipped")):
+            next(s for s in record["jobs"]["jobs"][0]["steps"] if s["name"] == gate)["conclusion"] = value
+        absent["jobs"]["jobs"][0]["steps"] = [
+            s for s in absent["jobs"]["jobs"][0]["steps"] if s["name"] != gate]
+        missing["jobs"]["jobs"][0].pop("steps")
+        result = summarize([passed, failed, skipped, absent, missing],
+                           cohorts=["one=1,2,3,4,5"])
+        group = next(g for g in result["gate_observation_groups"] if g["platform"] == "ubuntu")
+        observation = next(s for s in group["steps"] if s["name"] == gate)
+        self.assertEqual(observation, {
+            "name": gate, "outcomes": {"success": 1, "failure": 1, "skipped": 1},
+            "observed_runs": 3, "absent_from_recorded_inventory": 1, "inventory_not_recorded": 1,
+        })
+        self.assertEqual(group["run_count"], 5)
+        self.assertEqual(result["first_attempts"]["push"]["completed_not_cancelled"], 4)
+
+    def test_non_success_completed_job_time_is_observed_not_inferred(self):
+        one, two, pending = fixture(1, outcome="failure"), fixture(2, outcome="failure"), fixture(3, outcome=None)
+        pending["run"]["status"] = "in_progress"
+        two["jobs"]["jobs"][0]["completed_at"] = None
+        result = summarize([one, two, pending])
+        groups = {(g["run_outcome"], g["platform"]): g for g in result["non_success_groups"]}
+        self.assertEqual(groups["failure", "ubuntu"]["completed_job_timing"],
+                         {"observations": 1, "unavailable": 1, "sum_seconds": 300})
+        self.assertEqual(groups["failure", "windows"]["completed_job_timing"],
+                         {"observations": 2, "unavailable": 0, "sum_seconds": 200})
+        self.assertEqual(groups["pending", "ubuntu"]["completed_job_timing"],
+                         {"observations": 0, "unavailable": 1, "sum_seconds": None})
+        one["jobs"]["jobs"][0]["completed_at"] = "2026-12-16T08:59:59Z"
+        with self.assertRaises(ValueError):
+            summarize([one])
+
+    def test_non_success_diagnostics_reject_ambiguous_observations(self):
+        for kind in ("duplicate", "invalid_status", "success_with_failed_step"):
+            with self.subTest(kind=kind):
+                record = fixture(outcome="failure")
+                linux = record["jobs"]["jobs"][0]
+                if kind == "duplicate":
+                    linux["steps"].append(copy.deepcopy(linux["steps"][0]))
+                elif kind == "invalid_status":
+                    linux["steps"][0]["status"] = "unknown"
+                else:
+                    linux["conclusion"] = "success"
+                    linux["steps"][0]["conclusion"] = "failure"
+                with self.assertRaises(ValueError):
+                    summarize([record])
+
+    def test_all_successful_steps_and_unattributed_job_time_are_reported(self):
+        one, two = fixture(1, layout="parallel"), fixture(2, layout="parallel")
+        for record in (one, two):
+            append_step(record["jobs"]["jobs"][0], "Cache restoration")
+        two["jobs"]["jobs"][0]["completed_at"] = "2026-12-16T09:05:20Z"
+        result = summarize([one, two])
+        group = result["successful_groups"][0]
+        self.assertEqual(group["recorded_step_median_seconds"]["ubuntu"]["Cache restoration"], 10)
+        self.assertNotIn(PERF, group["recorded_step_median_seconds"]["ubuntu"])
+        self.assertNotIn("Cache restoration", group["gate_median_seconds"]["ubuntu"])
+        for run in result["runs"]:
+            timing = run["timing_breakdown"]["ubuntu"]
+            self.assertAlmostEqual(sum(timing["recorded_step_seconds"].values()) +
+                                   timing["unattributed_seconds"], run["ubuntu_seconds"])
+        self.assertEqual(group["unattributed_median_seconds"]["ubuntu"],
+                         result["runs"][0]["timing_breakdown"]["ubuntu"]["unattributed_seconds"] + 10)
+        self.assertEqual(group["matrix_wall_range_seconds"], {"min": 300, "max": 320})
+
     @patch("ci_metrics.capture_response")
     def test_collect_rejects_bad_cohort_without_network(self, capture):
         with self.assertRaises(ValueError):
