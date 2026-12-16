@@ -161,10 +161,10 @@ fn repo_fixture_progress(root: &Path) -> String {
 // This does not reserve ports against unrelated processes.
 static E2E_STARTUP: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-fn daemon_diagnostic(root: &Path) -> String {
+fn daemon_log_diagnostic(path: &Path) -> String {
     const LIMIT: usize = 8192;
     let mut raw = Vec::new();
-    if let Err(error) = std::fs::File::open(root.join("daemon.stderr"))
+    if let Err(error) = std::fs::File::open(path)
         .and_then(|file| file.take((LIMIT + 1) as u64).read_to_end(&mut raw))
     {
         return format!("stderr unavailable: {error}");
@@ -175,6 +175,19 @@ fn daemon_diagnostic(root: &Path) -> String {
         "stderr (truncated={truncated}): {}",
         String::from_utf8_lossy(&raw)
     )
+}
+
+fn daemon_diagnostic(root: &Path) -> String {
+    let initial = daemon_log_diagnostic(&root.join("daemon.stderr"));
+    let restart = root.join("daemon.restart.stderr");
+    if restart.exists() {
+        format!(
+            "initial {initial}; restart {}",
+            daemon_log_diagnostic(&restart)
+        )
+    } else {
+        initial
+    }
 }
 
 fn assert_daemon_running(server: &mut K, root: &Path) {
@@ -212,6 +225,30 @@ fn daemon_diagnostic_is_bounded_and_reports_missing_log() {
     assert!(missing.contains("stderr unavailable"));
     assert!(diagnostic.contains("truncated=true"));
     assert!(diagnostic.contains("startup failure: port occupied"));
+    assert!(!diagnostic.contains("outside-bound"));
+}
+
+#[test]
+fn daemon_diagnostic_preserves_both_generations() {
+    let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!(
+        "e2e-restart-diagnostic-{}-{}",
+        std::process::id(),
+        rand::random::<u64>()
+    ));
+    std::fs::create_dir_all(&root).unwrap();
+    let mut initial = b"before interrupted publication\n".to_vec();
+    initial.resize(8192, b'x');
+    initial.extend_from_slice(b"initial-outside-bound");
+    let mut restart = b"after restart\n".to_vec();
+    restart.resize(8192, b'y');
+    restart.extend_from_slice(b"restart-outside-bound");
+    std::fs::write(root.join("daemon.stderr"), initial).unwrap();
+    std::fs::write(root.join("daemon.restart.stderr"), restart).unwrap();
+    let diagnostic = daemon_diagnostic(&root);
+    std::fs::remove_dir_all(&root).unwrap();
+    assert!(diagnostic.contains("before interrupted publication"));
+    assert!(diagnostic.contains("after restart"));
+    assert_eq!(diagnostic.matches("truncated=true").count(), 2);
     assert!(!diagnostic.contains("outside-bound"));
 }
 
@@ -424,8 +461,8 @@ async fn full_run(pv: bool) {
             if pv { "1".into() } else { "0".into() },
         ),
     ];
-    let spawn_server = || {
-        let log = std::fs::File::create(t.join("daemon.stderr")).unwrap();
+    let spawn_server = |log_name: &str| {
+        let log = std::fs::File::create(t.join(log_name)).unwrap();
         K(fixture_command(&t, exe)
             .args([
                 "--data",
@@ -440,7 +477,7 @@ async fn full_run(pv: bool) {
             .spawn()
             .unwrap())
     };
-    let mut server = spawn_server();
+    let mut server = spawn_server("daemon.stderr");
     let phase = e2e_timing(case, "fixture_setup", phase);
     let o = format!("http://127.0.0.1:{port}");
     let c = reqwest::Client::builder()
@@ -604,8 +641,9 @@ async fn full_run(pv: bool) {
         }
         assert!(
             t0.elapsed() < Duration::from_secs(240),
-            "no approval in time: {}",
-            s["ev"]
+            "no approval in time: {}; {}",
+            s["ev"],
+            daemon_diagnostic(&t)
         );
         tokio::time::sleep(Duration::from_millis(500)).await;
     };
@@ -659,7 +697,8 @@ async fn full_run(pv: bool) {
             assert_daemon_running(&mut server, &t);
             assert!(
                 t0.elapsed() < submission_timeout,
-                "push was never dispatched"
+                "push was never dispatched; {}",
+                daemon_diagnostic(&t)
             );
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
@@ -699,7 +738,7 @@ async fn full_run(pv: bool) {
         assert!(after["published_sha"].is_null());
         std::fs::write(fk.join("push-receipt-released"), "").unwrap();
         assert!(!fk.join("push-receipt-gate-timed-out").exists());
-        server = spawn_server();
+        server = spawn_server("daemon.restart.stderr");
         let restarted = Instant::now();
         loop {
             assert_daemon_running(&mut server, &t);
@@ -712,8 +751,16 @@ async fn full_run(pv: bool) {
                 assert_eq!(response.status().as_u16(), 200);
                 break;
             }
-            assert!(restarted.elapsed() < Duration::from_secs(30));
-            assert!(t0.elapsed() < submission_timeout);
+            assert!(
+                restarted.elapsed() < Duration::from_secs(30),
+                "daemon restart not ready; {}",
+                daemon_diagnostic(&t)
+            );
+            assert!(
+                t0.elapsed() < submission_timeout,
+                "submission deadline exceeded during restart; {}",
+                daemon_diagnostic(&t)
+            );
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
         drop(restart_guard);
@@ -729,8 +776,9 @@ async fn full_run(pv: bool) {
         }
         assert!(
             t0.elapsed() < submission_timeout,
-            "not submitted: {}",
-            s["ev"]
+            "not submitted: {}; {}",
+            s["ev"],
+            daemon_diagnostic(&t)
         );
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
