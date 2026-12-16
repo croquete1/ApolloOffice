@@ -90,8 +90,9 @@ run_pair() {
   fi
   # Check both executables before and after each independently isolated case.
   verify_binaries
-  bash "$root/quality/run_isolated_benchmark.sh" "$script" "$candidate_bin" \
-      --baseline "$baseline_bin" "${options[@]}" "$@" > "$work/$scenario.json"
+  bash "$root/quality/capture_benchmark_output.sh" "$work/$scenario.json" \
+      bash "$root/quality/run_isolated_benchmark.sh" "$script" "$candidate_bin" \
+      --baseline "$baseline_bin" "${options[@]}" "$@"
   verify_binaries
   python3 - "$work/$scenario.json" "$scenario" "$baseline" "$candidate" "$baseline_tree" "$candidate_tree" "$baseline_hash" "$candidate_hash" "$version" "$comparison" "${pr_head:-}" <<'PY'
 import json

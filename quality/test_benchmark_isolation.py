@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -62,7 +63,31 @@ class BenchmarkIsolationTests(unittest.TestCase):
         self.assertIn('run_pair websocket', source)
         self.assertIn('sha256sum "$candidate_bin"', source)
         self.assertIn('sha256sum "$baseline_bin"', source)
-        self.assertIn('verify_binaries\n  bash "$root/quality/run_isolated_benchmark.sh"', source)
-        self.assertIn('> "$work/$scenario.json"\n  verify_binaries', source)
+        self.assertIn('verify_binaries\n  bash "$root/quality/capture_benchmark_output.sh"', source)
+        self.assertIn('bash "$root/quality/run_isolated_benchmark.sh"', source)
+        self.assertIn('"$@"\n  verify_binaries', source)
         self.assertIn("object_pairs_hook=unique_object", source)
         self.assertIn("stream.read(4 * 1024 * 1024 + 1)", source)
+
+    def test_capture_is_bounded_and_discards_failed_output(self):
+        capture = ROOT / "quality/capture_benchmark_output.sh"
+        limit = 4 * 1024 * 1024
+        producers = (
+            ("exact", "import sys; sys.stdout.buffer.write(b'x' * (4 * 1024 * 1024))", True),
+            ("excess", "import sys; sys.stdout.buffer.write(b'x' * (4 * 1024 * 1024 + 1))", False),
+            ("continuous", "import os; exec('while True: os.write(1, b\"x\" * 65536)')", False),
+            ("failure", "import sys; print('{}'); sys.exit(7)", False),
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            for name, producer, success in producers:
+                with self.subTest(name=name):
+                    output = Path(directory) / (name + ".json")
+                    result = subprocess.run(
+                        ["bash", str(capture), str(output), sys.executable, "-c", producer],
+                        capture_output=True, timeout=15)
+                    if success:
+                        self.assertEqual(result.returncode, 0)
+                        self.assertEqual(output.stat().st_size, limit)
+                    else:
+                        self.assertNotEqual(result.returncode, 0)
+                        self.assertFalse(output.exists())
