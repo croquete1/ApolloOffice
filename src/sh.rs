@@ -1713,6 +1713,17 @@ async fn ensure_configured_inner(a: &Ax, h: &Ho, setup_authorized: bool) -> Resu
     let cpu = cap_docker_cpu(host, daemon, h.cpu);
     a.db.ks(&format!("cpu:{}", h.id), &serde_json::json!(cpu));
     let r = hraw(h, &dkup(h, cpu), 3600).await;
+    // The real hosted test may observe the bounded build output, but never
+    // print raw build logs on success or change the production image/command.
+    #[cfg(all(test, target_os = "linux"))]
+    if h.ssh.is_empty()
+        && std::env::var("APOLLO_OFFICE_REAL_DOCKER").as_deref() == Ok("1")
+        && ct().starts_with("apollo-ci-")
+        && std::env::var("APOLLO_OFFICE_CI_DOCKER_PREFLIGHT").as_deref() == Ok(ct().as_str())
+        && r.c == 0
+    {
+        t::ci_docker_build_report(&r.o);
+    }
     if r.c == 0 {
         Ok(())
     } else {
@@ -2620,6 +2631,156 @@ mod t {
     // Run only on an isolated, disposable Docker daemon (the hosted CI runner).
     // Emit only fixed stage names and elapsed time outside libtest capture.
     // Keep successful fixture stdout and other diagnostics captured.
+    // BuildKit plain progress is diagnostic evidence, not a proof of a
+    // complete build. Retained stdout is bounded and may omit early stages.
+    // Only fixed stage names and validated durations may leave capture.
+    #[cfg(target_os = "linux")]
+    fn ci_docker_build_stage(
+        output: &str,
+        description: &str,
+    ) -> Option<(&'static str, Option<f64>)> {
+        fn progress(line: &str) -> Option<(&str, &str)> {
+            let (id, body) = line.strip_prefix('#')?.split_once(' ')?;
+            if id.is_empty() || !id.bytes().all(|c| c.is_ascii_digit()) {
+                return None;
+            }
+            Some((id, body))
+        }
+        let mut headers = output
+            .lines()
+            .filter_map(progress)
+            .filter_map(|(id, body)| {
+                let command = if body.starts_with('[') {
+                    body.split_once("] ")?.1
+                } else {
+                    body
+                };
+                command.starts_with(description).then_some(id)
+            });
+        let id = headers.next()?;
+        if headers.next().is_some() {
+            return None;
+        }
+        let mut result = None;
+        for (observed_id, body) in output.lines().filter_map(progress) {
+            if observed_id != id {
+                continue;
+            }
+            let observation = if body == "CACHED" {
+                ("cached", None)
+            } else if let Some(raw) = body.strip_prefix("DONE ") {
+                let seconds = raw.strip_suffix('s')?.parse::<f64>().ok()?;
+                if !seconds.is_finite() || !(0.0..=3600.0).contains(&seconds) {
+                    return None;
+                }
+                ("done", Some(seconds))
+            } else {
+                continue;
+            };
+            if result.replace(observation).is_some() {
+                return None;
+            }
+        }
+        result
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn ci_docker_build_report(output: &str) {
+        use std::io::Write as _;
+        let stages = [
+            (
+                "base_metadata",
+                "load metadata for docker.io/library/rust:1-trixie",
+            ),
+            ("base_image", "FROM docker.io/library/rust:1-trixie"),
+            ("apt_packages", "RUN apt-get update && apt-get install"),
+            ("node_npm", "RUN set -eux;"),
+            ("fnm", "RUN set -eu;"),
+            ("toolchains", "RUN rustup component add"),
+            ("export_image", "exporting to image"),
+        ];
+        let mut stderr = std::io::stderr().lock();
+        for (stage, description) in stages {
+            match ci_docker_build_stage(output, description) {
+                Some(("done", Some(seconds))) => {
+                    let _ = writeln!(
+                        stderr,
+                        "CI Docker build stage={stage} outcome=done elapsed_seconds={seconds}"
+                    );
+                }
+                Some(("cached", None)) => {
+                    let _ = writeln!(stderr, "CI Docker build stage={stage} outcome=cached");
+                }
+                _ => {
+                    let _ = writeln!(stderr, "CI Docker build stage={stage} outcome=unavailable");
+                }
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn docker_build_stage_evidence_requires_unique_header_and_terminal_result() {
+        let output = "#2 [internal] load metadata for docker.io/library/rust:1-trixie\n\
+                      #2 DONE 1.2s\n\
+                      #4 [2/6] RUN apt-get update && apt-get install -y pkg-config\n\
+                      #4 0.3 downloading packages\n\
+                      #4 DONE 31.7s\n\
+                      #5 [3/6] RUN set -eux; node\n\
+                      #5 CACHED\n\
+                      #8 exporting to image\n\
+                      #8 DONE 2.4s\n";
+        assert_eq!(
+            ci_docker_build_stage(output, "RUN apt-get update && apt-get install"),
+            Some(("done", Some(31.7)))
+        );
+        assert_eq!(
+            ci_docker_build_stage(output, "RUN set -eux;"),
+            Some(("cached", None))
+        );
+        assert_eq!(
+            ci_docker_build_stage(output, "exporting to image"),
+            Some(("done", Some(2.4)))
+        );
+        assert_eq!(ci_docker_build_stage(output, "RUN set -eu;"), None);
+        for extra in [
+            "#4 DONE 31.7s",
+            "#4 CACHED",
+            "#9 [2/6] RUN apt-get update && apt-get install -y pkg-config",
+        ] {
+            assert_eq!(
+                ci_docker_build_stage(
+                    &format!("{output}{extra}"),
+                    "RUN apt-get update && apt-get install"
+                ),
+                None
+            );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn docker_build_stage_evidence_rejects_truncation_and_invalid_durations() {
+        for terminal in ["", "DONE NaNs", "DONE -1s", "DONE 3601s", "DONE 2", "ERROR"] {
+            let output = format!("#3 [2/6] RUN apt-get update && apt-get install\n#3 {terminal}");
+            assert_eq!(
+                ci_docker_build_stage(&output, "RUN apt-get update && apt-get install"),
+                None
+            );
+        }
+        assert_eq!(
+            ci_docker_build_stage("#3 DONE 2s", "RUN apt-get update"),
+            None
+        );
+        assert_eq!(
+            ci_docker_build_stage(
+                "#x [2/6] RUN apt-get update\n#x DONE 2s",
+                "RUN apt-get update"
+            ),
+            None
+        );
+    }
+
     #[cfg(target_os = "linux")]
     fn ci_docker_timing(stage: &str, started: std::time::Instant) {
         use std::io::Write as _;
