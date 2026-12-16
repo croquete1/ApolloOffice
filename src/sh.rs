@@ -20,6 +20,9 @@ impl Out {
 }
 
 const MAXO: usize = 400_000;
+// GitHub observations must be complete, but an unbounded response must not
+// exhaust the daemon before JSON or inventory validation can reject it.
+const MAX_GH_STDOUT: usize = 32 * 1024 * 1024;
 
 pub fn which(n: &str) -> Option<PathBuf> {
     let ex: Vec<String> = if cfg!(windows) {
@@ -229,28 +232,67 @@ pub(crate) async fn run_with_spawn(p: &str, a: &[String], r: Rq<'_>) -> (Out, bo
 
 // Worker logs retain their lossy/tail semantics. Remote structured receipts
 // require a complete, valid UTF-8 stream, not a reconstructed prefix.
+async fn read_github_stdout(
+    reader: impl tokio::io::AsyncRead + Unpin,
+    limit: usize,
+) -> Result<String, &'static str> {
+    let mut bytes = Vec::new();
+    reader
+        .take(limit as u64 + 1)
+        .read_to_end(&mut bytes)
+        .await
+        .map_err(|_| "GitHub stdout read failed")?;
+    if bytes.len() > limit {
+        return Err("GitHub stdout exceeds safe limit");
+    }
+    String::from_utf8(bytes).map_err(|_| "GitHub stdout is not UTF-8")
+}
+
+async fn read_stderr_tail(mut reader: impl tokio::io::AsyncRead + Unpin) -> String {
+    let mut bytes = Vec::new();
+    // Keep the scratch buffer off nested async futures' stack frames.
+    let mut chunk = vec![0; 8192];
+    while let Ok(n) = reader.read(&mut chunk).await {
+        if n == 0 {
+            break;
+        }
+        bytes.extend_from_slice(&chunk[..n]);
+        if bytes.len() > MAXO * 2 {
+            // Keep enough preceding bytes for a UTF-8 sequence at the
+            // boundary; only the final MAXO decoded bytes are returned.
+            let start = bytes.len() - MAXO - 4;
+            bytes.copy_within(start.., 0);
+            bytes.truncate(MAXO + 4);
+        }
+    }
+    last(&String::from_utf8_lossy(&bytes), MAXO)
+}
+
 async fn read_stdout(
-    mut reader: impl tokio::io::AsyncBufRead + Unpin,
+    reader: impl tokio::io::AsyncRead + Unpin,
     line: Option<&(dyn Fn(&str) + Send + Sync)>,
     keep: bool,
     strict: bool,
 ) -> Result<String, &'static str> {
+    if strict {
+        let text = read_github_stdout(reader, MAX_GH_STDOUT).await?;
+        if let Some(callback) = line {
+            for row in text.split_inclusive('\n') {
+                callback(row.trim_end());
+            }
+        }
+        return Ok(if keep { text } else { tail(&text) });
+    }
+    let mut reader = BufReader::new(reader);
     let mut output = String::new();
     let mut bytes = Vec::new();
     loop {
         bytes.clear();
         match reader.read_until(b'\n', &mut bytes).await {
             Ok(0) => break,
-            Err(_) if strict => return Err("GitHub stdout read failed"),
             Err(_) => break,
             Ok(_) => {
-                let text = if strict {
-                    std::borrow::Cow::Borrowed(
-                        std::str::from_utf8(&bytes).map_err(|_| "GitHub stdout is not UTF-8")?,
-                    )
-                } else {
-                    String::from_utf8_lossy(&bytes)
-                };
+                let text = String::from_utf8_lossy(&bytes);
                 if let Some(callback) = line {
                     callback(text.trim_end());
                 }
@@ -364,15 +406,13 @@ async fn run_with_spawn_priority(
         });
     }
     let so = ch.stdout.take().unwrap();
-    let mut se = ch.stderr.take().unwrap();
+    let se = ch.stderr.take().unwrap();
     let ln = r.ln;
     let kp = r.keep;
-    let rd = read_stdout(BufReader::new(so), ln, kp, strict_stdout);
-    let re = async move {
-        let mut b = Vec::new();
-        let _ = se.read_to_end(&mut b).await;
-        last(&String::from_utf8_lossy(&b), MAXO)
-    };
+    // These futures are nested through several scheduler and web paths.
+    // Box at the shared boundary to avoid amplifying their state sizes.
+    let rd = Box::pin(read_stdout(so, ln, kp, strict_stdout));
+    let re = Box::pin(read_stderr_tail(se));
     let w = async {
         let (o, e) = tokio::join!(rd, re);
         let st = ch.wait().await;
@@ -3382,6 +3422,68 @@ mod t {
         let complete = BufReader::new(std::io::Cursor::new(prefix));
         let valid = read_stdout(complete, None, true, true).await.unwrap();
         assert_eq!(parse_gh_json(&valid).unwrap()["state"], "OPEN");
+    }
+
+    #[tokio::test]
+    async fn github_stdout_limit_reads_only_one_extra_byte_and_rejects_valid_prefix() {
+        let valid = b"{\"ok\":true}\n";
+        let mut exact = std::io::Cursor::new(valid);
+        assert_eq!(
+            read_github_stdout(&mut exact, valid.len()).await.unwrap(),
+            std::str::from_utf8(valid).unwrap()
+        );
+        let mut bytes = valid.to_vec();
+        bytes.extend_from_slice(&[b' '; 64]);
+        let mut over = std::io::Cursor::new(bytes);
+        assert_eq!(
+            read_github_stdout(&mut over, valid.len()).await,
+            Err("GitHub stdout exceeds safe limit")
+        );
+        assert_eq!(over.position(), valid.len() as u64 + 1);
+        let empty = std::io::Cursor::new(Vec::<u8>::new());
+        assert_eq!(read_github_stdout(empty, 0).await.unwrap(), "");
+    }
+
+    #[test]
+    fn subprocess_future_keeps_bounded_stack_state() {
+        let args = Vec::new();
+        let future = run_with_spawn_priority("unused", &args, Rq::default(), false, true);
+        assert!(std::mem::size_of_val(&future) < 8192);
+    }
+
+    #[tokio::test]
+    async fn stderr_tail_preserves_the_previous_decoded_suffix() {
+        let mut bytes = vec![b'x'; MAXO * 5];
+        bytes.extend_from_slice(" café 🧪".repeat(MAXO / 4).as_bytes());
+        bytes.extend_from_slice(b"\xff\nlast diagnostic");
+        let expected = last(&String::from_utf8_lossy(&bytes), MAXO);
+        let actual = read_stderr_tail(std::io::Cursor::new(bytes)).await;
+        assert_eq!(actual, expected);
+        assert!(actual.ends_with("last diagnostic"));
+    }
+
+    #[tokio::test]
+    async fn github_process_rejects_oversized_successful_json_prefix() {
+        let script = format!(
+            "printf '{{\\\"ok\\\":true}}\\n'; printf '%*s' {} ''",
+            MAX_GH_STDOUT
+        );
+        let args = ["-c".into(), script];
+        let (out, spawned) = run_with_spawn_priority(
+            &bash(),
+            &args,
+            Rq {
+                keep: true,
+                ..Default::default()
+            },
+            false,
+            true,
+        )
+        .await;
+        assert!(spawned);
+        assert_ne!(out.c, 0);
+        assert!(out.o.is_empty());
+        assert_eq!(out.e, "GitHub stdout exceeds safe limit");
     }
 
     #[test]
