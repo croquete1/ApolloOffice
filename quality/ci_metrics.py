@@ -1,0 +1,285 @@
+"""Summarize explicit GitHub CI first attempts without pooling unlike workloads."""
+import argparse
+from collections import Counter, defaultdict
+from datetime import datetime
+import json
+import math
+from pathlib import Path
+import re
+from statistics import median
+import subprocess
+
+MATRIX = {"test (ubuntu-latest)", "test (windows-latest)"}
+PERF = "P4 release A/B acceptance (isolated network)"
+PARALLEL = "Process acceptance (seven isolated Linux suites)"
+SERIAL = (
+    "Watcher process restart acceptance (isolated network)",
+    "Watcher inbox restart acceptance (isolated network)",
+    "Vet approval process acceptance (isolated network)",
+    "Steward process restart acceptance (isolated network)",
+    "Steward final merge acceptance (isolated network)",
+    "Scheduler cancellation restart acceptance (isolated network)",
+    "Provider failover process acceptance (isolated network)",
+)
+COMMON = (
+    "Control Room frontend tests (Node.js)",
+    "Read pinned development toolchain",
+    "Confirm development toolchain",
+    "Rust tests (bounded execution)",
+)
+LINUX = (
+    "Rustfmt", "Independent acceptance and optional adapter tests",
+    "Dependency advisories (RustSec)", "Clippy", "Release build",
+    "Control Room browser smoke test (Chromium)", "Upload Control Room visual reference",
+    "Real Docker worker lifecycle (isolated hosted runner)",
+    "Real SSH worker transport (isolated loopback)",
+)
+CHECKOUT = "Confirm exact CI checkout"
+STATUSES = {"queued", "in_progress", "completed", "requested", "waiting", "pending"}
+CONCLUSIONS = {"action_required", "cancelled", "failure", "neutral", "skipped",
+               "stale", "startup_failure", "success", "timed_out"}
+
+
+def require(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+
+def decode_json(raw):
+    """Reject ambiguous objects and non-finite numeric input before inspection."""
+    def unique_object(pairs):
+        result = {}
+        for key, value in pairs:
+            require(key not in result, "duplicate CI JSON key")
+            result[key] = value
+        return result
+
+    def finite_float(value):
+        number = float(value)
+        require(math.isfinite(number), "non-finite CI JSON number")
+        return number
+
+    def invalid_constant(value):
+        raise ValueError("non-finite CI JSON constant: " + value)
+
+    return json.loads(raw, object_pairs_hook=unique_object, parse_float=finite_float,
+                      parse_constant=invalid_constant)
+
+
+def repo_identity(value):
+    require(isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", value)
+            and all(part not in {".", ".."} for part in value.split("/")), "invalid repository")
+    return value.lower()
+
+
+def instant(value):
+    require(isinstance(value, str) and value.endswith("Z"), "expected UTC timestamp")
+    return datetime.fromisoformat(value[:-1] + "+00:00")
+
+
+def duration(row):
+    elapsed = (instant(row["completed_at"]) - instant(row["started_at"])).total_seconds()
+    require(elapsed >= 0, "negative duration")
+    return elapsed
+
+
+def outcome_of(row):
+    status, conclusion = row["status"], row["conclusion"]
+    require(isinstance(status, str) and status in STATUSES, "unknown status")
+    if status == "completed":
+        require(isinstance(conclusion, str) and conclusion in CONCLUSIONS, "unknown completed conclusion")
+        return conclusion
+    require(conclusion is None, "unfinished evidence has a conclusion")
+    return "pending"
+
+
+def step_inventory(job):
+    steps = {}
+    require(isinstance(job["steps"], list), "invalid step inventory")
+    for step in job["steps"]:
+        name = step["name"]
+        require(isinstance(name, str) and name and name not in steps, "invalid or duplicate step name")
+        steps[name] = step
+    return steps
+
+
+def successful_steps(job, steps, required):
+    begin, end = instant(job["started_at"]), instant(job["completed_at"])
+    for name in required:
+        require(name in steps and outcome_of(steps[name]) == "success", "missing or unsuccessful gate: " + name)
+        step = steps[name]
+        require(begin <= instant(step["started_at"]) <= instant(step["completed_at"]) <= end,
+                "step outside job duration: " + name)
+
+
+def validate_successful_job(job, steps):
+    """All recorded steps must agree with the job result and serial timeline."""
+    begin, end = instant(job["started_at"]), instant(job["completed_at"])
+    require(begin <= end, "negative job duration")
+    intervals = []
+    for name, step in steps.items():
+        outcome = outcome_of(step)
+        require(outcome in {"success", "skipped"}, "contradictory step in successful job: " + name)
+        if outcome == "skipped":
+            # Historical API exports may omit timestamps for skipped steps.
+            continue
+        start, finish = instant(step["started_at"]), instant(step["completed_at"])
+        require(begin <= start <= finish <= end, "step outside job duration: " + name)
+        intervals.append((start, finish))
+    intervals.sort()
+    require(all(left[1] <= right[0] for left, right in zip(intervals, intervals[1:])),
+            "overlapping steps in successful job")
+
+
+def inspect_run(record):
+    run, payload = record["run"], record["jobs"]
+    rid, sha, event = run["id"], run["head_sha"], run["event"]
+    repository = repo_identity(run["repository"]["full_name"])
+    require(type(rid) is int and rid > 0 and isinstance(sha, str)
+            and re.fullmatch(r"[0-9a-f]{40}", sha), "invalid run identity")
+    require(type(run["run_attempt"]) is int and run["run_attempt"] == 1 and run["path"] == ".github/workflows/ci.yml"
+            and event in {"push", "pull_request"}, "not an Apollo CI first attempt")
+    rows = payload["jobs"]
+    require(isinstance(rows, list) and type(payload["total_count"]) is int
+            and payload["total_count"] == len(rows) <= 2, "incomplete or unexpected matrix inventory")
+    jobs = {}
+    for job in rows:
+        name = job["name"]
+        require(name in MATRIX and name not in jobs, "unexpected or duplicate job")
+        require(type(job["run_id"]) is int and job["run_id"] == rid
+                and type(job["run_attempt"]) is int and job["run_attempt"] == 1 and job["head_sha"] == sha,
+                "job identity differs from run attempt")
+        outcome_of(job)
+        jobs[name] = job
+    outcome = outcome_of(run)
+    result = {"id": rid, "sha": sha, "event": event, "repository": repository, "outcome": outcome}
+    if outcome != "pending":
+        require(all(outcome_of(j) != "pending" for j in jobs.values()),
+                "completed run has unfinished jobs")
+    if outcome != "success":
+        return result
+    require(set(jobs) == MATRIX and all(outcome_of(j) == "success" for j in jobs.values()),
+            "successful run lacks two successful jobs")
+    linux, windows = jobs["test (ubuntu-latest)"], jobs["test (windows-latest)"]
+    steps, windows_steps = step_inventory(linux), step_inventory(windows)
+    validate_successful_job(linux, steps)
+    validate_successful_job(windows, windows_steps)
+    require(PERF in steps and outcome_of(steps[PERF]) in {"success", "skipped"},
+            "unknown optional benchmark coverage")
+    perf = steps[PERF]["conclusion"] == "success"
+    require(event == "pull_request" or not perf, "optional benchmark on unexpected event")
+    if PARALLEL in steps:
+        require(not any(name in steps for name in SERIAL), "mixed process gate layout")
+        process = (PARALLEL,)
+        layout = "parallel"
+    else:
+        process = SERIAL
+        layout = "serial"
+    checkout = (CHECKOUT,) if layout == "parallel" or CHECKOUT in steps or CHECKOUT in windows_steps else ()
+    linux_required = COMMON + LINUX + process + checkout + ((PERF,) if perf else ())
+    successful_steps(linux, steps, linux_required)
+    # Historical CI recorded Windows Rustfmt as skipped (or not recorded).
+    # Keep these samples separate from the new dual-platform gate and never
+    # infer that a missing or skipped step has passed.
+    windows_fmt = "not_recorded"
+    if "Rustfmt" in windows_steps:
+        windows_fmt = outcome_of(windows_steps["Rustfmt"])
+        require(windows_fmt in {"success", "skipped"}, "contradictory Windows Rustfmt result")
+    windows_required = COMMON + checkout + (("Rustfmt",) if windows_fmt == "success" else ())
+    successful_steps(windows, windows_steps, windows_required)
+    intervals = sorted((instant(steps[name]["started_at"]), instant(steps[name]["completed_at"])) for name in process)
+    require(all(left[1] <= right[0] for left, right in zip(intervals, intervals[1:])),
+            "overlapping serial process gates")
+    result.update(layout=layout, perf=perf, windows_rustfmt=windows_fmt, exact_checkout=bool(checkout),
+                  ubuntu_seconds=duration(linux), windows_seconds=duration(windows),
+                  process_seconds=sum(duration(steps[name]) for name in process),
+                  matrix_wall_seconds=(max(instant(j["completed_at"]) for j in jobs.values())
+                                       - min(instant(j["started_at"]) for j in jobs.values())).total_seconds(),
+                  gate_seconds={
+                      "ubuntu": {name: duration(steps[name]) for name in linux_required},
+                      "windows": {name: duration(windows_steps[name]) for name in windows_required},
+                  })
+    return result
+
+
+def summarize(records):
+    require(isinstance(records, list) and 0 < len(records) <= 200, "select 1 to 200 explicit CI runs")
+    runs = [inspect_run(record) for record in records]
+    require(len({r["id"] for r in runs}) == len(runs), "duplicate run IDs")
+    require(len({r["repository"] for r in runs}) == 1, "mixed repositories")
+    outcomes = defaultdict(Counter)
+    groups = defaultdict(list)
+    for run in runs:
+        outcomes[run["event"]][run["outcome"]] += 1
+        if run["outcome"] == "success":
+            # The API step name cannot prove which A/B scenario was selected.
+            # Do not pool optional benchmarks without immutable scenario evidence.
+            benchmark_id = run["id"] if run["perf"] else 0
+            groups[(run["event"], run["layout"], run["perf"], run["windows_rustfmt"],
+                    run["exact_checkout"], benchmark_id)].append(run)
+    rates = {}
+    for event, counts in sorted(outcomes.items()):
+        denominator = sum(n for k, n in counts.items() if k not in {"pending", "cancelled"})
+        rates[event] = {"outcomes": dict(counts), "completed_not_cancelled": denominator,
+                        "success_fraction": counts["success"] / denominator if denominator else None}
+    return {"scope": "selected first attempts; not repository-wide; cancellations separate; job wall time excludes queue; matrix wall spans first job start to last job end (including any stagger between starts); gate medians are not additive critical-path estimates; PR SHA is source identity, not merge checkout; coverage describes observed steps, not an authenticated workflow revision; optional benchmark runs are reported separately because the scenario is not proven; groups do not control runner or toolchain differences",
+            "repository": runs[0]["repository"],
+            "first_attempts": rates,
+            "successful_groups": [
+                {"event": event, "process_layout": layout, "optional_benchmark": perf,
+                 "windows_rustfmt": windows_fmt, "exact_checkout": exact_checkout,
+                 "benchmark_run_id": benchmark_id or None,
+                 "count": len(rows), "run_ids": [r["id"] for r in rows],
+                 **{key: median(r[key] for r in rows) for key in
+                    ("ubuntu_seconds", "windows_seconds", "process_seconds", "matrix_wall_seconds")},
+                 "gate_median_seconds": {
+                     platform: {gate: median(r["gate_seconds"][platform][gate] for r in rows)
+                                for gate in rows[0]["gate_seconds"][platform]}
+                     for platform in ("ubuntu", "windows")}}
+                for (event, layout, perf, windows_fmt, exact_checkout, benchmark_id), rows in sorted(groups.items())],
+            "runs": runs}
+
+
+def collect(repo, ids):
+    repository = repo_identity(repo)
+    require(0 < len(ids) <= 200 and len(set(ids)) == len(ids)
+            and all(type(i) is int and i > 0 for i in ids), "invalid run selection")
+    def fetch(path):
+        # Read only; never print gh stderr, which can contain account context.
+        result = subprocess.run(["gh", "api", "--hostname", "github.com", path], capture_output=True, check=False, timeout=30)
+        require(result.returncode == 0, "GitHub CI evidence request failed")
+        require(len(result.stdout) <= 4 * 1024 * 1024, "CI evidence exceeds size limit")
+        return decode_json(result.stdout)
+    records = []
+    for rid in ids:
+        path = f"repos/{repo}/actions/runs/{rid}/attempts/1"
+        run = fetch(path)
+        require(type(run["id"]) is int and run["id"] == rid and repo_identity(run["repository"]["full_name"]) == repository,
+                "response does not identify requested run and repository")
+        records.append({"run": run, "jobs": fetch(path + "/jobs?per_page=100")})
+    return records
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument("--input", type=Path, help="JSON array of run/jobs evidence records")
+    source.add_argument("--repo", help="read-only GitHub owner/repository via gh")
+    parser.add_argument("--run", type=int, action="append", default=[])
+    args = parser.parse_args()
+    try:
+        if args.input:
+            require(not args.run, "--run requires --repo")
+            with args.input.open("rb") as stream:
+                raw = stream.read(64 * 1024 * 1024 + 1)
+            require(len(raw) <= 64 * 1024 * 1024, "input too large")
+            records = decode_json(raw)
+        else:
+            records = collect(args.repo, args.run)
+        print(json.dumps(summarize(records), indent=2, allow_nan=False))
+    except (ValueError, KeyError, TypeError, OSError, subprocess.SubprocessError) as error:
+        parser.exit(1, f"CI evidence rejected: {type(error).__name__}\n")
+
+
+if __name__ == "__main__":
+    main()
