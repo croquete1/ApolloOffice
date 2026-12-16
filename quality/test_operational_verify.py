@@ -10,6 +10,7 @@ from unittest.mock import patch
 
 from operational_run import DURATION, run
 from operational_verify import verify
+from operational_counters import GH_COUNTERS, MAX_U64
 
 START = 1700000000000
 COMMIT = "a" * 40
@@ -24,7 +25,8 @@ class EvidenceVerificationTests(unittest.TestCase):
         self.bundle = self.root / "evidence"
         self.peer = SimpleNamespace(source_commit=COMMIT, digest=DIGEST)
 
-    def generate(self, drift=0, authentication_lost=False, elapsed_override=None):
+    def generate(self, drift=0, authentication_lost=False, elapsed_override=None,
+                 telemetry=None):
         def collector(port, token, duration, interval, *, peer, output):
             for i in range(25 if not authentication_lost else 2):
                 elapsed = i * 3600
@@ -40,6 +42,8 @@ class EvidenceVerificationTests(unittest.TestCase):
                        "observed_epoch_ms": epoch}
                 if status == "ok":
                     row.update(peer_evidence="accepted_socket_before_request", source_time_ms=epoch)
+                    if telemetry is not None:
+                        row.update(telemetry(i))
                 output.write(json.dumps(row) + "\n")
             return 2 if authentication_lost else 0
         with (patch("operational_run.collect", side_effect=collector),
@@ -53,6 +57,69 @@ class EvidenceVerificationTests(unittest.TestCase):
         value = json.loads(path.read_text())
         update(value)
         path.write_text(json.dumps(value))
+
+    @staticmethod
+    def telemetry(index, *, generation="d", attempts=None, version="1.2.3"):
+        value = index if attempts is None else attempts
+        return {"daemon_version": version, "gh_cli": {
+            "generation": generation * 32, **dict.fromkeys(GH_COUNTERS, value)}}
+
+    def test_stability_positive_and_legacy_unknown(self):
+        self.assertEqual(self.generate(telemetry=self.telemetry), 0)
+        stable = verify(self.bundle, COMMIT, DIGEST)["observed_stability"]
+        self.assertTrue(stable["all_checks_pass"])
+        self.assertTrue(all(stable["checks"].values()))
+        self.bundle = self.root / "legacy"
+        self.assertEqual(self.generate(), 0)
+        legacy = verify(self.bundle, COMMIT, DIGEST)
+        self.assertTrue(legacy["coverage_complete"])
+        self.assertFalse(legacy["observed_stability"]["all_checks_pass"])
+        self.assertFalse(legacy["observed_stability"]["checks"]["single_observed_generation"])
+
+    def test_coverage_cannot_mask_generation_counter_or_version_changes(self):
+        cases = {
+            "single_observed_generation": lambda i: self.telemetry(i, generation="e" if i >= 12 else "d"),
+            "comparable_counter_intervals": lambda i: self.telemetry(i, attempts=MAX_U64 if i >= 12 else i),
+            "single_observed_version": lambda i: self.telemetry(i, version="1.2.4" if i >= 12 else "1.2.3"),
+        }
+        for check, telemetry in cases.items():
+            with self.subTest(check=check):
+                self.bundle = self.root / check
+                self.assertEqual(self.generate(telemetry=telemetry), 0)
+                result = verify(self.bundle, COMMIT, DIGEST)
+                self.assertTrue(result["coverage_complete"])
+                self.assertFalse(result["observed_stability"]["checks"][check])
+                self.assertFalse(result["observed_stability"]["all_checks_pass"])
+
+    def test_stability_requires_aligned_clock_and_complete_coverage(self):
+        self.assertEqual(self.generate(drift=3000, telemetry=self.telemetry), 0)
+        result = verify(self.bundle, COMMIT, DIGEST)
+        self.assertTrue(result["coverage_complete"])
+        self.assertFalse(result["observed_stability"]["checks"]["clock_aligned"])
+        self.bundle = self.root / "auth-lost"
+        self.assertEqual(self.generate(authentication_lost=True, telemetry=self.telemetry), 1)
+        result = verify(self.bundle, COMMIT, DIGEST)
+        self.assertFalse(result["observed_stability"]["checks"]["all_samples_successful"])
+        self.assertFalse(result["observed_stability"]["all_checks_pass"])
+
+    def test_strict_cli_status_is_opt_in(self):
+        from operational_verify import main
+        self.assertEqual(self.generate(), 0)
+        args = ["operational_verify.py", "--bundle", str(self.bundle),
+                "--metadata", "unused", "--public-key", "unused",
+                "--asset", "apollo-office-linux-x64", "--version", "1.2.3",
+                "--source-commit", COMMIT]
+        with patch("operational_verify.trusted_reference", return_value=(DIGEST, COMMIT)), \
+                patch("builtins.print"):
+            with patch("sys.argv", args):
+                self.assertEqual(main(), 0)
+            with patch("sys.argv", args + ["--require-stable-observation"]):
+                self.assertEqual(main(), 1)
+            self.bundle = self.root / "stable"
+            self.assertEqual(self.generate(telemetry=self.telemetry), 0)
+            with patch("sys.argv", args[:2] + [str(self.bundle)] + args[3:] +
+                       ["--require-stable-observation"]):
+                self.assertEqual(main(), 0)
 
     def test_round_trip_and_aligned_snapshot(self):
         self.assertEqual(self.generate(), 0)
