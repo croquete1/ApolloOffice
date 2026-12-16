@@ -269,7 +269,7 @@ async fn read_stderr_tail(mut reader: impl tokio::io::AsyncRead + Unpin) -> Stri
 }
 
 async fn read_stdout(
-    mut reader: impl tokio::io::AsyncBufRead + Unpin,
+    reader: impl tokio::io::AsyncRead + Unpin,
     line: Option<&(dyn Fn(&str) + Send + Sync)>,
     keep: bool,
     strict: bool,
@@ -283,6 +283,7 @@ async fn read_stdout(
         }
         return Ok(if keep { text } else { tail(&text) });
     }
+    let mut reader = BufReader::new(reader);
     let mut output = String::new();
     let mut bytes = Vec::new();
     loop {
@@ -410,7 +411,7 @@ async fn run_with_spawn_priority(
     let kp = r.keep;
     // These futures are nested through several scheduler and web paths.
     // Box at the shared boundary to avoid amplifying their state sizes.
-    let rd = Box::pin(read_stdout(BufReader::new(so), ln, kp, strict_stdout));
+    let rd = Box::pin(read_stdout(so, ln, kp, strict_stdout));
     let re = Box::pin(read_stderr_tail(se));
     let w = async {
         let (o, e) = tokio::join!(rd, re);
