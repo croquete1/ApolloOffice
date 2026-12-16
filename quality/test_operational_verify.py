@@ -102,6 +102,21 @@ class EvidenceVerificationTests(unittest.TestCase):
         self.assertFalse(result["observed_stability"]["checks"]["all_samples_successful"])
         self.assertFalse(result["observed_stability"]["all_checks_pass"])
 
+    def test_constant_wrong_version_is_not_signed_reference_stability(self):
+        self.assertEqual(self.generate(telemetry=self.telemetry), 0)
+        sampled = verify(self.bundle, COMMIT, DIGEST)["observed_stability"]
+        self.assertTrue(sampled["all_checks_pass"])
+        self.assertIsNone(sampled["expected_version_matches"])
+        wrong = verify(self.bundle, COMMIT, DIGEST,
+                       expected_version="1.2.4")["observed_stability"]
+        self.assertTrue(wrong["checks"]["single_observed_version"])
+        self.assertFalse(wrong["checks"]["matches_expected_version"])
+        self.assertFalse(wrong["all_checks_pass"])
+        right = verify(self.bundle, COMMIT, DIGEST,
+                       expected_version="1.2.3")["observed_stability"]
+        self.assertTrue(right["expected_version_matches"])
+        self.assertTrue(right["all_checks_pass"])
+
     def test_strict_cli_status_is_opt_in(self):
         from operational_verify import main
         self.assertEqual(self.generate(), 0)
@@ -120,6 +135,12 @@ class EvidenceVerificationTests(unittest.TestCase):
             with patch("sys.argv", args[:2] + [str(self.bundle)] + args[3:] +
                        ["--require-stable-observation"]):
                 self.assertEqual(main(), 0)
+            wrong_version = args[:2] + [str(self.bundle)] + args[3:]
+            wrong_version[wrong_version.index("--version") + 1] = "1.2.4"
+            with patch("sys.argv", wrong_version):
+                self.assertEqual(main(), 0)
+            with patch("sys.argv", wrong_version + ["--require-stable-observation"]):
+                self.assertEqual(main(), 1)
 
     def test_round_trip_and_aligned_snapshot(self):
         self.assertEqual(self.generate(), 0)

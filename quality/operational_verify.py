@@ -83,7 +83,7 @@ def phase_report(snapshot, window):
             "snapshot_identity_verified": False, "summary": result}
 
 
-def observed_stability(summary, coverage_complete, clock):
+def observed_stability(summary, coverage_complete, clock, *, expected_version=None):
     """Distinguish uninterrupted sampled evidence from mere time coverage.
 
     This does not establish continuous uptime, workload health or authenticity.
@@ -111,11 +111,18 @@ def observed_stability(summary, coverage_complete, clock):
             and summary["daemon_version_unknown_samples"] == 0,
         "clock_aligned": clock["estimated_window"] is not None,
     }
+    # A constant but wrong version is not a successful signed-reference check.
+    # Programmatic callers without a reference retain the sampled-only verdict.
+    matches = None if expected_version is None else (
+        successful >= 2 and versions == {expected_version: successful})
+    if matches is not None:
+        checks["matches_expected_version"] = matches
     return {"scope": "sampled_stability_not_continuous_uptime_or_workload_health",
+            "expected_version": expected_version, "expected_version_matches": matches,
             "checks": checks, "all_checks_pass": all(checks.values())}
 
 
-def verify(directory, commit, digest, *, snapshot=None):
+def verify(directory, commit, digest, *, snapshot=None, expected_version=None):
     reference(commit, digest)
     with regular_file(directory / "report.json", MAX_REPORT) as stream:
         report = loads(stream.read(MAX_REPORT + 1))
@@ -156,7 +163,8 @@ def verify(directory, commit, digest, *, snapshot=None):
             "samples_sha256": raw_digest, "report_matches_samples": True,
             "coverage_complete": complete, "coverage_checks": checks,
             "offline_authenticity_verified": False, "clock_alignment": clock,
-            "observed_stability": observed_stability(summary, complete, clock),
+            "observed_stability": observed_stability(
+                summary, complete, clock, expected_version=expected_version),
             "phase_observations": phases, "summary": summary}
 
 
@@ -176,7 +184,8 @@ def main():
     try:
         digest, claim = trusted_reference(args.metadata, args.public_key, args.asset,
                                           args.version, args.source_commit)
-        result = verify(args.bundle, claim, digest, snapshot=args.phase_snapshot)
+        result = verify(args.bundle, claim, digest, snapshot=args.phase_snapshot,
+                        expected_version=args.version)
         print(json.dumps(result, allow_nan=False))
     except (OSError, ValueError, RecursionError, sqlite3.Error, subprocess.SubprocessError):
         print("invalid or unreadable evidence; no acceptance claim", file=sys.stderr)
