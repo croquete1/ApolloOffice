@@ -90,6 +90,25 @@ def successful_steps(job, steps, required):
                 "step outside job duration: " + name)
 
 
+def validate_successful_job(job, steps):
+    """All recorded steps must agree with the job result and serial timeline."""
+    begin, end = instant(job["started_at"]), instant(job["completed_at"])
+    require(begin <= end, "negative job duration")
+    intervals = []
+    for name, step in steps.items():
+        outcome = outcome_of(step)
+        require(outcome in {"success", "skipped"}, "contradictory step in successful job: " + name)
+        if outcome == "skipped":
+            # Historical API exports may omit timestamps for skipped steps.
+            continue
+        start, finish = instant(step["started_at"]), instant(step["completed_at"])
+        require(begin <= start <= finish <= end, "step outside job duration: " + name)
+        intervals.append((start, finish))
+    intervals.sort()
+    require(all(left[1] <= right[0] for left, right in zip(intervals, intervals[1:])),
+            "overlapping steps in successful job")
+
+
 def inspect_run(record):
     run, payload = record["run"], record["jobs"]
     rid, sha, event = run["id"], run["head_sha"], run["event"]
@@ -112,12 +131,17 @@ def inspect_run(record):
         jobs[name] = job
     outcome = outcome_of(run)
     result = {"id": rid, "sha": sha, "event": event, "repository": repository, "outcome": outcome}
+    if outcome != "pending":
+        require(all(outcome_of(j) != "pending" for j in jobs.values()),
+                "completed run has unfinished jobs")
     if outcome != "success":
         return result
     require(set(jobs) == MATRIX and all(outcome_of(j) == "success" for j in jobs.values()),
             "successful run lacks two successful jobs")
     linux, windows = jobs["test (ubuntu-latest)"], jobs["test (windows-latest)"]
     steps, windows_steps = step_inventory(linux), step_inventory(windows)
+    validate_successful_job(linux, steps)
+    validate_successful_job(windows, windows_steps)
     require(PERF in steps and outcome_of(steps[PERF]) in {"success", "skipped"},
             "unknown optional benchmark coverage")
     perf = steps[PERF]["conclusion"] == "success"
@@ -130,7 +154,8 @@ def inspect_run(record):
         process = SERIAL
         layout = "serial"
     checkout = (CHECKOUT,) if layout == "parallel" or CHECKOUT in steps or CHECKOUT in windows_steps else ()
-    successful_steps(linux, steps, COMMON + LINUX + process + checkout + ((PERF,) if perf else ()))
+    linux_required = COMMON + LINUX + process + checkout + ((PERF,) if perf else ())
+    successful_steps(linux, steps, linux_required)
     # Historical CI recorded Windows Rustfmt as skipped (or not recorded).
     # Keep these samples separate from the new dual-platform gate and never
     # infer that a missing or skipped step has passed.
@@ -138,13 +163,20 @@ def inspect_run(record):
     if "Rustfmt" in windows_steps:
         windows_fmt = outcome_of(windows_steps["Rustfmt"])
         require(windows_fmt in {"success", "skipped"}, "contradictory Windows Rustfmt result")
-    successful_steps(windows, windows_steps, COMMON + checkout + (("Rustfmt",) if windows_fmt == "success" else ()))
+    windows_required = COMMON + checkout + (("Rustfmt",) if windows_fmt == "success" else ())
+    successful_steps(windows, windows_steps, windows_required)
     intervals = sorted((instant(steps[name]["started_at"]), instant(steps[name]["completed_at"])) for name in process)
     require(all(left[1] <= right[0] for left, right in zip(intervals, intervals[1:])),
             "overlapping serial process gates")
     result.update(layout=layout, perf=perf, windows_rustfmt=windows_fmt, exact_checkout=bool(checkout),
                   ubuntu_seconds=duration(linux), windows_seconds=duration(windows),
-                  process_seconds=sum(duration(steps[name]) for name in process))
+                  process_seconds=sum(duration(steps[name]) for name in process),
+                  matrix_wall_seconds=(max(instant(j["completed_at"]) for j in jobs.values())
+                                       - min(instant(j["started_at"]) for j in jobs.values())).total_seconds(),
+                  gate_seconds={
+                      "ubuntu": {name: duration(steps[name]) for name in linux_required},
+                      "windows": {name: duration(windows_steps[name]) for name in windows_required},
+                  })
     return result
 
 
@@ -164,7 +196,7 @@ def summarize(records):
         denominator = sum(n for k, n in counts.items() if k not in {"pending", "cancelled"})
         rates[event] = {"outcomes": dict(counts), "completed_not_cancelled": denominator,
                         "success_fraction": counts["success"] / denominator if denominator else None}
-    return {"scope": "selected first attempts; not repository-wide; cancellations separate; job wall time excludes queue; PR SHA is source identity, not merge checkout; coverage describes observed steps, not an authenticated workflow revision; groups do not control runner or toolchain differences",
+    return {"scope": "selected first attempts; not repository-wide; cancellations separate; job wall time excludes queue; matrix wall spans first job start to last job end (including any stagger between starts); gate medians are not additive critical-path estimates; PR SHA is source identity, not merge checkout; coverage describes observed steps, not an authenticated workflow revision; groups do not control runner or toolchain differences",
             "repository": runs[0]["repository"],
             "first_attempts": rates,
             "successful_groups": [
@@ -172,7 +204,11 @@ def summarize(records):
                  "windows_rustfmt": windows_fmt, "exact_checkout": exact_checkout,
                  "count": len(rows), "run_ids": [r["id"] for r in rows],
                  **{key: median(r[key] for r in rows) for key in
-                    ("ubuntu_seconds", "windows_seconds", "process_seconds")}}
+                    ("ubuntu_seconds", "windows_seconds", "process_seconds", "matrix_wall_seconds")},
+                 "gate_median_seconds": {
+                     platform: {gate: median(r["gate_seconds"][platform][gate] for r in rows)
+                                for gate in rows[0]["gate_seconds"][platform]}
+                     for platform in ("ubuntu", "windows")}}
                 for (event, layout, perf, windows_fmt, exact_checkout), rows in sorted(groups.items())],
             "runs": runs}
 

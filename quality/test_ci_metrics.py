@@ -33,6 +33,13 @@ def fixture(rid=1, event="push", layout="serial", perf=False, outcome="success")
     return {"run": run, "jobs": {"total_count": len(jobs), "jobs": jobs}}
 
 
+def append_step(job, name, conclusion="success"):
+    start = datetime.fromisoformat(job["steps"][-1]["completed_at"].replace("Z", "+00:00"))
+    stamp = lambda dt: dt.isoformat().replace("+00:00", "Z")
+    job["steps"].append({"name": name, "status": "completed", "conclusion": conclusion,
+                         "started_at": stamp(start), "completed_at": stamp(start + timedelta(seconds=10))})
+
+
 class CiMetricsTests(unittest.TestCase):
     def test_separates_event_layout_and_optional_workload(self):
         records = [fixture(1), fixture(2), fixture(3, layout="parallel"),
@@ -52,7 +59,7 @@ class CiMetricsTests(unittest.TestCase):
         passed = fixture(3, layout="parallel")
         for record, conclusion in ((skipped, "skipped"), (passed, "success")):
             windows = record["jobs"]["jobs"][1]
-            windows["steps"].append(dict(windows["steps"][0], name="Rustfmt", conclusion=conclusion))
+            append_step(windows, "Rustfmt", conclusion)
         groups = summarize([missing, skipped, passed])["successful_groups"]
         self.assertEqual({g["windows_rustfmt"]: g["run_ids"] for g in groups},
                          {"not_recorded": [1], "skipped": [2], "success": [3]})
@@ -69,7 +76,7 @@ class CiMetricsTests(unittest.TestCase):
     def test_checkout_coverage_is_not_pooled(self):
         older, newer = fixture(1), fixture(2)
         for job in newer["jobs"]["jobs"]:
-            job["steps"].append(dict(job["steps"][0], name=CHECKOUT))
+            append_step(job, CHECKOUT)
         groups = summarize([older, newer])["successful_groups"]
         self.assertEqual({g["exact_checkout"]: g["run_ids"] for g in groups},
                          {False: [1], True: [2]})
@@ -140,6 +147,36 @@ class CiMetricsTests(unittest.TestCase):
                 elif change == "perf_not_completed": linux["steps"][-1]["status"] = "in_progress"
                 with self.assertRaises(ValueError):
                     summarize([record])
+
+    def test_matrix_wall_and_gate_medians(self):
+        one, two = fixture(), fixture(2)
+        two["jobs"]["jobs"][0]["completed_at"] = "2026-12-16T09:05:20Z"
+        group = summarize([one, two])["successful_groups"][0]
+        self.assertEqual(group["matrix_wall_seconds"], 310)
+        self.assertEqual(group["gate_median_seconds"]["ubuntu"][LINUX[0]], 10)
+        self.assertEqual(group["gate_median_seconds"]["windows"][COMMON[0]], 10)
+        self.assertNotIn(PERF, group["gate_median_seconds"]["ubuntu"])
+
+    def test_rejects_contradictory_extra_steps_and_completed_run(self):
+        for conclusion in ("failure", "cancelled", "neutral", None):
+            with self.subTest(conclusion=conclusion):
+                record = fixture()
+                windows = record["jobs"]["jobs"][1]
+                append_step(windows, "unexpected infrastructure", conclusion)
+                if conclusion is None:
+                    windows["steps"][-1]["status"] = "in_progress"
+                with self.assertRaises(ValueError):
+                    summarize([record])
+        record = fixture()
+        windows = record["jobs"]["jobs"][1]
+        append_step(windows, "unexpected overlap")
+        windows["steps"][-1]["started_at"] = windows["steps"][0]["started_at"]
+        with self.assertRaises(ValueError):
+            summarize([record])
+        record = fixture(outcome="failure")
+        record["jobs"]["jobs"][1].update(status="in_progress", conclusion=None)
+        with self.assertRaises(ValueError):
+            summarize([record])
 
     def test_rejects_mixed_repositories_but_accepts_case_variants(self):
         one, two = fixture(), fixture(2)
