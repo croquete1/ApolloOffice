@@ -31,7 +31,7 @@ class RustfmtPreflightTests(unittest.TestCase):
             ["git", "diff", "--check"],
             ["git", "diff", "--cached", "--check"],
             ["git", "diff", "--cached", "--name-only", "--no-renames", "-z", "--", *FORMAT_PATHS],
-            ["git", "ls-files", "-v", "-z", "--", *FORMAT_PATHS],
+            ["git", "ls-files", "-v", "--stage", "-z", "--", *FORMAT_PATHS],
         ])
         self.assertTrue(all(call.kwargs["check"] and call.kwargs["cwd"] == self.root
                             for call in run.call_args_list))
@@ -43,7 +43,7 @@ class RustfmtPreflightTests(unittest.TestCase):
         )
         preflight(self.root, apply=True)
         self.assertEqual(run.call_args_list[2].args[0],
-                         ["git", "ls-files", "-v", "-z", "--", *FORMAT_PATHS])
+                         ["git", "ls-files", "-v", "--stage", "-z", "--", *FORMAT_PATHS])
         self.assertEqual(run.call_args_list[3].args[0],
                          [*self.prefix, "cargo", "fmt", "--all"])
         self.assertEqual(run.call_args_list[4].args[0],

@@ -3,6 +3,7 @@ import argparse
 import os
 from pathlib import Path
 import re
+import stat
 import subprocess
 import sys
 
@@ -26,19 +27,41 @@ FORMAT_PATHS = tuple(":(glob)**/" + name for name in (
 )) + ("quality/rust-version.txt",)
 
 
-def format_inventory(root):
+def format_inventory(root, staged=b""):
     # Check even when no formatting input is staged: assume-unchanged and
     # skip-worktree can conceal the very difference we are checking for.
     entries = subprocess.run(
-        ["git", "ls-files", "-v", "-z", "--", *FORMAT_PATHS],
+        ["git", "ls-files", "-v", "--stage", "-z", "--", *FORMAT_PATHS],
         cwd=root, check=True, capture_output=True,
     ).stdout.split(b"\0")
     if any(entry[:1].islower() or entry.startswith(b"S ") for entry in entries):
         raise ValueError("Formatting inputs have hidden index flags; clear flags and review/restage explicitly")
-    tracked = {entry[2:] for entry in entries if entry}
+    tracked = set()
+    for entry in filter(None, entries):
+        metadata, separator, path = entry.partition(b"\t")
+        fields = metadata.split()
+        if (not separator or not path or len(fields) != 4 or fields[0] != b"H"
+                or fields[1] not in (b"100644", b"100755") or fields[3] != b"0"
+                or path in tracked):
+            raise ValueError("Non-regular or unresolved formatting input in index; review and restage explicitly")
+        tracked.add(path)
+    # Preserve the specific diagnostic for a staged deletion before checking
+    # other local-only configuration, including when both conditions apply.
+    if any(path not in tracked and os.path.lexists(root / os.fsdecode(path))
+           for path in staged.split(b"\0") if path):
+        raise ValueError("Formatting input removed from the index still exists in the worktree; review and restage explicitly")
     paths = {Path(os.fsdecode(path)) for path in tracked}
     directories = {Path(".")}
     for path in paths:
+        if any((root / parent).is_symlink() for parent in path.parents):
+            raise ValueError("Non-regular formatting input in worktree; review and restage explicitly")
+        try:
+            mode = (root / path).lstat().st_mode
+        except FileNotFoundError:
+            pass
+        else:
+            if not stat.S_ISREG(mode):
+                raise ValueError("Non-regular formatting input in worktree; review and restage explicitly")
         if path.suffix == ".rs" or path.name == "Cargo.toml":
             directories.update(path.parents)
     # Rustfmt can discover an ignored configuration beside a tracked module
@@ -56,13 +79,9 @@ def require_staged_format_snapshot(root):
     staged = subprocess.run(
         ["git", "diff", "--cached", *options], cwd=root, check=True, capture_output=True,
     ).stdout
-    tracked = format_inventory(root)
+    format_inventory(root, staged)
     if not staged:
         return
-    # An ignored file removed from the index can still affect local Rustfmt.
-    if any(path not in tracked and os.path.lexists(root / os.fsdecode(path))
-           for path in staged.split(b"\0") if path):
-        raise ValueError("Formatting input removed from the index still exists in the worktree; review and restage explicitly")
     unstaged = subprocess.run(
         ["git", "diff", *options], cwd=root, check=True, capture_output=True,
     ).stdout
