@@ -6,6 +6,7 @@ dist=$1
 version=$2
 sha=$3
 repo=croquete1/ApolloOffice
+host=github.com
 tag="fork-v$version"
 root="$(cd "$(dirname "$0")/.." && pwd)"
 export PYTHONPATH="$root"
@@ -31,7 +32,7 @@ PY
 }
 verify "$dist"
 # An existing draft is evidence of a possibly interrupted upload, not authority to replace it.
-gh api --paginate "repos/$repo/releases?per_page=100" |
+gh api --hostname "$host" --paginate "repos/$repo/releases?per_page=100" |
   jq -se --arg tag "$tag" '
     length > 0
     and all(.[]; type == "array" and all(.[]; type == "object"
@@ -45,7 +46,7 @@ gh api --paginate "repos/$repo/releases?per_page=100" |
 # creation require absence; before promotion accept only absence or a direct
 # ref to the exact source SHA. After promotion require the exact tag.
 check_tag() {
-  gh api "repos/$repo/git/matching-refs/tags/$tag" |
+  gh api --hostname "$host" "repos/$repo/git/matching-refs/tags/$tag" |
     jq -se --arg ref "refs/tags/$tag" --arg sha "$sha" --arg phase "$1" '
       length == 1 and (.[0] | type == "array"
         and all(.[]; type == "object" and (.ref | type == "string"))
@@ -57,24 +58,48 @@ check_tag() {
     ' >/dev/null
 }
 check_tag new
-gh release create "$tag" -R "$repo" --target "$sha" --draft --title "Apollo Office fork $version" \
+gh release create "$tag" -R "$host/$repo" --target "$sha" --draft --title "Apollo Office fork $version" \
   --notes "Compilação Linux x64 da main $sha. Manifesto Ed25519 próprio do fork." \
   "$dist/apollo-office-linux-x64" "$dist/latest.json" "$dist/latest.json.sig"
 verified=$(mktemp -d)
 trap 'rm -rf -- "$verified"' EXIT
-check_draft() {
-  gh release view "$tag" --repo "$repo" --json isDraft,tagName,targetCommitish |
-    jq -e --arg tag "$tag" --arg sha "$sha" \
-      'type == "object" and .isDraft == true and .tagName == $tag and .targetCommitish == $sha' >/dev/null
+# Bind all further checks and the promotion to the immutable release ID.
+# A tag-based edit could otherwise select another release after verification.
+release_id=$(gh api --hostname "$host" --paginate "repos/$repo/releases?per_page=100" |
+  jq -ser --arg tag "$tag" --arg sha "$sha" '
+    def positive_id: type == "number" and . > 0 and . <= 9007199254740991 and floor == .;
+    if length > 0 and all(.[]; type == "array" and all(.[]; type == "object" and (.tag_name | type == "string")))
+    then [.[][] | select(.tag_name == $tag)]
+    else error("invalid release inventory") end |
+    if length == 1 and (.[0] | .draft == true and .target_commitish == $sha and (.id | positive_id))
+    then .[0].id else error("cannot identify exact draft") end
+  ')
+[[ "$release_id" =~ ^[1-9][0-9]*$ ]]
+release_path="repos/$repo/releases/$release_id"
+snapshot() {
+  jq -ce --argjson id "$release_id" --arg tag "$tag" --arg sha "$sha" --argjson draft "$1" '
+    def positive_id: type == "number" and . > 0 and . <= 9007199254740991 and floor == .;
+    if type == "object" and .id == $id and .tag_name == $tag and .target_commitish == $sha and .draft == $draft
+      and (.assets | type == "array" and length == 3
+        and all(.[]; type == "object" and (.id | positive_id) and (.size | positive_id) and .state == "uploaded")
+        and ([.[].id] | unique | length == 3)
+        and ([.[].name] | sort == ["apollo-office-linux-x64","latest.json","latest.json.sig"]))
+    then [.assets[] | {id,name,size,state,digest}] | sort_by(.name)
+    else error("release identity or asset inventory mismatch") end
+  '
 }
-check_draft
-gh release download "$tag" --repo "$repo" --pattern '*' --dir "$verified"
+read_snapshot() {
+  gh api --hostname "$host" "$release_path" | snapshot "$1"
+}
+expected=$(read_snapshot true)
+gh release download "$tag" --repo "$host/$repo" --pattern '*' --dir "$verified"
 diff -qr -- "$dist" "$verified"
 verify "$verified"
-# Recheck release metadata immediately before promotion; this is not an atomic API lease.
-check_draft
+# Recheck immutable release and asset identity immediately before promotion.
+# GitHub does not offer a conditional mutation of this entire snapshot.
+[[ "$(read_snapshot true)" == "$expected" ]]
 check_tag draft
-gh release edit "$tag" --repo "$repo" --draft=false --latest
+promoted=$(gh api --hostname "$host" --method PATCH "$release_path" -F draft=false -f make_latest=true | snapshot false)
+[[ "$promoted" == "$expected" ]]
 check_tag published
-gh release view "$tag" --repo "$repo" --json isDraft,tagName |
-  jq -e --arg tag "$tag" 'type == "object" and .isDraft == false and .tagName == $tag' >/dev/null
+[[ "$(read_snapshot false)" == "$expected" ]]

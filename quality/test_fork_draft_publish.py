@@ -20,8 +20,20 @@ root = pathlib.Path(os.environ["FIXTURE"])
 remote = root / "remote"
 state = root / "state.json"
 cmd = " ".join(args[:2]) if args[0] == "release" else args[0]
-if cmd == "api" and "/git/matching-refs/" in args[-1]:
-    cmd = "tag refs"
+if cmd == "api":
+    assert args[1:3] == ["--hostname", "github.com"]
+    if any("/git/matching-refs/" in arg for arg in args):
+        cmd = "tag refs"
+    elif "--method" in args:
+        assert args[args.index("--method") + 1] == "PATCH"
+        cmd = "release promote"
+    elif "repos/croquete1/ApolloOffice/releases/42" in args:
+        cmd = "release read"
+    else:
+        cmd = "release list"
+elif cmd.startswith("release "):
+    flag = "-R" if "-R" in args else "--repo"
+    assert args[args.index(flag) + 1] == "github.com/croquete1/ApolloOffice"
 with (root / "calls").open("a") as log:
     print(cmd, file=log)
 if cmd == "tag refs":
@@ -36,13 +48,17 @@ if cmd == "tag refs":
         print(json.dumps([{"ref": "refs/tags/fork-v0.10.16", "object": {"type": "commit", "sha": "a" * 40}}]))
     else:
         print("[]")
-elif cmd == "api":
+elif cmd == "release list":
     if mode == "api-fail":
         sys.exit(1)
     if mode == "malformed":
         print("{}")
+    elif not state.exists():
+        print("[]")
     else:
-        print(json.dumps([{"tag_name": "fork-v0.10.16"}] if state.exists() else []))
+        release = {"id": 0 if mode == "invalid-id" else 42, "tag_name": "fork-v0.10.16",
+                   "draft": state.read_text() == "draft", "target_commitish": "a" * 40}
+        print(json.dumps([release, release] if mode == "duplicate-release" else [release]))
 elif cmd == "release create":
     assert "--draft" in args and "--latest" not in args
     state.write_text("draft")
@@ -55,20 +71,34 @@ elif cmd == "release create":
             shutil.copyfile(path, remote / path.name)
             if mode == "interrupted":
                 sys.exit(1)
-elif cmd == "release view":
-    count = (root / "calls").read_text().count("release view")
-    print(json.dumps({"isDraft": mode != "not-draft" and state.read_text() != "published",
-                      "tagName": "fork-v0.10.16",
-                      "targetCommitish": "b" * 40 if mode == "wrong-target" or (mode == "late-target" and count == 2) else "a" * 40}))
+elif cmd in ("release read", "release promote"):
+    count = (root / "calls").read_text().count("release read")
+    if cmd == "release promote":
+        assert "repos/croquete1/ApolloOffice/releases/42" in args
+        assert "-F" in args and "draft=false" in args and "make_latest=true" in args
+        state.write_text("published")
+    assets = [{"id": i + 1, "name": path.name, "size": path.stat().st_size,
+               "state": "uploaded", "digest": None}
+              for i, path in enumerate(sorted(remote.iterdir()))]
+    if mode == "duplicate-asset" and len(assets) >= 2:
+        assets[1]["id"] = assets[0]["id"]
+    if mode == "late-asset" and count >= 2 and assets:
+        assets[0]["id"] += 100
+    if mode == "not-uploaded" and assets:
+        assets[0]["state"] = "new"
+    if mode == "wrong-promoted-asset" and cmd == "release promote" and assets:
+        assets[0]["id"] += 100
+    print(json.dumps({"id": 43 if mode == "replaced-release" else 42,
+                      "draft": mode != "not-draft" and state.read_text() != "published",
+                      "tag_name": "fork-v0.10.16",
+                      "target_commitish": "b" * 40 if mode == "wrong-target" or (mode == "late-target" and count == 2) else "a" * 40,
+                      "assets": assets}))
 elif cmd == "release download":
     dest = pathlib.Path(args[args.index("--dir") + 1])
     for path in remote.iterdir():
         shutil.copyfile(path, dest / path.name)
     if mode == "changed":
         (dest / "apollo-office-linux-x64").write_bytes(b"changed")
-elif cmd == "release edit":
-    assert "--draft=false" in args and "--latest" in args
-    state.write_text("published")
 else:
     sys.exit(99)
 '''
@@ -109,25 +139,26 @@ class ForkDraftTests(unittest.TestCase):
     def test_complete_verified_draft_promotes(self):
         result, calls = self.publish("ok")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(calls, ["api", "tag refs", "release create", "release view", "release download", "release view", "tag refs", "release edit", "tag refs", "release view"])
+        self.assertEqual(calls, ["release list", "tag refs", "release create", "release list", "release read", "release download", "release read", "tag refs", "release promote", "tag refs", "release read"])
         self.assertEqual((self.root / "state.json").read_text(), "published")
 
     def test_invalid_remote_never_promotes(self):
-        for mode in ("api-fail", "malformed", "omitted", "changed", "wrong-target", "late-target", "not-draft", "existing-tag", "late-tag", "tag-api-fail", "tag-malformed"):
+        for mode in ("api-fail", "malformed", "omitted", "changed", "wrong-target", "late-target", "not-draft", "existing-tag", "late-tag", "tag-api-fail", "tag-malformed",
+                     "invalid-id", "duplicate-release", "replaced-release", "duplicate-asset", "late-asset", "not-uploaded"):
             with self.subTest(mode=mode):
                 result, calls = self.publish(mode)
                 self.assertNotEqual(result.returncode, 0)
-                self.assertNotIn("release edit", calls)
+                self.assertNotIn("release promote", calls)
 
     def test_interrupted_upload_is_not_overwritten(self):
         result, calls = self.publish("interrupted")
         self.assertNotEqual(result.returncode, 0)
-        self.assertEqual(calls, ["api", "tag refs", "release create"])
+        self.assertEqual(calls, ["release list", "tag refs", "release create"])
         remote = self.root / "remote"
         before = {p.name: p.read_bytes() for p in remote.iterdir()}
         result, calls = self.publish("ok", preserve=True)
         self.assertNotEqual(result.returncode, 0)
-        self.assertEqual(calls, ["api"])
+        self.assertEqual(calls, ["release list"])
         self.assertEqual({p.name: p.read_bytes() for p in remote.iterdir()}, before)
 
     def test_bad_local_manifest_never_contacts_github(self):
@@ -141,6 +172,13 @@ class ForkDraftTests(unittest.TestCase):
             with self.subTest(mode=mode):
                 result, calls = self.publish(mode)
                 self.assertNotEqual(result.returncode, 0)
-                self.assertIn("release edit", calls)
+                self.assertIn("release promote", calls)
                 self.assertEqual(calls[-1], "tag refs")
                 self.assertEqual((self.root / "state.json").read_text(), "published")
+
+    def test_promotion_response_must_preserve_verified_inventory(self):
+        result, calls = self.publish("wrong-promoted-asset")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(calls[-1], "release promote")
+        # A failed readback cannot undo a mutation already made remotely.
+        self.assertEqual((self.root / "state.json").read_text(), "published")
