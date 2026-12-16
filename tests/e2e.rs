@@ -3,13 +3,76 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-fn sh(d: &Path, c: &str) {
+// E2E children must not inherit user credentials, Git configuration, provider
+// overrides, or updater settings. Keep only the OS/tool discovery essentials.
+fn fixture_command(root: &Path, program: &str) -> Command {
+    let mut command = Command::new(program);
+    command.env_clear().current_dir(root);
+    for key in [
+        "PATH",
+        "SystemRoot",
+        "WINDIR",
+        "COMSPEC",
+        "PATHEXT",
+        "SYSTEMDRIVE",
+        "NUMBER_OF_PROCESSORS",
+        "PROCESSOR_ARCHITECTURE",
+    ] {
+        if let Some(value) = std::env::var_os(key) {
+            command.env(key, value);
+        }
+    }
+    let home = root.join("home");
+    let tmp = root.join("tmp");
+    command
+        .env("HOME", &home)
+        .env("USERPROFILE", &home)
+        .env("XDG_CONFIG_HOME", home.join("config"))
+        .env("XDG_CACHE_HOME", home.join("cache"))
+        .env("APPDATA", home.join("appdata"))
+        .env("LOCALAPPDATA", home.join("localappdata"))
+        .env("CODEX_HOME", home.join("codex"))
+        .env("CLAUDE_CONFIG_DIR", home.join("claude"))
+        .env("TMPDIR", &tmp)
+        .env("TEMP", &tmp)
+        .env("TMP", &tmp)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", home.join(".gitconfig"))
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_NO_REPLACE_OBJECTS", "1")
+        .env("PYTHONUTF8", "1")
+        .env("PYTHONNOUSERSITE", "1")
+        .env("PYTHONDONTWRITEBYTECODE", "1")
+        .env("APOLLO_OFFICE_VAULT", "file")
+        .env("APOLLO_OFFICE_CODEX", root.join("disabled-codex"))
+        .env(
+            "APOLLO_OFFICE_OPENCODE_SOCKET",
+            root.join("disabled-opencode.sock"),
+        );
+    command
+}
+
+fn prepare_fixture_environment(root: &Path) {
+    for directory in [
+        "home",
+        "tmp",
+        "home/config",
+        "home/cache",
+        "home/appdata",
+        "home/localappdata",
+    ] {
+        std::fs::create_dir_all(root.join(directory)).unwrap();
+    }
+    std::fs::write(root.join("home/.gitconfig"), "").unwrap();
+}
+
+fn sh(root: &Path, d: &Path, c: &str) {
     let b = if cfg!(windows) {
         r"C:\Program Files\Git\bin\bash.exe"
     } else {
         "bash"
     };
-    let o = Command::new(b)
+    let o = fixture_command(root, b)
         .arg("-c")
         .arg(c)
         .current_dir(d)
@@ -98,6 +161,111 @@ impl Drop for K {
     }
 }
 
+#[test]
+fn fixture_environment_uses_private_git_and_provider_configuration() {
+    // Re-enter this exact test in a child with deliberately poisoned ambient
+    // values. No process-global environment mutation in parallel libtest cases.
+    if std::env::var("APOLLO_E2E_ENV_CHILD").as_deref() != Ok("1") {
+        let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!(
+            "e2e-env-parent-{}-{}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        prepare_fixture_environment(&root);
+        let exe = std::env::current_exe().unwrap();
+        let output = fixture_command(&root, exe.to_str().unwrap())
+            .args([
+                "--exact",
+                "fixture_environment_uses_private_git_and_provider_configuration",
+                "--nocapture",
+            ])
+            .env("APOLLO_E2E_ENV_CHILD", "1")
+            .env("GH_TOKEN", "synthetic-token")
+            .env("ANTHROPIC_API_KEY", "synthetic-key")
+            .env("APOLLO_OFFICE_UPDATE_URL", "https://invalid.example")
+            .env("GIT_CONFIG_COUNT", "1")
+            .env("GIT_CONFIG_KEY_0", "user.email")
+            .env("GIT_CONFIG_VALUE_0", "ambient@example.invalid")
+            .output()
+            .unwrap();
+        std::fs::remove_dir_all(&root).unwrap();
+        assert!(
+            output.status.success()
+                && String::from_utf8_lossy(&output.stdout).contains("1 passed; 0 failed"),
+            "fixture environment child failed: {} {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+    assert_eq!(std::env::var("GH_TOKEN").as_deref(), Ok("synthetic-token"));
+    assert_eq!(std::env::var("GIT_CONFIG_COUNT").as_deref(), Ok("1"));
+    let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!(
+        "e2e-env-{}-{}",
+        std::process::id(),
+        rand::random::<u64>()
+    ));
+    prepare_fixture_environment(&root);
+    {
+        let output = fixture_command(&root, "git")
+            .args(["config", "--global", "--list"])
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        assert!(output.stdout.is_empty());
+        let output = fixture_command(&root, "git")
+            .args(["config", "--get", "user.email"])
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        assert!(output.stdout.is_empty());
+        let output = fixture_command(&root, "git")
+            .args(["config", "--global", "user.name", "Fixture only"])
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        assert!(std::fs::read_to_string(root.join("home/.gitconfig"))
+            .unwrap()
+            .contains("Fixture only"));
+        let python = if cfg!(windows) { "python" } else { "python3" };
+        let output = fixture_command(&root, python)
+            .args([
+                "-c",
+                "import json, os; print(json.dumps(sorted(os.environ)))",
+            ])
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        let keys: Vec<String> = serde_json::from_slice(&output.stdout).unwrap();
+        for forbidden in [
+            "GH_TOKEN",
+            "GITHUB_TOKEN",
+            "ANTHROPIC_API_KEY",
+            "OPENAI_API_KEY",
+            "SSH_AUTH_SOCK",
+            "GIT_CONFIG_COUNT",
+            "GIT_ASKPASS",
+            "APOLLO_OFFICE_UPDATE_URL",
+            "APOLLO_OFFICE_UPDATE_PUBKEY",
+            "APOLLO_OFFICE_REMOTE",
+            "APOLLO_E2E_ENV_CHILD",
+        ] {
+            assert!(!keys.iter().any(|key| key.eq_ignore_ascii_case(forbidden)));
+        }
+        let command = fixture_command(&root, "git");
+        for (key, name) in [
+            ("APOLLO_OFFICE_CODEX", "disabled-codex"),
+            ("APOLLO_OFFICE_OPENCODE_SOCKET", "disabled-opencode.sock"),
+        ] {
+            assert!(command.get_envs().any(|(actual, value)| {
+                actual == key && value == Some(root.join(name).as_os_str())
+            }));
+        }
+        assert!(!root.join("disabled-codex").exists());
+    }
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn public_repo() {
     full_run(false).await;
@@ -129,6 +297,7 @@ async fn full_run(pv: bool) {
         PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("e2e-{}-{pv}", std::process::id()));
     let _ = std::fs::remove_dir_all(&t);
     std::fs::create_dir_all(&t).unwrap();
+    prepare_fixture_environment(&t);
     let rm = t.join("remotes");
     let fk = t.join("ghd");
     std::fs::create_dir_all(rm.join("o")).unwrap();
@@ -142,8 +311,9 @@ async fn full_run(pv: bool) {
     )
     .unwrap();
     std::fs::write(seed.join("t/zero_test.sh"), "source ./add.sh\n[ \"$(add 0 0)\" = 0 ] && echo 'ok 1 - zero' || { echo 'not ok 1 - zero'; exit 1; }\n").unwrap();
-    sh(&seed, "git init -q -b main . && git -c user.name=t -c user.email=t@t add -A && git -c user.name=t -c user.email=t@t commit -q -m init");
+    sh(&t, &seed, "git init -q -b main . && git -c user.name=t -c user.email=t@t add -A && git -c user.name=t -c user.email=t@t commit -q -m init");
     sh(
+        &t,
         &rm.join("o"),
         &format!(
             "git clone -q --bare \"{}\" r.git",
@@ -181,7 +351,7 @@ async fn full_run(pv: bool) {
         ),
     ];
     let spawn_server = || {
-        K(Command::new(exe)
+        K(fixture_command(&t, exe)
             .args([
                 "--data",
                 &data.display().to_string(),
@@ -222,7 +392,7 @@ async fn full_run(pv: bool) {
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    let l = Command::new(exe)
+    let l = fixture_command(&t, exe)
         .args(["--data", &data.display().to_string(), "login-link"])
         .output()
         .unwrap();
@@ -424,7 +594,7 @@ async fn full_run(pv: bool) {
         assert_eq!(intent["publication"]["job"], jid);
         assert_eq!(intent["publication"]["head"], "tester/r");
         let branch = intent["publication"]["branch"].as_str().unwrap();
-        let head = Command::new("git")
+        let head = fixture_command(&t, "git")
             .args([
                 "--git-dir",
                 &rm.join("tester/r.git").display().to_string(),
@@ -595,7 +765,7 @@ async fn full_run(pv: bool) {
     assert!(br.starts_with("fix/1-"), "{br}");
     let published = rm.join(if pv { "o/r.git" } else { "tester/r.git" });
     if !pv {
-        let source_branch = Command::new("git")
+        let source_branch = fixture_command(&t, "git")
             .args([
                 "--git-dir",
                 &rm.join("o/r.git").display().to_string(),
@@ -608,7 +778,7 @@ async fn full_run(pv: bool) {
             .unwrap();
         assert_eq!(source_branch.code(), Some(1), "source must not be pushed");
     }
-    let o = Command::new("git")
+    let o = fixture_command(&t, "git")
         .args([
             "--git-dir",
             &published.display().to_string(),
@@ -632,7 +802,7 @@ async fn full_run(pv: bool) {
         m.contains("Co-Authored-By: Claude Haiku 5.5 <noreply@anthropic.com>"),
         "{m}"
     );
-    let o = Command::new("git")
+    let o = fixture_command(&t, "git")
         .args([
             "--git-dir",
             &published.display().to_string(),
