@@ -473,7 +473,7 @@ MAX_PNG_BYTES = 32 * 1024 * 1024
 MAX_RASTER_BYTES = 64 * 1024 * 1024
 
 
-def validate_png(image: Path) -> None:
+def validate_png(image: Path, expected_size: tuple[int, int]) -> None:
     """Validate bounded Chromium RGB/RGBA screenshot evidence, including raster data."""
     with image.open("rb") as stream:
         data = stream.read(MAX_PNG_BYTES + 1)
@@ -501,6 +501,8 @@ def validate_png(image: Path) -> None:
             if (not width or not height or depth != 8 or color not in (2, 6)
                     or compression or filtering or interlace):
                 raise AssertionError("Unsupported screenshot PNG raster")
+            if (width, height) != expected_size:
+                raise AssertionError("Screenshot PNG dimensions differ from requested viewport")
             stride = 1 + width * (3 if color == 2 else 4)
             if stride * height > MAX_RASTER_BYTES:
                 raise AssertionError("Screenshot raster exceeds size limit")
@@ -530,6 +532,11 @@ def validate_png(image: Path) -> None:
 
 
 def capture_screenshot(browser: str, url: str, image: Path, viewport: str) -> None:
+    if not re.fullmatch(r"[1-9][0-9]{0,4},[1-9][0-9]{0,4}", viewport):
+        raise AssertionError("Invalid screenshot viewport")
+    width, height = map(int, viewport.split(","))
+    if (1 + width * 3) * height > MAX_RASTER_BYTES:
+        raise AssertionError("Screenshot viewport exceeds raster limit")
     image.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="apollo-browser-shot-") as profile, \
          tempfile.TemporaryDirectory(prefix=".apollo-capture-", dir=image.parent) as output:
@@ -542,7 +549,7 @@ def capture_screenshot(browser: str, url: str, image: Path, viewport: str) -> No
         result = subprocess.run(command, capture_output=True, text=True, timeout=45)
         if result.returncode != 0 or not fresh.is_file():
             raise AssertionError("Captura Chromium falhou: " + result.stderr[-1800:])
-        validate_png(fresh)
+        validate_png(fresh, (width, height))
         os.replace(fresh, image)
     print(f"Screenshot: {image} ({viewport})")
 
