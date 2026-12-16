@@ -7,7 +7,7 @@ key="$APOLLO_SIGNING_KEY_FILE"
 [[ -f "$key" && ! -L "$key" ]] || { echo "Falta a chave privada Ed25519"; exit 1; }
 [[ "$(stat -c %a "$key")" = "600" ]] || { echo "Exija chmod 600 para a chave privada"; exit 1; }
 [[ "$(uname -s)" = "Linux" && "$(uname -m)" = "x86_64" ]] || { echo "Apenas Linux x86_64"; exit 1; }
-for executable in git gh cargo python3 node openssl; do command -v "$executable" >/dev/null || exit 1; done
+for executable in git gh cargo python3 node openssl jq; do command -v "$executable" >/dev/null || exit 1; done
 # The client trust key must be supplied independently, never derived as authority from the signing key.
 trusted_key="$(python3 - "$key" "${APOLLO_OFFICE_UPDATE_PUBKEY:-}" <<'PYKEY'
 import re, subprocess, sys
@@ -73,9 +73,8 @@ verify_trusted_signature(dest, sys.argv[2])
 if json.loads((dest / "latest.json").read_bytes()) != fork_manifest(dest, sys.argv[3], sys.argv[4]):
     raise SystemExit("Manifesto assinado não corresponde ao binário/commit preparado")
 PYVERIFY
-gh release create "$tag" -R "$repo" --target "$sha" --title "Apollo Office fork $version" --latest \
-  --notes "Compilação Linux x64 da main $sha. Manifesto Ed25519 próprio do fork." \
-  "$out/apollo-office-linux-x64" "$out/latest.json" "$out/latest.json.sig"
+rm -f -- "$out/latest.sig.bin"
+APOLLO_OFFICE_UPDATE_PUBKEY="$trusted_key" bash scripts/publish_fork_draft.sh "$out" "$version" "$sha"
 echo "RELEASE_PUBLICADA=$tag"
 echo "APOLLO_OFFICE_UPDATE_URL=https://github.com/$repo/releases/latest/download"
 echo "APOLLO_OFFICE_UPDATE_PUBKEY=$trusted_key"

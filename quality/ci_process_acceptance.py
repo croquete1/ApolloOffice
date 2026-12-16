@@ -112,8 +112,14 @@ def run_all(root, binary, log_dir, *, execute=run_case):
                 results.append(execute(root, binary, log_dir, name, seconds))
             except Exception as error:
                 log_path = log_dir / (name + ".log")
-                with log_path.open("a", encoding="utf-8") as log:
-                    print(f"fixture launcher failed: {error}", file=log)
+                try:
+                    with log_path.open("a", encoding="utf-8") as log:
+                        # Keep even launcher diagnostics bounded.
+                        print(f"fixture launcher failed: {str(error)[:1024]}", file=log)
+                except OSError:
+                    # An unavailable diagnostic sink cannot skip later suites.
+                    # Replay will independently reject unavailable evidence.
+                    pass
                 results.append((name, -1, 0.0, log_path))
         return results
 
@@ -124,19 +130,27 @@ def run_all(root, binary, log_dir, *, execute=run_case):
     expected = [name for lane in LANES for name, _ in lane]
     if [result[0] for result in results] != expected or len(set(expected)) != 7:
         raise RuntimeError("incomplete or duplicate process acceptance inventory")
+    passed = 0
     for name, code, elapsed, log_path in results:
         # Emit each suite's output as one contiguous block, not interleaved.
         print(f"::group::{name} (exit={code}, elapsed={elapsed:.3f}s)", flush=True)
+        evidence_ok = True
         try:
             replay_log(log_path)
+        except OSError:
+            evidence_ok = False
         finally:
             print("::endgroup::", flush=True)
+        if not evidence_ok:
+            print(f"::error::{name} log evidence unavailable", flush=True)
         if code:
             print(f"::error::{name} failed (exit={code})", flush=True)
-    print(f"CI process acceptance: {sum(code == 0 for _, code, _, _ in results)}/7 passed; "
+        if code == 0 and evidence_ok:
+            passed += 1
+    print(f"CI process acceptance: {passed}/7 passed; "
           f"wall={time.monotonic() - started:.3f}s; sum={sum(row[2] for row in results):.3f}s",
           flush=True)
-    return int(any(code != 0 for _, code, _, _ in results))
+    return int(passed != 7)
 
 
 def main():

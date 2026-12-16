@@ -124,6 +124,48 @@ class ProcessAcceptanceTests(unittest.TestCase):
         self.assertEqual(report.count("::group::"), 7)
         return code, report
 
+    def test_unavailable_launcher_log_does_not_skip_later_suites(self):
+        calls = []
+        first = LANES[0][0][0]
+
+        def execute(root, binary, log_dir, name, seconds):
+            calls.append(name)
+            log = log_dir / (name + ".log")
+            if name == first:
+                # A directory at the log path makes both append and replay fail.
+                log.mkdir()
+                raise OSError("fixture launch error")
+            log.write_text(name, encoding="utf-8")
+            return name, 0, 0.1, log
+
+        with tempfile.TemporaryDirectory() as directory, redirect_stdout(io.StringIO()) as output:
+            result = run_all(Path(directory), Path("/bin/daemon"), Path(directory), execute=execute)
+            report = output.getvalue()
+        self.assertEqual(result, 1)
+        self.assertCountEqual(calls, [name for lane in LANES for name, _ in lane])
+        self.assertEqual(report.count("::group::"), 7)
+        self.assertEqual(report.count("::endgroup::"), 7)
+        self.assertIn(f"{first} log evidence unavailable", report)
+        self.assertIn("6/7 passed", report)
+
+    def test_missing_success_log_is_failed_evidence_and_replay_continues(self):
+        missing = LANES[0][0][0]
+
+        def execute(root, binary, log_dir, name, seconds):
+            log = log_dir / (name + ".log")
+            if name != missing:
+                log.write_text(name, encoding="utf-8")
+            return name, 0, 0.1, log
+
+        with tempfile.TemporaryDirectory() as directory, redirect_stdout(io.StringIO()) as output:
+            result = run_all(Path(directory), Path("/bin/daemon"), Path(directory), execute=execute)
+            report = output.getvalue()
+        self.assertEqual(result, 1)
+        self.assertEqual(report.count("::group::"), 7)
+        self.assertEqual(report.count("::endgroup::"), 7)
+        self.assertIn(f"{missing} log evidence unavailable", report)
+        self.assertIn("6/7 passed", report)
+
     def test_all_gates_run_in_two_lanes(self):
         code, report = self.exercise()
         self.assertEqual(code, 0)
