@@ -70,6 +70,13 @@ baseline_bin="$work/target/release/apollo-office"
 [[ -f "$baseline_bin" && -x "$baseline_bin" ]]
 baseline_hash="$(sha256sum "$baseline_bin" | cut -d' ' -f1)"
 [[ "$(sha256sum "$candidate_bin" | cut -d' ' -f1)" == "$candidate_hash" ]]
+verify_binaries() {
+  [[ "$(sha256sum "$candidate_bin" | cut -d' ' -f1)" == "$candidate_hash" ]]
+  [[ "$(sha256sum "$baseline_bin" | cut -d' ' -f1)" == "$baseline_hash" ]]
+  [[ "$(git rev-parse HEAD)" == "$candidate" ]]
+  [[ "$(git rev-parse HEAD^{tree})" == "$candidate_tree" ]]
+  git diff --exit-code HEAD --
+}
 run_pair() {
   local scenario="$1"
   shift
@@ -81,22 +88,28 @@ run_pair() {
   elif [[ "$scenario" == dense_queue ]]; then
     options=(--samples 5 --rounds 2 --admission-history)
   fi
-  sudo unshare --net -- bash -c '
-    set -euo pipefail
-    ip link set lo up
-    uid="$1"; gid="$2"; shift 2
-    exec setpriv --reuid "$uid" --regid "$gid" --clear-groups -- env -i PATH=/usr/bin:/bin python3 "$@"
-  ' _ "$(id -u)" "$(id -g)" "$script" "$candidate_bin" \
-      --baseline "$baseline_bin" "${options[@]}" "$@" > "$work/$scenario.json"
+  # Check both executables before and after each independently isolated case.
+  verify_binaries
+  bash "$root/quality/capture_benchmark_output.sh" "$work/$scenario.json" \
+      bash "$root/quality/run_isolated_benchmark.sh" "$script" "$candidate_bin" \
+      --baseline "$baseline_bin" "${options[@]}" "$@"
+  verify_binaries
   python3 - "$work/$scenario.json" "$scenario" "$baseline" "$candidate" "$baseline_tree" "$candidate_tree" "$baseline_hash" "$candidate_hash" "$version" "$comparison" "${pr_head:-}" <<'PY'
 import json
 import platform
 import sys
 from pathlib import Path
+from quality.ci_metrics import decode_json
 
 (path, scenario, base, candidate, base_tree, candidate_tree, base_hash,
  candidate_hash, rust, comparison, pr_head) = sys.argv[1:]
-report = json.loads(Path(path).read_text())
+with Path(path).open("rb") as stream:
+    raw = stream.read(4 * 1024 * 1024 + 1)
+if len(raw) > 4 * 1024 * 1024:
+    raise SystemExit("benchmark report exceeds size limit")
+report = decode_json(raw)
+if not isinstance(report, dict) or "provenance" in report:
+    raise SystemExit("invalid benchmark report or preexisting provenance")
 measured = report["measurements"]
 if (set(measured) != {"baseline", "candidate"}
         or measured["baseline"]["sha256"] != base_hash
@@ -124,5 +137,4 @@ fi
 if [[ "$comparison" == websocket_pre_merge || "$comparison" == websocket_incremental ]]; then
   run_pair websocket
 fi
-[[ "$(sha256sum "$candidate_bin" | cut -d' ' -f1)" == "$candidate_hash" ]]
-git diff --exit-code HEAD --
+verify_binaries
