@@ -14,7 +14,7 @@ LAUNCHER = ROOT / "quality/ci_ssh_acceptance.sh"
 @unittest.skipUnless(os.name == "posix" and os.getuid() != 0 and shutil.which("bash"),
                      "non-root POSIX fixture")
 class SshAcceptanceTests(unittest.TestCase):
-    def run_launcher(self, *, config=True, symlink=False, status=0):
+    def run_launcher(self, *, config=True, symlink=False, status=0, incremental=None):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             home = root / "home"
@@ -50,6 +50,9 @@ class SshAcceptanceTests(unittest.TestCase):
                        PATH=str(tools) + os.pathsep + os.environ["PATH"],
                        CALLS=str(calls), STATUS=str(status), SSH_AGENT_PID="123456",
                        SSH_AUTH_SOCK="/not-owned-agent", GH_TOKEN="synthetic-test-secret")
+            env.pop("CARGO_INCREMENTAL", None)
+            if incremental is not None:
+                env["CARGO_INCREMENTAL"] = incremental
             result = subprocess.run(["bash", str(LAUNCHER)], env=env, capture_output=True,
                                     text=True, timeout=15)
             observed = [json.loads(line) for line in calls.read_text().splitlines()] if calls.exists() else []
@@ -77,6 +80,41 @@ class SshAcceptanceTests(unittest.TestCase):
         self.assertNotIn("/not-owned-agent", invocation)
         self.assertNotIn("synthetic-test-secret", invocation)
         self.assertFalse(any(call[0] == "kill" for call in calls))
+
+    def test_incremental_is_forwarded_only_as_validated_scalar(self):
+        for value in (None, "0", "1"):
+            with self.subTest(value=value):
+                result, calls = self.run_launcher(incremental=value)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(calls[-1][-1], value or "")
+                self.assertNotIn("synthetic-test-secret", calls[-1])
+
+    def test_invalid_incremental_is_rejected_before_privileged_operations(self):
+        for value in ("", "true", "2", "0 NPM_TOKEN=secret", "0\n1"):
+            with self.subTest(value=value):
+                result, calls = self.run_launcher(incremental=value, config=False)
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertEqual(calls, [])
+
+    def test_namespace_clean_environment_contains_only_allowed_profile_value(self):
+        source = (ROOT / "quality/ci_ssh_namespace.sh").read_text()
+        start = source.index('environment=("HOME=')
+        end = source.index('# Do not inherit SSH_AGENT_PID', start)
+        fragment = source[start:end]
+        for value in ("", "0", "1"):
+            with self.subTest(value=value):
+                command = ('set -euo pipefail\n'
+                           'home=/fixture/home user=runner path=/usr/bin cargo_home=/cargo '
+                           'rustup_home=/rustup target_dir=/target fixture=/fixture toolchain=1.99.0\n'
+                           'incremental="$1"\n' + fragment +
+                           'env -i "${environment[@]}" /usr/bin/env -0')
+                result = subprocess.run(["bash", "-c", command, "_", value],
+                                        env=dict(os.environ, GH_TOKEN="synthetic-test-secret", CARGO_INCREMENTAL="bad"),
+                                        capture_output=True, check=True, timeout=5)
+                observed = dict(item.split(b"=", 1) for item in result.stdout.split(b"\0") if item)
+                self.assertNotIn(b"GH_TOKEN", observed)
+                self.assertEqual(observed[b"CARGO_NET_OFFLINE"], b"true")
+                self.assertEqual(observed.get(b"CARGO_INCREMENTAL"), value.encode() if value else None)
 
     def test_namespace_failure_is_propagated_and_owned_paths_are_removed(self):
         for status in (7, 124, 137):
