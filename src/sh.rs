@@ -250,7 +250,8 @@ async fn read_github_stdout(
 
 async fn read_stderr_tail(mut reader: impl tokio::io::AsyncRead + Unpin) -> String {
     let mut bytes = Vec::new();
-    let mut chunk = [0; 8192];
+    // Keep the scratch buffer off nested async futures' stack frames.
+    let mut chunk = vec![0; 8192];
     while let Ok(n) = reader.read(&mut chunk).await {
         if n == 0 {
             break;
@@ -407,8 +408,10 @@ async fn run_with_spawn_priority(
     let se = ch.stderr.take().unwrap();
     let ln = r.ln;
     let kp = r.keep;
-    let rd = read_stdout(BufReader::new(so), ln, kp, strict_stdout);
-    let re = read_stderr_tail(se);
+    // These futures are nested through several scheduler and web paths.
+    // Box at the shared boundary to avoid amplifying their state sizes.
+    let rd = Box::pin(read_stdout(BufReader::new(so), ln, kp, strict_stdout));
+    let re = Box::pin(read_stderr_tail(se));
     let w = async {
         let (o, e) = tokio::join!(rd, re);
         let st = ch.wait().await;
@@ -3438,6 +3441,13 @@ mod t {
         assert_eq!(over.position(), valid.len() as u64 + 1);
         let empty = std::io::Cursor::new(Vec::<u8>::new());
         assert_eq!(read_github_stdout(empty, 0).await.unwrap(), "");
+    }
+
+    #[test]
+    fn subprocess_future_keeps_bounded_stack_state() {
+        let args = Vec::new();
+        let future = run_with_spawn_priority("unused", &args, Rq::default(), false, true);
+        assert!(std::mem::size_of_val(&future) < 8192);
     }
 
     #[tokio::test]
