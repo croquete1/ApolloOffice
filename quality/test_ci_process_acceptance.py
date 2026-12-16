@@ -1,13 +1,17 @@
 """CI orchestration regression tests without privileges or a daemon."""
 from contextlib import redirect_stdout
 import io
+import sys
 from pathlib import Path
 import tempfile
 import threading
 import unittest
 from unittest.mock import patch
 
-from ci_process_acceptance import BOOTSTRAP, LANES, command, run_all
+from ci_process_acceptance import (
+    BOOTSTRAP, LANES, MAX_LOG_BYTES, capture_process_output, command,
+    replay_log, run_all, run_case,
+)
 
 
 class ProcessAcceptanceTests(unittest.TestCase):
@@ -35,6 +39,52 @@ class ProcessAcceptanceTests(unittest.TestCase):
         self.assertIn('env -i PATH=/usr/bin:/bin', BOOTSTRAP)
         self.assertIn('size=8m,mode=0700,uid=$1,gid=$2,nosuid,nodev,noexec', BOOTSTRAP)
         self.assertIn('trap cleanup EXIT', BOOTSTRAP)
+
+    def test_capture_boundary_and_combined_streams(self):
+        for size in (0, 7, 8, 9, 200000):
+            with self.subTest(size=size):
+                output = io.BytesIO()
+                code, overflow = capture_process_output(
+                    [sys.executable, "-c",
+                     f"import os; os.write(1, b'a' * {size}); os.write(2, b'b')"],
+                    output, limit=9)
+                self.assertEqual(code, 0)
+                self.assertEqual(overflow, size + 1 > 9)
+                self.assertEqual(output.getvalue(), (b"a" * size + b"b")[:9])
+
+    def test_overflow_is_failure_and_preserves_nonzero_status(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for original_code in (0, 124):
+                with self.subTest(original_code=original_code), patch(
+                    "ci_process_acceptance.command",
+                    return_value=[sys.executable, "-c",
+                                  f"import sys; sys.stdout.buffer.write(b'x' * {MAX_LOG_BYTES + 1}); sys.exit({original_code})"],
+                ):
+                    _, code, _, log = run_case(root, root / "binary", root,
+                                                "watcher_process_acceptance.py", 10)
+                    self.assertEqual(code, original_code or 1)
+                    data = log.read_bytes()
+                    self.assertTrue(data.startswith(b"x" * MAX_LOG_BYTES))
+                    self.assertIn(b"CI log limit exceeded", data[MAX_LOG_BYTES:])
+                    self.assertLess(len(data), MAX_LOG_BYTES + 100)
+
+    def test_replay_disables_workflow_commands_and_restores_parser(self):
+        with tempfile.TemporaryDirectory() as directory, redirect_stdout(io.StringIO()) as output:
+            log = Path(directory) / "fixture.log"
+            log.write_text("::error::untrusted\n::add-mask::data", encoding="utf-8")
+            replay_log(log)
+            log.unlink()
+            with self.assertRaises(FileNotFoundError):
+                replay_log(log)
+            lines = output.getvalue().splitlines()
+        first = lines[0].removeprefix("::stop-commands::")
+        self.assertRegex(first, r"^[0-9a-f]{64}$")
+        self.assertEqual(lines[1:4], ["::error::untrusted", "::add-mask::data", f"::{first}::"])
+        second = lines[4].removeprefix("::stop-commands::")
+        self.assertRegex(second, r"^[0-9a-f]{64}$")
+        self.assertNotEqual(first, second)
+        self.assertEqual(lines[-1], f"::{second}::")
 
     def exercise(self, *, failure=None, exception=None):
         # Rendezvous at the first fixture in each lane proves overlap without sleeps.
@@ -73,6 +123,48 @@ class ProcessAcceptanceTests(unittest.TestCase):
             self.assertEqual([name for name in calls if name in names], names)
         self.assertEqual(report.count("::group::"), 7)
         return code, report
+
+    def test_unavailable_launcher_log_does_not_skip_later_suites(self):
+        calls = []
+        first = LANES[0][0][0]
+
+        def execute(root, binary, log_dir, name, seconds):
+            calls.append(name)
+            log = log_dir / (name + ".log")
+            if name == first:
+                # A directory at the log path makes both append and replay fail.
+                log.mkdir()
+                raise OSError("fixture launch error")
+            log.write_text(name, encoding="utf-8")
+            return name, 0, 0.1, log
+
+        with tempfile.TemporaryDirectory() as directory, redirect_stdout(io.StringIO()) as output:
+            result = run_all(Path(directory), Path("/bin/daemon"), Path(directory), execute=execute)
+            report = output.getvalue()
+        self.assertEqual(result, 1)
+        self.assertCountEqual(calls, [name for lane in LANES for name, _ in lane])
+        self.assertEqual(report.count("::group::"), 7)
+        self.assertEqual(report.count("::endgroup::"), 7)
+        self.assertIn(f"{first} log evidence unavailable", report)
+        self.assertIn("6/7 passed", report)
+
+    def test_missing_success_log_is_failed_evidence_and_replay_continues(self):
+        missing = LANES[0][0][0]
+
+        def execute(root, binary, log_dir, name, seconds):
+            log = log_dir / (name + ".log")
+            if name != missing:
+                log.write_text(name, encoding="utf-8")
+            return name, 0, 0.1, log
+
+        with tempfile.TemporaryDirectory() as directory, redirect_stdout(io.StringIO()) as output:
+            result = run_all(Path(directory), Path("/bin/daemon"), Path(directory), execute=execute)
+            report = output.getvalue()
+        self.assertEqual(result, 1)
+        self.assertEqual(report.count("::group::"), 7)
+        self.assertEqual(report.count("::endgroup::"), 7)
+        self.assertIn(f"{missing} log evidence unavailable", report)
+        self.assertIn("6/7 passed", report)
 
     def test_all_gates_run_in_two_lanes(self):
         code, report = self.exercise()
