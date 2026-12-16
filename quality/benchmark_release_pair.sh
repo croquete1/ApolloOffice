@@ -99,6 +99,7 @@ import json
 import platform
 import sys
 from pathlib import Path
+from quality.ci_metrics import decode_json
 
 (path, scenario, base, candidate, base_tree, candidate_tree, base_hash,
  candidate_hash, rust, comparison, pr_head) = sys.argv[1:]
@@ -106,14 +107,9 @@ with Path(path).open("rb") as stream:
     raw = stream.read(4 * 1024 * 1024 + 1)
 if len(raw) > 4 * 1024 * 1024:
     raise SystemExit("benchmark report exceeds size limit")
-def unique_object(pairs):
-    result = {}
-    for key, value in pairs:
-        if key in result:
-            raise ValueError("duplicate benchmark JSON key")
-        result[key] = value
-    return result
-report = json.loads(raw, object_pairs_hook=unique_object)
+report = decode_json(raw)
+if not isinstance(report, dict) or "provenance" in report:
+    raise SystemExit("invalid benchmark report or preexisting provenance")
 measured = report["measurements"]
 if (set(measured) != {"baseline", "candidate"}
         or measured["baseline"]["sha256"] != base_hash

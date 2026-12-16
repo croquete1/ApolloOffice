@@ -66,8 +66,44 @@ class BenchmarkIsolationTests(unittest.TestCase):
         self.assertIn('verify_binaries\n  bash "$root/quality/capture_benchmark_output.sh"', source)
         self.assertIn('bash "$root/quality/run_isolated_benchmark.sh"', source)
         self.assertIn('"$@"\n  verify_binaries', source)
-        self.assertIn("object_pairs_hook=unique_object", source)
+        self.assertIn("report = decode_json(raw)", source)
         self.assertIn("stream.read(4 * 1024 * 1024 + 1)", source)
+
+    def test_exact_report_reader_rejects_ambiguous_evidence_before_provenance(self):
+        source = (ROOT / "quality/benchmark_release_pair.sh").read_text()
+        reader = source.split("<<'PY'\n", 1)[1].split("\nPY\n", 1)[0]
+        baseline_hash, candidate_hash = "a" * 64, "b" * 64
+        report = {"measurements": {"baseline": {"sha256": baseline_hash},
+                                   "candidate": {"sha256": candidate_hash}}}
+        valid = json.dumps(report)
+        cases = (
+            (valid, True),
+            (valid[:-1] + ', "provenance": {"x": NaN}}', False),
+            (valid[:-1] + ', "provenance": {}}', False),
+            (valid[:-1] + ', "x": Infinity}', False),
+            (valid[:-1] + ', "x": -Infinity}', False),
+            (valid[:-1] + ', "x": 1e309}', False),
+            (valid[:-1] + ', "x": {"dup": 1, "dup": 2}}', False),
+            (valid.replace(candidate_hash, "c" * 64), False),
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "report.json"
+            for raw, success in cases:
+                with self.subTest(raw=raw[-100:]):
+                    path.write_text(raw, encoding="utf-8")
+                    result = subprocess.run(
+                        [sys.executable, "-c", reader, str(path), "control",
+                         "base", "candidate", "base-tree", "candidate-tree",
+                         baseline_hash, candidate_hash, "1.100.1", "incremental", "head"],
+                        cwd=ROOT, capture_output=True, timeout=10)
+                    if success:
+                        self.assertEqual(result.returncode, 0, result.stderr)
+                        output = json.loads(result.stdout)
+                        self.assertEqual(output["provenance"]["scenario"], "control")
+                        self.assertEqual(output["measurements"], report["measurements"])
+                    else:
+                        self.assertNotEqual(result.returncode, 0)
+                        self.assertEqual(result.stdout, b"")
 
     def test_capture_is_bounded_and_discards_failed_output(self):
         capture = ROOT / "quality/capture_benchmark_output.sh"
