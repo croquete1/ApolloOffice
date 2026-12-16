@@ -154,9 +154,11 @@ fn repo_fixture_progress(root: &Path) -> String {
     )
 }
 
-// Serialize only the handoff from ephemeral-port selection to authenticated
-// readiness, including the public fixture's restart. The two pipelines still
-// run concurrently. This does not reserve ports against unrelated processes.
+// Serialize the handoff from ephemeral-port selection to authenticated
+// readiness, including the public fixture's restart. On Windows also serialize
+// initial fixture setup and registration to reduce concurrent CLI startup
+// contention. The two pipelines still run concurrently after registration.
+// This does not reserve ports against unrelated processes.
 static E2E_STARTUP: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 fn daemon_diagnostic(root: &Path) -> String {
@@ -215,6 +217,14 @@ fn daemon_diagnostic_is_bounded_and_reports_missing_log() {
 
 #[test]
 fn fixture_environment_uses_private_git_and_provider_configuration() {
+    // This synchronous fixture also launches Git and Python. Coordinate its
+    // startup with the Windows E2E fixtures; the re-entered test is a separate
+    // process with its own mutex.
+    let _startup_guard = if cfg!(windows) {
+        Some(E2E_STARTUP.blocking_lock())
+    } else {
+        None
+    };
     // Re-enter this exact test in a child with deliberately poisoned ambient
     // values. No process-global environment mutation in parallel libtest cases.
     if std::env::var("APOLLO_E2E_ENV_CHILD").as_deref() != Ok("1") {
@@ -344,7 +354,16 @@ fn e2e_timing(case: &str, stage: &str, started: Instant) -> Instant {
 async fn full_run(pv: bool) {
     let case = if pv { "private" } else { "public" };
     let total = Instant::now();
-    let phase = total;
+    let mut startup_guard = if cfg!(windows) {
+        Some(E2E_STARTUP.lock().await)
+    } else {
+        None
+    };
+    let phase = if cfg!(windows) {
+        e2e_timing(case, "startup_slot_wait", total)
+    } else {
+        total
+    };
     let t =
         PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("e2e-{}-{pv}", std::process::id()));
     let _ = std::fs::remove_dir_all(&t);
@@ -377,7 +396,9 @@ async fn full_run(pv: bool) {
     let gw = wrap(&t, "gh", &td.join("fake-gh.py"));
     let cw = wrap(&t, "claude", &td.join("fake-claude.py"));
     let gitw = wrap(&t, "git-f05", &td.join("fake-git-f05.py"));
-    let startup_guard = E2E_STARTUP.lock().await;
+    if startup_guard.is_none() {
+        startup_guard = Some(E2E_STARTUP.lock().await);
+    }
     let port = std::net::TcpListener::bind("127.0.0.1:0")
         .unwrap()
         .local_addr()
@@ -537,7 +558,9 @@ async fn full_run(pv: bool) {
             .as_u16(),
         403
     );
-    drop(startup_guard);
+    if !cfg!(windows) {
+        drop(startup_guard.take());
+    }
     let phase = e2e_timing(case, "readiness_auth", phase);
     let h = post(
         "/api/host",
@@ -559,6 +582,7 @@ async fn full_run(pv: bool) {
     )
     .await;
     let phase = e2e_timing(case, "registration", phase);
+    drop(startup_guard);
     let t0 = Instant::now();
     let jid = loop {
         let s = get("/api/state").await;
