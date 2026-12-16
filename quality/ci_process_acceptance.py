@@ -107,7 +107,7 @@ def completed_receipt(log_path, name):
     lines = data.split(b"\n")
     # Require a complete newline-terminated marker; do not infer completion
     # from an empty log, a truncated marker, or another suite's receipt.
-    return data.endswith(marker + b"\n") and lines.count(marker) == 1
+    return lines[-2:] == [marker, b""] and lines.count(marker) == 1
 
 
 def run_case(root, binary, log_dir, name, seconds):

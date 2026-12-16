@@ -97,6 +97,7 @@ class ProcessAcceptanceTests(unittest.TestCase):
             (b"APOLLO_CI_PROCESS_COMPLETE provider_process_acceptance.py\n", 0, 1),
             (marker + marker, 0, 1),
             (marker + b"unexpected trailing output\n", 0, 1),
+            (marker + b"prefix " + marker, 0, 1),
             (marker.rstrip(b"\n"), 0, 1),
             (marker, 124, 124),
         )
