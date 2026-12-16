@@ -83,7 +83,53 @@ def phase_report(snapshot, window):
             "snapshot_identity_verified": False, "summary": result}
 
 
-def verify(directory, commit, digest, *, snapshot=None):
+def observed_stability(summary, coverage_complete, clock, *, expected_version=None):
+    """Distinguish uninterrupted sampled evidence from mere time coverage.
+
+    This does not establish continuous uptime, workload health or authenticity.
+    Unknown generation/counter evidence is not a successful stability check.
+    """
+    successful = summary["statuses"]["ok"]
+    generations = summary["daemon_generation_observations"]
+    counters = summary["gh_cli_observed_intervals"]
+    versions = summary["daemon_versions"]
+    source = summary["source_clock_observations"]
+    checks = {
+        "coverage_complete": coverage_complete,
+        "all_samples_successful": successful >= 2 and successful == summary["samples"],
+        "single_observed_generation": successful >= 2
+            and generations["known_samples"] == successful
+            and generations["unknown_successful_samples"] == 0
+            and generations["distinct"] == 1
+            and generations["observed_changes"] == 0,
+        "comparable_counter_intervals": successful >= 2
+            and counters["valid_samples"] == successful
+            and counters["comparable_intervals"] == successful - 1
+            and counters["discontinuities"] == 0,
+        "single_observed_version": successful >= 2
+            and len(versions) == 1
+            and sum(versions.values()) == successful
+            and summary["daemon_version_unknown_samples"] == 0,
+        "clock_aligned": clock["estimated_window"] is not None,
+        # Coverage allows a bounded-age repeated timestamp. Strict sampled
+        # stability additionally requires advancing source observations.
+        "source_clock_progress": successful >= 2
+            and source["adjacent_comparable_pairs"] == successful - 1
+            and source["repeated_source_timestamp_pairs"] == 0
+            and source["regressed_source_timestamp_pairs"] == 0,
+    }
+    # A constant but wrong version is not a successful signed-reference check.
+    # Programmatic callers without a reference retain the sampled-only verdict.
+    matches = None if expected_version is None else (
+        successful >= 2 and versions == {expected_version: successful})
+    if matches is not None:
+        checks["matches_expected_version"] = matches
+    return {"scope": "sampled_stability_not_continuous_uptime_or_workload_health",
+            "expected_version": expected_version, "expected_version_matches": matches,
+            "checks": checks, "all_checks_pass": all(checks.values())}
+
+
+def verify(directory, commit, digest, *, snapshot=None, expected_version=None):
     reference(commit, digest)
     with regular_file(directory / "report.json", MAX_REPORT) as stream:
         report = loads(stream.read(MAX_REPORT + 1))
@@ -124,6 +170,8 @@ def verify(directory, commit, digest, *, snapshot=None):
             "samples_sha256": raw_digest, "report_matches_samples": True,
             "coverage_complete": complete, "coverage_checks": checks,
             "offline_authenticity_verified": False, "clock_alignment": clock,
+            "observed_stability": observed_stability(
+                summary, complete, clock, expected_version=expected_version),
             "phase_observations": phases, "summary": summary}
 
 
@@ -137,16 +185,21 @@ def main():
     parser.add_argument("--version", required=True)
     parser.add_argument("--source-commit", required=True)
     parser.add_argument("--phase-snapshot", type=Path, help="operator-created standalone disposable rollback-journal backup")
+    parser.add_argument("--require-stable-observation", action="store_true",
+                        help="also require all sampled stability checks; not proof of continuous uptime")
     args = parser.parse_args()
     try:
         digest, claim = trusted_reference(args.metadata, args.public_key, args.asset,
                                           args.version, args.source_commit)
-        result = verify(args.bundle, claim, digest, snapshot=args.phase_snapshot)
+        result = verify(args.bundle, claim, digest, snapshot=args.phase_snapshot,
+                        expected_version=args.version)
         print(json.dumps(result, allow_nan=False))
     except (OSError, ValueError, RecursionError, sqlite3.Error, subprocess.SubprocessError):
         print("invalid or unreadable evidence; no acceptance claim", file=sys.stderr)
         return 2
-    return 0 if result["coverage_complete"] else 1
+    accepted = result["coverage_complete"] and (
+        not args.require_stable_observation or result["observed_stability"]["all_checks_pass"])
+    return 0 if accepted else 1
 
 
 if __name__ == "__main__":
