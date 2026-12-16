@@ -7,6 +7,8 @@ import time
 
 
 LEGACY_IMAGE = "apollo-office-build:0000000000"
+LOCAL_DOCKER_HOST = "unix:///var/run/docker.sock"
+PREFLIGHT_ENV = "APOLLO_OFFICE_CI_DOCKER_PREFLIGHT"
 
 
 def inventory_commands():
@@ -32,9 +34,41 @@ def owned(kind, name, resource):
     }
 
 
-def cleanup(name, authorized, runner=subprocess.run, clock=time.monotonic):
+def validate_worker(name, authorized):
     if authorized != "1" or not re.fullmatch(r"apollo-ci-[0-9]+-[0-9]+", name):
         raise ValueError("Requires an authorized disposable CI worker")
+
+
+def validate_environment(environ, name, *, preflight):
+    if environ.get("DOCKER_HOST") != LOCAL_DOCKER_HOST or any(
+        key in environ for key in ("DOCKER_CONTEXT", "DOCKER_TLS", "DOCKER_TLS_VERIFY",
+                                   "DOCKER_CERT_PATH", "DOCKER_API_VERSION")
+    ):
+        raise ValueError("Requires the explicit local hosted-runner Docker endpoint")
+    if not preflight and environ.get(PREFLIGHT_ENV) != name:
+        raise ValueError("Docker cleanup requires a successful preflight for this run")
+
+
+def preflight(name, authorized, runner=subprocess.run):
+    validate_worker(name, authorized)
+    for kind, args in inventory_commands().items():
+        try:
+            result = runner(["docker", *args], capture_output=True, text=True,
+                            timeout=30, check=True)
+        except (OSError, subprocess.SubprocessError) as error:
+            raise RuntimeError(f"{kind} preflight inventory unavailable") from error
+        for line in result.stdout.splitlines():
+            resource = line.strip()
+            # Production dkup removes older tags in this repository, not just
+            # the fixture legacy tag. A hosted runner must start without them.
+            if owned(kind, name, resource) or (
+                kind == "images" and resource.startswith("apollo-office-build:")
+            ):
+                raise RuntimeError(f"{kind} preflight found pre-existing worker resources")
+
+
+def cleanup(name, authorized, runner=subprocess.run, clock=time.monotonic):
+    validate_worker(name, authorized)
 
     # Bound the entire removal pass, not just individual Docker calls. Give
     # final inventory a separate budget so a slow mutation cannot hide leaks.
@@ -92,14 +126,28 @@ def cleanup(name, authorized, runner=subprocess.run, clock=time.monotonic):
         raise RuntimeError("; ".join(errors))
 
 
-def main():
+def main(argv=None, environ=None):
+    argv = sys.argv[1:] if argv is None else argv
+    environ = os.environ if environ is None else environ
+    if argv not in ([], ["--preflight"]):
+        print("usage: ci_docker_cleanup.py [--preflight]", file=sys.stderr)
+        return 2
+    checking = argv == ["--preflight"]
+    name = environ.get("APOLLO_OFFICE_CONTAINER", "")
+    authorized = environ.get("APOLLO_OFFICE_REAL_DOCKER", "")
     try:
-        cleanup(os.environ.get("APOLLO_OFFICE_CONTAINER", ""),
-                os.environ.get("APOLLO_OFFICE_REAL_DOCKER", ""))
+        validate_environment(environ, name, preflight=checking)
+        if checking:
+            preflight(name, authorized)
+        else:
+            cleanup(name, authorized)
     except (ValueError, RuntimeError) as error:
-        print(f"CI Docker cleanup failed: {error}", file=sys.stderr)
+        print(f"CI Docker {'preflight' if checking else 'cleanup'} failed: {error}", file=sys.stderr)
         return 1
-    print("CI Docker cleanup: no owned resources remain")
+    if checking:
+        print("CI Docker preflight: no pre-existing worker resources")
+    else:
+        print("CI Docker cleanup: no owned resources remain")
     return 0
 
 
