@@ -2646,14 +2646,17 @@ mod t {
             }
             Some((id, body))
         }
-        let mut headers = output.lines().filter_map(progress).filter_map(|(id, body)| {
-            let command = if body.starts_with('[') {
-                body.split_once("] ")?.1
-            } else {
-                body
-            };
-            command.starts_with(description).then_some(id)
-        });
+        let mut headers = output
+            .lines()
+            .filter_map(progress)
+            .filter_map(|(id, body)| {
+                let command = if body.starts_with('[') {
+                    body.split_once("] ")?.1
+                } else {
+                    body
+                };
+                command.starts_with(description).then_some(id)
+            });
         let id = headers.next()?;
         if headers.next().is_some() {
             return None;
@@ -2685,7 +2688,10 @@ mod t {
     pub(super) fn ci_docker_build_report(output: &str) {
         use std::io::Write as _;
         let stages = [
-            ("base_metadata", "load metadata for docker.io/library/rust:1-trixie"),
+            (
+                "base_metadata",
+                "load metadata for docker.io/library/rust:1-trixie",
+            ),
             ("base_image", "FROM docker.io/library/rust:1-trixie"),
             ("apt_packages", "RUN apt-get update && apt-get install"),
             ("node_npm", "RUN set -eux;"),
@@ -2762,9 +2768,15 @@ mod t {
                 None
             );
         }
-        assert_eq!(ci_docker_build_stage("#3 DONE 2s", "RUN apt-get update"), None);
         assert_eq!(
-            ci_docker_build_stage("#x [2/6] RUN apt-get update\n#x DONE 2s", "RUN apt-get update"),
+            ci_docker_build_stage("#3 DONE 2s", "RUN apt-get update"),
+            None
+        );
+        assert_eq!(
+            ci_docker_build_stage(
+                "#x [2/6] RUN apt-get update\n#x DONE 2s",
+                "RUN apt-get update"
+            ),
             None
         );
     }
