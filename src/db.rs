@@ -881,7 +881,9 @@ fn init(c: &mut Connection) -> anyhow::Result<()> {
     // these indexes, and no data or authorization semantics change.
     tx.execute_batch(
         "create index if not exists jobs_repo_state on jobs(repo,st);
-         create index if not exists jobs_state_time_repo on jobs(st,t1,repo);",
+         create index if not exists jobs_state_time_repo on jobs(st,t1,repo);
+         create index if not exists jobs_fix_time on jobs(t0,repo,pr) where kind='fix';
+         create index if not exists jobs_fix_pr_time on jobs(repo,pr,t0) where kind='fix' and pr>0;",
     )?;
     tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     sync_trust_schema_version(&tx)?;
@@ -5955,6 +5957,8 @@ mod strict_db_tests {
         for (name, columns) in [
             ("jobs_repo_state", "repo,st"),
             ("jobs_state_time_repo", "st,t1,repo"),
+            ("jobs_fix_time", "t0,repo,pr"),
+            ("jobs_fix_pr_time", "repo,pr,t0"),
         ] {
             let actual: String = c
                 .query_row(
@@ -5975,8 +5979,11 @@ mod strict_db_tests {
             .unwrap();
         let indexed = read(&c);
         assert_ne!(indexed, expected);
-        c.execute_batch("drop index jobs_repo_state; drop index jobs_state_time_repo;")
-            .unwrap();
+        c.execute_batch(
+            "drop index jobs_repo_state; drop index jobs_state_time_repo;
+             drop index jobs_fix_time; drop index jobs_fix_pr_time;",
+        )
+        .unwrap();
         assert_eq!(read(&c), indexed);
         init(&mut c).unwrap();
         assert_eq!(read(&c), indexed);
