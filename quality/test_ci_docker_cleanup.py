@@ -1,8 +1,12 @@
 """Controls for exact CI ownership and cleanup readback without a Docker daemon."""
 import subprocess
 import unittest
+from unittest.mock import patch
 
-from ci_docker_cleanup import LEGACY_IMAGE, cleanup, inventory_commands
+from ci_docker_cleanup import (
+    LEGACY_IMAGE, LOCAL_DOCKER_HOST, PREFLIGHT_ENV, cleanup, inventory_commands,
+    main, preflight, validate_environment,
+)
 
 
 NAME = "apollo-ci-123-2"
@@ -40,6 +44,61 @@ class FakeDocker:
 
 
 class CleanupTests(unittest.TestCase):
+    def test_preflight_is_read_only_and_refuses_existing_worker_resources(self):
+        for kind, resource in (
+            ("containers", NAME), ("containers", UNTRUSTED),
+            ("volumes", NAME + "-work"), ("images", LEGACY_IMAGE),
+            ("images", "apollo-office-build:123456789a"), ("images", TAG),
+        ):
+            with self.subTest(kind=kind, resource=resource):
+                fake = FakeDocker()
+                fake.resources = {"containers": set(), "volumes": set(), "images": set()}
+                fake.resources[kind].add(resource)
+                with self.assertRaisesRegex(RuntimeError, "pre-existing"):
+                    preflight(NAME, "1", fake)
+                self.assertTrue(all(call in inventory_commands().values() for call in fake.calls))
+                self.assertEqual(fake.resources[kind], {resource})
+
+    def test_preflight_accepts_unrelated_resources_and_rejects_inventory_error(self):
+        fake = FakeDocker()
+        fake.resources = {"containers": {"production", NAME + "0"},
+                          "volumes": {"production-work"},
+                          "images": {"alpine:latest", TAG + "-foreign"}}
+        preflight(NAME, "1", fake)
+        self.assertEqual(fake.calls, list(inventory_commands().values()))
+        fake.fail_inventory = "images"
+        with self.assertRaisesRegex(RuntimeError, "inventory unavailable"):
+            preflight(NAME, "1", fake)
+
+    def test_local_endpoint_and_run_bound_cleanup_authorization(self):
+        env = {"DOCKER_HOST": LOCAL_DOCKER_HOST}
+        validate_environment(env, NAME, preflight=True)
+        with self.assertRaises(ValueError):
+            validate_environment(env, NAME, preflight=False)
+        validate_environment({**env, PREFLIGHT_ENV: NAME}, NAME, preflight=False)
+        for override in (
+            {"DOCKER_HOST": "tcp://remote:2376"}, {"DOCKER_CONTEXT": "remote"},
+            {"DOCKER_TLS_VERIFY": ""}, {"DOCKER_CERT_PATH": "/elsewhere"},
+            {"DOCKER_TLS": "1"}, {"DOCKER_API_VERSION": "1.20"},
+            {PREFLIGHT_ENV: NAME + "0"},
+        ):
+            with self.subTest(override=override), self.assertRaises(ValueError):
+                validate_environment({**env, PREFLIGHT_ENV: NAME, **override},
+                                     NAME, preflight=False)
+
+    def test_cli_does_not_dispatch_cleanup_without_preflight(self):
+        env = {"DOCKER_HOST": LOCAL_DOCKER_HOST, "APOLLO_OFFICE_CONTAINER": NAME,
+               "APOLLO_OFFICE_REAL_DOCKER": "1"}
+        with patch("ci_docker_cleanup.cleanup") as remove, patch("ci_docker_cleanup.preflight") as inspect:
+            self.assertEqual(main([], env), 1)
+            remove.assert_not_called()
+            self.assertEqual(main(["--preflight"], env), 0)
+            inspect.assert_called_once_with(NAME, "1")
+            remove.assert_not_called()
+            self.assertEqual(main([], {**env, PREFLIGHT_ENV: NAME}), 0)
+            remove.assert_called_once_with(NAME, "1")
+            self.assertEqual(main(["--unknown"], env), 2)
+
     def test_exact_ownership_and_order(self):
         fake = FakeDocker()
         cleanup(NAME, "1", fake)

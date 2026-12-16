@@ -143,6 +143,14 @@ jobs:
           set -euo pipefail
           name="$APOLLO_OFFICE_CONTAINER"
           [[ "$name" =~ ^apollo-ci-[0-9]+-[0-9]+$ ]]
+          # Never direct a hosted-runner fixture or its cleanup at an inherited
+          # remote context. Refuse pre-existing worker resources before arming
+          # cleanup: production migration can remove old worker image tags.
+          unset DOCKER_CONTEXT DOCKER_TLS DOCKER_TLS_VERIFY DOCKER_CERT_PATH DOCKER_API_VERSION
+          unset APOLLO_OFFICE_CI_DOCKER_PREFLIGHT
+          export DOCKER_HOST=unix:///var/run/docker.sock
+          python3 quality/ci_docker_cleanup.py --preflight
+          export APOLLO_OFFICE_CI_DOCKER_PREFLIGHT="$name"
           cleanup() {
             local status=$?
             trap - EXIT
