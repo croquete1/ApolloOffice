@@ -497,3 +497,4 @@ if __name__ == '__main__':
     if len(sys.argv) != 2:
         raise SystemExit('usage: watcher_inbox_acceptance.py /path/to/apollo-office')
     scenario(Path(sys.argv[1]).resolve(strict=True))
+    print("APOLLO_CI_PROCESS_COMPLETE watcher_inbox_acceptance.py", flush=True)
