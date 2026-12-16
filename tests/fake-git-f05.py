@@ -9,7 +9,9 @@ import uuid
 args = sys.argv[1:]
 root = Path(os.environ["FAKE_GH_DIR"])
 fork = os.environ.get("FAKE_GH_FORK") == "1"
-command = args[2] if len(args) > 2 and args[0] == "--git-dir" else ""
+# Inspect the command without stripping the canonical-object flag from real Git.
+command_args = args[1:] if args[:1] == ["--no-replace-objects"] else args
+command = command_args[2] if len(command_args) > 2 and command_args[0] == "--git-dir" else ""
 target = any(arg.endswith("/tester/r.git") for arg in args)
 push = fork and target and command == "push"
 observe = (fork and target and command == "ls-remote"

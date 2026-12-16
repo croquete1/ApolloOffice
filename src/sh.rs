@@ -659,7 +659,7 @@ pub fn hbid(a: &App, h: &str) -> String {
         .unwrap_or_else(|| "/work".into())
 }
 
-pub const PRE: &str = "ulimit -n 10240 2>/dev/null; export PATH=\"$HOME/.cargo/bin:$HOME/.local/bin:$HOME/go/bin:/usr/local/go/bin:/opt/homebrew/bin:/usr/local/bin:$PATH\" CARGO_TERM_COLOR=never NO_COLOR=1 CI=1 GIT_TERMINAL_PROMPT=0 CARGO_PROFILE_DEV_DEBUG=line-tables-only CARGO_PROFILE_TEST_DEBUG=line-tables-only CARGO_PROFILE_RELEASE_LTO=off CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 CARGO_PROFILE_BENCH_LTO=off; _ao_has_gnu_timeout() { local version; command -v timeout >/dev/null 2>&1 && version=$(timeout --version 2>/dev/null) && [[ ${version%%$'\\n'*} == *coreutils* ]]; }; to() { s=$1; shift; if _ao_has_gnu_timeout; then timeout -k 10 \"$s\" \"$@\"; else \"$@\"; fi; }\n";
+pub const PRE: &str = "ulimit -n 10240 2>/dev/null; export PATH=\"$HOME/.cargo/bin:$HOME/.local/bin:$HOME/go/bin:/usr/local/go/bin:/opt/homebrew/bin:/usr/local/bin:$PATH\" CARGO_TERM_COLOR=never NO_COLOR=1 CI=1 GIT_TERMINAL_PROMPT=0 GIT_NO_REPLACE_OBJECTS=1 CARGO_PROFILE_DEV_DEBUG=line-tables-only CARGO_PROFILE_TEST_DEBUG=line-tables-only CARGO_PROFILE_RELEASE_LTO=off CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 CARGO_PROFILE_BENCH_LTO=off; _ao_has_gnu_timeout() { local version; command -v timeout >/dev/null 2>&1 && version=$(timeout --version 2>/dev/null) && [[ ${version%%$'\\n'*} == *coreutils* ]]; }; to() { s=$1; shift; if _ao_has_gnu_timeout; then timeout -k 10 \"$s\" \"$@\"; else \"$@\"; fi; }\n";
 
 // Only the inner worker shell activates fnm; the outer npm cleanup trap is independent.
 const NODE_PRE: &str = r#"if [ "${APOLLO_OFFICE_FNM:-}" = 1 ] && command -v fnm >/dev/null 2>&1; then
