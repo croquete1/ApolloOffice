@@ -141,13 +141,17 @@ fn window(c: &rusqlite::Connection, from: i64, to: i64) -> rusqlite::Result<Valu
     // Assign each PR to the cohort of its earliest retained fix job, even if
     // subsequent jobs are in another window. Distinct models are not credited
     // to an arbitrary winner; the PR is attributed to the mixed bucket.
-    // Select cohorts before computing models and costs, but keep every fix
-    // linked to an eligible PR, including jobs outside this window. Aggregate
-    // receipts in one indexed pass per job before grouping the whole PR.
+    // Enumerate only in-window PRs and exclude those with an older retained
+    // fix. This is equivalent to MIN(t0) in the window, including null t0
+    // and null repository keys. For eligible PRs keep every linked fix,
+    // even outside this window; aggregate receipts per job before grouping.
     let mut pr_query = c.prepare(
         "with cohort as materialized (
-           select repo, pr from jobs where kind='fix' and pr>0
-           group by repo,pr having min(t0)>=? and min(t0)<?
+           select j.repo,j.pr from jobs j where j.kind='fix' and j.pr>0
+           and j.t0>=?1 and j.t0<?2 group by j.repo,j.pr
+           having not exists (select 1 from jobs earlier
+             where earlier.kind='fix' and earlier.pr>0 and earlier.repo is j.repo
+             and earlier.pr=j.pr and earlier.t0<?1)
          ), linked as (
            select j.id, j.repo, j.pr,
              coalesce((select f.model from fix_attempts f where f.job=j.id
@@ -159,7 +163,7 @@ fn window(c: &rusqlite::Connection, from: i64, to: i64) -> rusqlite::Result<Valu
                then 1 else 0 end) cost_bad,
              coalesce(sum(case when x.sub=0 then x.usd end),0) paid,
              coalesce(sum(case when x.sub=1 then x.usd end),0) sub
-           from jobs j cross join cohort q on q.repo is j.repo and q.pr=j.pr
+           from cohort q cross join jobs j on j.repo is q.repo and j.pr=q.pr
            left join cost x on x.job=j.id
            where j.kind='fix' and j.pr>0 group by j.id
          )
@@ -536,6 +540,52 @@ mod t {
         assert_eq!(mixed["validated_fixes"], 1);
         assert_eq!(result["baseline"]["total"]["prs"]["opened"], 1);
         assert_eq!(result["baseline"]["total"]["prs"]["open"], 1);
+    }
+
+    #[test]
+    fn indexed_cohorts_preserve_boundaries_ties_and_nonfix_history() {
+        let db = Db::mem();
+        let at = 100 * DAY;
+        let split = at - CURRENT_DAYS * DAY;
+        let start = split - BASELINE_DAYS * DAY;
+        let c = db.0.lock().unwrap();
+        // An older review is not an earlier fix. Both linked fixes at the
+        // split belong to one current PR, not two baseline/current PRs.
+        let prior_review = job(&c, "o/r", start - 1, 1);
+        c.execute("update jobs set kind='review' where id=?", [prior_review])
+            .unwrap();
+        for t in [split, split, at + 1] {
+            let id = job(&c, "o/r", t, 1);
+            attempt(&c, id, 1, "m", "accepted");
+            cost(&c, id, Some(1.0), 0, "settled");
+        }
+        pr(&c, "o/r", 1, "merged");
+        // Inclusive lower bound, exclusive upper bound, and an earlier
+        // retained job outside both windows.
+        job(&c, "o/r", start, 2);
+        job(&c, "o/r", split, 2);
+        pr(&c, "o/r", 2, "open");
+        job(&c, "o/r", start - 1, 3);
+        job(&c, "o/r", split, 3);
+        pr(&c, "o/r", 3, "merged");
+        job(&c, "o/r", at + 1, 4);
+        pr(&c, "o/r", 4, "open");
+        job(&c, "o/r", at, 5);
+        pr(&c, "o/r", 5, "closed");
+        let result = ops_metrics(&c, at).unwrap();
+        assert_eq!(result["baseline"]["total"]["prs"]["opened"], 1);
+        assert_eq!(result["baseline"]["total"]["prs"]["open"], 1);
+        assert_eq!(result["current"]["total"]["prs"]["opened"], 2);
+        assert_eq!(result["current"]["total"]["prs"]["closed"], 1);
+        assert_eq!(result["current"]["total"]["validated_fixes"], 1);
+        assert_eq!(
+            result["current"]["total"]["cost"]["paid_usd_per_validated_fix"],
+            3.0
+        );
+        // Compare the entire public result without the additive indexes.
+        c.execute_batch("drop index jobs_fix_time; drop index jobs_fix_pr_time;")
+            .unwrap();
+        assert_eq!(ops_metrics(&c, at).unwrap(), result);
     }
 
     #[test]
