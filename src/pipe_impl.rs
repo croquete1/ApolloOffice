@@ -200,7 +200,11 @@ async fn lg(a: &Ax, r: &str, av: &[&str], tok: bool, t: u64) -> Out {
     } else {
         vec![("GIT_TERMINAL_PROMPT".into(), "0".into())]
     };
-    let mut v: Vec<String> = vec!["--git-dir".into(), m.display().to_string()];
+    let mut v: Vec<String> = vec![
+        "--no-replace-objects".into(),
+        "--git-dir".into(),
+        m.display().to_string(),
+    ];
     v.extend(av.iter().map(|x| x.to_string()));
     crate::sh::run(
         &crate::sh::tool("git"),
@@ -234,52 +238,222 @@ async fn public(a: &Ax, j: &Job) -> R<bool> {
     Ok(!mt["private"].as_bool().unwrap_or(true))
 }
 
+// Each attempt owns its private spool directory.
+struct BundleSpool {
+    dir: std::path::PathBuf,
+    file: std::path::PathBuf,
+}
+
+impl BundleSpool {
+    fn new(root: &std::path::Path, job: i64) -> R<Self> {
+        let run = root.join("run");
+        std::fs::create_dir_all(&run).map_err(|e| X::E(e.to_string()))?;
+        let dir = run.join(format!(
+            "bundle-{job}-{}",
+            hex::encode(rand::random::<[u8; 16]>())
+        ));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            std::fs::DirBuilder::new().mode(0o700).create(&dir)
+                .map_err(|e| X::E(e.to_string()))?;
+        }
+        #[cfg(not(unix))]
+        std::fs::create_dir(&dir).map_err(|e| X::E(e.to_string()))?;
+        let file = dir.join("transfer.bundle");
+        Ok(Self { dir, file })
+    }
+}
+
+impl Drop for BundleSpool {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.file);
+        let _ = std::fs::remove_dir(&self.dir);
+    }
+}
+
+fn bundle_ref_observation(out: &Out, reference: &str) -> R<Option<String>> {
+    if out.c == 0 && out.e.trim().is_empty() {
+        let text = out.o.trim_end_matches(['\n', '\r']);
+        if text.is_empty() {
+            return Ok(None);
+        }
+        if let Some((name, sha)) = text.split_once(' ') {
+            if name == reference && crate::db::valid_git_sha(sha) {
+                return Ok(Some(sha.to_string()));
+            }
+        }
+    }
+    Err(X::Defer("Bundle ref observation unavailable or ambiguous".into()))
+}
+
+// Keep the mirror's job ref separate from object import. In particular,
+// fetch with a forced destination follows a symbolic ref and can overwrite
+ // an unrelated mirror ref before its identity is checked.
+async fn mirror_bundle_ref(a: &Ax, repo: &str, reference: &str) -> R<Option<String>> {
+    let symbolic = lg(a, repo, &["symbolic-ref", "-q", reference], false, 60).await;
+    if symbolic.c != 1 || !symbolic.o.trim().is_empty() || !symbolic.e.trim().is_empty() {
+        return Err(X::Defer("Mirror bundle ref is symbolic or unavailable".into()));
+    }
+    let observed = lg(
+        a,
+        repo,
+        &["for-each-ref", "--format=%(refname) %(objectname)", "--", reference],
+        false,
+        60,
+    )
+    .await;
+    bundle_ref_observation(&observed, reference)
+}
+
+async fn mirror_bundle_fetch(a: &Ax, repo: &str, file: &str, source: &str, sha: &str) -> bool {
+    let fetched = lg(
+        a,
+        repo,
+        &["fetch", "-q", "--no-tags", "--no-write-fetch-head", "--", file, source],
+        false,
+        600,
+    )
+    .await;
+    if fetched.c != 0 {
+        return false;
+    }
+    let kind = lg(a, repo, &["cat-file", "-t", sha], false, 60).await;
+    kind.c == 0 && kind.e.trim().is_empty() && kind.o.trim() == "commit"
+}
+
+async fn mirror_bundle_cas(
+    a: &Ax,
+    repo: &str,
+    reference: &str,
+    sha: &str,
+    previous: Option<&str>,
+) -> R<()> {
+    if mirror_bundle_ref(a, repo, reference).await?.as_deref() != previous {
+        return Err(X::Defer("Mirror bundle ref changed; reconcile before retry".into()));
+    }
+    let prior = previous.unwrap_or("0000000000000000000000000000000000000000");
+    let updated = lg(
+        a,
+        repo,
+        &["update-ref", "--no-deref", reference, sha, prior],
+        false,
+        60,
+    )
+    .await;
+    if updated.c != 0 || !updated.e.trim().is_empty() {
+        return Err(X::Defer("Mirror bundle ref update unconfirmed; reconcile before retry".into()));
+    }
+    if mirror_bundle_ref(a, repo, reference).await?.as_deref() != Some(sha) {
+        return Err(X::Defer("Mirror bundle ref readback mismatch; reconcile before retry".into()));
+    }
+    Ok(())
+}
+
+fn bundle_import_script(
+    encoded: &str,
+    src: &str,
+    dst: &str,
+    sha: &str,
+    previous: Option<&str>,
+) -> String {
+    let previous = q(previous.unwrap_or("0000000000000000000000000000000000000000"));
+    let head = q(&format!("{sha} {src}"));
+    let src = q(src);
+    let dst = q(dst);
+    let expected = q(sha);
+    format!(
+        r#"(
+set -e
+umask 077
+if [ -z "$TMPDIR" ]; then TMPDIR=/tmp; fi
+_ao_bundle=$(mktemp -d "$TMPDIR/ao-bundle.XXXXXXXX")
+trap 'rm -f -- "$_ao_bundle/transfer.bundle"; rmdir -- "$_ao_bundle"' EXIT
+base64 -d > "$_ao_bundle/transfer.bundle" <<'AO_BUNDLE_DATA'
+{encoded}
+AO_BUNDLE_DATA
+_ao_heads=$(git bundle list-heads "$_ao_bundle/transfer.bundle")
+[ "$_ao_heads" = {head} ]
+git fetch -q --no-tags --no-write-fetch-head -- "$_ao_bundle/transfer.bundle" {src}
+git cat-file -e {expected}'^{{commit}}'
+_ao_sym=0
+git symbolic-ref -q {dst} >/dev/null 2>&1 || _ao_sym=$?
+[ "$_ao_sym" = 1 ]
+git update-ref --no-deref {dst} {expected} {previous}
+[ "$(git rev-parse --verify {dst})" = {expected} ]
+)"#
+    )
+}
+
+fn bundle_export_script(reference: &str, sha: &str, base: Option<&str>) -> String {
+    let expected = q(&format!("{sha} {reference}"));
+    let reference = q(reference);
+    let exclude = base.map(|base| q(&format!("^{base}"))).unwrap_or_default();
+    format!(
+        r#"(
+set -e
+set -o pipefail
+umask 077
+if [ -z "$TMPDIR" ]; then TMPDIR=/tmp; fi
+_ao_bundle=$(mktemp -d "$TMPDIR/ao-bundle.XXXXXXXX")
+trap 'rm -f -- "$_ao_bundle/transfer.bundle"; rmdir -- "$_ao_bundle"' EXIT
+git bundle create -q "$_ao_bundle/transfer.bundle" {reference} {exclude}
+_ao_heads=$(git bundle list-heads "$_ao_bundle/transfer.bundle")
+[ "$_ao_heads" = {expected} ]
+base64 < "$_ao_bundle/transfer.bundle" | tr -d '\n\r'
+)"#
+    )
+}
+
 async fn ship(a: &Ax, j: &Job, src: &str, dst: &str) -> R<()> {
-    let tg = lok(a, &j.repo, &["rev-parse", src], false, 60).await?;
-    let have = x(a, j, &format!("git rev-parse -q --verify {}", q(dst)), 60)
-        .await
-        .o
-        .trim()
-        .to_string();
-    if have == tg {
+    let tg = checkout_head(lok(a, &j.repo, &["rev-parse", src], false, 60).await?)?;
+    let observed = x(
+        a,
+        j,
+        &format!(
+            "git symbolic-ref -q {0} >/dev/null 2>&1; [ $? = 1 ] && git for-each-ref '--format=%(refname) %(objectname)' -- {0}",
+            q(dst)
+        ),
+        60,
+    )
+    .await;
+    let have = bundle_ref_observation(&observed, dst)?;
+    if have.as_deref() == Some(tg.as_str()) {
         return Ok(());
     }
-    let f = a.dd.join("run").join(format!("ship-{}.bundle", j.id));
-    let _ = std::fs::create_dir_all(f.parent().unwrap());
-    let fs = f.display().to_string();
-    let inc = !have.is_empty()
-        && lg(
-            a,
-            &j.repo,
-            &["cat-file", "-e", &format!("{have}^{{commit}}")],
-            false,
-            60,
-        )
-        .await
-        .c == 0;
-    let ex = format!("^{have}");
-    let mut av = vec!["bundle", "create", "-q", fs.as_str(), src];
-    if inc {
-        av.push(ex.as_str());
+    kill(a, j)?;
+    let spool = BundleSpool::new(&a.dd, j.id)?;
+    let fs = spool.file.to_str().ok_or_else(|| X::E("Invalid bundle path".into()))?;
+    let mut incremental = false;
+    if let Some(have) = have.as_deref() {
+        if lg(a, &j.repo, &["cat-file", "-e", &format!("{have}^{{commit}}")], false, 60)
+            .await
+            .c == 0
+        {
+            incremental = lg(a, &j.repo, &["bundle", "create", "-q", fs, src, &format!("^{have}")], false, 1800)
+                .await
+                .c == 0;
+        }
     }
-    if lg(a, &j.repo, &av, false, 1800).await.c != 0 {
-        lok(
-            a,
-            &j.repo,
-            &["bundle", "create", "-q", &fs, src],
-            false,
-            1800,
-        )
-        .await?;
+    if !incremental {
+        if spool.file.exists() {
+            std::fs::remove_file(&spool.file).map_err(|e| X::E(e.to_string()))?;
+        }
+        lok(a, &j.repo, &["bundle", "create", "-q", fs, src], false, 1800).await?;
     }
     use base64::Engine;
     let b = base64::engine::general_purpose::STANDARD
-        .encode(std::fs::read(&f).map_err(|x| X::E(x.to_string()))?);
-    let _ = std::fs::remove_file(&f);
-    let tf = format!("/tmp/ao-in-{}.bundle", j.id);
-    let r = x(a, j, &format!("base64 -d > {tf} <<'B64'\n{b}\nB64\ngit fetch -q --no-tags {tf} +{src}:{dst}; e=$?; rm -f {tf}; exit $e"), 1800).await;
-    if r.c != 0 {
-        return Err(oe(&r, "git fetch bundle", &j.h()));
+        .encode(std::fs::read(&spool.file).map_err(|e| X::E(e.to_string()))?);
+    kill(a, j)?;
+    let receipt = x(
+        a,
+        j,
+        &bundle_import_script(&b, src, dst, &tg, have.as_deref()),
+        1800,
+    )
+    .await;
+    if receipt.c != 0 {
+        return Err(X::Defer("Bundle transfer or exact destination confirmation failed; reconcile before retry".into()));
     }
     Ok(())
 }
@@ -1661,7 +1835,7 @@ async fn run_t(a: &Ax, j: &Job, at: &str, c: &str, named: &[String]) -> R<(i32, 
     let nonce = hex::encode(rand::random::<[u8; 16]>());
     // Group the whole script behind x()'s directory check. Emit the receipt
     // only after checkout, output collection, identity and cleanup succeed.
-    let script = format!("({VERIFY_LOG_SETUP}; git checkout -q {} || exit 1; expected=$(git rev-parse --verify HEAD) || exit 1; {{ to 3600 bash -c {}\n}} > \"$ao_t_log\" 2>&1; e=$?; {evidence} tail -c 30000 \"$ao_t_log\" || exit 1; actual=$(git rev-parse --verify HEAD) || exit 1; test \"$actual\" = \"$expected\" && git diff --cached --quiet || exit 1; git checkout -q -f -- . && git clean -fdq || exit 1; printf '\\n[ci-exit:{nonce}:%s]\\n' \"$e\")", q(at), q(c));
+    let script = format!("({VERIFY_LOG_SETUP}; {CI_OBJECT_GUARD}; git checkout -q {} || exit 1; {CI_TRACKED_GUARD}; expected=$(git rev-parse --verify HEAD) || exit 1; {{ to 3600 bash -c {}\n}} > \"$ao_t_log\" 2>&1; e=$?; {evidence} tail -c 30000 \"$ao_t_log\" || exit 1; actual=$(git rev-parse --verify HEAD) || exit 1; test \"$actual\" = \"$expected\" && git diff --cached --quiet || exit 1; git checkout -q -f -- . && git clean -fdq || exit 1; {CI_OBJECT_GUARD}; {CI_TRACKED_GUARD}; printf '\\n[ci-exit:{nonce}:%s]\\n' \"$e\")", q(at), q(c));
     verification_run_result(x(a, j, &script, 3700).await, &nonce)
 }
 
@@ -2058,6 +2232,14 @@ fn unslot(a: &Ax, h: &str) {
     wake_ci_slots();
 }
 
+// Do not accept the same commit name with a different replacement tree.
+const CI_OBJECT_GUARD: &str = r#"export GIT_NO_REPLACE_OBJECTS=1; unset GIT_REPLACE_REF_BASE; _ao_replacements=$(git --no-replace-objects for-each-ref --format='%(refname)' refs/replace 2>&1) || exit 1; [ -z "$_ao_replacements" ] || { printf '%s\n' 'CI replacement refs present or unreadable' >&2; exit 1; }"#;
+const CI_TRACKED_GUARD: &str = r#"_ao_tracked=$(git --no-replace-objects status --porcelain=v1 --untracked-files=no --ignore-submodules=none 2>&1) || exit 1; [ -z "$_ao_tracked" ] || { printf '%s\n' 'CI tracked checkout is not clean' >&2; exit 1; }"#;
+
+fn ci_run_script(directory: &str, command: &str, nonce: &str) -> String {
+    format!("cd {} || exit 1; {CI_OBJECT_GUARD}; {CI_TRACKED_GUARD}; {{ to {CIT} bash -c {}\n}} 2>&1; e=$?; git checkout -q -f -- . && git clean -fdq || exit 1; {CI_OBJECT_GUARD}; {CI_TRACKED_GUARD}; printf '\\n[ci-exit:{nonce}:%s]\\n' \"$e\"", q(directory), q(command))
+}
+
 async fn cirun(a: &Ax, j: &Job, c: &str) -> (i32, String) {
     let id = j.id;
     let ax = a.clone();
@@ -2071,7 +2253,7 @@ async fn cirun(a: &Ax, j: &Job, c: &str) -> (i32, String) {
         }
     };
     let nonce = hex::encode(rand::random::<[u8; 16]>());
-    let script = format!("cd {} || exit 1; {{ to {CIT} bash -c {}\n}} 2>&1; e=$?; git checkout -q -f -- . && git clean -fdq || exit 1; printf '\\n[ci-exit:{nonce}:%s]\\n' \"$e\"", q(&dir(a, j)), q(c));
+    let script = ci_run_script(&dir(a, j), c, &nonce);
     let r = crate::sh::hxl_repo(a, &j.h(), &j.repo, &script, CIT + 120, Some(&ln)).await;
     a.lv.lock().unwrap().cil.remove(&id);
     ci_run_result(r.c, r.o, &nonce)
@@ -2297,8 +2479,12 @@ fn parse_ci_snapshot(output: &str) -> R<(String, String)> {
     }
 }
 
+fn ci_snapshot_script() -> String {
+    format!("{CI_OBJECT_GUARD}; git --no-replace-objects rev-parse HEAD 'HEAD^{{tree}}'")
+}
+
 async fn ci_snapshot(a: &Ax, j: &Job) -> R<(String, String)> {
-    parse_ci_snapshot(&ok(a, j, "git rev-parse HEAD 'HEAD^{tree}'", 60).await?)
+    parse_ci_snapshot(&ok(a, j, &ci_snapshot_script(), 60).await?)
 }
 
 fn require_ci_snapshot(expected: &(String, String), actual: &(String, String)) -> R<()> {
@@ -2321,8 +2507,8 @@ fn ci_command_digest(command: &str) -> String {
     hex::encode(Sha256::digest(command.as_bytes()))
 }
 
-// Entries predating infrastructure classification must be revalidated.
-const BASELINE_EVIDENCE_VERSION: i64 = 2;
+// Entries predating canonical-object CI validation must be revalidated.
+const BASELINE_EVIDENCE_VERSION: i64 = 3;
 
 // Legacy or malformed cache rows are not evidence of known baseline failures.
 fn baseline_ci_cache(row: &Value, expected: &(String, String), command: &str) -> Option<(bool, Vec<String>)> {
@@ -2664,7 +2850,7 @@ async fn ci0(a: &Ax, j: &mut Job) -> R<String> {
         if !crate::db::valid_git_sha(&bs) {
             return drop("CI baseline commit identity invalid; fresh validation required");
         }
-        let baseline_tree = ok(a, j, &format!("git rev-parse {}", q(&format!("{bs}^{{tree}}"))), 60).await?;
+        let baseline_tree = ok(a, j, &format!("{CI_OBJECT_GUARD}; git --no-replace-objects rev-parse {}", q(&format!("{bs}^{{tree}}"))), 60).await?;
         if !crate::db::valid_git_sha(&baseline_tree) {
             return drop("CI baseline tree identity invalid; fresh validation required");
         }
@@ -3486,7 +3672,7 @@ async fn changed_paths(a: &Ax, j: &Job) -> R<Vec<String>> {
 /// Run a command in the current working tree (no checkout), returning (exit, output).
 async fn run_wt(a: &Ax, j: &Job, c: &str) -> R<(i32, String)> {
     let nonce = hex::encode(rand::random::<[u8; 16]>());
-    let script = format!("({{ to 3600 bash -c {}\n}} 2>&1; e=$?; printf '\\n[ci-exit:{nonce}:%s]\\n' \"$e\")", q(c));
+    let script = format!("({CI_OBJECT_GUARD}; {{ to 3600 bash -c {}\n}} 2>&1; e=$?; {CI_OBJECT_GUARD}; printf '\\n[ci-exit:{nonce}:%s]\\n' \"$e\")", q(c));
     verification_run_result(x(a, j, &script, 3700).await, &nonce)
 }
 
@@ -6555,6 +6741,7 @@ async fn submit(a: &Ax, j: &mut Job) -> R<(String, i64)> {
     let url = format!("{}{}.git", gitb(), hr);
     let br = j.s("br");
     let pr = format!("refs/ao/push/{}", j.id);
+    let previous = mirror_bundle_ref(a, &j.repo, &pr).await?;
     let _ = lg(
         a,
         &j.repo,
@@ -6569,13 +6756,17 @@ async fn submit(a: &Ax, j: &mut Job) -> R<(String, i64)> {
         1800,
     )
     .await;
-    let tf = format!("/tmp/ao-out-{}.bundle", j.id);
-    let bf = a.dd.join("run").join(format!("out-{}.bundle", j.id));
-    let _ = std::fs::create_dir_all(bf.parent().unwrap());
-    let bfs = bf.display().to_string();
+    let spool = BundleSpool::new(&a.dd, j.id)?;
+    let bfs = spool.file.to_str().ok_or_else(|| X::E("Invalid bundle path".into()))?;
+    let source = format!("refs/heads/{br}");
+    let base = j.s("base");
     let mut got = false;
-    for ex in [true, false] {
-        let c = format!("cd \"{}\" && rm -f {tf} && git bundle create -q {tf} {} {} >/dev/null 2>&1 || exit 3; base64 < {tf} | tr -d '\\n\\r'; rm -f {tf}", dir(a, j), q(&format!("refs/heads/{br}")), if ex { format!("^{}", q(&j.s("base"))) } else { String::new() });
+    for exclusion in [Some(base.as_str()), None] {
+        if exclusion.is_some_and(|sha| !crate::db::valid_git_sha(sha)) {
+            continue;
+        }
+        kill(a, j)?;
+        let c = format!("cd \"{}\" && {}", dir(a, j), bundle_export_script(&source, &sha, exclusion));
         let o = crate::sh::hxk_repo(a, &j.h(), &j.repo, &c, 1800).await;
         if o.c != 0 {
             continue;
@@ -6584,35 +6775,33 @@ async fn submit(a: &Ax, j: &mut Job) -> R<(String, i64)> {
         let Ok(b) = base64::engine::general_purpose::STANDARD.decode(o.o.trim()) else {
             continue;
         };
-        if std::fs::write(&bf, b).is_err() {
+        if std::fs::write(&spool.file, b).is_err() {
             continue;
         }
-        let f = lg(
+        // The worker is not the authority for the received bytes. Validate
+        // the locally decoded bundle before it may change the mirror ref.
+        let heads = lg(
             a,
             &j.repo,
-            &[
-                "fetch",
-                "-q",
-                "--no-tags",
-                &bfs,
-                &format!("+refs/heads/{br}:{pr}"),
-            ],
+            &["bundle", "list-heads", bfs],
             false,
-            600,
+            60,
         )
         .await;
-        if f.c == 0
-            && lg(a, &j.repo, &["rev-parse", &pr], false, 60)
-                .await
-                .o
-                .trim()
-                == sha
-        {
+        if heads.c != 0 || !heads.e.trim().is_empty() || heads.o.trim() != format!("{sha} {source}") {
+            continue;
+        }
+        kill(a, j)?;
+        if mirror_bundle_fetch(a, &j.repo, bfs, &source, &sha).await {
+            // Once the ref update is attempted, an uncertain outcome must
+            // not fall through to a second import or publication.
+            kill(a, j)?;
+            mirror_bundle_cas(a, &j.repo, &pr, &sha, previous.as_deref()).await?;
             got = true;
             break;
         }
     }
-    let _ = std::fs::remove_file(&bf);
+    std::mem::drop(spool);
     if !got {
         return e("could not take the commits from the build machine");
     }
@@ -7531,8 +7720,7 @@ async fn mergecheck(a: &Ax, j: &mut Job) -> R<()> {
     let feedback = review(a, j, &mut report).await?;
     if !feedback.is_empty() { return drop(format!("Reviewer reprovou: {}", crate::sh::head(&feedback, 700))); }
 
-    let actual_head = ok(a, j, "git rev-parse HEAD", 60).await?;
-    let tree = ok(a, j, "git rev-parse HEAD^{tree}", 60).await?;
+    let (actual_head, tree) = ci_snapshot(a, j).await?;
     let fresh = ghj(&["api", &format!("repos/{}/pulls/{number}", j.repo)], 45).await.map_err(X::E)?;
     if actual_head != head || j.d["ci_tree"] != tree || fresh["head"]["sha"] != head || fresh["base"]["sha"] != base
         || fresh["state"] != "open" || fresh["draft"] != false {
