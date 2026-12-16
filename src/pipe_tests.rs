@@ -4438,18 +4438,40 @@ open(os.path.join(d, "finished"), "w").write("0")
     #[tokio::test]
     async fn cancelled_ci_releases_build_capacity() {
         let (a, id, root, repo) = staged_fixture();
-        a.db.run("update rp set ci='sleep 30' where full='o/r'", pa![]);
+        let cleanup = crate::test_support::TempDirGuard::new(root);
+        a.db.run(
+            "update rp set ci=? where full='o/r'",
+            pa!["printf 'apollo-ci-started\\n'; sleep 30"],
+        );
         let mut job = a.db.jg(id).unwrap();
         job.d["f0"] = json!({});
         job.d["proof"] = json!({"b_exit":0,"fix_commit":head_sha(&repo)});
         a.db.jd(&job);
-        assert!(
-            tokio::time::timeout(std::time::Duration::from_millis(100), ci(&a, &mut job))
-                .await
-                .is_err()
-        );
+        let mut running = Box::pin(ci(&a, &mut job));
+        // Cancel only after the actual command emits its marker. A fixed
+        // 100 ms timeout could interrupt git status during index mutation
+        // and race with fixture deletion without testing active CI at all.
+        let started = async {
+            loop {
+                if a.lv.lock().unwrap().cil.get(&id).map(String::as_str)
+                    == Some("apollo-ci-started")
+                {
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        };
+        tokio::select! {
+            _ = &mut running => panic!("CI returned before the cancellation checkpoint"),
+            result = tokio::time::timeout(std::time::Duration::from_secs(10), started) => {
+                result.expect("CI command did not emit its start marker");
+            }
+        }
+        assert_eq!(a.sem.lock().unwrap().get("local").copied(), Some(1));
+        drop(running);
         assert_eq!(a.sem.lock().unwrap().get("local").copied(), Some(0));
-        std::fs::remove_dir_all(root).unwrap();
+        assert!(!a.lv.lock().unwrap().cil.contains_key(&id));
+        cleanup.cleanup().unwrap();
     }
 
     #[test]

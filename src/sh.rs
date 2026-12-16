@@ -310,6 +310,100 @@ async fn read_stdout(
     Ok(output)
 }
 
+// Native Linux workers may create nested GNU timeout process groups. Killing
+// only the outer group also kills the stdin watchdog, leaving those groups
+// alive. Use a private session and target observed members through pidfds so a
+// recycled numeric PID cannot signal an unrelated process.
+#[cfg(target_os = "linux")]
+fn linux_session_stat(pid: u32) -> Option<(u32, bool)> {
+    let stat = std::fs::read(format!("/proc/{pid}/stat")).ok()?;
+    let end = stat.iter().rposition(|byte| *byte == b')')?;
+    let mut fields = std::str::from_utf8(stat.get(end + 1..)?)
+        .ok()?
+        .split_ascii_whitespace();
+    let state = fields.next()?;
+    let session = fields.nth(2)?.parse().ok()?;
+    Some((session, !matches!(state, "Z" | "X" | "x")))
+}
+
+#[cfg(target_os = "linux")]
+fn linux_pidfd(pid: u32) -> Option<std::os::fd::OwnedFd> {
+    use std::os::fd::FromRawFd;
+    // SAFETY: pidfd_open takes a numeric PID and zero flags; a successful
+    // syscall returns a new descriptor owned by this function.
+    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid as libc::pid_t, 0u32) };
+    (fd >= 0).then(|| unsafe { std::os::fd::OwnedFd::from_raw_fd(fd as i32) })
+}
+
+#[cfg(target_os = "linux")]
+fn linux_pidfd_signal(fd: &std::os::fd::OwnedFd, signal: i32) -> bool {
+    use std::os::fd::AsRawFd;
+    // SAFETY: the owned descriptor remains live, siginfo is optional and
+    // flags must be zero. pidfd identity survives numeric PID reuse.
+    unsafe {
+        libc::syscall(
+            libc::SYS_pidfd_send_signal,
+            fd.as_raw_fd(),
+            signal,
+            std::ptr::null::<libc::siginfo_t>(),
+            0u32,
+        ) == 0
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn linux_session_cleanup_available() -> bool {
+    static AVAILABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *AVAILABLE.get_or_init(|| {
+        let pid = std::process::id();
+        linux_session_stat(pid).is_some()
+            && linux_pidfd(pid).is_some_and(|fd| linux_pidfd_signal(&fd, 0))
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn linux_kill_worker_session(sid: u32) {
+    // The guard runs before the owned Child is dropped/reaped. Do not scan
+    // or signal a session whose leader identity can no longer be confirmed.
+    if !linux_session_stat(sid).is_some_and(|(session, _)| session == sid) {
+        eprintln!("Apollo Office: native worker session identity unavailable ({sid})");
+        return;
+    }
+    kill(sid);
+    // A nested group can survive the outer kill. Re-scan after signalling
+    // to cover children created during the first inventory. Keep cancellation
+    // bounded; never treat an uninterruptible process as confirmed stopped.
+    for _ in 0..20 {
+        let Ok(entries) = std::fs::read_dir("/proc") else {
+            break;
+        };
+        let mut live = false;
+        for entry in entries.flatten() {
+            let Some(pid) = entry
+                .file_name()
+                .to_str()
+                .and_then(|name| name.parse::<u32>().ok())
+            else {
+                continue;
+            };
+            if pid == sid || linux_session_stat(pid) != Some((sid, true)) {
+                continue;
+            }
+            live = true;
+            if let Some(fd) = linux_pidfd(pid) {
+                if linux_session_stat(pid) == Some((sid, true)) {
+                    let _ = linux_pidfd_signal(&fd, libc::SIGKILL);
+                }
+            }
+        }
+        if !live {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    eprintln!("Apollo Office: native worker session cleanup not confirmed ({sid})");
+}
+
 async fn run_with_spawn_priority(
     p: &str,
     a: &[String],
@@ -318,6 +412,26 @@ async fn run_with_spawn_priority(
     strict_stdout: bool,
 ) -> (Out, bool) {
     let mut c = cmd(p, a);
+    #[cfg(target_os = "linux")]
+    let local_session = low_priority && r.hold_stdin && linux_session_cleanup_available();
+    #[cfg(target_os = "linux")]
+    if local_session {
+        // setsid already creates the private process group. Do not also use
+        // cmd()'s process_group(0), which would make setsid fail with EPERM.
+        c = tokio::process::Command::new(p);
+        c.args(a);
+        // SAFETY: setsid is async-signal-safe and the pre-exec closure only
+        // reports its OS error, before any worker script can execute.
+        unsafe {
+            c.pre_exec(|| {
+                if libc::setsid() < 0 {
+                    Err(std::io::Error::last_os_error())
+                } else {
+                    Ok(())
+                }
+            });
+        }
+    }
     #[cfg(windows)]
     if low_priority {
         // CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS. This applies to
@@ -379,28 +493,54 @@ async fn run_with_spawn_priority(
     };
     let pid = ch.id().unwrap_or(0);
     #[cfg(unix)]
-    struct ProcessGroup(u32);
+    struct ProcessGroup {
+        pid: u32,
+        #[cfg(target_os = "linux")]
+        session: bool,
+    }
     #[cfg(unix)]
     impl Drop for ProcessGroup {
         fn drop(&mut self) {
-            if self.0 > 0 {
-                kill(self.0);
+            if self.pid == 0 {
+                return;
             }
+            #[cfg(target_os = "linux")]
+            if self.session {
+                linux_kill_worker_session(self.pid);
+                return;
+            }
+            kill(self.pid);
         }
     }
     #[cfg(unix)]
-    let mut process_group = ProcessGroup(pid);
+    let mut process_group = ProcessGroup {
+        pid,
+        #[cfg(target_os = "linux")]
+        session: local_session,
+    };
     // Dropped when this function returns (after exit or the watchdog kill),
     // which releases a held stdin.
-    let (_release_stdin, stdin_released) = tokio::sync::oneshot::channel::<()>();
-    if let (Some(i), Some(mut si)) = (r.i.clone(), ch.stdin.take()) {
+    let (_release_stdin, mut stdin_released) = tokio::sync::oneshot::channel::<()>();
+    if let (Some(i), Some(mut si)) = (r.i, ch.stdin.take()) {
         let hold = r.hold_stdin;
         tokio::spawn(async move {
-            let _ = si.write_all(i.as_bytes()).await;
             if hold {
-                let _ = si.flush().await;
-                let _ = stdin_released.await;
+                // A cancelled transport must also stop a blocked script write,
+                // not keep dispatching bytes until write_all finally finishes.
+                tokio::select! {
+                    biased;
+                    _ = &mut stdin_released => {}
+                    result = async {
+                        si.write_all(i.as_bytes()).await?;
+                        si.flush().await
+                    } => {
+                        if result.is_ok() {
+                            let _ = stdin_released.await;
+                        }
+                    }
+                }
             } else {
+                let _ = si.write_all(i.as_bytes()).await;
                 let _ = si.shutdown().await;
             }
         });
@@ -421,8 +561,8 @@ async fn run_with_spawn_priority(
     let result = match tokio::time::timeout(Duration::from_secs(r.t), w).await {
         Ok((o, e, st)) => {
             #[cfg(unix)]
-            {
-                process_group.0 = 0;
+            if st.is_ok() {
+                process_group.pid = 0;
             }
             match o {
                 Ok(o) => Out {
@@ -438,6 +578,8 @@ async fn run_with_spawn_priority(
             }
         }
         Err(_) => {
+            // Unix uses the same ownership guard for timeout and cancellation.
+            #[cfg(not(unix))]
             kill(pid);
             Out {
                 c: -1,
@@ -2949,6 +3091,87 @@ mod t {
             .map(|pid| std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default())
             .collect();
         panic!("{scenario}: job processes {pids:?} outlived their transport: {states:?}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn native_linux_worker_cancellation_stops_nested_timeout_groups() {
+        assert!(
+            linux_session_cleanup_available(),
+            "Linux cancellation regression requires procfs and pidfd support"
+        );
+        let gnu = std::process::Command::new("timeout")
+            .arg("--version")
+            .output()
+            .unwrap();
+        assert!(gnu.status.success());
+        assert!(String::from_utf8_lossy(&gnu.stdout).contains("coreutils"));
+        let dir = std::env::temp_dir().join(format!(
+            "apollo-native-cancel-{}",
+            rand::random::<u64>()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let cleanup = crate::test_support::TempDirGuard::new(dir.clone());
+        let mut unrelated = tokio::process::Command::new("sleep")
+            .arg("120")
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let nested = format!(
+            "set -e; cd {}; echo $ > job.tmp; mv job.tmp job.pid; trap '' TERM; sleep 120 & echo $! > child.tmp; mv child.tmp child.pid; wait",
+            q(&dir.display().to_string())
+        );
+        let script = format!(
+            "{PRE}{}",
+            supervised_job(&format!("to 120 bash -c {}", q(&nested)), 120)
+        );
+        let program = bash();
+        let args = ["-s".into()];
+        let mut running = Box::pin(run_with_spawn_priority(
+            &program,
+            &args,
+            Rq {
+                i: Some(script),
+                t: 120,
+                hold_stdin: true,
+                ..Default::default()
+            },
+            true,
+            false,
+        ));
+        let pids = tokio::select! {
+            _ = &mut running => panic!("worker ended before nested command started"),
+            pids = wait_for_pids(&dir) => pids,
+        };
+        let session = linux_session_stat(pids[0]).unwrap().0;
+        assert_ne!(
+            session,
+            linux_session_stat(std::process::id()).unwrap().0
+        );
+        assert!(pids
+            .iter()
+            .all(|pid| linux_session_stat(*pid) == Some((session, true))));
+        assert_ne!(unsafe { libc::getpgid(pids[0] as i32) }, session as i32);
+        let handles: Vec<_> = pids.iter().map(|pid| linux_pidfd(*pid).unwrap()).collect();
+        drop(running);
+        let stopped = tokio::time::timeout(Duration::from_secs(5), async {
+            while pids.iter().any(|pid| local_process_alive(*pid)) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .is_ok();
+        if !stopped {
+            // Preserve a failing regression, but clean only the observed
+            // fixture processes before the test reports the failure.
+            for fd in &handles {
+                let _ = linux_pidfd_signal(fd, libc::SIGKILL);
+            }
+        }
+        assert!(stopped, "nested timeout commands survived cancellation");
+        assert!(unrelated.try_wait().unwrap().is_none());
+        unrelated.kill().await.unwrap();
+        cleanup.cleanup().unwrap();
     }
 
     #[cfg(target_os = "linux")]
