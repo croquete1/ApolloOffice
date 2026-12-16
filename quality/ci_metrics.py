@@ -131,11 +131,18 @@ def inspect_run(record):
         layout = "serial"
     checkout = (CHECKOUT,) if layout == "parallel" or CHECKOUT in steps or CHECKOUT in windows_steps else ()
     successful_steps(linux, steps, COMMON + LINUX + process + checkout + ((PERF,) if perf else ()))
-    successful_steps(windows, windows_steps, COMMON + checkout)
+    # Historical CI recorded Windows Rustfmt as skipped (or not recorded).
+    # Keep these samples separate from the new dual-platform gate and never
+    # infer that a missing or skipped step has passed.
+    windows_fmt = "not_recorded"
+    if "Rustfmt" in windows_steps:
+        windows_fmt = outcome_of(windows_steps["Rustfmt"])
+        require(windows_fmt in {"success", "skipped"}, "contradictory Windows Rustfmt result")
+    successful_steps(windows, windows_steps, COMMON + checkout + (("Rustfmt",) if windows_fmt == "success" else ()))
     intervals = sorted((instant(steps[name]["started_at"]), instant(steps[name]["completed_at"])) for name in process)
     require(all(left[1] <= right[0] for left, right in zip(intervals, intervals[1:])),
             "overlapping serial process gates")
-    result.update(layout=layout, perf=perf,
+    result.update(layout=layout, perf=perf, windows_rustfmt=windows_fmt, exact_checkout=bool(checkout),
                   ubuntu_seconds=duration(linux), windows_seconds=duration(windows),
                   process_seconds=sum(duration(steps[name]) for name in process))
     return result
@@ -151,21 +158,22 @@ def summarize(records):
     for run in runs:
         outcomes[run["event"]][run["outcome"]] += 1
         if run["outcome"] == "success":
-            groups[(run["event"], run["layout"], run["perf"])].append(run)
+            groups[(run["event"], run["layout"], run["perf"], run["windows_rustfmt"], run["exact_checkout"])].append(run)
     rates = {}
     for event, counts in sorted(outcomes.items()):
         denominator = sum(n for k, n in counts.items() if k not in {"pending", "cancelled"})
         rates[event] = {"outcomes": dict(counts), "completed_not_cancelled": denominator,
                         "success_fraction": counts["success"] / denominator if denominator else None}
-    return {"scope": "selected first attempts; not repository-wide; cancellations separate; job wall time excludes queue; PR SHA is source identity, not merge checkout; groups do not control runner or toolchain differences",
+    return {"scope": "selected first attempts; not repository-wide; cancellations separate; job wall time excludes queue; PR SHA is source identity, not merge checkout; coverage describes observed steps, not an authenticated workflow revision; groups do not control runner or toolchain differences",
             "repository": runs[0]["repository"],
             "first_attempts": rates,
             "successful_groups": [
                 {"event": event, "process_layout": layout, "optional_benchmark": perf,
+                 "windows_rustfmt": windows_fmt, "exact_checkout": exact_checkout,
                  "count": len(rows), "run_ids": [r["id"] for r in rows],
                  **{key: median(r[key] for r in rows) for key in
                     ("ubuntu_seconds", "windows_seconds", "process_seconds")}}
-                for (event, layout, perf), rows in sorted(groups.items())],
+                for (event, layout, perf, windows_fmt, exact_checkout), rows in sorted(groups.items())],
             "runs": runs}
 
 

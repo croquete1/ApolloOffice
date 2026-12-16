@@ -46,6 +46,34 @@ class CiMetricsTests(unittest.TestCase):
         self.assertEqual(serial["ubuntu_seconds"], 310)
         self.assertEqual(serial["process_seconds"], 70)
 
+    def test_windows_rustfmt_coverage_is_not_pooled(self):
+        missing = fixture(1, layout="parallel")
+        skipped = fixture(2, layout="parallel")
+        passed = fixture(3, layout="parallel")
+        for record, conclusion in ((skipped, "skipped"), (passed, "success")):
+            windows = record["jobs"]["jobs"][1]
+            windows["steps"].append(dict(windows["steps"][0], name="Rustfmt", conclusion=conclusion))
+        groups = summarize([missing, skipped, passed])["successful_groups"]
+        self.assertEqual({g["windows_rustfmt"]: g["run_ids"] for g in groups},
+                         {"not_recorded": [1], "skipped": [2], "success": [3]})
+        for status, conclusion in (("completed", "failure"), ("in_progress", None)):
+            broken = copy.deepcopy(passed)
+            broken["jobs"]["jobs"][1]["steps"][-1].update(status=status, conclusion=conclusion)
+            with self.assertRaises(ValueError):
+                summarize([broken])
+        broken = copy.deepcopy(passed)
+        broken["jobs"]["jobs"][1]["steps"][-1]["completed_at"] = "2026-12-16T09:10:00Z"
+        with self.assertRaises(ValueError):
+            summarize([broken])
+
+    def test_checkout_coverage_is_not_pooled(self):
+        older, newer = fixture(1), fixture(2)
+        for job in newer["jobs"]["jobs"]:
+            job["steps"].append(dict(job["steps"][0], name=CHECKOUT))
+        groups = summarize([older, newer])["successful_groups"]
+        self.assertEqual({g["exact_checkout"]: g["run_ids"] for g in groups},
+                         {False: [1], True: [2]})
+
     def test_first_pass_excludes_pending_and_cancelled_but_not_failure(self):
         pending = fixture(4, outcome=None)
         pending["run"]["status"] = "in_progress"
