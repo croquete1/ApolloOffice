@@ -79,7 +79,9 @@ def repo_identity(value):
 
 
 def instant(value):
-    require(isinstance(value, str) and value.endswith("Z"), "expected UTC timestamp")
+    require(isinstance(value, str) and re.fullmatch(
+        r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,6})?Z", value),
+        "expected UTC timestamp")
     return datetime.fromisoformat(value[:-1] + "+00:00")
 
 
@@ -137,14 +139,20 @@ def validate_successful_job(job, steps):
             "overlapping steps in successful job")
 
 
-def inspect_run(record):
-    run, payload = record["run"], record["jobs"]
+def run_identity(run):
+    """Validate the run envelope before requesting its job inventory."""
     rid, sha, event = run["id"], run["head_sha"], run["event"]
     repository = repo_identity(run["repository"]["full_name"])
     require(type(rid) is int and rid > 0 and isinstance(sha, str)
             and re.fullmatch(r"[0-9a-f]{40}", sha), "invalid run identity")
     require(type(run["run_attempt"]) is int and run["run_attempt"] == 1 and run["path"] == ".github/workflows/ci.yml"
             and event in {"push", "pull_request"}, "not an Apollo CI first attempt")
+    return rid, sha, event, repository, outcome_of(run)
+
+
+def inspect_run(record):
+    run, payload = record["run"], record["jobs"]
+    rid, sha, event, repository, outcome = run_identity(run)
     rows = payload["jobs"]
     require(isinstance(rows, list) and type(payload["total_count"]) is int
             and payload["total_count"] == len(rows) <= 2, "incomplete or unexpected matrix inventory")
@@ -157,7 +165,6 @@ def inspect_run(record):
                 "job identity differs from run attempt")
         outcome_of(job)
         jobs[name] = job
-    outcome = outcome_of(run)
     result = {"id": rid, "sha": sha, "event": event, "repository": repository, "outcome": outcome}
     if outcome != "pending":
         require(all(outcome_of(j) != "pending" for j in jobs.values()),
@@ -196,7 +203,12 @@ def inspect_run(record):
     intervals = sorted((instant(steps[name]["started_at"]), instant(steps[name]["completed_at"])) for name in process)
     require(all(left[1] <= right[0] for left, right in zip(intervals, intervals[1:])),
             "overlapping serial process gates")
+    # Separate all observed step inventories, not only the named gates:
+    # checkout/cache/setup/action changes can materially change job duration.
+    coverage = tuple(tuple(sorted((name, outcome_of(step)) for name, step in inventory.items()))
+                     for inventory in (steps, windows_steps))
     result.update(layout=layout, perf=perf, windows_rustfmt=windows_fmt, exact_checkout=bool(checkout),
+                  step_coverage=coverage,
                   ubuntu_seconds=duration(linux), windows_seconds=duration(windows),
                   process_seconds=sum(duration(steps[name]) for name in process),
                   matrix_wall_seconds=(max(instant(j["completed_at"]) for j in jobs.values())
@@ -208,33 +220,69 @@ def inspect_run(record):
     return result
 
 
-def summarize(records):
+def cohort_assignments(specs, run_ids):
+    """Require a complete, disjoint, caller-labelled partition of selected runs."""
+    if specs is None:
+        return dict.fromkeys(run_ids, None)
+    require(isinstance(specs, list) and 0 < len(specs) <= len(run_ids),
+            "invalid cohort selection")
+    assignments = {}
+    labels = set()
+    for spec in specs:
+        require(isinstance(spec, str), "invalid cohort")
+        label, separator, raw_ids = spec.partition("=")
+        require(separator and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,47}", label)
+                and label not in labels, "invalid or duplicate cohort label")
+        labels.add(label)
+        members = raw_ids.split(",")
+        require(0 < len(members) <= len(run_ids), "invalid cohort size")
+        for raw in members:
+            require(re.fullmatch(r"[1-9][0-9]{0,19}", raw), "invalid cohort run ID")
+            rid = int(raw)
+            require(rid in run_ids and rid not in assignments,
+                    "unknown or multiply assigned cohort run")
+            assignments[rid] = label
+    require(set(assignments) == run_ids, "cohorts must cover every selected run")
+    return assignments
+
+
+def summarize(records, *, cohorts=None):
     require(isinstance(records, list) and 0 < len(records) <= 200, "select 1 to 200 explicit CI runs")
     runs = [inspect_run(record) for record in records]
     require(len({r["id"] for r in runs}) == len(runs), "duplicate run IDs")
     require(len({r["repository"] for r in runs}) == 1, "mixed repositories")
+    assignments = cohort_assignments(cohorts, {r["id"] for r in runs})
     outcomes = defaultdict(Counter)
+    cohort_outcomes = defaultdict(Counter)
     groups = defaultdict(list)
     for run in runs:
+        run["cohort"] = assignments[run["id"]]
         outcomes[run["event"]][run["outcome"]] += 1
+        cohort_outcomes[(run["event"], run["cohort"])][run["outcome"]] += 1
         if run["outcome"] == "success":
             # The API step name cannot prove which A/B scenario was selected.
             # Do not pool optional benchmarks without immutable scenario evidence.
             benchmark_id = run["id"] if run["perf"] else 0
             groups[(run["event"], run["layout"], run["perf"], run["windows_rustfmt"],
-                    run["exact_checkout"], benchmark_id)].append(run)
-    rates = {}
-    for event, counts in sorted(outcomes.items()):
+                    run["exact_checkout"], benchmark_id, run["cohort"], run["step_coverage"])].append(run)
+
+    def rate(counts):
         denominator = sum(n for k, n in counts.items() if k not in {"pending", "cancelled"})
-        rates[event] = {"outcomes": dict(counts), "completed_not_cancelled": denominator,
-                        "success_fraction": counts["success"] / denominator if denominator else None}
-    return {"scope": "selected first attempts; not repository-wide; cancellations separate; job wall time excludes queue; matrix wall spans first job start to last job end (including any stagger between starts); gate medians are not additive critical-path estimates; PR SHA is source identity, not merge checkout; coverage describes observed steps, not an authenticated workflow revision; optional benchmark runs are reported separately because the scenario is not proven; groups do not control runner or toolchain differences",
+        return {"outcomes": dict(counts), "completed_not_cancelled": denominator,
+                "success_fraction": counts["success"] / denominator if denominator else None}
+
+    rates = {event: rate(counts) for event, counts in sorted(outcomes.items())}
+    return {"scope": "selected first attempts; not repository-wide; cancellations separate; job wall time excludes queue; matrix wall spans first job start to last job end (including any stagger between starts); gate medians are not additive critical-path estimates; PR SHA is source identity, not merge checkout; coverage describes observed steps, not an authenticated workflow revision; optional benchmark runs are reported separately because the scenario is not proven; groups do not control runner or toolchain differences; caller-labelled cohorts are not authenticated configuration evidence; groups separate observed step names and outcomes on both platforms; identical inventories do not authenticate step implementation; without explicit cohorts, changes within the same process layout may be pooled",
             "repository": runs[0]["repository"],
             "first_attempts": rates,
+            "cohort_first_attempts": [
+                {"event": event, "cohort": cohort, **rate(counts)}
+                for (event, cohort), counts in sorted(cohort_outcomes.items())],
             "successful_groups": [
                 {"event": event, "process_layout": layout, "optional_benchmark": perf,
                  "windows_rustfmt": windows_fmt, "exact_checkout": exact_checkout,
-                 "benchmark_run_id": benchmark_id or None,
+                 "benchmark_run_id": benchmark_id or None, "cohort": cohort,
+                 "step_coverage": coverage,
                  "count": len(rows), "run_ids": [r["id"] for r in rows],
                  **{key: median(r[key] for r in rows) for key in
                     ("ubuntu_seconds", "windows_seconds", "process_seconds", "matrix_wall_seconds")},
@@ -242,7 +290,7 @@ def summarize(records):
                      platform: {gate: median(r["gate_seconds"][platform][gate] for r in rows)
                                 for gate in rows[0]["gate_seconds"][platform]}
                      for platform in ("ubuntu", "windows")}}
-                for (event, layout, perf, windows_fmt, exact_checkout, benchmark_id), rows in sorted(groups.items())],
+                for (event, layout, perf, windows_fmt, exact_checkout, benchmark_id, cohort, coverage), rows in sorted(groups.items())],
             "runs": runs}
 
 
@@ -284,10 +332,12 @@ def capture_response(args, *, limit, timeout):
             process.wait(timeout=5)
 
 
-def collect(repo, ids):
+def collect(repo, ids, *, cohorts=None):
     repository = repo_identity(repo)
     require(0 < len(ids) <= 200 and len(set(ids)) == len(ids)
             and all(type(i) is int and i > 0 for i in ids), "invalid run selection")
+    # Invalid selections must not consume any API quota.
+    cohort_assignments(cohorts, set(ids))
     remaining = MAX_INPUT_BYTES
 
     def fetch(path):
@@ -303,9 +353,13 @@ def collect(repo, ids):
     for rid in ids:
         path = f"repos/{repo}/actions/runs/{rid}/attempts/1"
         run = fetch(path)
-        require(type(run["id"]) is int and run["id"] == rid and repo_identity(run["repository"]["full_name"]) == repository,
+        observed_id, _, _, observed_repo, _ = run_identity(run)
+        require(observed_id == rid and observed_repo == repository,
                 "response does not identify requested run and repository")
-        records.append({"run": run, "jobs": fetch(path + "/jobs?per_page=100")})
+        record = {"run": run, "jobs": fetch(path + "/jobs?per_page=100")}
+        # Stop on invalid evidence before contacting another run.
+        inspect_run(record)
+        records.append(record)
     return records
 
 
@@ -315,6 +369,8 @@ def main():
     source.add_argument("--input", type=Path, help="JSON array of run/jobs evidence records")
     source.add_argument("--repo", help="read-only GitHub owner/repository via gh")
     parser.add_argument("--run", type=int, action="append", default=[])
+    parser.add_argument("--cohort", action="append", default=None, metavar="LABEL=ID,ID",
+                        help="explicit disjoint run groups; cover every selected run")
     args = parser.parse_args()
     try:
         if args.input:
@@ -324,9 +380,9 @@ def main():
             require(len(raw) <= MAX_INPUT_BYTES, "input too large")
             records = decode_json(raw)
         else:
-            records = collect(args.repo, args.run)
-        print(json.dumps(summarize(records), indent=2, allow_nan=False))
-    except (ValueError, KeyError, TypeError, OSError, subprocess.SubprocessError) as error:
+            records = collect(args.repo, args.run, cohorts=args.cohort)
+        print(json.dumps(summarize(records, cohorts=args.cohort), indent=2, allow_nan=False))
+    except (ValueError, KeyError, TypeError, OSError, RecursionError, subprocess.SubprocessError) as error:
         parser.exit(1, f"CI evidence rejected: {type(error).__name__}\n")
 
 

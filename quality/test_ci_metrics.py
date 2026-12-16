@@ -44,6 +44,116 @@ def append_step(job, name, conclusion="success"):
 
 
 class CiMetricsTests(unittest.TestCase):
+    def test_timestamp_requires_complete_utc_datetime(self):
+        from ci_metrics import instant
+        for value in ("2026-12-16Z", "2026-12-16X09:00:00Z",
+                      "2026-12-16T09:00Z", "2026-12-16T09:00:00+00:00Z"):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                instant(value)
+        self.assertEqual(instant("2026-12-16T09:00:00.123Z").microsecond, 123000)
+        record = fixture()
+        for job in record["jobs"]["jobs"]:
+            for row in [job, *job["steps"]]:
+                row.update(started_at="2026-12-16Z", completed_at="2026-12-16Z")
+        with self.assertRaises(ValueError):
+            summarize([record])
+
+    def test_offline_cli_rejects_excessive_json_nesting(self):
+        from ci_metrics import main
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "deep.json"
+            path.write_text("[" * 10000 + "]" * 10000, encoding="utf-8")
+            with patch("sys.argv", ["ci_metrics.py", "--input", str(path)]), \
+                    patch("sys.stderr"), self.assertRaises(SystemExit) as caught:
+                main()
+            self.assertEqual(caught.exception.code, 1)
+
+    def test_step_coverage_separates_infrastructure_and_optional_steps(self):
+        baseline, extra, skipped, identical = (fixture(i, layout="parallel") for i in range(1, 5))
+        append_step(extra["jobs"]["jobs"][0], "extra infrastructure")
+        append_step(skipped["jobs"]["jobs"][0], "extra infrastructure", "skipped")
+        groups = summarize([baseline, extra, skipped, identical],
+                           cohorts=["same=1,2,3,4"])["successful_groups"]
+        self.assertEqual(sorted(sorted(g["run_ids"]) for g in groups), [[1, 4], [2], [3]])
+        for group in groups:
+            self.assertEqual(len(group["step_coverage"]), 2)
+
+    @patch("ci_metrics.capture_response")
+    def test_collect_rejects_bad_cohort_without_network(self, capture):
+        with self.assertRaises(ValueError):
+            collect("owner/repo", [1, 2], cohorts=["partial=1"])
+        capture.assert_not_called()
+
+    @patch("ci_metrics.capture_response")
+    def test_collect_validates_run_before_jobs_and_jobs_before_next_run(self, capture):
+        record = fixture()
+        for field, value in (("run_attempt", 2), ("path", ".github/workflows/other.yml"),
+                             ("head_sha", "bad"), ("conclusion", "bad")):
+            with self.subTest(field=field):
+                capture.reset_mock(side_effect=True)
+                capture.side_effect = [json.dumps(dict(record["run"], **{field: value})).encode()]
+                with self.assertRaises(ValueError):
+                    collect("owner/repo", [1, 2])
+                self.assertEqual(capture.call_count, 1)
+        record["jobs"]["jobs"][0]["steps"].pop(0)
+        capture.reset_mock(side_effect=True)
+        capture.side_effect = [json.dumps(record["run"]).encode(), json.dumps(record["jobs"]).encode()]
+        with self.assertRaises(ValueError):
+            collect("owner/repo", [1, 2])
+        self.assertEqual(capture.call_count, 2)
+
+    def test_explicit_cohorts_separate_same_layout_and_outcomes(self):
+        old = fixture(1, layout="parallel")
+        new = fixture(2, layout="parallel")
+        cancelled = fixture(3, layout="parallel", outcome="cancelled")
+        failed = fixture(4, layout="parallel", outcome="failure")
+        new["jobs"]["jobs"][0]["completed_at"] = "2026-12-16T09:04:00Z"
+        records = [old, new, cancelled, failed]
+        result = summarize(records, cohorts=["baseline=1,3", "candidate=2,4"])
+        groups = {g["cohort"]: g for g in result["successful_groups"]}
+        self.assertEqual(groups["baseline"]["run_ids"], [1])
+        self.assertEqual(groups["candidate"]["run_ids"], [2])
+        self.assertEqual(groups["baseline"]["ubuntu_seconds"], 300)
+        self.assertEqual(groups["candidate"]["ubuntu_seconds"], 240)
+        rates = {g["cohort"]: g for g in result["cohort_first_attempts"]}
+        self.assertEqual(rates["baseline"]["success_fraction"], 1)
+        self.assertEqual(rates["candidate"]["success_fraction"], 0.5)
+        self.assertEqual(result["first_attempts"]["push"]["success_fraction"], 2 / 3)
+        self.assertEqual([r["cohort"] for r in result["runs"]],
+                         ["baseline", "candidate", "baseline", "candidate"])
+        unlabelled = summarize(records)
+        self.assertEqual(len(unlabelled["successful_groups"]), 1)
+        self.assertIsNone(unlabelled["successful_groups"][0]["cohort"])
+
+    def test_cohorts_reject_ambiguous_or_incomplete_partitions(self):
+        records = [fixture(1), fixture(2)]
+        for specs in ([], ["base=1"], ["base=1,2", "new=2"],
+                      ["base=1,1", "new=2"], ["base=1", "base=2"],
+                      ["base=1,3"], ["bad label=1,2"], ["base=01,2"],
+                      ["base=1,2,"], ["base=1, 2"], ["base"], [1]):
+            with self.subTest(specs=specs), self.assertRaises(ValueError):
+                summarize(records, cohorts=specs)
+
+    def test_cohorts_preserve_workload_separation(self):
+        records = [fixture(1, event="pull_request", perf=True),
+                   fixture(2, event="pull_request", perf=True),
+                   fixture(3, event="push"), fixture(4, event="pull_request")]
+        groups = summarize(records, cohorts=["same=1,2,3,4"])["successful_groups"]
+        self.assertEqual(len(groups), 4)
+        self.assertTrue(all(g["cohort"] == "same" for g in groups))
+
+    def test_offline_cli_accepts_explicit_cohorts(self):
+        from ci_metrics import main
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "evidence.json"
+            path.write_text(json.dumps([fixture(1), fixture(2)]), encoding="utf-8")
+            with patch("sys.argv", ["ci_metrics.py", "--input", str(path),
+                                    "--cohort", "old=1", "--cohort", "new=2"]), \
+                    patch("builtins.print") as output:
+                main()
+            result = json.loads(output.call_args.args[0])
+            self.assertEqual({g["cohort"] for g in result["successful_groups"]}, {"old", "new"})
+
     def test_separates_event_layout_and_optional_workload(self):
         records = [fixture(1), fixture(2), fixture(3, layout="parallel"),
                    fixture(4, event="pull_request"), fixture(5, event="pull_request", perf=True)]
