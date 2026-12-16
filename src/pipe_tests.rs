@@ -4468,7 +4468,7 @@ open(os.path.join(d, "finished"), "w").write("0")
             }
         }
         assert_eq!(a.sem.lock().unwrap().get("local").copied(), Some(1));
-        drop(running);
+        std::mem::drop(running);
         assert_eq!(a.sem.lock().unwrap().get("local").copied(), Some(0));
         assert!(!a.lv.lock().unwrap().cil.contains_key(&id));
         cleanup.cleanup().unwrap();
