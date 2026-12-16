@@ -1,0 +1,111 @@
+"""Run the seven Linux process gates with bounded independent concurrency."""
+from concurrent.futures import ThreadPoolExecutor
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import time
+
+# The long lane contains suites with their own internal parallel scenarios.
+# Only the two serial suites may overlap it (at most three fixture scenarios).
+LANES = (
+    (("steward_final_merge_acceptance.py", 240),
+     ("watcher_process_acceptance.py", 300),
+     ("steward_process_acceptance.py", 240),
+     ("scheduler_process_acceptance.py", 240),
+     ("provider_process_acceptance.py", 240)),
+    (("watcher_inbox_acceptance.py", 360),
+     ("vet_approval_process_acceptance.py", 240)),
+)
+
+# Preserve the non-root, empty environment, loopback-only fixture contract.
+# Each suite additionally owns a PID namespace so timeout/cancellation cannot
+# leave detached subprocess groups competing with later CI gates.
+BOOTSTRAP = r'''
+set -euo pipefail
+ip link set lo up
+if [[ "$5" == steward_process_acceptance.py ]]; then
+  capacity="$6"
+  cleanup() {
+    if mountpoint -q "$capacity"; then umount "$capacity"; fi
+  }
+  trap cleanup EXIT
+  mount -t tmpfs -o "size=8m,mode=0700,uid=$1,gid=$2,nosuid,nodev,noexec" tmpfs "$capacity"
+  setpriv --reuid "$1" --regid "$2" --clear-groups -- env -i PATH=/usr/bin:/bin APOLLO_FIXTURE_CAPACITY_DIR="$capacity" python3 "$3" "$4"
+else
+  exec setpriv --reuid "$1" --regid "$2" --clear-groups -- env -i PATH=/usr/bin:/bin python3 "$3" "$4"
+fi
+'''
+
+
+def command(root, binary, name, seconds, capacity):
+    return ["sudo", "timeout", "--kill-after=10s", f"{seconds}s",
+            "unshare", "--net", "--pid", "--fork", "--kill-child",
+            "--mount", "--propagation", "private", "--mount-proc",
+            "--", "bash", "-c", BOOTSTRAP, "_", str(os.getuid()),
+            str(os.getgid()), str(root / name), str(binary), name, str(capacity)]
+
+
+def run_case(root, binary, log_dir, name, seconds):
+    started = time.monotonic()
+    log_path = log_dir / (name + ".log")
+    capacity = log_dir / (name + ".capacity")
+    if name == "steward_process_acceptance.py":
+        capacity.mkdir(mode=0o700)
+    print(f"CI starting {name} (timeout={seconds}s)", flush=True)
+    with log_path.open("wb") as log:
+        result = subprocess.run(command(root, binary, name, seconds, capacity),
+                                stdout=log, stderr=subprocess.STDOUT, check=False)
+    return name, result.returncode, time.monotonic() - started, log_path
+
+
+def run_all(root, binary, log_dir, *, execute=run_case):
+    def run_lane(lane):
+        results = []
+        for name, seconds in lane:
+            # An earlier failure must not silently skip another required gate.
+            try:
+                results.append(execute(root, binary, log_dir, name, seconds))
+            except Exception as error:
+                log_path = log_dir / (name + ".log")
+                with log_path.open("a", encoding="utf-8") as log:
+                    print(f"fixture launcher failed: {error}", file=log)
+                results.append((name, -1, 0.0, log_path))
+        return results
+
+    started = time.monotonic()
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        lanes = list(pool.map(run_lane, LANES))
+    results = [result for lane in lanes for result in lane]
+    expected = [name for lane in LANES for name, _ in lane]
+    if [result[0] for result in results] != expected or len(set(expected)) != 7:
+        raise RuntimeError("incomplete or duplicate process acceptance inventory")
+    for name, code, elapsed, log_path in results:
+        # Emit each suite's output as one contiguous block, not interleaved.
+        print(f"::group::{name} (exit={code}, elapsed={elapsed:.3f}s)", flush=True)
+        with log_path.open("r", encoding="utf-8", errors="replace") as log:
+            for line in log:
+                print(line, end="")
+        print("\n::endgroup::", flush=True)
+        if code:
+            print(f"::error::{name} failed (exit={code})", flush=True)
+    print(f"CI process acceptance: {sum(code == 0 for _, code, _, _ in results)}/7 passed; "
+          f"wall={time.monotonic() - started:.3f}s; sum={sum(row[2] for row in results):.3f}s",
+          flush=True)
+    return int(any(code != 0 for _, code, _, _ in results))
+
+
+def main():
+    if len(sys.argv) != 2 or sys.platform != "linux" or os.geteuid() == 0:
+        raise SystemExit("usage: non-root Linux ci_process_acceptance.py /path/to/apollo-office")
+    root = Path(__file__).resolve().parent
+    binary = Path(sys.argv[1]).resolve(strict=True)
+    if not binary.is_file() or not os.access(binary, os.X_OK):
+        raise SystemExit("release executable missing")
+    with tempfile.TemporaryDirectory(prefix="apollo-ci-process-") as directory:
+        return run_all(root, binary, Path(directory))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
