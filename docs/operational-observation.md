@@ -44,6 +44,24 @@ fabricado integralmente; o manifesto autentica a referência do executável.
 
 Opcionalmente, acrescentar `--phase-snapshot /caminho/backup.sqlite` (cópia
 SQLite autónoma e descartável, criada pelo operador, nunca o DB em produção).
+A cópia tem de estar fechada, sem ficheiros auxiliares WAL/SHM/journal e em
+formato rollback-journal. Uma cópia criada pela API SQLite backup pode
+conservar o cabeçalho WAL, mesmo depois de fechada. Para preparar uma nova
+cópia sem modificar o backup original, num ambiente de análise autorizado:
+
+```bash
+python3 quality/prepare_phase_snapshot.py \
+  --source /caminho/backup-fechado.sqlite \
+  --output ./apollo-phase-copy
+```
+
+Usar `--phase-snapshot ./apollo-phase-copy/snapshot.sqlite` após exit 0.
+O comando nunca abre a origem através de SQLite; copia para um diretório novo,
+converte apenas a cópia para journal_mode=DELETE e valida quick_check e as
+colunas necessárias. Reservar espaço para uma cópia adicional. Em erro,
+descartar o diretório incompleto; não reutilizar nem abrir `.snapshot.pending`.
+Não utilizar o DB live como origem, mesmo se não existirem sidecars. A
+verificação de identidade não constitui isolamento contra um escritor concorrente.
 O verificador só calcula durações de intervalos fechados quando há cobertura
 completa e offsets relógio UTC/monotónico conhecidos com dispersão até 2 s.
 Usa a intersecção das janelas estimadas, não presume sincronização contínua

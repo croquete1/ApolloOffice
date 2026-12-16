@@ -4,7 +4,6 @@ The signed manifest identifies the expected executable, not the authenticity
 of offline samples. No credentials, network, deployment or live DB writes.
 """
 import argparse
-from contextlib import closing
 import json
 from pathlib import Path
 import sqlite3
@@ -15,7 +14,7 @@ from operational_evidence import DigestReader, regular_file, validate_session
 from operational_freshness import epoch
 from operational_json import loads
 from operational_peer_evidence import reference
-from operational_phases import DAY_MS, summarize as summarize_phases
+from operational_phases import DAY_MS, summarize_snapshot
 from operational_release_identity import trusted_reference
 from operational_run import DURATION, coverage_checks
 from operational_summary import MAX_LINE, MAX_ROWS, summarize
@@ -79,20 +78,7 @@ def canonical(value):
 def phase_report(snapshot, window):
     if window is None:
         raise ValueError("phase snapshot requires complete coverage and aligned clocks")
-    snapshot = snapshot.resolve(strict=True)
-    if not snapshot.is_file() or any(Path(str(snapshot) + suffix).exists()
-                                     for suffix in ("-wal", "-shm", "-journal")):
-        raise ValueError("use a standalone disposable SQLite backup, not a live database")
-    before = snapshot.stat()
-    with closing(sqlite3.connect(snapshot.as_uri() + "?mode=ro", uri=True, timeout=5)) as conn:
-        conn.execute("pragma query_only=on")
-        conn.execute("pragma trusted_schema=off")
-        conn.execute("begin")
-        result = summarize_phases(conn, window["from_ms"], window["to_ms_exclusive"])
-    after = snapshot.stat()
-    if (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns, before.st_ctime_ns) != (
-            after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns, after.st_ctime_ns):
-        raise ValueError("phase snapshot changed while reading")
+    result = summarize_snapshot(snapshot, window["from_ms"], window["to_ms_exclusive"])
     return {"scope": "caller_supplied_snapshot_estimated_session_window",
             "snapshot_identity_verified": False, "summary": result}
 
@@ -150,7 +136,7 @@ def main():
                         required=True)
     parser.add_argument("--version", required=True)
     parser.add_argument("--source-commit", required=True)
-    parser.add_argument("--phase-snapshot", type=Path, help="operator-created standalone disposable backup")
+    parser.add_argument("--phase-snapshot", type=Path, help="operator-created standalone disposable rollback-journal backup")
     args = parser.parse_args()
     try:
         digest, claim = trusted_reference(args.metadata, args.public_key, args.asset,
