@@ -14,7 +14,7 @@ from contextlib import closing
 from benchmark_queue import (
     DAY, PATHS, ROLES, benchmark, check_live_holds, compare, cpu_ticks, dashboard_fixture,
     dashboard_ledger, expected_cost_history, expected_dashboard, fixture_controls,
-    ledger_fingerprint, request, seed_cost_history, seed_dashboard, semantic_cost,
+    ledger_fingerprint, request, seed_admission_history, seed_cost_history, seed_dashboard, semantic_cost,
     semantic_dashboard, semantic_queue, summarize, write_fixture_gh,
 )
 
@@ -154,6 +154,41 @@ class QueueBenchmarkTests(unittest.TestCase):
                 db.execute("rollback to mutation")
                 db.execute("release mutation")
                 self.assertEqual(ledger_fingerprint(db), before)
+
+    def test_dense_admission_history_is_seeded_and_fingerprinted(self):
+        for jobs, history in ((2, 3), (100, 1000), (20000, 50000)):
+            with self.subTest(jobs=jobs, history=history), closing(sqlite3.connect(":memory:")) as db:
+                db.executescript(
+                    "create table jobs(id integer primary key,st text);"
+                    "create table cost(id integer primary key);"
+                    "create table job_schedule(job integer primary key,"
+                    "manual_priority integer check(manual_priority between 0 and 3),"
+                    "retry_after integer not null default 0,retry_reason text not null default '',"
+                    "admitted_at integer not null default 0);"
+                )
+                db.executemany("insert into jobs values(?,?)",
+                               ((i + 1, "ready" if i < jobs else "done")
+                                for i in range(jobs + history)))
+                seed_admission_history(db, jobs, history, 1000 * DAY)
+                self.assertEqual(db.execute("select count(*) from job_schedule").fetchone(),
+                                 (jobs + history,))
+                self.assertEqual(db.execute(
+                    "select count(*) from job_schedule s join jobs j on j.id=s.job "
+                    "where j.st='ready' and s.admitted_at=0 and s.manual_priority between 0 and 3"
+                ).fetchone(), (jobs,))
+                self.assertEqual(db.execute(
+                    "select count(*) from job_schedule s join jobs j on j.id=s.job "
+                    "where j.st='done' and s.admitted_at>0 and s.manual_priority is null"
+                ).fetchone(), (history,))
+                before = ledger_fingerprint(db, admission_history=True)
+                db.execute("update job_schedule set admitted_at=admitted_at+1 where job=?",
+                           (jobs + 1,))
+                self.assertNotEqual(ledger_fingerprint(db, admission_history=True), before)
+        for kwargs in ({"jobs": 20001, "admission_history": True},
+                       {"jobs": 2001}, {"history": 0, "admission_history": True},
+                       {"include_cost": True, "admission_history": True}):
+            with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):
+                benchmark(None, **kwargs)
 
     def test_comparison_requires_same_semantics_and_binary(self):
         def run(binary, wall, signature="same", seed="seed", ledger="ledger"):
