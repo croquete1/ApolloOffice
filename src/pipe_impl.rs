@@ -9562,9 +9562,32 @@ fn queue_attempts(a: &Ax, rows: &[Value]) -> rusqlite::Result<std::collections::
 /// Remote checks (worker CI state, host skips) are decided at admission and
 /// are reported as such, never guessed.
 pub(crate) fn queue_explain(a: &Ax, limit: usize) -> rusqlite::Result<Value> {
+    queue_observation(a, Some(limit))
+}
+
+/// Dashboard diagnostics do not consume the next job, the scheduler order,
+/// or presentation fields. Preserve strict decoding of d and evaluate all
+/// queue blockers in the same consumer as the detailed view.
+pub(crate) fn queue_summary(a: &Ax) -> rusqlite::Result<Value> {
+    queue_observation(a, None)
+}
+
+fn queue_observation(a: &Ax, listing: Option<usize>) -> rusqlite::Result<Value> {
     let at = now();
-    let mut rows = pick_inventory(a)?;
-    pick_order(a, &mut rows, at);
+    let limit = listing.unwrap_or(0);
+    let mut rows = if listing.is_some() {
+        let mut ordered = pick_inventory(a)?;
+        pick_order(a, &mut ordered, at);
+        ordered
+    } else {
+        a.db.try_all(
+            "select j.id,j.repo,j.kind,j.st,j.d,j.t0,
+             coalesce(s.retry_after,0) retry_after,coalesce(s.retry_reason,'') retry_reason
+             from jobs j left join job_schedule s on s.job=j.id
+             where j.st in ('ready','submit') order by j.id",
+            pa![],
+        )?
+    };
     let draining = a.drain.load(std::sync::atomic::Ordering::Relaxed);
     let assigned = a.lk.lock().unwrap().clone();
     // Same holds the lanes wait on before pick (manual pause included).
@@ -9638,7 +9661,7 @@ pub(crate) fn queue_explain(a: &Ax, limit: usize) -> rusqlite::Result<Value> {
         }
         let eligible = blocked.is_empty();
         if eligible { eligible_total += 1; }
-        if eligible && next.is_null() { next = json!(id); }
+        if listing.is_some() && eligible && next.is_null() { next = json!(id); }
         let t0 = j["t0"].as_i64().filter(|t| *t > 0 && *t <= at);
         if !assigned.contains(&id) {
             unassigned_total += 1;
@@ -9666,6 +9689,11 @@ pub(crate) fn queue_explain(a: &Ax, limit: usize) -> rusqlite::Result<Value> {
             // Only the Fixer phase has durable start/finish receipts; the
             // other phases are not recorded and are reported as unknown.
             "phase_ms":{"fixer":attempts["fixer_ms"],"repro":null,"review":null,"ci":null,"submit":null}}));
+    }
+    if listing.is_none() {
+        return Ok(json!({"generated_at":at,"unassigned_total":unassigned_total,
+            "eligible_total":eligible_total,"blocked_counts":blocked_counts,
+            "job_age_known":age_known,"oldest_unassigned_job_age_ms":oldest_job_age_ms}));
     }
     Ok(json!({"generated_at":at,"draining":draining,"paused":paused,"next":next,"total":rows.len(),
         "eligible_total":eligible_total,"reconciling_hunter_results":reconciling,
