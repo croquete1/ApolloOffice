@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
 # Only called as namespace PID 1 by the CI launcher.
 set -euo pipefail
-[[ $# == 11 && $EUID == 0 && $$ == 1 ]] || { echo 'expected private root PID namespace' >&2; exit 2; }
+[[ $# == 12 && $EUID == 0 && $$ == 1 ]] || { echo 'expected private root PID namespace' >&2; exit 2; }
 fixture=$1 home=$2 uid=$3 gid=$4 user=$5 path=$6 cargo_home=$7 rustup_home=$8 root=$9
 shift 9
-toolchain=$1 target_dir=$2
+toolchain=$1 target_dir=$2 incremental=$3
+[[ -z "$incremental" || "$incremental" == 0 || "$incremental" == 1 ]]
 [[ "$uid" =~ ^[1-9][0-9]*$ && "$gid" =~ ^[0-9]+$ ]]
 [[ -d "$fixture/.ssh" && ! -L "$fixture/.ssh" && -d "$home/.ssh" && ! -L "$home/.ssh" ]]
 # Avoid inherited mount propagation even if the launcher changes later.
@@ -21,6 +22,7 @@ environment=("HOME=$home" "USER=$user" "LOGNAME=$user" "PATH=$path"
   APOLLO_FIXTURE_API_KEY=synthetic-ci-fixture NPM_TOKEN=apollo-synthetic-npm
   APOLLO_OFFICE_REAL_SSH=1 "APOLLO_OFFICE_SSH_CONTROL_DIR=$fixture")
 if [[ -n "$toolchain" ]]; then environment+=("RUSTUP_TOOLCHAIN=$toolchain"); fi
+if [[ -n "$incremental" ]]; then environment+=("CARGO_INCREMENTAL=$incremental"); fi
 # Do not inherit SSH_AGENT_PID, GITHUB_TOKEN, provider credentials or proxies.
 # The agent and server belong to this namespace; no host PID is ever killed.
 setpriv --reuid "$uid" --regid "$gid" --clear-groups -- env -i "${environment[@]}" bash -c '
