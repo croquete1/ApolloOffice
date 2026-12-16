@@ -91,6 +91,21 @@ def duration(row):
     return elapsed
 
 
+def creation_to_start(created, started):
+    """Report observed creation-to-start time, not inferred runner queue time."""
+    if created is None:
+        return None
+    elapsed = (instant(started) - instant(created)).total_seconds()
+    require(elapsed >= 0, "start precedes creation")
+    return elapsed
+
+
+def delay_summary(values):
+    observed = [value for value in values if value is not None]
+    return {"observations": len(observed), "unavailable": len(values) - len(observed),
+            "median_seconds": median(observed) if observed else None}
+
+
 def outcome_of(row):
     status, conclusion = row["status"], row["conclusion"]
     require(isinstance(status, str) and status in STATUSES, "unknown status")
@@ -278,6 +293,13 @@ def inspect_run(record):
     order = tuple(numbered_step_order(inventory) for inventory in (steps, windows_steps))
     result.update(layout=layout, perf=perf, windows_rustfmt=windows_fmt, exact_checkout=bool(checkout),
                   step_coverage=coverage, step_order=order,
+                  start_delay_seconds={
+                      "run_to_first_job": creation_to_start(
+                          run.get("created_at"),
+                          min((j["started_at"] for j in jobs.values()), key=instant)),
+                      "ubuntu_job": creation_to_start(linux.get("created_at"), linux["started_at"]),
+                      "windows_job": creation_to_start(windows.get("created_at"), windows["started_at"]),
+                  },
                   timing_breakdown={"ubuntu": timing_breakdown(linux, steps),
                                     "windows": timing_breakdown(windows, windows_steps)},
                   ubuntu_seconds=duration(linux), windows_seconds=duration(windows),
@@ -377,7 +399,7 @@ def summarize(records, *, cohorts=None):
                 "inventory_not_recorded": group["inventories"]["not_recorded"]}
 
     rates = {event: rate(counts) for event, counts in sorted(outcomes.items())}
-    return {"scope": "selected first attempts; not repository-wide; cancellations separate; job wall time excludes queue; matrix wall spans first job start to last job end (including any stagger between starts); gate medians are not additive critical-path estimates; PR SHA is source identity, not merge checkout; coverage describes observed steps, not an authenticated workflow revision; optional benchmark runs are reported separately because the scenario is not proven; groups do not control runner or toolchain differences; caller-labelled cohorts are not authenticated configuration evidence; groups separate observed step names and outcomes on both platforms; identical inventories do not authenticate step implementation; without explicit cohorts, changes within the same process layout may be pooled; numbered step order is separated from unnumbered historical exports; recorded successful step times include infrastructure; unattributed job time is not necessarily idle; medians of components need not sum to job medians; non-success diagnostics describe observed job and step outcomes, not root causes; missing inventories are explicit; pending and cancelled runs are separated; gate observations count recorded outcomes across selected runs, not required coverage or inferred skips; completed job seconds of non-successful runs exclude missing or unfinished observations and are runner wall time, not billing or avoidable waste",
+    return {"scope": "selected first attempts; not repository-wide; cancellations separate; job wall time excludes queue; successful runs separately report observed creation-to-start intervals when creation timestamps exist (not pure runner queue time); matrix wall spans first job start to last job end (including any stagger between starts); gate medians are not additive critical-path estimates; PR SHA is source identity, not merge checkout; coverage describes observed steps, not an authenticated workflow revision; optional benchmark runs are reported separately because the scenario is not proven; groups do not control runner or toolchain differences; caller-labelled cohorts are not authenticated configuration evidence; groups separate observed step names and outcomes on both platforms; identical inventories do not authenticate step implementation; without explicit cohorts, changes within the same process layout may be pooled; numbered step order is separated from unnumbered historical exports; recorded successful step times include infrastructure; unattributed job time is not necessarily idle; medians of components need not sum to job medians; non-success diagnostics describe observed job and step outcomes, not root causes; missing inventories are explicit; pending and cancelled runs are separated; gate observations count recorded outcomes across selected runs, not required coverage or inferred skips; completed job seconds of non-successful runs exclude missing or unfinished observations and are runner wall time, not billing or avoidable waste",
             "repository": runs[0]["repository"],
             "first_attempts": rates,
             "cohort_first_attempts": [
@@ -411,6 +433,9 @@ def summarize(records, *, cohorts=None):
                  "count": len(rows), "run_ids": [r["id"] for r in rows],
                  **{key: median(r[key] for r in rows) for key in
                     ("ubuntu_seconds", "windows_seconds", "process_seconds", "matrix_wall_seconds")},
+                 "start_delay_summary": {
+                     key: delay_summary([r["start_delay_seconds"][key] for r in rows])
+                     for key in ("run_to_first_job", "ubuntu_job", "windows_job")},
                  "gate_median_seconds": {
                      platform: {gate: median(r["gate_seconds"][platform][gate] for r in rows)
                                 for gate in rows[0]["gate_seconds"][platform]}
