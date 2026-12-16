@@ -48,25 +48,43 @@ class CiMetricsTests(unittest.TestCase):
         one, two, old = (fixture(i, layout="parallel") for i in range(1, 4))
         for record, run_created, job_created in (
                 (one, "2026-12-16T08:59:55Z", "2026-12-16T08:59:58Z"),
-                (two, "2026-12-16T09:00:00Z", "2026-12-16T08:59:56Z")):
+                (two, "2026-12-16T09:00:00Z", "2026-12-16T09:00:00Z")):
             record["run"]["created_at"] = run_created
             for job in record["jobs"]["jobs"]:
                 job["created_at"] = job_created
         result = summarize([one, two, old])
         self.assertEqual(result["runs"][0]["start_delay_seconds"],
                          {"run_to_first_job": 5, "ubuntu_job": 2, "windows_job": 2})
-        self.assertEqual(result["runs"][1]["start_delay_seconds"]["run_to_first_job"], 0)
+        self.assertEqual(result["runs"][1]["start_delay_seconds"],
+                         {"run_to_first_job": 0, "ubuntu_job": 0, "windows_job": 0})
         self.assertEqual(result["runs"][2]["start_delay_seconds"],
                          dict.fromkeys(("run_to_first_job", "ubuntu_job", "windows_job")))
         group, = result["successful_groups"]
         self.assertEqual(group["start_delay_summary"], {
             "run_to_first_job": {"observations": 2, "unavailable": 1, "median_seconds": 2.5},
-            "ubuntu_job": {"observations": 2, "unavailable": 1, "median_seconds": 3},
-            "windows_job": {"observations": 2, "unavailable": 1, "median_seconds": 3},
+            "ubuntu_job": {"observations": 2, "unavailable": 1, "median_seconds": 1},
+            "windows_job": {"observations": 2, "unavailable": 1, "median_seconds": 1},
         })
         self.assertEqual(group["matrix_wall_seconds"], 300)
         self.assertIsNone(summarize([old])["successful_groups"][0]
                           ["start_delay_summary"]["ubuntu_job"]["median_seconds"])
+
+    def test_job_creation_cannot_precede_run_creation(self):
+        for platform in ("ubuntu", "windows"):
+            with self.subTest(platform=platform):
+                record = fixture(layout="parallel")
+                record["run"]["created_at"] = "2026-12-16T08:59:58Z"
+                job = next(row for row in record["jobs"]["jobs"]
+                           if platform in row["name"])
+                job["created_at"] = "2026-12-16T08:59:57Z"
+                with self.assertRaisesRegex(ValueError, "job creation precedes run creation"):
+                    summarize([record])
+                # Historical exports without the run creation time still
+                # preserve independently observed job delays.
+                del record["run"]["created_at"]
+                delays = summarize([record])["runs"][0]["start_delay_seconds"]
+                self.assertIsNone(delays["run_to_first_job"])
+                self.assertEqual(delays[platform + "_job"], 3)
 
     def test_start_delays_reject_invalid_or_inverted_creation_timestamps(self):
         for target in ("run", "ubuntu", "windows"):

@@ -91,11 +91,14 @@ def duration(row):
     return elapsed
 
 
-def creation_to_start(created, started):
+def creation_to_start(created, started, *, not_before=None):
     """Report observed creation-to-start time, not inferred runner queue time."""
     if created is None:
         return None
-    elapsed = (instant(started) - instant(created)).total_seconds()
+    created_at = instant(created)
+    if not_before is not None:
+        require(created_at >= instant(not_before), "job creation precedes run creation")
+    elapsed = (instant(started) - created_at).total_seconds()
     require(elapsed >= 0, "start precedes creation")
     return elapsed
 
@@ -297,8 +300,12 @@ def inspect_run(record):
                       "run_to_first_job": creation_to_start(
                           run.get("created_at"),
                           min((j["started_at"] for j in jobs.values()), key=instant)),
-                      "ubuntu_job": creation_to_start(linux.get("created_at"), linux["started_at"]),
-                      "windows_job": creation_to_start(windows.get("created_at"), windows["started_at"]),
+                      "ubuntu_job": creation_to_start(
+                          linux.get("created_at"), linux["started_at"],
+                          not_before=run.get("created_at")),
+                      "windows_job": creation_to_start(
+                          windows.get("created_at"), windows["started_at"],
+                          not_before=run.get("created_at")),
                   },
                   timing_breakdown={"ubuntu": timing_breakdown(linux, steps),
                                     "windows": timing_breakdown(windows, windows_steps)},
