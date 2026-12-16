@@ -78,6 +78,8 @@ run_pair() {
   if [[ "$scenario" == websocket ]]; then
     script="$root/quality/benchmark_websocket.py"
     options=(--rounds 2 --updates 3)
+  elif [[ "$scenario" == dense_queue ]]; then
+    options=(--samples 5 --rounds 2 --admission-history)
   fi
   sudo unshare --net -- bash -c '
     set -euo pipefail
@@ -114,6 +116,11 @@ PY
 # using the same runner, alternating order and identical fixtures.
 run_pair control --jobs 100 --history 1000 --cost-rows 1000 --repos 10 --dashboard-rows 80
 run_pair representative --jobs 500 --history 10000 --cost-rows 20000 --repos 20 --dashboard-rows 10000
+# The incremental queue comparison exercises retained admissions and an
+# inventory much larger than the normal representative control.
+if [[ "$comparison" == incremental ]]; then
+  run_pair dense_queue --jobs 20000 --history 50000 --cost-rows 0 --repos 20
+fi
 if [[ "$comparison" == websocket_pre_merge || "$comparison" == websocket_incremental ]]; then
   run_pair websocket
 fi

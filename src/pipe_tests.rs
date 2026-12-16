@@ -1536,6 +1536,45 @@ open(os.path.join(d, "finished"), "w").write("0")
     }
 
     #[test]
+    fn hunter_rank_indexes_preserve_consumer_results_and_state_changes() {
+        let db=crate::db::Db::mem();
+        let at=now();
+        let day=86_400_000;
+        db.run("insert into prs(repo,num,st,t0) values
+            ('o/r',1,'merged',?1),('o/r',2,'open',?2),
+            ('o/r',3,'open',?1),('other/r',1,'merged',?1)",pa![at-day,at-8*day]);
+        db.run("insert into jobs(repo,num,kind,st,t0,t1,pr) values
+            ('o/r',0,'hunt','done',?1,?1,null),
+            ('o/r',0,'hunt','drop',?2,?2,null),
+            ('o/r',0,'hunt','done',?3,?3,null),
+            ('o/r',0,'fix','done',?4,?4,1),
+            ('o/r',9,'fix','done',?4,?4,1),
+            ('o/r',0,'fix','done',?4,?4,3),
+            ('other/r',0,'hunt','done',?1,?1,null)",
+            pa![crate::db::day0()+1,at-13*day,at-15*day,at-day]);
+        let a=std::sync::Arc::new(crate::app::App::new(db,std::env::temp_dir(),1,"x".into()));
+        let indexed=hunter_rank_snapshot(&a,"o/r").unwrap();
+        assert_eq!(indexed.0,1);
+        assert!((indexed.1-(2.0/4.0/1.1)).abs()<1e-12);
+        assert_eq!(hunter_rank_snapshot(&a,"missing/r").unwrap(),(0,0.5));
+        a.db.0.lock().unwrap().execute_batch(
+            "drop index hunter_rank_hunts; drop index hunter_rank_fixes;
+             drop index hunter_rank_open_prs;"
+        ).unwrap();
+        assert_eq!(hunter_rank_snapshot(&a,"o/r").unwrap(),indexed);
+        a.db.run("update prs set st='merged' where repo='o/r' and num=3",pa![]);
+        let changed=hunter_rank_snapshot(&a,"o/r").unwrap();
+        assert_eq!(changed.0,1);
+        assert!((changed.1-(3.0/4.0/1.1)).abs()<1e-12);
+        a.db.0.lock().unwrap().execute_batch(
+            "create index hunter_rank_hunts on jobs(repo,t0) where kind='hunt';
+             create index hunter_rank_fixes on jobs(repo,t0,pr) where kind='fix' and num=0;
+             create index hunter_rank_open_prs on prs(repo,t0) where st='open';"
+        ).unwrap();
+        assert_eq!(hunter_rank_snapshot(&a,"o/r").unwrap(),changed);
+    }
+
+    #[test]
     fn scheduler_quota_and_hunter_rank_distinguish_missing_inventory() {
         let db=crate::db::Db::mem();
         db.run("insert into rp(full,ci,on_,maxo,maxd) values('o/r','true',1,1,1)",pa![]);
