@@ -445,3 +445,4 @@ if __name__ == "__main__":
         for future in futures:
             future.result()
     print(f"CI Steward restart scenarios elapsed_ms={int((time.monotonic() - started) * 1000)}", flush=True)
+    print("APOLLO_CI_PROCESS_COMPLETE steward_process_acceptance.py", flush=True)

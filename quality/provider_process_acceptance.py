@@ -513,3 +513,4 @@ if __name__ == "__main__":
         ]
         for future in futures:
             future.result()
+    print("APOLLO_CI_PROCESS_COMPLETE provider_process_acceptance.py", flush=True)
