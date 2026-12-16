@@ -41,6 +41,22 @@ gh api --paginate "repos/$repo/releases?per_page=100" |
     echo "Cannot prove fork release tag is unused; refusing to publish." >&2
     exit 1
   }
+# GitHub ignores target_commitish when a tag already exists. Before draft
+# creation require absence; before promotion accept only absence or a direct
+# ref to the exact source SHA. After promotion require the exact tag.
+check_tag() {
+  gh api "repos/$repo/git/matching-refs/tags/$tag" |
+    jq -se --arg ref "refs/tags/$tag" --arg sha "$sha" --arg phase "$1" '
+      length == 1 and (.[0] | type == "array"
+        and all(.[]; type == "object" and (.ref | type == "string"))
+        and ([.[] | select(.ref == $ref)] |
+          if $phase == "new" then length == 0
+          elif length == 0 then $phase == "draft"
+          else length == 1 and .[0].object.type == "commit" and .[0].object.sha == $sha
+          end))
+    ' >/dev/null
+}
+check_tag new
 gh release create "$tag" -R "$repo" --target "$sha" --draft --title "Apollo Office fork $version" \
   --notes "Compilação Linux x64 da main $sha. Manifesto Ed25519 próprio do fork." \
   "$dist/apollo-office-linux-x64" "$dist/latest.json" "$dist/latest.json.sig"
@@ -57,4 +73,8 @@ diff -qr -- "$dist" "$verified"
 verify "$verified"
 # Recheck release metadata immediately before promotion; this is not an atomic API lease.
 check_draft
+check_tag draft
 gh release edit "$tag" --repo "$repo" --draft=false --latest
+check_tag published
+gh release view "$tag" --repo "$repo" --json isDraft,tagName |
+  jq -e --arg tag "$tag" 'type == "object" and .isDraft == false and .tagName == $tag' >/dev/null
