@@ -3106,10 +3106,8 @@ mod t {
             .unwrap();
         assert!(gnu.status.success());
         assert!(String::from_utf8_lossy(&gnu.stdout).contains("coreutils"));
-        let dir = std::env::temp_dir().join(format!(
-            "apollo-native-cancel-{}",
-            rand::random::<u64>()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("apollo-native-cancel-{}", rand::random::<u64>()));
         std::fs::create_dir(&dir).unwrap();
         let cleanup = crate::test_support::TempDirGuard::new(dir.clone());
         let mut unrelated = tokio::process::Command::new("sleep")
@@ -3144,10 +3142,7 @@ mod t {
             pids = wait_for_pids(&dir) => pids,
         };
         let session = linux_session_stat(pids[0]).unwrap().0;
-        assert_ne!(
-            session,
-            linux_session_stat(std::process::id()).unwrap().0
-        );
+        assert_ne!(session, linux_session_stat(std::process::id()).unwrap().0);
         assert!(pids
             .iter()
             .all(|pid| linux_session_stat(*pid) == Some((session, true))));
