@@ -7,6 +7,13 @@ uid=$(id -u)
 gid=$(id -g)
 user=$(id -un)
 [[ "$user" =~ ^[a-zA-Z0-9_.-]+$ ]] || exit 2
+# Preserve only the explicit Cargo profile switch across the clean environment.
+# Reject invalid values before creating the fixture or invoking sudo.
+incremental=${CARGO_INCREMENTAL-}
+if [[ ${CARGO_INCREMENTAL+x} && "$incremental" != 0 && "$incremental" != 1 ]]; then
+  echo 'invalid CARGO_INCREMENTAL' >&2
+  exit 2
+fi
 home=${HOME:?}
 [[ -d "$home" && ! -L "$home" && ! -L "$home/.ssh" ]] || exit 2
 fixture=$(mktemp -d "${RUNNER_TEMP:?}/apollo-ssh.XXXXXX")
@@ -79,4 +86,4 @@ sudo timeout --kill-after=10s 600s \
   unshare --net --pid --fork --kill-child --mount --propagation private --mount-proc -- \
   bash "$root/quality/ci_ssh_namespace.sh" "$fixture" "$home" "$uid" "$gid" "$user" \
   "$PATH" "${CARGO_HOME:-$home/.cargo}" "${RUSTUP_HOME:-$home/.rustup}" \
-  "$root" "${RUSTUP_TOOLCHAIN:-}" "${CARGO_TARGET_DIR:-$root/target}"
+  "$root" "${RUSTUP_TOOLCHAIN:-}" "${CARGO_TARGET_DIR:-$root/target}" "$incremental"
