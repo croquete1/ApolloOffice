@@ -111,6 +111,32 @@ def step_inventory(job):
     return steps
 
 
+def numbered_step_order(steps):
+    """Distinguish observed execution order from historical unnumbered exports."""
+    numbered = [step for step in steps.values() if "number" in step]
+    if not numbered:
+        return ()
+    require(len(numbered) == len(steps), "partial step numbering")
+    numbers = [step["number"] for step in numbered]
+    require(all(type(n) is int and n > 0 for n in numbers)
+            and len(set(numbers)) == len(numbers), "invalid or duplicate step number")
+    ordered = sorted(numbered, key=lambda step: step["number"])
+    intervals = [(instant(step["started_at"]), instant(step["completed_at"]))
+                 for step in ordered if outcome_of(step) == "success"]
+    require(all(left[1] <= right[0] for left, right in zip(intervals, intervals[1:])),
+            "step timestamps contradict numbered order")
+    return tuple(step["name"] for step in ordered)
+
+
+def timing_breakdown(job, steps):
+    """Account for successful recorded steps; residual is not necessarily idle."""
+    recorded = {name: duration(step) for name, step in steps.items()
+                if outcome_of(step) == "success"}
+    residual = round(duration(job) - math.fsum(recorded.values()), 6)
+    require(residual >= 0, "recorded step duration exceeds job duration")
+    return {"recorded_step_seconds": recorded, "unattributed_seconds": residual}
+
+
 def successful_steps(job, steps, required):
     begin, end = instant(job["started_at"]), instant(job["completed_at"])
     for name in required:
@@ -207,8 +233,11 @@ def inspect_run(record):
     # checkout/cache/setup/action changes can materially change job duration.
     coverage = tuple(tuple(sorted((name, outcome_of(step)) for name, step in inventory.items()))
                      for inventory in (steps, windows_steps))
+    order = tuple(numbered_step_order(inventory) for inventory in (steps, windows_steps))
     result.update(layout=layout, perf=perf, windows_rustfmt=windows_fmt, exact_checkout=bool(checkout),
-                  step_coverage=coverage,
+                  step_coverage=coverage, step_order=order,
+                  timing_breakdown={"ubuntu": timing_breakdown(linux, steps),
+                                    "windows": timing_breakdown(windows, windows_steps)},
                   ubuntu_seconds=duration(linux), windows_seconds=duration(windows),
                   process_seconds=sum(duration(steps[name]) for name in process),
                   matrix_wall_seconds=(max(instant(j["completed_at"]) for j in jobs.values())
@@ -264,7 +293,8 @@ def summarize(records, *, cohorts=None):
             # Do not pool optional benchmarks without immutable scenario evidence.
             benchmark_id = run["id"] if run["perf"] else 0
             groups[(run["event"], run["layout"], run["perf"], run["windows_rustfmt"],
-                    run["exact_checkout"], benchmark_id, run["cohort"], run["step_coverage"])].append(run)
+                    run["exact_checkout"], benchmark_id, run["cohort"], run["step_coverage"],
+                    run["step_order"])].append(run)
 
     def rate(counts):
         denominator = sum(n for k, n in counts.items() if k not in {"pending", "cancelled"})
@@ -272,7 +302,7 @@ def summarize(records, *, cohorts=None):
                 "success_fraction": counts["success"] / denominator if denominator else None}
 
     rates = {event: rate(counts) for event, counts in sorted(outcomes.items())}
-    return {"scope": "selected first attempts; not repository-wide; cancellations separate; job wall time excludes queue; matrix wall spans first job start to last job end (including any stagger between starts); gate medians are not additive critical-path estimates; PR SHA is source identity, not merge checkout; coverage describes observed steps, not an authenticated workflow revision; optional benchmark runs are reported separately because the scenario is not proven; groups do not control runner or toolchain differences; caller-labelled cohorts are not authenticated configuration evidence; groups separate observed step names and outcomes on both platforms; identical inventories do not authenticate step implementation; without explicit cohorts, changes within the same process layout may be pooled",
+    return {"scope": "selected first attempts; not repository-wide; cancellations separate; job wall time excludes queue; matrix wall spans first job start to last job end (including any stagger between starts); gate medians are not additive critical-path estimates; PR SHA is source identity, not merge checkout; coverage describes observed steps, not an authenticated workflow revision; optional benchmark runs are reported separately because the scenario is not proven; groups do not control runner or toolchain differences; caller-labelled cohorts are not authenticated configuration evidence; groups separate observed step names and outcomes on both platforms; identical inventories do not authenticate step implementation; without explicit cohorts, changes within the same process layout may be pooled; numbered step order is separated from unnumbered historical exports; recorded successful step times include infrastructure; unattributed job time is not necessarily idle; medians of components need not sum to job medians",
             "repository": runs[0]["repository"],
             "first_attempts": rates,
             "cohort_first_attempts": [
@@ -282,15 +312,26 @@ def summarize(records, *, cohorts=None):
                 {"event": event, "process_layout": layout, "optional_benchmark": perf,
                  "windows_rustfmt": windows_fmt, "exact_checkout": exact_checkout,
                  "benchmark_run_id": benchmark_id or None, "cohort": cohort,
-                 "step_coverage": coverage,
+                 "step_coverage": coverage, "step_order": order,
                  "count": len(rows), "run_ids": [r["id"] for r in rows],
                  **{key: median(r[key] for r in rows) for key in
                     ("ubuntu_seconds", "windows_seconds", "process_seconds", "matrix_wall_seconds")},
                  "gate_median_seconds": {
                      platform: {gate: median(r["gate_seconds"][platform][gate] for r in rows)
                                 for gate in rows[0]["gate_seconds"][platform]}
-                     for platform in ("ubuntu", "windows")}}
-                for (event, layout, perf, windows_fmt, exact_checkout, benchmark_id, cohort, coverage), rows in sorted(groups.items())],
+                     for platform in ("ubuntu", "windows")},
+                 "recorded_step_median_seconds": {
+                     platform: {name: median(r["timing_breakdown"][platform]["recorded_step_seconds"][name]
+                                             for r in rows)
+                                for name in rows[0]["timing_breakdown"][platform]["recorded_step_seconds"]}
+                     for platform in ("ubuntu", "windows")},
+                 "unattributed_median_seconds": {
+                     platform: median(r["timing_breakdown"][platform]["unattributed_seconds"] for r in rows)
+                     for platform in ("ubuntu", "windows")},
+                 "matrix_wall_range_seconds": {
+                     "min": min(r["matrix_wall_seconds"] for r in rows),
+                     "max": max(r["matrix_wall_seconds"] for r in rows)}}
+                for (event, layout, perf, windows_fmt, exact_checkout, benchmark_id, cohort, coverage, order), rows in sorted(groups.items())],
             "runs": runs}
 
 

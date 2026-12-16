@@ -78,6 +78,58 @@ class CiMetricsTests(unittest.TestCase):
         for group in groups:
             self.assertEqual(len(group["step_coverage"]), 2)
 
+    def test_numbered_order_separates_equivalent_inventories(self):
+        old, one, two, shuffled = (fixture(i, layout="parallel") for i in range(1, 5))
+        for record in (one, two, shuffled):
+            for job in record["jobs"]["jobs"]:
+                for i, step in enumerate(job["steps"], 1):
+                    step["number"] = i
+        # Swap names but keep the valid chronological execution slots.
+        steps = two["jobs"]["jobs"][0]["steps"]
+        steps[0]["name"], steps[1]["name"] = steps[1]["name"], steps[0]["name"]
+        # The API array order is not authoritative when step numbers exist.
+        shuffled["jobs"]["jobs"][0]["steps"].reverse()
+        groups = summarize([old, one, two, shuffled])["successful_groups"]
+        self.assertEqual(sorted(sorted(g["run_ids"]) for g in groups), [[1], [2, 4], [3]])
+
+    def test_invalid_or_contradictory_step_numbering_is_rejected(self):
+        for kind in ("partial", "duplicate", "boolean", "zero", "reversed"):
+            with self.subTest(kind=kind):
+                record = fixture(layout="parallel")
+                steps = record["jobs"]["jobs"][0]["steps"]
+                for i, step in enumerate(steps, 1):
+                    step["number"] = i
+                if kind == "partial":
+                    steps[0].pop("number")
+                elif kind == "duplicate":
+                    steps[0]["number"] = steps[1]["number"]
+                elif kind == "boolean":
+                    steps[0]["number"] = True
+                elif kind == "zero":
+                    steps[0]["number"] = 0
+                else:
+                    steps[0]["number"], steps[1]["number"] = steps[1]["number"], steps[0]["number"]
+                with self.assertRaises(ValueError):
+                    summarize([record])
+
+    def test_all_successful_steps_and_unattributed_job_time_are_reported(self):
+        one, two = fixture(1, layout="parallel"), fixture(2, layout="parallel")
+        for record in (one, two):
+            append_step(record["jobs"]["jobs"][0], "Cache restoration")
+        two["jobs"]["jobs"][0]["completed_at"] = "2026-12-16T09:05:20Z"
+        result = summarize([one, two])
+        group = result["successful_groups"][0]
+        self.assertEqual(group["recorded_step_median_seconds"]["ubuntu"]["Cache restoration"], 10)
+        self.assertNotIn(PERF, group["recorded_step_median_seconds"]["ubuntu"])
+        self.assertNotIn("Cache restoration", group["gate_median_seconds"]["ubuntu"])
+        for run in result["runs"]:
+            timing = run["timing_breakdown"]["ubuntu"]
+            self.assertAlmostEqual(sum(timing["recorded_step_seconds"].values()) +
+                                   timing["unattributed_seconds"], run["ubuntu_seconds"])
+        self.assertEqual(group["unattributed_median_seconds"]["ubuntu"],
+                         result["runs"][0]["timing_breakdown"]["ubuntu"]["unattributed_seconds"] + 10)
+        self.assertEqual(group["matrix_wall_range_seconds"], {"min": 300, "max": 320})
+
     @patch("ci_metrics.capture_response")
     def test_collect_rejects_bad_cohort_without_network(self, capture):
         with self.assertRaises(ValueError):
