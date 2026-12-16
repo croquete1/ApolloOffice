@@ -8,17 +8,27 @@ import sys
 import tempfile
 import time
 
-# The long lane contains suites with their own internal parallel scenarios.
-# Only the two serial suites may overlap it (at most three fixture scenarios).
+# Two independent lanes; at most three fixture scenarios at once.
+# The Steward suites keep two workers. Watcher and provider run their
+# independent scenarios serially in the second lane to use idle capacity.
+# Their standalone entrypoints retain the original two-worker default.
 LANES = (
     (("steward_final_merge_acceptance.py", 240),
-     ("watcher_process_acceptance.py", 300),
      ("steward_process_acceptance.py", 240),
-     ("scheduler_process_acceptance.py", 240),
-     ("provider_process_acceptance.py", 240)),
+     ("scheduler_process_acceptance.py", 240)),
     (("watcher_inbox_acceptance.py", 360),
-     ("vet_approval_process_acceptance.py", 240)),
+     ("vet_approval_process_acceptance.py", 240),
+     ("watcher_process_acceptance.py", 300),
+     ("provider_process_acceptance.py", 240)),
 )
+
+
+def suite_workers(name):
+    if name in {suite for suite, _ in LANES[0]}:
+        return 2
+    if name in {suite for suite, _ in LANES[1]}:
+        return 1
+    raise ValueError(f"unknown process acceptance suite: {name}")
 
 # Preserve the non-root, empty environment, loopback-only fixture contract.
 # Each suite additionally owns a PID namespace so timeout/cancellation cannot
@@ -33,9 +43,9 @@ if [[ "$5" == steward_process_acceptance.py ]]; then
   }
   trap cleanup EXIT
   mount -t tmpfs -o "size=8m,mode=0700,uid=$1,gid=$2,nosuid,nodev,noexec" tmpfs "$capacity"
-  setpriv --reuid "$1" --regid "$2" --clear-groups -- env -i PATH=/usr/bin:/bin APOLLO_FIXTURE_CAPACITY_DIR="$capacity" python3 "$3" "$4"
+  setpriv --reuid "$1" --regid "$2" --clear-groups -- env -i PATH=/usr/bin:/bin APOLLO_FIXTURE_CAPACITY_DIR="$capacity" APOLLO_CI_SCENARIO_WORKERS="$7" python3 "$3" "$4"
 else
-  exec setpriv --reuid "$1" --regid "$2" --clear-groups -- env -i PATH=/usr/bin:/bin python3 "$3" "$4"
+  exec setpriv --reuid "$1" --regid "$2" --clear-groups -- env -i PATH=/usr/bin:/bin APOLLO_CI_SCENARIO_WORKERS="$7" python3 "$3" "$4"
 fi
 '''
 
@@ -45,7 +55,8 @@ def command(root, binary, name, seconds, capacity):
             "unshare", "--net", "--pid", "--fork", "--kill-child",
             "--mount", "--propagation", "private", "--mount-proc",
             "--", "bash", "-c", BOOTSTRAP, "_", str(os.getuid()),
-            str(os.getgid()), str(root / name), str(binary), name, str(capacity)]
+            str(os.getgid()), str(root / name), str(binary), name, str(capacity),
+            str(suite_workers(name))]
 
 
 # Bound captured fixture output and prevent it from issuing workflow commands.
@@ -92,7 +103,7 @@ def run_case(root, binary, log_dir, name, seconds):
     capacity = log_dir / (name + ".capacity")
     if name == "steward_process_acceptance.py":
         capacity.mkdir(mode=0o700)
-    print(f"CI starting {name} (timeout={seconds}s)", flush=True)
+    print(f"CI starting {name} (timeout={seconds}s, workers={suite_workers(name)})", flush=True)
     with log_path.open("wb") as log:
         code, overflow = capture_process_output(
             command(root, binary, name, seconds, capacity), log)
