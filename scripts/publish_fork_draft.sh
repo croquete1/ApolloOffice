@@ -92,7 +92,18 @@ read_snapshot() {
   gh api --hostname "$host" "$release_path" | snapshot "$1"
 }
 expected=$(read_snapshot true)
-gh release download "$tag" --repo "$host/$repo" --pattern '*' --dir "$verified"
+# Download the exact asset IDs from the verified release, never resolve the
+# mutable tag again. Bound each response by the expected local file size.
+for name in apollo-office-linux-x64 latest.json latest.json.sig; do
+  asset_id=$(jq -er --arg name "$name" '.[] | select(.name == $name) | .id' <<< "$expected")
+  remote_size=$(jq -er --arg name "$name" '.[] | select(.name == $name) | .size' <<< "$expected")
+  local_size=$(stat -c %s -- "$dist/$name")
+  [[ "$asset_id" =~ ^[1-9][0-9]*$ && "$remote_size" =~ ^[1-9][0-9]*$ && "$remote_size" == "$local_size" ]]
+  gh api --hostname "$host" -H 'Accept: application/octet-stream' "repos/$repo/releases/assets/$asset_id" |
+    head -c "$((local_size + 1))" > "$verified/$name"
+  [[ "$(stat -c %s -- "$verified/$name")" == "$local_size" ]]
+  cmp -- "$dist/$name" "$verified/$name"
+done
 diff -qr -- "$dist" "$verified"
 verify "$verified"
 # Recheck immutable release and asset identity immediately before promotion.

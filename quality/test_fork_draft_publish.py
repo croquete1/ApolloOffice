@@ -24,6 +24,11 @@ if cmd == "api":
     assert args[1:3] == ["--hostname", "github.com"]
     if any("/git/matching-refs/" in arg for arg in args):
         cmd = "tag refs"
+    elif any(arg.startswith("repos/croquete1/ApolloOffice/releases/assets/") for arg in args):
+        assert args[args.index("-H") + 1] == "Accept: application/octet-stream"
+        endpoint = next(arg for arg in args if arg.startswith("repos/croquete1/ApolloOffice/releases/assets/"))
+        asset_id = int(endpoint.rsplit("/", 1)[1])
+        cmd = "asset download " + str(asset_id)
     elif "--method" in args:
         assert args[args.index("--method") + 1] == "PATCH"
         cmd = "release promote"
@@ -86,6 +91,8 @@ elif cmd in ("release read", "release promote"):
         assets[0]["id"] += 100
     if mode == "not-uploaded" and assets:
         assets[0]["state"] = "new"
+    if mode == "wrong-size" and assets:
+        assets[0]["size"] += 1
     if mode == "wrong-promoted-asset" and cmd == "release promote" and assets:
         assets[0]["id"] += 100
     print(json.dumps({"id": 43 if mode == "replaced-release" else 42,
@@ -93,12 +100,25 @@ elif cmd in ("release read", "release promote"):
                       "tag_name": "fork-v0.10.16",
                       "target_commitish": "b" * 40 if mode == "wrong-target" or (mode == "late-target" and count == 2) else "a" * 40,
                       "assets": assets}))
-elif cmd == "release download":
-    dest = pathlib.Path(args[args.index("--dir") + 1])
-    for path in remote.iterdir():
-        shutil.copyfile(path, dest / path.name)
-    if mode == "changed":
-        (dest / "apollo-office-linux-x64").write_bytes(b"changed")
+elif cmd.startswith("asset download "):
+    paths = sorted(remote.iterdir())
+    assert 1 <= asset_id <= len(paths)
+    data = paths[asset_id - 1].read_bytes()
+    if asset_id == 1:
+        if mode == "changed":
+            data = b"x" * len(data)
+        elif mode == "oversized-download":
+            data += b"x"
+        elif mode == "short-download":
+            data = data[:-1]
+        elif mode == "download-json":
+            data = b'{"id":1}'
+        elif mode == "download-failed":
+            sys.stdout.buffer.write(data)
+            sys.exit(7)
+        elif mode == "wrong-asset":
+            data = paths[1].read_bytes()
+    sys.stdout.buffer.write(data)
 else:
     sys.exit(99)
 '''
@@ -139,12 +159,13 @@ class ForkDraftTests(unittest.TestCase):
     def test_complete_verified_draft_promotes(self):
         result, calls = self.publish("ok")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(calls, ["release list", "tag refs", "release create", "release list", "release read", "release download", "release read", "tag refs", "release promote", "tag refs", "release read"])
+        self.assertEqual(calls, ["release list", "tag refs", "release create", "release list", "release read", "asset download 1", "asset download 2", "asset download 3", "release read", "tag refs", "release promote", "tag refs", "release read"])
         self.assertEqual((self.root / "state.json").read_text(), "published")
 
     def test_invalid_remote_never_promotes(self):
         for mode in ("api-fail", "malformed", "omitted", "changed", "wrong-target", "late-target", "not-draft", "existing-tag", "late-tag", "tag-api-fail", "tag-malformed",
-                     "invalid-id", "duplicate-release", "replaced-release", "duplicate-asset", "late-asset", "not-uploaded"):
+                     "invalid-id", "duplicate-release", "replaced-release", "duplicate-asset", "late-asset", "not-uploaded", "wrong-size", "oversized-download", "short-download",
+                     "download-json", "download-failed", "wrong-asset"):
             with self.subTest(mode=mode):
                 result, calls = self.publish(mode)
                 self.assertNotEqual(result.returncode, 0)
@@ -182,3 +203,9 @@ class ForkDraftTests(unittest.TestCase):
         self.assertEqual(calls[-1], "release promote")
         # A failed readback cannot undo a mutation already made remotely.
         self.assertEqual((self.root / "state.json").read_text(), "published")
+
+    def test_size_mismatch_stops_before_asset_download(self):
+        result, calls = self.publish("wrong-size")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse(any(call.startswith("asset download ") for call in calls))
+        self.assertNotIn("release promote", calls)
