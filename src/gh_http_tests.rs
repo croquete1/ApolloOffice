@@ -148,9 +148,21 @@ async fn fixture_counts_unexpected_requests() {
     };
     for (path, method, status) in [
         ("/", Method::GET, StatusCode::NOT_FOUND),
-        ("/repos/other/test/pulls", Method::GET, StatusCode::NOT_FOUND),
-        ("/repos/fixture/test/unknown", Method::GET, StatusCode::NOT_FOUND),
-        ("/repos/fixture/test/pulls/no", Method::GET, StatusCode::NOT_FOUND),
+        (
+            "/repos/other/test/pulls",
+            Method::GET,
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            "/repos/fixture/test/unknown",
+            Method::GET,
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            "/repos/fixture/test/pulls/no",
+            Method::GET,
+            StatusCode::NOT_FOUND,
+        ),
         (
             "/repos/fixture/test/pulls",
             Method::POST,
