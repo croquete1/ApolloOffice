@@ -77,6 +77,7 @@ verify_binaries() {
   [[ "$(git rev-parse HEAD^{tree})" == "$candidate_tree" ]]
   git diff --exit-code HEAD --
 }
+reports=()
 run_pair() {
   local scenario="$1"
   shift
@@ -94,7 +95,7 @@ run_pair() {
       bash "$root/quality/run_isolated_benchmark.sh" "$script" "$candidate_bin" \
       --baseline "$baseline_bin" "${options[@]}" "$@"
   verify_binaries
-  python3 - "$work/$scenario.json" "$scenario" "$baseline" "$candidate" "$baseline_tree" "$candidate_tree" "$baseline_hash" "$candidate_hash" "$version" "$comparison" "${pr_head:-}" <<'PY'
+  python3 - "$work/$scenario.json" "$scenario" "$baseline" "$candidate" "$baseline_tree" "$candidate_tree" "$baseline_hash" "$candidate_hash" "$version" "$comparison" "${pr_head:-}" > "$work/$scenario.validated.json" <<'PY'
 import json
 import platform
 import sys
@@ -126,8 +127,12 @@ report["provenance"] = {
     "baseline_tree": base_tree, "candidate_tree": candidate_tree,
     "rust_version": rust, "machine": platform.machine(), "kernel": platform.release(),
 }
-print(json.dumps(report, indent=2, allow_nan=False))
+encoded = json.dumps(report, indent=2, allow_nan=False)
+if len(encoded.encode("utf-8")) > 4 * 1024 * 1024:
+    raise SystemExit("validated benchmark report exceeds size limit")
+print(encoded)
 PY
+  reports+=("$work/$scenario.validated.json")
 }
 # Small control and populated dashboard + linked historical costs, measured
 # using the same runner, alternating order and identical fixtures.
@@ -142,3 +147,10 @@ if [[ "$comparison" == websocket_pre_merge || "$comparison" == websocket_increme
   run_pair websocket
 fi
 verify_binaries
+# Do not publish a partial batch if a later scenario, the final identity
+# check or cleanup fails. Each staged report is bounded by the reader.
+bundle="$(cat -- "${reports[@]}")"
+cleanup
+trap - EXIT
+printf '%s\n' "$bundle"
+printf 'P4 benchmark batch complete: %s (%s reports)\n' "$comparison" "${#reports[@]}"

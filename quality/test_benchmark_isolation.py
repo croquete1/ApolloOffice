@@ -101,9 +101,12 @@ class BenchmarkIsolationTests(unittest.TestCase):
         wrong_fixture["fixture"]["jobs"] = 99
         wrong_speedup = deepcopy(report)
         wrong_speedup["measurements"]["candidate"]["endpoints"]["/api/state"]["p50_speedup"] = 2
+        expanded = deepcopy(report)
+        expanded["scope"] = "\u00e9" * 750_000
         valid = json.dumps(report)
         cases = (
             (valid, True),
+            (json.dumps(expanded, ensure_ascii=False), False),
             (json.dumps({"measurements": {"baseline": {"sha256": baseline_hash},
                                            "candidate": {"sha256": candidate_hash}}}), False),
             (json.dumps(bad), False),
@@ -159,3 +162,58 @@ class BenchmarkIsolationTests(unittest.TestCase):
                     else:
                         self.assertNotEqual(result.returncode, 0)
                         self.assertFalse(output.exists())
+
+    def test_batch_publication_requires_all_scenarios_identity_and_cleanup(self):
+        source = (ROOT / "quality/benchmark_release_pair.sh").read_text()
+        # Exercise the actual orchestration and redirection, replacing only
+        # expensive external commands and the independently tested reader.
+        tail = source[source.index("reports=()\nrun_pair() {"):]
+        preamble = r'''
+set -euo pipefail
+work="$1"; comparison="$2"; fault="$3"
+root="$work"; baseline_bin=base; candidate_bin=candidate
+baseline=base; candidate=candidate; baseline_tree=base_tree
+candidate_tree=candidate_tree; baseline_hash=base_hash
+candidate_hash=candidate_hash; version=1.100.1
+checks=0
+verify_binaries() {
+  checks=$((checks + 1))
+  if [[ "$fault" == verify && "$checks" == 7 ]]; then return 8; fi
+}
+bash() { :; }
+python3() {
+  printf 'report:%s\n' "$3"
+  if [[ "$fault" == scenario && "$3" == representative ]]; then return 7; fi
+}
+cleanup() {
+  if [[ "$fault" == cleanup ]]; then return 9; fi
+  rm -rf -- "$work"
+}
+trap cleanup EXIT
+'''
+        cases = (
+            ("historical", "none", ["control", "representative"]),
+            ("incremental", "none", ["control", "representative", "dense_queue"]),
+            ("websocket_pre_merge", "none", ["control", "representative", "websocket"]),
+            ("websocket_incremental", "none", ["control", "representative", "websocket"]),
+            ("incremental", "scenario", []),
+            ("incremental", "verify", []),
+            ("incremental", "cleanup", []),
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            for i, (comparison, fault, scenarios) in enumerate(cases):
+                with self.subTest(comparison=comparison, fault=fault):
+                    work = Path(directory) / str(i)
+                    work.mkdir()
+                    result = subprocess.run(
+                        ["bash", "-c", preamble + tail, "_", str(work), comparison, fault],
+                        capture_output=True, text=True, timeout=10)
+                    if scenarios:
+                        self.assertEqual(result.returncode, 0, result.stderr)
+                        self.assertEqual(result.stdout.splitlines(),
+                                         ["report:" + name for name in scenarios]
+                                         + [f"P4 benchmark batch complete: {comparison} ({len(scenarios)} reports)"])
+                        self.assertFalse(work.exists())
+                    else:
+                        self.assertNotEqual(result.returncode, 0)
+                        self.assertEqual(result.stdout, "")
