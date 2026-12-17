@@ -208,6 +208,39 @@ class CiMetricsTests(unittest.TestCase):
         self.assertEqual(second["job_diagnostics"]["windows"]["step_outcomes"], {})
         self.assertEqual(result["first_attempts"]["push"]["completed_not_cancelled"], 1)
 
+    def test_non_success_job_rejects_contradictory_step_timeline(self):
+        for change in ("unfinished", "negative", "before_job", "after_job"):
+            with self.subTest(change=change):
+                record = fixture(outcome="failure")
+                linux = record["jobs"]["jobs"][0]
+                step = linux["steps"][0]
+                step["conclusion"] = "failure"
+                if change == "unfinished":
+                    step.update(status="in_progress", conclusion=None)
+                elif change == "negative":
+                    step["started_at"] = "2026-12-16T09:00:11Z"
+                elif change == "before_job":
+                    step["started_at"] = "2026-12-16T08:59:59Z"
+                else:
+                    step["completed_at"] = "2026-12-16T09:05:01Z"
+                with self.assertRaises(ValueError):
+                    summarize([record])
+
+    def test_non_success_job_preserves_partial_and_pending_observations(self):
+        failed = fixture(1, outcome="failure")
+        pending = fixture(2, outcome=None)
+        pending["run"]["status"] = "in_progress"
+        for record in (failed, pending):
+            step = record["jobs"]["jobs"][0]["steps"][0]
+            step.pop("started_at")
+            step.pop("completed_at")
+        failed["jobs"]["jobs"][0]["steps"][0]["conclusion"] = "failure"
+        pending["jobs"]["jobs"][0]["steps"][0].update(status="in_progress", conclusion=None)
+        result = summarize([failed, pending])
+        self.assertEqual(result["runs"][0]["job_diagnostics"]["ubuntu"]["non_success_steps"],
+                         {COMMON[0]: "failure"})
+        self.assertEqual(result["runs"][1]["job_diagnostics"]["ubuntu"]["step_outcomes"]["pending"], 1)
+
     def test_gate_observations_distinguish_failure_skip_absence_and_missing_inventory(self):
         passed = fixture(1, layout="parallel")
         failed = fixture(2, layout="parallel", outcome="failure")
