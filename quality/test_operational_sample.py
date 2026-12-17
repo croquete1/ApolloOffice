@@ -37,7 +37,15 @@ class SampleTests(unittest.TestCase):
         self.assertEqual(observed["host_telemetry"], {"fresh": 2, "cpu_load_ratio_max": 0.5,
             "memory_free_ratio_min": 0.5, "cpu_samples": 1, "memory_samples": 1})
         self.assertNotIn("secret-host", json.dumps(observed))
-        self.assertIsNone(project({"t": 1, "ops": {}})["host_telemetry"]["fresh"])
+        for inventory in ({}, {"hst": None}, {"hst": []}):
+            unknown = project({"t": 1, "ops": {}, **inventory})["host_telemetry"]
+            self.assertEqual(unknown, dict.fromkeys((
+                "fresh", "cpu_load_ratio_max", "memory_free_ratio_min",
+                "cpu_samples", "memory_samples")))
+        empty = project({"t": 1, "ops": {}, "hst": {}})["host_telemetry"]
+        self.assertEqual(empty, {"fresh": 0, "cpu_load_ratio_max": None,
+                                 "memory_free_ratio_min": None,
+                                 "cpu_samples": 0, "memory_samples": 0})
 
     def test_queue_projection_rejects_contradictory_counts(self):
         def observe(eligible, unassigned, blocked):
