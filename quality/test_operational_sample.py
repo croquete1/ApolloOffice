@@ -47,6 +47,39 @@ class SampleTests(unittest.TestCase):
                                  "memory_free_ratio_min": None,
                                  "cpu_samples": 0, "memory_samples": 0})
 
+    def test_host_metrics_streaming_mixed_large_inventory(self):
+        templates = (
+            {"t": 1, "cpu": 8, "load": 800, "mem": [16, 0]},
+            {"t": 199_000, "cpu": 8, "load": 16, "mem": [16, 8]},
+            {"t": 199_000, "cpu": 8, "load": 0, "mem": [16, 17]},
+            {"t": 199_000, "cpu": True, "load": 99, "mem": [16, 0]},
+        )
+        hosts = {str(i): templates[i % 4] for i in range(10_000)}
+        expected = {"fresh": 7500, "cpu_load_ratio_max": 2.0,
+                    "memory_free_ratio_min": 0.0, "cpu_samples": 5000,
+                    "memory_samples": 5000}
+        for inventory in (hosts, dict(reversed(list(hosts.items())))):
+            state = {"t": 200_000, "ops": {}, "hst": inventory}
+            self.assertEqual(project(state)["host_telemetry"], expected)
+
+    def test_streaming_host_extrema_preserve_first_tied_zero(self):
+        # max/min on the old lists retained the first value even when
+        # numerically equal zeros had different signs.
+        from math import copysign
+        for sign in (-1.0, 1.0):
+            with self.subTest(sign=sign):
+                hosts = {
+                    "first": {"t": 100, "cpu": 4, "load": copysign(0.0, sign),
+                              "mem": [16, copysign(0.0, sign)]},
+                    "second": {"t": 100, "cpu": 8, "load": copysign(0.0, -sign),
+                               "mem": [32, copysign(0.0, -sign)]},
+                }
+                result = project({"t": 100, "ops": {}, "hst": hosts})["host_telemetry"]
+                self.assertEqual(result["cpu_samples"], 2)
+                self.assertEqual(result["memory_samples"], 2)
+                self.assertEqual(copysign(1, result["cpu_load_ratio_max"]), sign)
+                self.assertEqual(copysign(1, result["memory_free_ratio_min"]), sign)
+
     def test_queue_projection_rejects_contradictory_counts(self):
         def observe(eligible, unassigned, blocked):
             return project({"t": 123, "ops": {"waiting": 99, "queue_diagnostics": {
@@ -69,6 +102,39 @@ class SampleTests(unittest.TestCase):
                          "repository_quota": None, "retry_cooldown": None})
         self.assertEqual(observe(2, None, {"budget": 7})["eligible_observed"], 2)
         self.assertEqual(observe(None, 0, {"budget": 1})["blocked"], {"budget": None})
+
+    def test_age_projection_preserves_only_coherent_pairs(self):
+        for known, oldest, unassigned, expected in (
+                (2, 50, 3, (2, 50)), (0, None, 0, (0, None)), (1, 0, 1, (1, 0)),
+                (4, 50, 3, (None, None)), (0, 0, 3, (None, None)),
+                (0, -1, 3, (None, None)), (1, None, 3, (None, None)),
+                (1, False, 3, (None, None)), (True, 50, 3, (None, None)),
+                (None, 50, 3, (None, None)), (1, 50, None, (None, None)),
+                (1, -1, 3, (None, None))):
+            with self.subTest(known=known, oldest=oldest, unassigned=unassigned):
+                observed = project({"t": 123, "ops": {"queue_diagnostics": {
+                    "unassigned_total": unassigned, "job_age_known": known,
+                    "oldest_unassigned_job_age_ms": oldest}}})
+                self.assertEqual((observed["job_age_known"],
+                                  observed["oldest_unassigned_job_age_ms"]), expected)
+                self.assertEqual(observed["unassigned_observed"], unassigned)
+
+    def test_roles_projection_retains_independent_observations(self):
+        observed = project({"t": 123, "ops": {}, "w": {
+            "scout": [], "fixer": {"st": "work", "hold": True},
+            "hunter": {"st": "invalid", "hold": False},
+            "reviewer": {"st": "sleep", "hold": 1},
+            "private": {"st": "work", "hold": True}}})
+        self.assertEqual(observed["roles"]["fixer"], "work")
+        self.assertIs(observed["role_hold"]["fixer"], True)
+        self.assertIsNone(observed["roles"]["hunter"])
+        self.assertIs(observed["role_hold"]["hunter"], False)
+        self.assertEqual(observed["roles"]["reviewer"], "sleep")
+        self.assertIsNone(observed["role_hold"]["reviewer"])
+        self.assertIsNone(observed["roles"]["scout"])
+        self.assertIsNone(observed["role_hold"]["scout"])
+        self.assertNotIn("private", observed["roles"])
+        self.assertNotIn("private", observed["role_hold"])
 
     def test_version_age_and_hold_projection(self):
         state = {"t": 123, "v": "0.10.16", "ops": {"queue_diagnostics": {

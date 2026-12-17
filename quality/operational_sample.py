@@ -76,6 +76,29 @@ def gh_observation(value):
     return {"generation": generation, **counters}
 
 
+def queue_age(queue, unassigned):
+    """Treat the count and maximum as one observation, not independent evidence."""
+    known = count(queue.get("job_age_known"))
+    raw_oldest = queue.get("oldest_unassigned_job_age_ms")
+    oldest = count(raw_oldest)
+    if known is not None and unassigned is not None and known <= unassigned:
+        if known == 0 and raw_oldest is None:
+            return 0, None
+        if known > 0 and oldest is not None:
+            return known, oldest
+    return None, None
+
+
+def project_roles(workers):
+    roles, holds = {}, {}
+    for role in ROLES:
+        worker = obj(workers.get(role))
+        status, hold = worker.get("st"), worker.get("hold")
+        roles[role] = status if status in ("idle", "sleep", "work") else None
+        holds[role] = hold if type(hold) is bool else None
+    return roles, holds
+
+
 def project(state):
     if not isinstance(state, dict) or not isinstance(state.get("ops"), dict) or count(state.get("t")) is None:
         raise ValueError("invalid state envelope")
@@ -85,11 +108,12 @@ def project(state):
     queue = obj(ops.get("queue_diagnostics"))
     eligible, unassigned, blocked = queue_counts(
         queue.get("eligible_total"), queue.get("unassigned_total"), queue.get("blocked_counts"))
-    workers = obj(state.get("w"))
+    age_known, oldest_age = queue_age(queue, unassigned)
+    roles, holds = project_roles(obj(state.get("w")))
     delivery = obj(state.get("delivery"))
     hosts = obj(state.get("hst"))
-    loads, memory = [], []
-    fresh = 0
+    max_load = min_memory = None
+    fresh = cpu_samples = memory_samples = 0
     for host in hosts.values():
         host = obj(host)
         at = count(host.get("t"))
@@ -98,9 +122,15 @@ def project(state):
         fresh += 1
         cpu, load, mem = host.get("cpu"), host.get("load"), host.get("mem")
         if type(cpu) in (int, float) and type(load) in (int, float) and 1 <= cpu <= 1e9 and 0 <= load <= 1e9:
-            loads.append(load / cpu)
+            ratio = load / cpu
+            cpu_samples += 1
+            if max_load is None or ratio > max_load:
+                max_load = ratio
         if isinstance(mem, list) and len(mem) == 2 and all(type(v) in (int, float) and 0 <= v <= 1e15 for v in mem) and 0 < mem[0] and mem[1] <= mem[0]:
-            memory.append(mem[1] / mem[0])
+            ratio = mem[1] / mem[0]
+            memory_samples += 1
+            if min_memory is None or ratio < min_memory:
+                min_memory = ratio
     # Only emit fixed metric names, never job/repository/host names, messages,
     # URLs, provider account data, raw payloads or session credentials.
     return {
@@ -108,21 +138,21 @@ def project(state):
         "daemon_version": version(state.get("v")),
         "gh_cli": gh,
         "gh_pagination": project_pagination(gh_raw.get("pagination"), gh),
-        "job_age_known": count(queue.get("job_age_known")) if unassigned is not None else None,
-        "oldest_unassigned_job_age_ms": count(queue.get("oldest_unassigned_job_age_ms")) if unassigned is not None else None,
+        "job_age_known": age_known,
+        "oldest_unassigned_job_age_ms": oldest_age,
         "waiting": count(ops.get("waiting")),
         "eligible_observed": eligible,
         "unassigned_observed": unassigned,
         "paused": ops.get("paused") if type(ops.get("paused")) is bool else None,
         "blocked": blocked,
-        "roles": {k: obj(workers.get(k)).get("st") if obj(workers.get(k)).get("st") in ("idle", "sleep", "work") else None for k in ROLES},
-        "role_hold": {k: obj(workers.get(k)).get("hold") if type(obj(workers.get(k)).get("hold")) is bool else None for k in ROLES},
+        "roles": roles,
+        "role_hold": holds,
         "delivery": {k: count(delivery.get(k)) for k in ("published_fixes", "open_fixes", "merged_fixes")},
         "done_rolling_24h": count(state.get("done24")),
         "host_telemetry": {"fresh": fresh if isinstance(state.get("hst"), dict) else None,
-            "cpu_load_ratio_max": max(loads, default=None), "memory_free_ratio_min": min(memory, default=None),
-            "cpu_samples": len(loads) if isinstance(state.get("hst"), dict) else None,
-            "memory_samples": len(memory) if isinstance(state.get("hst"), dict) else None},
+            "cpu_load_ratio_max": max_load, "memory_free_ratio_min": min_memory,
+            "cpu_samples": cpu_samples if isinstance(state.get("hst"), dict) else None,
+            "memory_samples": memory_samples if isinstance(state.get("hst"), dict) else None},
     }
 
 
