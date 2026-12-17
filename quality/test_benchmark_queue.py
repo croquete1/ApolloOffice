@@ -13,9 +13,10 @@ from contextlib import closing
 
 from benchmark_queue import (
     DAY, PATHS, ROLES, benchmark, check_live_holds, compare, cpu_ticks, dashboard_fixture,
-    dashboard_ledger, expected_cost_history, expected_dashboard, fixture_controls,
+    COST_BREAKDOWN_KEYS, dashboard_ledger, expected_cost_breakdown, expected_cost_history,
+    expected_dashboard, fixture_controls,
     ledger_fingerprint, request, seed_admission_history, seed_cost_history, seed_dashboard, semantic_cost,
-    semantic_dashboard, semantic_queue, summarize, write_fixture_gh,
+    semantic_dashboard, semantic_queue, summarize, validate_cost_breakdown, write_fixture_gh,
 )
 
 
@@ -274,6 +275,49 @@ class QueueBenchmarkTests(unittest.TestCase):
                 "select count(*) from job_phase_log l join jobs j on l.job=j.id where l.t<>j.t0"
             ).fetchone(), (0,))
 
+    def test_cost_breakdown_checks_every_group_and_receipt(self):
+        expected = expected_cost_breakdown(7, 15, 2)
+        self.assertEqual(expected["stats"][("fixture/r000", "fixer", "fixture")],
+                         {"jobs": 2, "prs": 2, "mg": 2, "cl": 0, "usd": 0.625, "sub": 1})
+        self.assertEqual(expected["stats"][("fixture/r001", "fixer", "fixture")]["usd"], 0.75)
+        self.assertEqual(expected["repos"][("fixture/r000",)],
+                         {"jobs": 2, "usd": 0.375, "val": 0.25})
+        self.assertEqual(expected["repos"][("fixture/r001",)],
+                         {"jobs": 1, "usd": 0.125, "val": 0.125})
+        self.assertEqual(expected["fixer_metrics"][("fixture-0",)]["attempts"], 3)
+        self.assertEqual(expected["fixer_metrics"][("fixture-1",)]["attempts"], 2)
+        self.assertEqual(expected["first_pass_by_repo"][("fixture/r001", "fixture-0")]["samples"], 2)
+        payload = {section: [dict(zip(keys, key)) | values
+                             for key, values in expected[section].items()]
+                   for section, keys in COST_BREAKDOWN_KEYS.items()}
+        for rows in payload.values():
+            rows.reverse()
+        validate_cost_breakdown(payload, expected)
+        for section, keys in COST_BREAKDOWN_KEYS.items():
+            for mutation in ("missing", "empty", "duplicate", "wrong_key", "bool",
+                             "missing_field", "wrong_value"):
+                with self.subTest(section=section, mutation=mutation):
+                    bad = copy.deepcopy(payload)
+                    rows = bad[section]
+                    values = next(iter(expected[section].values()))
+                    field = next(k for k, v in values.items() if type(v) is int)
+                    if mutation == "missing":
+                        del bad[section]
+                    elif mutation == "empty":
+                        bad[section] = []
+                    elif mutation == "duplicate":
+                        rows[-1] = copy.deepcopy(rows[0])
+                    elif mutation == "wrong_key":
+                        rows[0][keys[0]] = "unknown"
+                    elif mutation == "bool":
+                        rows[0][field] = True
+                    elif mutation == "missing_field":
+                        del rows[0][field]
+                    else:
+                        rows[0][field] += 1
+                    with self.assertRaisesRegex(ValueError, "cost breakdown"):
+                        validate_cost_breakdown(bad, expected)
+
     def test_cost_semantics_require_both_cohorts_and_full_cost(self):
         at = 1000 * DAY
 
@@ -296,39 +340,43 @@ class QueueBenchmarkTests(unittest.TestCase):
         payload = {"ops_metrics": {"generated_at": at,
                                   "current": window(at - 30 * DAY, at + 1, 30, 5, 2, 3, 4, 3),
                                   "baseline": window(at - 90 * DAY, at - 30 * DAY, 60, 2, 1, 2, 2, 2)}}
-        before = semantic_cost(payload, 2, expected)
+        breakdown = expected_cost_breakdown(7, 15, 2)
+        for section, keys in COST_BREAKDOWN_KEYS.items():
+            payload[section] = [dict(zip(keys, key)) | values
+                                for key, values in breakdown[section].items()]
+        before = semantic_cost(payload, 2, expected, breakdown)
         shifted = copy.deepcopy(payload)
         shifted["ops_metrics"]["generated_at"] += 17
         for name in ("current", "baseline"):
             shifted["ops_metrics"][name]["from"] += 17
             shifted["ops_metrics"][name]["to"] += 17
-        self.assertEqual(semantic_cost(shifted, 2, expected), before)
+        self.assertEqual(semantic_cost(shifted, 2, expected, breakdown), before)
         shifted["ops_metrics"]["current"]["total"]["cost"]["validated_with_unknown_cost"] = 1
         with self.assertRaises(ValueError):
-            semantic_cost(shifted, 2, expected)
+            semantic_cost(shifted, 2, expected, breakdown)
         shifted = copy.deepcopy(payload)
         shifted["ops_metrics"]["baseline"]["from"] += 1
         with self.assertRaises(ValueError):
-            semantic_cost(shifted, 2, expected)
+            semantic_cost(shifted, 2, expected, breakdown)
         shifted = copy.deepcopy(payload)
         shifted["ops_metrics"]["current"]["total"]["extra_metric"] = 1
-        self.assertNotEqual(semantic_cost(shifted, 2, expected), before)
+        self.assertNotEqual(semantic_cost(shifted, 2, expected, breakdown), before)
         for name in ("current", "baseline"):
             for field in ("paid_usd_per_validated_fix", "subscription_value_usd_per_validated_fix"):
                 shifted = copy.deepcopy(payload)
                 shifted["ops_metrics"][name]["total"]["cost"][field] = 0
                 with self.subTest(window=name, field=field), self.assertRaisesRegex(ValueError, "amount"):
-                    semantic_cost(shifted, 2, expected)
+                    semantic_cost(shifted, 2, expected, breakdown)
             for field, value in (("receipts", 0), ("unknown_receipts", 1),
                                  ("known_paid_usd", 0), ("known_subscription_value_usd", 0)):
                 shifted = copy.deepcopy(payload)
                 shifted["ops_metrics"][name]["consumption_by_repo_model"][0][field] = value
                 with self.subTest(window=name, field=field), self.assertRaises(ValueError):
-                    semantic_cost(shifted, 2, expected)
+                    semantic_cost(shifted, 2, expected, breakdown)
             shifted = copy.deepcopy(payload)
             shifted["ops_metrics"][name]["total"]["first_pass"]["accepted"] = 0
             with self.assertRaises(ValueError):
-                semantic_cost(shifted, 2, expected)
+                semantic_cost(shifted, 2, expected, breakdown)
         with self.assertRaisesRegex(ValueError, "cost history requires"):
             benchmark(None, history=5, include_cost=True)
         with self.assertRaisesRegex(ValueError, "cost history requires"):

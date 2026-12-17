@@ -30,27 +30,26 @@ FORMAT_PATHS = tuple(":(glob)**/" + name for name in (
 def require_plain_attributes(root, tracked):
     if not tracked:
         return
-    # Git's clean/smudge, ident and encoding conversions can hide differences
-    # from git diff. Check both worktree and index attribute sources without
-    # invoking any filter. Ordinary text/EOL conversion remains supported.
-    attributes = (b"filter", b"ident", b"working-tree-encoding")
+    # --all omits genuinely unspecified attributes but reports explicit
+    # assignments, including driver names "unspecified" and "unset".
+    # An explicit unset is ambiguous; reject it conservatively.
+    attributes = {b"filter", b"ident", b"working-tree-encoding"}
     stdin = b"\0".join(sorted(tracked)) + b"\0"
     for extra in ([], ["--cached"]):
         raw = subprocess.run(
-            ["git", "check-attr", *extra, "-z", "--stdin",
-             *(attribute.decode("ascii") for attribute in attributes)],
+            ["git", "check-attr", *extra, "--all", "-z", "--stdin"],
             input=stdin, cwd=root, check=True, capture_output=True,
         ).stdout
         fields = raw.split(b"\0")
-        if fields[-1] != b"" or len(fields) != 3 * len(tracked) * len(attributes) + 1:
+        if fields[-1] != b"" or (len(fields) - 1) % 3:
             raise ValueError("Incomplete formatting attribute inventory")
         seen = set()
         for path, attribute, value in zip(fields[0:-1:3], fields[1:-1:3], fields[2:-1:3]):
             key = (path, attribute)
-            if path not in tracked or attribute not in attributes or key in seen:
+            if path not in tracked or not attribute or key in seen:
                 raise ValueError("Invalid formatting attribute inventory")
             seen.add(key)
-            if value not in (b"unspecified", b"unset"):
+            if attribute in attributes:
                 raise ValueError("Formatting inputs use Git content transformations; review attributes before formatting")
 
 

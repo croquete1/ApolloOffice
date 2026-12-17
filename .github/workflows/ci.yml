@@ -25,8 +25,8 @@ jobs:
         timeout-minutes: 10
         with:
           persist-credentials: false
-          # Full history only for an explicitly opted-in in-repository A/B run.
-          fetch-depth: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && contains(github.event.pull_request.title, '[perf-acceptance]') && '0' || '1' }}
+          # Full history only on the Linux runner executing the opted-in A/B gate.
+          fetch-depth: ${{ runner.os == 'Linux' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && contains(github.event.pull_request.title, '[perf-acceptance]') && '0' || '1' }}
       - name: Confirm exact CI checkout
         timeout-minutes: 2
         shell: bash
