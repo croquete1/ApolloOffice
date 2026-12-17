@@ -27,6 +27,7 @@ class RustfmtPreflightTests(unittest.TestCase):
         self.assertEqual([call.args[0] for call in run.call_args_list], [
             [*self.prefix, "rustc", "--version"],
             [*self.prefix, "cargo", "fmt", "--version"],
+            ["git", "ls-files", "-v", "--stage", "-z", "--", *FORMAT_PATHS],
             [*self.prefix, "cargo", "fmt", "--all", "--", "--check"],
             ["git", "diff", "--check"],
             ["git", "diff", "--cached", "--check"],
@@ -68,11 +69,12 @@ class RustfmtPreflightTests(unittest.TestCase):
         run.side_effect = [
             subprocess.CompletedProcess([], 0, stdout="rustc 1.100.1 (fixture)"),
             subprocess.CompletedProcess([], 0),
+            subprocess.CompletedProcess([], 0, stdout=b""),
             subprocess.CalledProcessError(1, ["cargo", "fmt"]),
         ]
         with self.assertRaises(subprocess.CalledProcessError):
             preflight(self.root)
-        self.assertEqual(run.call_count, 3)
+        self.assertEqual(run.call_count, 4)
 
     def test_partial_stage_refused_and_restage_accepted(self):
         def git(*args):
