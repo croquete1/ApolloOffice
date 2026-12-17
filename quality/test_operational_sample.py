@@ -62,6 +62,24 @@ class SampleTests(unittest.TestCase):
             state = {"t": 200_000, "ops": {}, "hst": inventory}
             self.assertEqual(project(state)["host_telemetry"], expected)
 
+    def test_streaming_host_extrema_preserve_first_tied_zero(self):
+        # max/min on the old lists retained the first value even when
+        # numerically equal zeros had different signs.
+        from math import copysign
+        for sign in (-1.0, 1.0):
+            with self.subTest(sign=sign):
+                hosts = {
+                    "first": {"t": 100, "cpu": 4, "load": copysign(0.0, sign),
+                              "mem": [16, copysign(0.0, sign)]},
+                    "second": {"t": 100, "cpu": 8, "load": copysign(0.0, -sign),
+                               "mem": [32, copysign(0.0, -sign)]},
+                }
+                result = project({"t": 100, "ops": {}, "hst": hosts})["host_telemetry"]
+                self.assertEqual(result["cpu_samples"], 2)
+                self.assertEqual(result["memory_samples"], 2)
+                self.assertEqual(copysign(1, result["cpu_load_ratio_max"]), sign)
+                self.assertEqual(copysign(1, result["memory_free_ratio_min"]), sign)
+
     def test_queue_projection_rejects_contradictory_counts(self):
         def observe(eligible, unassigned, blocked):
             return project({"t": 123, "ops": {"waiting": 99, "queue_diagnostics": {
