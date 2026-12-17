@@ -10,7 +10,7 @@ import sqlite3
 import subprocess
 import sys
 
-from operational_evidence import DigestReader, regular_file, validate_session
+from operational_evidence import MAX_REPORT, DigestReader, regular_file, validate_session
 from operational_freshness import epoch
 from operational_json import loads
 from operational_peer_evidence import reference
@@ -19,7 +19,6 @@ from operational_release_identity import trusted_reference
 from operational_run import DURATION, coverage_checks
 from operational_summary import MAX_LINE, MAX_ROWS, summarize
 
-MAX_REPORT = 1024 * 1024
 CLOCK_SPREAD_MS = 2000
 
 

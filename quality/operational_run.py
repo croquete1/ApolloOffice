@@ -11,7 +11,7 @@ import subprocess
 import sys
 import time
 
-from operational_evidence import DigestReader, regular_file, validate_session
+from operational_evidence import MAX_REPORT, DigestReader, regular_file, validate_session
 from operational_peer_session import resolve_peer
 from operational_sample import collect, read_token
 from operational_summary import MAX_LINE, MAX_ROWS, summarize
@@ -52,6 +52,34 @@ def private_file(path):
     return os.fdopen(fd, "w", encoding="utf-8", newline="\n")
 
 
+def publish_report(directory, report):
+    # The writer must respect the same serialized byte bound as the verifier.
+    encoded = json.dumps(report, allow_nan=False, indent=2) + "\n"
+    if len(encoded.encode("utf-8")) > MAX_REPORT:
+        raise ValueError("report exceeds verification size limit")
+    pending = directory / ".report.pending"
+    final = directory / "report.json"
+    # Acquire the directory descriptor before the final name becomes visible.
+    fd = os.open(directory, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    try:
+        with private_file(pending) as output:
+            output.write(encoded)
+            output.flush()
+            os.fsync(output.fileno())
+        os.replace(pending, final)
+        try:
+            os.fsync(fd)
+        except OSError:
+            # Do not leave a completed report after a known sync failure.
+            # If retraction or its sync fails, propagate the error rather
+            # than claim durability. This is not a crash-proof transaction.
+            final.unlink()
+            os.fsync(fd)
+            raise
+    finally:
+        os.close(fd)
+
+
 def run(directory, port, token, interval, peer):
     # Exclusive directory: never resume/mix sessions or overwrite evidence.
     directory.mkdir(mode=0o700)
@@ -84,18 +112,7 @@ def run(directory, port, token, interval, peer):
     }
     # Publish a report only after the raw evidence is synced and parsed.
     # An interrupted/invalid session retains samples but has no final report.
-    pending = directory / ".report.pending"
-    with private_file(pending) as output:
-        json.dump(report, output, allow_nan=False, indent=2)
-        output.write("\n")
-        output.flush()
-        os.fsync(output.fileno())
-    os.replace(pending, directory / "report.json")
-    fd = os.open(directory, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
-    try:
-        os.fsync(fd)
-    finally:
-        os.close(fd)
+    publish_report(directory, report)
     return 0 if complete else 1
 
 

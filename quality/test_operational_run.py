@@ -1,13 +1,16 @@
 """Exercise the bundle writer with the actual collector envelope and summarizer."""
 import hashlib
 import json
+import os
+import stat
 from pathlib import Path
 import tempfile
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from operational_run import DURATION, run
+from operational_evidence import MAX_REPORT
+from operational_run import DURATION, publish_report, run
 from operational_summary import summarize
 
 
@@ -125,3 +128,33 @@ class BundleTests(unittest.TestCase):
                     self.execute(collect)
                 self.assertEqual((self.directory / "samples.jsonl").read_text(), "invalid\n")
                 self.assertFalse((self.directory / "report.json").exists())
+
+    def test_writer_bound_matches_verifier_after_serialization(self):
+        self.directory.mkdir(mode=0o700)
+        # Escaped Unicode expands to six bytes per character in JSON.
+        report = {"scope": "\u00e9" * (MAX_REPORT // 6 + 1)}
+        with self.assertRaises(ValueError):
+            publish_report(self.directory, report)
+        self.assertFalse((self.directory / "report.json").exists())
+        self.assertFalse((self.directory / ".report.pending").exists())
+        # Exact byte limit includes indentation and terminating newline.
+        overhead = len((json.dumps({"scope": ""}, indent=2) + "\n").encode())
+        publish_report(self.directory, {"scope": "x" * (MAX_REPORT - overhead)})
+        self.assertEqual((self.directory / "report.json").stat().st_size, MAX_REPORT)
+
+    def test_directory_sync_failure_retracts_final_report(self):
+        sync = os.fsync
+        directory_attempts = []
+        def fail_first_directory_sync(fd):
+            if stat.S_ISDIR(os.fstat(fd).st_mode):
+                directory_attempts.append(fd)
+                if len(directory_attempts) == 1:
+                    raise OSError("injected directory sync failure")
+            return sync(fd)
+        with patch("operational_run.os.fsync", side_effect=fail_first_directory_sync):
+            with self.assertRaises(OSError):
+                self.execute()
+        self.assertEqual(len(directory_attempts), 2)
+        self.assertTrue((self.directory / "samples.jsonl").exists())
+        self.assertFalse((self.directory / "report.json").exists())
+        self.assertFalse((self.directory / ".report.pending").exists())
