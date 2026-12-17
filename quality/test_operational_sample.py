@@ -103,6 +103,39 @@ class SampleTests(unittest.TestCase):
         self.assertEqual(observe(2, None, {"budget": 7})["eligible_observed"], 2)
         self.assertEqual(observe(None, 0, {"budget": 1})["blocked"], {"budget": None})
 
+    def test_age_projection_preserves_only_coherent_pairs(self):
+        for known, oldest, unassigned, expected in (
+                (2, 50, 3, (2, 50)), (0, None, 0, (0, None)), (1, 0, 1, (1, 0)),
+                (4, 50, 3, (None, None)), (0, 0, 3, (None, None)),
+                (0, -1, 3, (None, None)), (1, None, 3, (None, None)),
+                (1, False, 3, (None, None)), (True, 50, 3, (None, None)),
+                (None, 50, 3, (None, None)), (1, 50, None, (None, None)),
+                (1, -1, 3, (None, None))):
+            with self.subTest(known=known, oldest=oldest, unassigned=unassigned):
+                observed = project({"t": 123, "ops": {"queue_diagnostics": {
+                    "unassigned_total": unassigned, "job_age_known": known,
+                    "oldest_unassigned_job_age_ms": oldest}}})
+                self.assertEqual((observed["job_age_known"],
+                                  observed["oldest_unassigned_job_age_ms"]), expected)
+                self.assertEqual(observed["unassigned_observed"], unassigned)
+
+    def test_roles_projection_retains_independent_observations(self):
+        observed = project({"t": 123, "ops": {}, "w": {
+            "scout": [], "fixer": {"st": "work", "hold": True},
+            "hunter": {"st": "invalid", "hold": False},
+            "reviewer": {"st": "sleep", "hold": 1},
+            "private": {"st": "work", "hold": True}}})
+        self.assertEqual(observed["roles"]["fixer"], "work")
+        self.assertIs(observed["role_hold"]["fixer"], True)
+        self.assertIsNone(observed["roles"]["hunter"])
+        self.assertIs(observed["role_hold"]["hunter"], False)
+        self.assertEqual(observed["roles"]["reviewer"], "sleep")
+        self.assertIsNone(observed["role_hold"]["reviewer"])
+        self.assertIsNone(observed["roles"]["scout"])
+        self.assertIsNone(observed["role_hold"]["scout"])
+        self.assertNotIn("private", observed["roles"])
+        self.assertNotIn("private", observed["role_hold"])
+
     def test_version_age_and_hold_projection(self):
         state = {"t": 123, "v": "0.10.16", "ops": {"queue_diagnostics": {
             "unassigned_total": 3, "job_age_known": 2, "oldest_unassigned_job_age_ms": 50}},
