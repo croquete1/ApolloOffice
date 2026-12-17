@@ -101,9 +101,12 @@ class BenchmarkIsolationTests(unittest.TestCase):
         wrong_fixture["fixture"]["jobs"] = 99
         wrong_speedup = deepcopy(report)
         wrong_speedup["measurements"]["candidate"]["endpoints"]["/api/state"]["p50_speedup"] = 2
+        expanded = deepcopy(report)
+        expanded["scope"] = "\u00e9" * 750_000
         valid = json.dumps(report)
         cases = (
             (valid, True),
+            (json.dumps(expanded, ensure_ascii=False), False),
             (json.dumps({"measurements": {"baseline": {"sha256": baseline_hash},
                                            "candidate": {"sha256": candidate_hash}}}), False),
             (json.dumps(bad), False),
