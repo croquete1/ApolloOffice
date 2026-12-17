@@ -11,9 +11,11 @@ import subprocess
 import sys
 import time
 
+from operational_counters import GH_COUNTERS, MAX_U64, comparable_delta
 from operational_evidence import MAX_REPORT, DigestReader, regular_file, validate_session
+from operational_freshness import epoch
 from operational_peer_session import resolve_peer
-from operational_sample import collect, read_token
+from operational_sample import AuthenticationLost, collect, gh_observation, read_token, sample
 from operational_summary import MAX_LINE, MAX_ROWS, summarize
 
 DURATION = 86400
@@ -45,6 +47,59 @@ def coverage_checks(summary, elapsed, exit_code, interval):
             and source["age_over_threshold_samples"] == 0
             and source["regressed_source_timestamp_pairs"] == 0,
     }
+
+
+def _preflight_observation(row, observed, interval, peer):
+    """Return bounded, non-sensitive checks and validated counters."""
+    verified = (row.get("peer_evidence") == "accepted_socket_before_request"
+                and row.get("daemon_version") == peer.version)
+    source = row.get("source_time_ms")
+    fresh = (epoch(source) and epoch(observed)
+             and 0 <= observed - source <= 2 * interval * 1000)
+    counters = gh_observation(row.get("gh_cli"))
+    if counters is not None and any(counters[key] == MAX_U64 for key in GH_COUNTERS):
+        counters = None
+    return verified, fresh, counters
+
+
+def preflight(port, token, interval, peer):
+    """Up to two verified reads; no bundle or operational acceptance claim."""
+    if type(interval) is not int or not 10 <= interval <= 3600:
+        raise ValueError("invalid preflight interval")
+    observations = []
+    for index in range(2):
+        if index:
+            time.sleep(10)
+        try:
+            result = sample(port, token, peer=peer)
+        except AuthenticationLost:
+            break
+        if result.get("status") != "ok":
+            break
+        verified, fresh, counters = _preflight_observation(
+            result, time.time_ns() // 1_000_000, interval, peer)
+        observations.append((result, verified, fresh, counters))
+        # A second read cannot repair a failed prerequisite of the first.
+        # Retain separate first-read diagnostics rather than inventing a pair.
+        if index == 0 and not (verified and fresh and counters is not None):
+            break
+    complete = len(observations) == 2
+    checks = {
+        "first_peer_and_version": bool(observations) and observations[0][1],
+        "first_fresh_source_clock": bool(observations) and observations[0][2],
+        "first_cli_counters_usable": bool(observations) and observations[0][3] is not None,
+        "two_successful_reads": complete,
+        "verified_peer_and_version": complete and all(row[1] for row in observations),
+        "fresh_source_clock": complete and all(row[2] for row in observations),
+        "source_clock_progress": complete and all(
+            epoch(row[0].get("source_time_ms")) for row in observations)
+            and observations[1][0]["source_time_ms"] > observations[0][0]["source_time_ms"],
+    }
+    counters = [row[3] for row in observations]
+    checks["comparable_cli_counters"] = (complete and all(row is not None for row in counters)
+        and comparable_delta(counters[0], counters[1], GH_COUNTERS) is not None)
+    return {"scope": "readiness_probe_not_24h_acceptance", "checks": checks,
+            "ready": all(checks.values())}
 
 
 def private_file(path):
@@ -118,7 +173,10 @@ def run(directory, port, token, interval, peer):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--output", type=Path, required=True, help="new directory, never overwritten")
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--output", type=Path, help="new directory, never overwritten")
+    mode.add_argument("--preflight", action="store_true",
+                      help="check up to two verified reads 10 s apart; no bundle or acceptance")
     parser.add_argument("--port", type=int, required=True)
     parser.add_argument("--interval-seconds", type=int, default=60)
     parser.add_argument("--peer-pid", type=int, required=True)
@@ -131,7 +189,7 @@ def main():
     args = parser.parse_args()
     if sys.platform != "linux" or not 1 <= args.port <= 65535 or not 10 <= args.interval_seconds <= 3600:
         parser.error("Linux, port 1..65535 and interval 10..3600 required")
-    if os.path.lexists(args.output):
+    if args.output is not None and os.path.lexists(args.output):
         parser.error("output already exists")
     try:
         peer = resolve_peer(args.peer_pid, args.peer_metadata, args.peer_public_key,
@@ -143,12 +201,17 @@ def main():
     except ValueError as error:
         parser.error(str(error))
     try:
+        if args.preflight:
+            report = preflight(args.port, token, args.interval_seconds, peer)
+            print(json.dumps(report, allow_nan=False))
+            return 0 if report["ready"] else 1
         return run(args.output, args.port, token, args.interval_seconds, peer)
     except KeyboardInterrupt:
         print("collection interrupted; no completed report", file=sys.stderr)
         return 130
     except (OSError, ValueError, RecursionError):
-        print("collection or evidence validation failed; inspect private output", file=sys.stderr)
+        print("preflight failed; no readiness claim" if args.preflight else
+              "collection or evidence validation failed; inspect private output", file=sys.stderr)
         return 2
 
 
