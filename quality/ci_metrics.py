@@ -201,6 +201,27 @@ def observed_completed_duration(job, outcome):
     return duration(job)
 
 
+def validate_observed_job_timeline(job, outcome, steps, observed):
+    """Reject contradictory timestamps without inventing missing observations."""
+    begin = instant(job["started_at"]) if job.get("started_at") is not None else None
+    end = instant(job["completed_at"]) if outcome != "pending" and job.get("completed_at") is not None else None
+    require(begin is None or end is None or begin <= end, "negative job duration")
+    for name, step in steps.items():
+        step_outcome = observed[name]
+        require(outcome == "pending" or step_outcome != "pending",
+                "completed job has unfinished step: " + name)
+        if step_outcome in {"pending", "skipped"}:
+            continue
+        start = instant(step["started_at"]) if step.get("started_at") is not None else None
+        finish = instant(step["completed_at"]) if step.get("completed_at") is not None else None
+        require(start is None or finish is None or start <= finish,
+                "negative step duration: " + name)
+        for point in (start, finish):
+            if point is not None:
+                require((begin is None or begin <= point) and (end is None or point <= end),
+                        "step outside job duration: " + name)
+
+
 def observed_non_success_jobs(jobs):
     """Report observed blockers, not inferred root causes or missing gate passes."""
     diagnostics = {}
@@ -221,6 +242,7 @@ def observed_non_success_jobs(jobs):
             continue
         steps = step_inventory(job)
         observed = {name: outcome_of(step) for name, step in steps.items()}
+        validate_observed_job_timeline(job, outcome, steps, observed)
         if outcome == "success":
             require(all(value in {"success", "skipped"} for value in observed.values()),
                     "contradictory step in successful job")
