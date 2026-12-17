@@ -121,7 +121,8 @@ def project(state):
         "done_rolling_24h": count(state.get("done24")),
         "host_telemetry": {"fresh": fresh if isinstance(state.get("hst"), dict) else None,
             "cpu_load_ratio_max": max(loads, default=None), "memory_free_ratio_min": min(memory, default=None),
-            "cpu_samples": len(loads), "memory_samples": len(memory)},
+            "cpu_samples": len(loads) if isinstance(state.get("hst"), dict) else None,
+            "memory_samples": len(memory) if isinstance(state.get("hst"), dict) else None},
     }
 
 
