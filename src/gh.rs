@@ -1756,15 +1756,17 @@ fn related_pr_matches_batch(
     for (&number, (state, title, body, author)) in inventory {
         let title_matches = matcher.matches(title);
         let body_matches = matcher.matches(body);
-        for (index, issue) in numbers.iter().enumerate() {
-            if title_matches.matched(index) || body_matches.matched(index) {
-                result.get_mut(issue).unwrap().push(Rf {
-                    n: number,
-                    rp: repo.into(),
-                    st: state.clone(),
-                    by: author.clone(),
-                });
-            }
+        // Visit only matched patterns and emit each issue/PR pair once.
+        for index in title_matches
+            .iter()
+            .chain(body_matches.iter().filter(|&i| !title_matches.matched(i)))
+        {
+            result.get_mut(&numbers[index]).unwrap().push(Rf {
+                n: number,
+                rp: repo.into(),
+                st: state.clone(),
+                by: author.clone(),
+            });
         }
     }
     result
@@ -2075,6 +2077,79 @@ async fn overlap_reads_bound_fanout_preserve_cache_age_and_stop_after_failure() 
     assert_eq!(*calls.borrow(), vec![2, 3, 4]);
 }
 
+// Index task tokens by final path component: only those tokens can match
+// a file exactly or at a slash boundary. Borrow from the task text so long
+// paths need neither copies nor a quadratic number of suffix hashes.
+type OverlapPathIndex<'a> = std::collections::HashMap<&'a str, Vec<&'a str>>;
+
+fn overlap_path_index(work: &str) -> OverlapPathIndex<'_> {
+    static RE: std::sync::LazyLock<regex::Regex> =
+        std::sync::LazyLock::new(|| regex::Regex::new(r"[\w./-]+\.\w+").unwrap());
+    let mut index = OverlapPathIndex::new();
+    for token in RE.find_iter(work).map(|m| m.as_str()) {
+        let basename = token.rsplit('/').next().unwrap_or(token);
+        index.entry(basename).or_default().push(token);
+    }
+    index
+}
+
+fn overlap_path_hit(index: &OverlapPathIndex<'_>, path: &str) -> bool {
+    let basename = path.rsplit('/').next().unwrap_or(path);
+    index.get(basename).is_some_and(|tokens| {
+        tokens.iter().any(|token| {
+            *token == path
+                || token
+                    .strip_suffix(path)
+                    .is_some_and(|prefix| prefix.ends_with('/'))
+        })
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn indexed_overlap_paths_preserve_suffix_and_boundary_semantics() {
+    let mut work =
+        "src/a.rs repo/src/a.rs src/other/a.rs xsrc/a.rs a.rs café/é.rs docs/read-me.md".to_string();
+    for i in 0..1500 {
+        work.push_str(&format!(" repo/src/module{}/file{i}.rs", i % 17));
+    }
+    let re = regex::Regex::new(r"[\w./-]+\.\w+").unwrap();
+    let tokens: Vec<_> = re.find_iter(&work).map(|m| m.as_str()).collect();
+    let index = overlap_path_index(&work);
+    let mut paths: Vec<String> = [
+        "a.rs",
+        "src/a.rs",
+        "src/other/a.rs",
+        "other/a.rs",
+        "rc/a.rs",
+        "src/missing/a.rs",
+        "xsrc/a.rs",
+        "café/é.rs",
+        "é.rs",
+        "docs/read-me.md",
+        "read-me.md",
+        "a.rs/",
+        "",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect();
+    paths.extend((0..3000).map(|i| format!("src/module{}/file{i}.rs", i % 17)));
+    for path in &paths {
+        let expected = tokens.iter().any(|token| {
+            *token == path.as_str()
+                || token
+                    .strip_suffix(path.as_str())
+                    .is_some_and(|prefix| prefix.ends_with('/'))
+        });
+        assert_eq!(overlap_path_hit(&index, path), expected, "{path}");
+    }
+    assert!(overlap_path_hit(&index, "src/a.rs"));
+    assert!(!overlap_path_hit(&index, "rc/a.rs"));
+    assert!(!overlap_path_hit(&overlap_path_index("xsrc/a.rs"), "src/a.rs"));
+    assert!(!overlap_path_hit(&overlap_path_index(""), "src/a.rs"));
+}
+
 pub async fn twins(a: &App, r: &str, w: &str) -> Result<(Vec<Value>, Vec<Value>), String> {
     twins_with(
         a,
@@ -2099,8 +2174,7 @@ where
     F: FnMut(Value) -> FF,
     FF: std::future::Future<Output = Result<Vec<Value>, String>>,
 {
-    let re = regex::Regex::new(r"[\w./-]+\.\w+").unwrap();
-    let fs: Vec<String> = re.find_iter(w).map(|m| m.as_str().to_string()).collect();
+    let fs = overlap_path_index(w);
     let endpoint = format!("repos/{r}/pulls?state=open&sort=created&direction=asc&per_page=100");
     let key = format!("overlap_inventory:{r}");
     // Coalesce cold file reads from simultaneous Guard requests for the
@@ -2126,11 +2200,7 @@ where
         );
         let hit = paths.iter().any(|x| {
             let path = x["path"].as_str().unwrap_or("");
-            fs.iter().any(|y| {
-                y == path
-                    || y.strip_suffix(path)
-                        .is_some_and(|prefix| prefix.ends_with('/'))
-            })
+            overlap_path_hit(&fs, path)
         });
         let mut p = identity.clone();
         p["files"] = json!(paths);
