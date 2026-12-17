@@ -2108,8 +2108,8 @@ fn overlap_path_hit(index: &OverlapPathIndex<'_>, path: &str) -> bool {
 #[cfg(test)]
 #[test]
 fn indexed_overlap_paths_preserve_suffix_and_boundary_semantics() {
-    let mut work =
-        "src/a.rs repo/src/a.rs src/other/a.rs xsrc/a.rs a.rs café/é.rs docs/read-me.md".to_string();
+    let mut work = "src/a.rs repo/src/a.rs src/other/a.rs xsrc/a.rs a.rs café/é.rs docs/read-me.md"
+        .to_string();
     for i in 0..1500 {
         work.push_str(&format!(" repo/src/module{}/file{i}.rs", i % 17));
     }
@@ -2146,7 +2146,10 @@ fn indexed_overlap_paths_preserve_suffix_and_boundary_semantics() {
     }
     assert!(overlap_path_hit(&index, "src/a.rs"));
     assert!(!overlap_path_hit(&index, "rc/a.rs"));
-    assert!(!overlap_path_hit(&overlap_path_index("xsrc/a.rs"), "src/a.rs"));
+    assert!(!overlap_path_hit(
+        &overlap_path_index("xsrc/a.rs"),
+        "src/a.rs"
+    ));
     assert!(!overlap_path_hit(&overlap_path_index(""), "src/a.rs"));
 }
 
