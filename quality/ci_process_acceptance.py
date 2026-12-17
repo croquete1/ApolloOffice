@@ -136,6 +136,7 @@ def run_all(root, binary, log_dir, *, execute=run_case):
         results = []
         for name, seconds in lane:
             # An earlier failure must not silently skip another required gate.
+            case_started = time.monotonic()
             try:
                 results.append(execute(root, binary, log_dir, name, seconds))
             except Exception as error:
@@ -148,12 +149,13 @@ def run_all(root, binary, log_dir, *, execute=run_case):
                     # An unavailable diagnostic sink cannot skip later suites.
                     # Replay will independently reject unavailable evidence.
                     pass
-                results.append((name, -1, 0.0, log_path))
+                results.append((name, -1, time.monotonic() - case_started, log_path))
         return results
 
     started = time.monotonic()
     with ThreadPoolExecutor(max_workers=2) as pool:
         lanes = list(pool.map(run_lane, LANES))
+    execution_finished = time.monotonic()
     results = [result for lane in lanes for result in lane]
     expected = [name for lane in LANES for name, _ in lane]
     if [result[0] for result in results] != expected or len(set(expected)) != 7:
@@ -175,8 +177,11 @@ def run_all(root, binary, log_dir, *, execute=run_case):
             print(f"::error::{name} failed (exit={code})", flush=True)
         if code == 0 and evidence_ok:
             passed += 1
+    finished = time.monotonic()
     print(f"CI process acceptance: {passed}/7 passed; "
-          f"wall={time.monotonic() - started:.3f}s; sum={sum(row[2] for row in results):.3f}s",
+          f"wall={finished - started:.3f}s; sum={sum(row[2] for row in results):.3f}s; "
+          f"execution_wall={execution_finished - started:.3f}s; "
+          f"replay_wall={finished - execution_finished:.3f}s",
           flush=True)
     return int(passed != 7)
 

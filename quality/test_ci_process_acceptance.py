@@ -224,6 +224,35 @@ class ProcessAcceptanceTests(unittest.TestCase):
         self.assertIn("6/7 passed", report)
         self.assertIn("exit=124", report)
 
+    def test_launcher_failure_time_and_log_replay_are_accounted_separately(self):
+        clock = threading.local()
+        failed = LANES[0][0][0]
+
+        def now():
+            return getattr(clock, "value", 100.0)
+
+        def execute(root, binary, log_dir, name, seconds):
+            if name == failed:
+                clock.value = now() + 3.25
+                raise OSError("fixture launch error")
+            log = log_dir / (name + ".log")
+            log.write_text(name, encoding="utf-8")
+            return name, 0, 0.1, log
+
+        def replay(log):
+            self.assertTrue(log.is_file())
+            clock.value = now() + 2.0
+
+        with tempfile.TemporaryDirectory() as directory, redirect_stdout(io.StringIO()) as output, \
+                patch("ci_process_acceptance.time.monotonic", side_effect=now), \
+                patch("ci_process_acceptance.replay_log", side_effect=replay):
+            result = run_all(Path(directory), Path("/bin/daemon"), Path(directory), execute=execute)
+            report = output.getvalue()
+        self.assertEqual(result, 1)
+        self.assertIn(f"{failed} (exit=-1, elapsed=3.250s)", report)
+        self.assertIn("6/7 passed; wall=14.000s; sum=3.850s;", report)
+        self.assertIn("execution_wall=0.000s; replay_wall=14.000s", report)
+
     def test_launch_error_does_not_skip_other_gates(self):
         code, report = self.exercise(exception="watcher_inbox_acceptance.py")
         self.assertEqual(code, 1)
