@@ -211,17 +211,32 @@ def measure(clients, updates, port, process, root, semantic, expected):
                 "idle_frames": frames}
 
 
-def aggregate(entries, clients, updates):
+def valid_time(value, *, positive=False):
+    return (type(value) in (int, float) and 0 <= value <= 1e15
+            and (not positive or value > 0))
+
+
+def aggregate(entries, clients, updates, *, rounds):
+    if len(entries) != rounds or not entries:
+        raise ValueError("unbalanced WebSocket rounds")
     first = entries[0]
     for entry in entries:
         if any(entry[key] != first[key] for key in
                ("sha256", "seed_sha256", "ledger_sha256", "fingerprints")):
             raise ValueError("inconsistent binary or fixture evidence")
         obs = entry["websocket"]
-        if len(obs["updates"]) != updates or len(obs["idle_frames"]) != clients:
+        if (len(obs["updates"]) != updates or len(obs["idle_frames"]) != clients
+                or any(type(n) is not int or n < 0 for n in obs["idle_frames"])
+                or not valid_time(obs["idle_cpu_ms"])
+                or not valid_time(obs["idle_wall_ms"], positive=True)
+                or obs["idle_wall_ms"] < 6000):
             raise ValueError("incomplete WebSocket samples")
         for sample in [obs["initial"], *obs["updates"]]:
             if (len(sample["client_ms"]) != clients or len(sample["body_bytes"]) != clients
+                    or not valid_time(sample["wall_ms"], positive=True)
+                    or not valid_time(sample["process_cpu_ms"])
+                    or any(not valid_time(ms, positive=True) or ms > sample["wall_ms"]
+                           for ms in sample["client_ms"])
                     or any(type(size) is not int or not 0 < size <= MAX_BODY
                            for size in sample["body_bytes"])):
                 raise ValueError("incomplete client evidence")
@@ -249,6 +264,7 @@ def benchmark(candidate, baseline, rounds, updates):
     result = {name: {"scenarios": {}} for name in sources}
     day = datetime.now(timezone.utc).date().isoformat()
     at = time.time_ns() // 1_000_000
+    reference = None
     for clients in CLIENT_COUNTS:
         runs = {name: [] for name in sources}
         for index in range(rounds):
@@ -260,7 +276,10 @@ def benchmark(candidate, baseline, rounds, updates):
                     sources[name], jobs=500, history=10000, cost_rows=20000,
                     repos=20, samples=3, day=day, at=at, dashboard_rows=10000,
                     websocket_measure=extra))
-        reference = runs["baseline"][0]
+        # All client counts must use the same seeded workload and HTTP
+        # semantics, not merely agree with their own local A/B counterpart.
+        if reference is None:
+            reference = runs["baseline"][0]
         for name, entries in runs.items():
             if any(entry["seed_sha256"] != reference["seed_sha256"]
                    or entry["fingerprints"] != reference["fingerprints"]
@@ -269,7 +288,7 @@ def benchmark(candidate, baseline, rounds, updates):
             digest = entries[0]["sha256"]
             if result[name].setdefault("sha256", digest) != digest:
                 raise ValueError("binary changed between scenarios")
-            result[name]["scenarios"][str(clients)] = aggregate(entries, clients, updates)
+            result[name]["scenarios"][str(clients)] = aggregate(entries, clients, updates, rounds=rounds)
     return {"scope": "authenticated loopback WebSocket; held workers and synthetic data; "
                      "CPU excludes clients and children; no production or throughput claim",
             "fixture": {"jobs": 500, "history": 10000, "cost_rows": 20000, "repos": 20,
