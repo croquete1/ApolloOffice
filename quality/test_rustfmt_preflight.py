@@ -31,6 +31,7 @@ class RustfmtPreflightTests(unittest.TestCase):
             ["git", "diff", "--check"],
             ["git", "diff", "--cached", "--check"],
             ["git", "diff", "--cached", "--name-only", "--no-renames", "-z", "--", *FORMAT_PATHS],
+            ["git", "ls-files", "-v", "--stage", "-z", "--", *FORMAT_PATHS],
         ])
         self.assertTrue(all(call.kwargs["check"] and call.kwargs["cwd"] == self.root
                             for call in run.call_args_list))
@@ -42,8 +43,10 @@ class RustfmtPreflightTests(unittest.TestCase):
         )
         preflight(self.root, apply=True)
         self.assertEqual(run.call_args_list[2].args[0],
-                         [*self.prefix, "cargo", "fmt", "--all"])
+                         ["git", "ls-files", "-v", "--stage", "-z", "--", *FORMAT_PATHS])
         self.assertEqual(run.call_args_list[3].args[0],
+                         [*self.prefix, "cargo", "fmt", "--all"])
+        self.assertEqual(run.call_args_list[4].args[0],
                          [*self.prefix, "cargo", "fmt", "--all", "--", "--check"])
 
     @patch("rustfmt_preflight.subprocess.run")
@@ -112,6 +115,66 @@ class RustfmtPreflightTests(unittest.TestCase):
         path.write_text("fn main() {}\n", encoding="utf-8")
         git("reset", "-q", "HEAD", "--", "a.rs")
         require_staged_format_snapshot(self.root)
+
+    def test_nested_config_and_hidden_flags_even_without_staged_changes(self):
+        def git(*args):
+            return subprocess.run(
+                ["git", *args], cwd=self.root, check=True, capture_output=True,
+            ).stdout
+
+        git("init", "-q")
+        git("config", "user.email", "test@example.invalid")
+        git("config", "user.name", "test")
+        git("config", "commit.gpgsign", "false")
+        git("config", "core.autocrlf", "false")
+        nested = self.root / "src" / "nested"
+        nested.mkdir(parents=True)
+        module = nested / "mod.rs"
+        module.write_text("pub fn f() {}\n", encoding="utf-8")
+        git("add", ".")
+        git("commit", "-qm", "base")
+        require_staged_format_snapshot(self.root)
+        relative = "src/nested/mod.rs"
+        for flag, clear in (("--assume-unchanged", "--no-assume-unchanged"),
+                            ("--skip-worktree", "--no-skip-worktree")):
+            with self.subTest(flag=flag):
+                git("update-index", flag, relative)
+                self.assertEqual(git("diff", "--cached", "--name-only"), b"")
+                with self.assertRaisesRegex(ValueError, "hidden index flags"):
+                    require_staged_format_snapshot(self.root)
+                git("update-index", clear, relative)
+        config = nested / "rustfmt.toml"
+        (self.root / ".git" / "info" / "exclude").write_text(
+            "src/nested/rustfmt.toml\n", encoding="utf-8")
+        config.write_text("max_width = 60\n", encoding="utf-8")
+        self.assertEqual(git("ls-files", "--others", "--exclude-standard"), b"")
+        with self.assertRaisesRegex(ValueError, "Untracked Rustfmt configuration"):
+            require_staged_format_snapshot(self.root)
+        git("add", "-f", "src/nested/rustfmt.toml")
+        require_staged_format_snapshot(self.root)
+        config.write_text("max_width = 80\n", encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "restage explicitly"):
+            require_staged_format_snapshot(self.root)
+        git("add", "-f", "src/nested/rustfmt.toml")
+        require_staged_format_snapshot(self.root)
+        # Generated, unrelated configurations are not formatter inputs.
+        generated = self.root / "target"
+        generated.mkdir()
+        (generated / "rustfmt.toml").write_text("max_width = 60\n", encoding="utf-8")
+        (self.root / ".git" / "info" / "exclude").write_text(
+            "src/nested/rustfmt.toml\ntarget/\n", encoding="utf-8")
+        require_staged_format_snapshot(self.root)
+
+    @patch("rustfmt_preflight.subprocess.run")
+    def test_apply_refuses_hidden_inputs_before_mutation(self, run):
+        run.side_effect = [
+            subprocess.CompletedProcess([], 0, stdout="rustc 1.100.1 (fixture)"),
+            subprocess.CompletedProcess([], 0),
+            subprocess.CompletedProcess([], 0, stdout=b"h src/main.rs\0"),
+        ]
+        with self.assertRaisesRegex(ValueError, "hidden index flags"):
+            preflight(self.root, apply=True)
+        self.assertEqual(run.call_count, 3)
 
     def test_pin_rejects_channel_or_injection(self):
         for invalid in ("stable", "1.100", "1.100.1\nother", "1.100.1 --help"):
