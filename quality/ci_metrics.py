@@ -201,9 +201,15 @@ def run_identity(run):
 
 def observed_completed_duration(job, outcome):
     """Missing timestamps or unfinished jobs are not zero-duration observations."""
-    if outcome == "pending" or job.get("started_at") is None or job.get("completed_at") is None:
+    start = instant(job["started_at"]) if job.get("started_at") is not None else None
+    if outcome == "pending":
         return None
-    return duration(job)
+    finish = instant(job["completed_at"]) if job.get("completed_at") is not None else None
+    if start is None or finish is None:
+        return None
+    elapsed = (finish - start).total_seconds()
+    require(elapsed >= 0, "negative duration")
+    return elapsed
 
 
 def validate_observed_job_timeline(job, outcome, steps, observed):
@@ -233,19 +239,19 @@ def validate_observed_job_timeline(job, outcome, steps, observed):
     intervals.sort()
     require(all(left[1] <= right[0] for left, right in zip(intervals, intervals[1:])),
             "overlapping observed steps")
-    # Compare only observed bounds; an unknown timestamp is not an invented
-    # zero or a reason to discard a previous known completion.
-    last_finish = None
+    # Every known bound constrains subsequent numbered steps, even when
+    # a previous step has no completion timestamp. Missing values are not
+    # invented and cannot erase a known chronological bound.
+    last_bound = None
     for step in numbered_steps(steps):
         if step["name"] not in observed_times:
             continue
-        start, finish = observed_times[step["name"]]
-        require(last_finish is None or start is None or last_finish <= start,
-                "observed step timestamps contradict numbered order")
-        require(last_finish is None or finish is None or last_finish <= finish,
-                "observed step timestamps contradict numbered order")
-        if finish is not None:
-            last_finish = finish
+        for point in observed_times[step["name"]]:
+            if point is None:
+                continue
+            require(last_bound is None or last_bound <= point,
+                    "observed step timestamps contradict numbered order")
+            last_bound = point
 
 
 def observed_non_success_jobs(jobs):
