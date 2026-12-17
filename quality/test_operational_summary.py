@@ -168,6 +168,29 @@ class SummaryTests(unittest.TestCase):
         self.assertEqual(result["done_rolling_24h"], {"samples": 2, "min": 7, "max": 9})
         self.assertEqual((result["start_gap_s"], result["end_gap_s"]), (10, 20))
 
+    def test_host_metrics_reject_impossible_pairs_and_preserve_known_zero(self):
+        rows = (
+            {"fresh": 1, "cpu_samples": 2, "cpu_load_ratio_max": 99,
+             "memory_samples": 0, "memory_free_ratio_min": 0.5},
+            {"fresh": 0, "cpu_samples": 0, "memory_samples": 0},
+            {"fresh": None, "cpu_samples": 0, "memory_samples": 0},
+            {"fresh": 2, "cpu_samples": 1, "cpu_load_ratio_max": 0,
+             "memory_samples": 1, "memory_free_ratio_min": 0},
+            {"fresh": 1, "cpu_samples": True, "cpu_load_ratio_max": 1,
+             "memory_samples": 1, "memory_free_ratio_min": 2},
+            {"fresh": 3},
+            {"fresh": 2, "cpu_samples": 1, "cpu_load_ratio_max": 1e10,
+             "memory_samples": 1},
+        )
+        result = summarize(stream(*(good(i * 10, host_telemetry=row)
+                                    for i, row in enumerate(rows))), 10, 60)
+        hosts = result["host_telemetry_observations"]
+        self.assertEqual(hosts["fresh"], {"samples": 6, "min": 0, "max": 3})
+        for key in ("cpu_samples", "memory_samples"):
+            self.assertEqual(hosts[key], {"samples": 2, "min": 0, "max": 1})
+        for key in ("cpu_load_ratio_max", "memory_free_ratio_min"):
+            self.assertEqual(hosts[key], {"samples": 1, "min": 0, "max": 0})
+
     def test_version_age_and_manual_hold_observations(self):
         fields = {"paused": False, "eligible_observed": 2, "roles": {"fixer": "idle"},
                   "unassigned_observed": 3}

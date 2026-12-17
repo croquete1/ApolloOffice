@@ -25,6 +25,28 @@ def count(value):
     return type(value) is int and value >= 0
 
 
+def host_observations(value):
+    """Reject contradictory host counts and ratios; preserve known inventory."""
+    if not isinstance(value, dict):
+        return {}
+    fresh = value.get("fresh")
+    if not count(fresh):
+        return {}
+    result = {"fresh": fresh}
+    for key, ratio, maximum in (
+            ("cpu_samples", "cpu_load_ratio_max", 1e9),
+            ("memory_samples", "memory_free_ratio_min", 1)):
+        samples, measured = value.get(key), value.get(ratio)
+        if not count(samples) or samples > fresh:
+            continue
+        if samples == 0 and measured is None:
+            result[key] = 0
+        elif samples > 0 and number(measured) and measured <= maximum:
+            result[key] = samples
+            result[ratio] = measured
+    return result
+
+
 def observed_range(values):
     return {"samples": len(values), "min": min(values, default=None),
             "max": max(values, default=None)}
@@ -163,21 +185,15 @@ def summarize(stream, interval, duration, *, expected_commit=None, expected_dige
             waiting.append(queue)
         if count(ready):
             eligible.append(ready)
-        for field, targets in (("blocked", block_values), ("delivery", delivery_values),
-                               ("host_telemetry", hosts)):
-            observed = blocked if field == "blocked" else item.get(field)
+        for observed, targets in ((blocked, block_values), (item.get("delivery"), delivery_values)):
             if not isinstance(observed, dict):
                 continue
             for key, values in targets.items():
                 value = observed.get(key)
-                if key == "memory_free_ratio_min":
-                    valid = number(value) and value <= 1
-                elif key == "cpu_load_ratio_max":
-                    valid = number(value)
-                else:
-                    valid = count(value)
-                if valid:
+                if count(value):
                     values.append(value)
+        for key, value in host_observations(item.get("host_telemetry")).items():
+            hosts[key].append(value)
         done = item.get("done_rolling_24h")
         if count(done):
             done_rolling.append(done)
