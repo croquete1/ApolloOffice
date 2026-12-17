@@ -47,6 +47,21 @@ class SampleTests(unittest.TestCase):
                                  "memory_free_ratio_min": None,
                                  "cpu_samples": 0, "memory_samples": 0})
 
+    def test_host_metrics_streaming_mixed_large_inventory(self):
+        templates = (
+            {"t": 1, "cpu": 8, "load": 800, "mem": [16, 0]},
+            {"t": 199_000, "cpu": 8, "load": 16, "mem": [16, 8]},
+            {"t": 199_000, "cpu": 8, "load": 0, "mem": [16, 17]},
+            {"t": 199_000, "cpu": True, "load": 99, "mem": [16, 0]},
+        )
+        hosts = {str(i): templates[i % 4] for i in range(10_000)}
+        expected = {"fresh": 7500, "cpu_load_ratio_max": 2.0,
+                    "memory_free_ratio_min": 0.0, "cpu_samples": 5000,
+                    "memory_samples": 5000}
+        for inventory in (hosts, dict(reversed(list(hosts.items())))):
+            state = {"t": 200_000, "ops": {}, "hst": inventory}
+            self.assertEqual(project(state)["host_telemetry"], expected)
+
     def test_queue_projection_rejects_contradictory_counts(self):
         def observe(eligible, unassigned, blocked):
             return project({"t": 123, "ops": {"waiting": 99, "queue_diagnostics": {

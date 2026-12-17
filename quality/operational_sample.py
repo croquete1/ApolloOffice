@@ -88,8 +88,8 @@ def project(state):
     workers = obj(state.get("w"))
     delivery = obj(state.get("delivery"))
     hosts = obj(state.get("hst"))
-    loads, memory = [], []
-    fresh = 0
+    max_load = min_memory = None
+    fresh = cpu_samples = memory_samples = 0
     for host in hosts.values():
         host = obj(host)
         at = count(host.get("t"))
@@ -98,9 +98,15 @@ def project(state):
         fresh += 1
         cpu, load, mem = host.get("cpu"), host.get("load"), host.get("mem")
         if type(cpu) in (int, float) and type(load) in (int, float) and 1 <= cpu <= 1e9 and 0 <= load <= 1e9:
-            loads.append(load / cpu)
+            ratio = load / cpu
+            cpu_samples += 1
+            if max_load is None or ratio > max_load:
+                max_load = ratio
         if isinstance(mem, list) and len(mem) == 2 and all(type(v) in (int, float) and 0 <= v <= 1e15 for v in mem) and 0 < mem[0] and mem[1] <= mem[0]:
-            memory.append(mem[1] / mem[0])
+            ratio = mem[1] / mem[0]
+            memory_samples += 1
+            if min_memory is None or ratio < min_memory:
+                min_memory = ratio
     # Only emit fixed metric names, never job/repository/host names, messages,
     # URLs, provider account data, raw payloads or session credentials.
     return {
@@ -120,9 +126,9 @@ def project(state):
         "delivery": {k: count(delivery.get(k)) for k in ("published_fixes", "open_fixes", "merged_fixes")},
         "done_rolling_24h": count(state.get("done24")),
         "host_telemetry": {"fresh": fresh if isinstance(state.get("hst"), dict) else None,
-            "cpu_load_ratio_max": max(loads, default=None), "memory_free_ratio_min": min(memory, default=None),
-            "cpu_samples": len(loads) if isinstance(state.get("hst"), dict) else None,
-            "memory_samples": len(memory) if isinstance(state.get("hst"), dict) else None},
+            "cpu_load_ratio_max": max_load, "memory_free_ratio_min": min_memory,
+            "cpu_samples": cpu_samples if isinstance(state.get("hst"), dict) else None,
+            "memory_samples": memory_samples if isinstance(state.get("hst"), dict) else None},
     }
 
 
