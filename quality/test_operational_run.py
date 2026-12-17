@@ -31,7 +31,7 @@ class PreflightTests(unittest.TestCase):
         self.second = copy.deepcopy(self.first)
         self.second["source_time_ms"] += 10000
 
-    def execute(self, first, second, *, ready):
+    def execute(self, first, second, *, ready, reads=None):
         with (patch("operational_run.sample", side_effect=[first, second]) as read,
               patch("operational_run.time.sleep") as sleep,
               patch("operational_run.time.time_ns",
@@ -41,8 +41,9 @@ class PreflightTests(unittest.TestCase):
         self.assertEqual(report["scope"], "readiness_probe_not_24h_acceptance")
         self.assertNotIn("fixture-secret", json.dumps(report))
         first_ok = isinstance(first, dict) and first.get("status") == "ok"
-        self.assertEqual(read.call_count, 2 if first_ok else 1)
-        if first_ok:
+        expected_reads = (2 if first_ok else 1) if reads is None else reads
+        self.assertEqual(read.call_count, expected_reads)
+        if expected_reads == 2:
             sleep.assert_called_once_with(10)
         else:
             sleep.assert_not_called()
@@ -59,6 +60,26 @@ class PreflightTests(unittest.TestCase):
                 ("gh_cli", self.second["gh_cli"] | {"attempts": MAX_U64})):
             with self.subTest(key=key, value=value):
                 self.execute(self.first, self.second | {key: value}, ready=False)
+
+    def test_preflight_skips_definitively_invalid_first_observation(self):
+        for key, value, diagnostic in (
+                ("daemon_version", "0.10.15", "first_peer_and_version"),
+                ("peer_evidence", "unverified", "first_peer_and_version"),
+                ("source_time_ms", self.at - 120001, "first_fresh_source_clock"),
+                ("source_time_ms", self.at + 1, "first_fresh_source_clock"),
+                ("source_time_ms", True, "first_fresh_source_clock"),
+                ("gh_cli", None, "first_cli_counters_usable"),
+                ("gh_cli", self.first["gh_cli"] | {"attempts": MAX_U64},
+                 "first_cli_counters_usable")):
+            with self.subTest(key=key, value=value):
+                report = self.execute(self.first | {key: value}, self.second,
+                                      ready=False, reads=1)
+                self.assertIs(report["checks"][diagnostic], False)
+                for pair_check in ("two_successful_reads", "verified_peer_and_version",
+                                   "fresh_source_clock", "source_clock_progress",
+                                   "comparable_cli_counters"):
+                    self.assertIs(report["checks"][pair_check], False)
+                self.assertTrue(all(type(v) is bool for v in report["checks"].values()))
 
     def test_preflight_stops_after_first_failed_read(self):
         for first, second in (

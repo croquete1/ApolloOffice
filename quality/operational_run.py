@@ -11,7 +11,7 @@ import subprocess
 import sys
 import time
 
-from operational_counters import GH_COUNTERS, comparable_delta
+from operational_counters import GH_COUNTERS, MAX_U64, comparable_delta
 from operational_evidence import MAX_REPORT, DigestReader, regular_file, validate_session
 from operational_freshness import epoch
 from operational_peer_session import resolve_peer
@@ -49,8 +49,21 @@ def coverage_checks(summary, elapsed, exit_code, interval):
     }
 
 
+def _preflight_observation(row, observed, interval, peer):
+    """Return bounded, non-sensitive checks and validated counters."""
+    verified = (row.get("peer_evidence") == "accepted_socket_before_request"
+                and row.get("daemon_version") == peer.version)
+    source = row.get("source_time_ms")
+    fresh = (epoch(source) and epoch(observed)
+             and 0 <= observed - source <= 2 * interval * 1000)
+    counters = gh_observation(row.get("gh_cli"))
+    if counters is not None and any(counters[key] == MAX_U64 for key in GH_COUNTERS):
+        counters = None
+    return verified, fresh, counters
+
+
 def preflight(port, token, interval, peer):
-    """Two bounded, verified reads; no bundle or operational acceptance claim."""
+    """Up to two verified reads; no bundle or operational acceptance claim."""
     if type(interval) is not int or not 10 <= interval <= 3600:
         raise ValueError("invalid preflight interval")
     observations = []
@@ -63,22 +76,26 @@ def preflight(port, token, interval, peer):
             break
         if result.get("status") != "ok":
             break
-        observations.append((result, time.time_ns() // 1_000_000))
+        verified, fresh, counters = _preflight_observation(
+            result, time.time_ns() // 1_000_000, interval, peer)
+        observations.append((result, verified, fresh, counters))
+        # A second read cannot repair a failed prerequisite of the first.
+        # Retain separate first-read diagnostics rather than inventing a pair.
+        if index == 0 and not (verified and fresh and counters is not None):
+            break
     complete = len(observations) == 2
     checks = {
+        "first_peer_and_version": bool(observations) and observations[0][1],
+        "first_fresh_source_clock": bool(observations) and observations[0][2],
+        "first_cli_counters_usable": bool(observations) and observations[0][3] is not None,
         "two_successful_reads": complete,
-        "verified_peer_and_version": complete and all(
-            row.get("peer_evidence") == "accepted_socket_before_request"
-            and row.get("daemon_version") == peer.version for row, _ in observations),
-        "fresh_source_clock": complete and all(
-            epoch(row.get("source_time_ms")) and epoch(observed)
-            and 0 <= observed - row["source_time_ms"] <= 2 * interval * 1000
-            for row, observed in observations),
+        "verified_peer_and_version": complete and all(row[1] for row in observations),
+        "fresh_source_clock": complete and all(row[2] for row in observations),
         "source_clock_progress": complete and all(
-            epoch(row.get("source_time_ms")) for row, _ in observations)
+            epoch(row[0].get("source_time_ms")) for row in observations)
             and observations[1][0]["source_time_ms"] > observations[0][0]["source_time_ms"],
     }
-    counters = [gh_observation(row.get("gh_cli")) for row, _ in observations]
+    counters = [row[3] for row in observations]
     checks["comparable_cli_counters"] = (complete and all(row is not None for row in counters)
         and comparable_delta(counters[0], counters[1], GH_COUNTERS) is not None)
     return {"scope": "readiness_probe_not_24h_acceptance", "checks": checks,
@@ -159,7 +176,7 @@ def main():
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--output", type=Path, help="new directory, never overwritten")
     mode.add_argument("--preflight", action="store_true",
-                      help="check two verified reads 10 s apart; no bundle or acceptance")
+                      help="check up to two verified reads 10 s apart; no bundle or acceptance")
     parser.add_argument("--port", type=int, required=True)
     parser.add_argument("--interval-seconds", type=int, default=60)
     parser.add_argument("--peer-pid", type=int, required=True)
