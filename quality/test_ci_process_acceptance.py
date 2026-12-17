@@ -1,6 +1,7 @@
 """CI orchestration regression tests without privileges or a daemon."""
 from contextlib import redirect_stdout
 import io
+import subprocess
 import sys
 from pathlib import Path
 import tempfile
@@ -154,7 +155,7 @@ class ProcessAcceptanceTests(unittest.TestCase):
                 if name == exception:
                     raise OSError("fixture launch error")
                 log = log_dir / (name + ".log")
-                log.write_text(name, encoding="utf-8")
+                log.write_text(f"APOLLO_CI_PROCESS_COMPLETE {name}\n", encoding="utf-8")
                 return name, 124 if name == failure else 0, 0.1, log
             finally:
                 with lock:
@@ -182,7 +183,7 @@ class ProcessAcceptanceTests(unittest.TestCase):
                 # A directory at the log path makes both append and replay fail.
                 log.mkdir()
                 raise OSError("fixture launch error")
-            log.write_text(name, encoding="utf-8")
+            log.write_text(f"APOLLO_CI_PROCESS_COMPLETE {name}\n", encoding="utf-8")
             return name, 0, 0.1, log
 
         with tempfile.TemporaryDirectory() as directory, redirect_stdout(io.StringIO()) as output:
@@ -201,7 +202,7 @@ class ProcessAcceptanceTests(unittest.TestCase):
         def execute(root, binary, log_dir, name, seconds):
             log = log_dir / (name + ".log")
             if name != missing:
-                log.write_text(name, encoding="utf-8")
+                log.write_text(f"APOLLO_CI_PROCESS_COMPLETE {name}\n", encoding="utf-8")
             return name, 0, 0.1, log
 
         with tempfile.TemporaryDirectory() as directory, redirect_stdout(io.StringIO()) as output:
@@ -213,6 +214,84 @@ class ProcessAcceptanceTests(unittest.TestCase):
         self.assertIn(f"{missing} log evidence unavailable", report)
         self.assertIn("6/7 passed", report)
 
+    def test_replaced_or_oversized_success_receipt_fails_at_replay(self):
+        target = LANES[0][0][0]
+        next_suite = LANES[0][1][0]
+        marker = f"APOLLO_CI_PROCESS_COMPLETE {target}\n".encode()
+        for replacement in (b"truncated\n", marker + marker, marker.rstrip(b"\n"),
+                            b"x" * (MAX_LOG_BYTES + 1)):
+            with self.subTest(replacement_size=len(replacement)):
+                def execute(root, binary, log_dir, name, seconds):
+                    log = log_dir / (name + ".log")
+                    log.write_text(f"APOLLO_CI_PROCESS_COMPLETE {name}\n", encoding="utf-8")
+                    if name == next_suite:
+                        (log_dir / (target + ".log")).write_bytes(replacement)
+                    return name, 0, 0.1, log
+
+                with tempfile.TemporaryDirectory() as directory, redirect_stdout(io.StringIO()) as output:
+                    result = run_all(Path(directory), Path("/bin/daemon"), Path(directory), execute=execute)
+                    report = output.getvalue()
+                self.assertEqual(result, 1)
+                self.assertIn(f"{target} log evidence unavailable or invalid", report)
+                self.assertIn("6/7 passed", report)
+                self.assertEqual(report.count("::endgroup::"), 7)
+
+    def test_special_log_paths_fail_without_blocking_or_following_links(self):
+        # A subprocess watchdog also bounds the regression if any open path
+        # accidentally returns to blocking FIFO I/O.
+        script = r"""
+import os
+from pathlib import Path
+import tempfile
+from ci_process_acceptance import LANES, open_regular_log, run_all
+
+target, next_suite = (name for name, _ in LANES[0][:2])
+with tempfile.TemporaryDirectory() as directory:
+    root = Path(directory)
+    outside = root / "ordinary"
+    outside.write_bytes(b"untouched")
+    fifo = root / "fifo"
+    os.mkfifo(fifo)
+    link = root / "link"
+    link.symlink_to(outside)
+    for path in (fifo, link):
+        for mode in ("rb", "wb", "ab"):
+            try:
+                with open_regular_log(path, mode):
+                    raise AssertionError("special path was accepted")
+            except OSError:
+                pass
+    assert outside.read_bytes() == b"untouched"
+    with open_regular_log(outside, "wb") as log:
+        log.write(b"positive")
+    with open_regular_log(outside, "ab") as log:
+        log.write(b" control")
+    with open_regular_log(outside, "rb") as log:
+        assert log.read() == b"positive control"
+
+    def execute(root, binary, log_dir, name, seconds):
+        path = log_dir / (name + ".log")
+        if name == target:
+            os.mkfifo(path)
+            raise OSError("fixture launch error")
+        path.write_text(f"APOLLO_CI_PROCESS_COMPLETE {name}\n")
+        if name == next_suite:
+            path.unlink()
+            path.symlink_to(outside)
+        return name, 0, 0.1, path
+
+    assert run_all(root, root / "binary", root, execute=execute) == 1
+    assert outside.read_bytes() == b"positive control"
+"""
+        result = subprocess.run(
+            [sys.executable, "-c", script],
+            cwd=Path(__file__).resolve().parent,
+            capture_output=True, text=True, timeout=10,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("5/7 passed", result.stdout)
+        self.assertEqual(result.stdout.count("::endgroup::"), 7)
+
     def test_all_gates_run_in_two_lanes(self):
         code, report = self.exercise()
         self.assertEqual(code, 0)
@@ -223,6 +302,36 @@ class ProcessAcceptanceTests(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("6/7 passed", report)
         self.assertIn("exit=124", report)
+
+    def test_launcher_failure_time_and_log_replay_are_accounted_separately(self):
+        clock = threading.local()
+        failed = LANES[0][0][0]
+
+        def now():
+            return getattr(clock, "value", 100.0)
+
+        def execute(root, binary, log_dir, name, seconds):
+            if name == failed:
+                clock.value = now() + 3.25
+                raise OSError("fixture launch error")
+            log = log_dir / (name + ".log")
+            log.write_text(f"APOLLO_CI_PROCESS_COMPLETE {name}\n", encoding="utf-8")
+            return name, 0, 0.1, log
+
+        def replay(log, *, expected_name=None):
+            self.assertTrue(log.is_file())
+            clock.value = now() + 2.0
+            return True
+
+        with tempfile.TemporaryDirectory() as directory, redirect_stdout(io.StringIO()) as output, \
+                patch("ci_process_acceptance.time.monotonic", side_effect=now), \
+                patch("ci_process_acceptance.replay_log", side_effect=replay):
+            result = run_all(Path(directory), Path("/bin/daemon"), Path(directory), execute=execute)
+            report = output.getvalue()
+        self.assertEqual(result, 1)
+        self.assertIn(f"{failed} (exit=-1, elapsed=3.250s)", report)
+        self.assertIn("6/7 passed; wall=14.000s; sum=3.850s;", report)
+        self.assertIn("execution_wall=0.000s; replay_wall=14.000s", report)
 
     def test_launch_error_does_not_skip_other_gates(self):
         code, report = self.exercise(exception="watcher_inbox_acceptance.py")
