@@ -115,6 +115,10 @@ if (set(measured) != {"baseline", "candidate"}
         or measured["baseline"]["sha256"] != base_hash
         or measured["candidate"]["sha256"] != candidate_hash):
     raise SystemExit("measured executable identity mismatch")
+# Bind the declared workload and aggregate sample inventory to the selected
+# scenario, not merely the identities of the two executables.
+from quality.benchmark_report import validate_report
+validate_report(report, scenario)
 report["provenance"] = {
     "scenario": scenario, "comparison": comparison,
     "baseline_commit": base, "candidate_checkout_commit": candidate,

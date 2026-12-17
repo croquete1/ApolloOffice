@@ -73,11 +73,43 @@ class BenchmarkIsolationTests(unittest.TestCase):
         source = (ROOT / "quality/benchmark_release_pair.sh").read_text()
         reader = source.split("<<'PY'\n", 1)[1].split("\nPY\n", 1)[0]
         baseline_hash, candidate_hash = "a" * 64, "b" * 64
-        report = {"measurements": {"baseline": {"sha256": baseline_hash},
-                                   "candidate": {"sha256": candidate_hash}}}
+        from quality.benchmark_report import validate_report
+        from copy import deepcopy
+        stat = {"samples": 14, "p50": 1, "p95": 2}
+        endpoints = {path: {metric: dict(stat) for metric in
+                            ("wall_ms", "process_cpu_ms", "body_bytes")}
+                     for path in ("/api/queue", "/api/state", "/api/cost")}
+        memory = [{"rss_kib": 1, "peak_rss_kib": 2}] * 2
+        report = {"fixture": {"jobs": 100, "history": 1000, "cost_rows": 1000,
+                              "repos": 10, "samples_per_endpoint": 7, "rounds": 2,
+                              "include_cost": True, "dashboard_rows_per_inventory": 80,
+                              "admission_history": False},
+                  "scope": "synthetic fixture",
+                  "measurements": {
+                      name: {"sha256": digest, "runs": 2, "seed_sha256": "d" * 64,
+                             "ledger_sha256": "e" * 64, "memory_kib": memory,
+                             "endpoints": deepcopy(endpoints)}
+                      for name, digest in (("baseline", baseline_hash), ("candidate", candidate_hash))}}
+        for endpoint in report["measurements"]["candidate"]["endpoints"].values():
+            endpoint["p50_speedup"] = 1.0
+        validate_report(report, "control")
+        bad = deepcopy(report)
+        del bad["measurements"]["candidate"]["endpoints"]["/api/state"]
+        wrong_count = deepcopy(report)
+        wrong_count["measurements"]["baseline"]["endpoints"]["/api/queue"]["wall_ms"]["samples"] = 13
+        wrong_fixture = deepcopy(report)
+        wrong_fixture["fixture"]["jobs"] = 99
+        wrong_speedup = deepcopy(report)
+        wrong_speedup["measurements"]["candidate"]["endpoints"]["/api/state"]["p50_speedup"] = 2
         valid = json.dumps(report)
         cases = (
             (valid, True),
+            (json.dumps({"measurements": {"baseline": {"sha256": baseline_hash},
+                                           "candidate": {"sha256": candidate_hash}}}), False),
+            (json.dumps(bad), False),
+            (json.dumps(wrong_count), False),
+            (json.dumps(wrong_fixture), False),
+            (json.dumps(wrong_speedup), False),
             (valid[:-1] + ', "provenance": {"x": NaN}}', False),
             (valid[:-1] + ', "provenance": {}}', False),
             (valid[:-1] + ', "x": Infinity}', False),
