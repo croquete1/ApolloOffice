@@ -268,7 +268,76 @@ def expected_cost_history(history, cost_rows):
     return expected
 
 
-def semantic_cost(payload, jobs, expected):
+COST_BREAKDOWN_KEYS = {
+    "stats": ("repo", "w", "md"), "repos": ("repo",),
+    "fixer_metrics": ("model",), "first_pass_by_repo": ("repo", "model"),
+}
+
+
+def expected_cost_breakdown(history, cost_rows, repos):
+    """Independent per-group expectations from the seeded job and receipt schedule."""
+    expected = {section: {} for section in COST_BREAKDOWN_KEYS}
+    for i in range(history):
+        group, age = history_group(i)
+        if age > 90:
+            continue
+        repo, model = f"fixture/r{group % repos:03}", f"fixture-{i % 2}"
+        stats = expected["stats"].setdefault((repo, "fixer", "fixture"), {
+            "jobs": 0, "prs": 0, "mg": 0, "cl": 0, "usd": 0.0, "sub": 0})
+        for field in ("jobs", "prs", "mg"):
+            stats[field] += 1
+        fixer = expected["fixer_metrics"].setdefault((model,), {
+            "attempts": 0, "accepted": 0, "first_pass": 0, "escalated": 0,
+            "verification_failures": 0, "ci_failures": 0, "review_rejections": 0,
+            "avg_ms": 1.0})
+        for field in ("attempts", "accepted", "first_pass"):
+            fixer[field] += 1
+        first = expected["first_pass_by_repo"].setdefault((repo, model), {
+            "samples": 0, "accepted": 0, "avg_ms": 1.0})
+        first["samples"] += 1
+        first["accepted"] += 1
+        if age <= 30:
+            expected["repos"].setdefault((repo,), {"jobs": 0, "usd": None, "val": None})["jobs"] += 1
+    for i in range(cost_rows):
+        group, age = history_group(i % history)
+        if age > 90:
+            continue
+        repo = f"fixture/r{group % repos:03}"
+        stats = expected["stats"][(repo, "fixer", "fixture")]
+        stats["usd"] += 0.125
+        stats["sub"] = max(stats["sub"], i % 2)
+        if age <= 30:
+            row = expected["repos"][(repo,)]
+            field = "val" if i % 2 else "usd"
+            row[field] = (row[field] or 0.0) + 0.125
+    return expected
+
+
+def validate_cost_breakdown(payload, expected):
+    """Verify complete group inventory and exact fixture values, not display order."""
+    for section, keys in COST_BREAKDOWN_KEYS.items():
+        rows = payload.get(section)
+        groups = expected[section]
+        if not isinstance(rows, list) or len(rows) != len(groups):
+            raise ValueError(f"cost breakdown inventory mismatch: {section}")
+        seen = set()
+        for row in rows:
+            if not isinstance(row, dict) or any(type(row.get(k)) is not str for k in keys):
+                raise ValueError(f"cost breakdown group mismatch: {section}")
+            key = tuple(row[k] for k in keys)
+            if key not in groups or key in seen:
+                raise ValueError(f"cost breakdown group mismatch: {section}")
+            seen.add(key)
+            for field, want in groups[key].items():
+                got = row.get(field)
+                valid_type = (type(got) in (int, float) if type(want) is float
+                              else type(got) is type(want))
+                if field not in row or not valid_type or got != want:
+                    raise ValueError(f"cost breakdown value mismatch: {section}.{field}")
+
+
+def semantic_cost(payload, jobs, expected, breakdown):
+    validate_cost_breakdown(payload, breakdown)
     metrics = dict(payload["ops_metrics"])
     generated = metrics.pop("generated_at")
     for name, age, days in (("current", 1, 30), ("baseline", 40, 60)):
@@ -395,12 +464,13 @@ def run_fixture(source, *, jobs, history, cost_rows, repos, samples, day, at,
                 admission_history=False):
     paths = (*PATHS, COST_PATH) if include_cost else PATHS
     expected_costs = expected_cost_history(history, cost_rows) if include_cost else None
+    breakdown = expected_cost_breakdown(history, cost_rows, repos) if include_cost else None
     groups = dashboard_fixture(dashboard_rows, repos, at)
     expected_dash = expected_dashboard(groups) if groups else None
 
     def semantic(path, payload):
         if path == COST_PATH:
-            return semantic_cost(payload, jobs, expected_costs)
+            return semantic_cost(payload, jobs, expected_costs, breakdown)
         signature = semantic_queue(path, payload, jobs)
         if path == "/api/state":
             check_live_holds(payload)
