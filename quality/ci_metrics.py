@@ -129,8 +129,8 @@ def step_inventory(job):
     return steps
 
 
-def numbered_step_order(steps):
-    """Distinguish observed execution order from historical unnumbered exports."""
+def numbered_steps(steps):
+    """Validate numbering without requiring timestamps in partial exports."""
     numbered = [step for step in steps.values() if "number" in step]
     if not numbered:
         return ()
@@ -138,7 +138,12 @@ def numbered_step_order(steps):
     numbers = [step["number"] for step in numbered]
     require(all(type(n) is int and n > 0 for n in numbers)
             and len(set(numbers)) == len(numbers), "invalid or duplicate step number")
-    ordered = sorted(numbered, key=lambda step: step["number"])
+    return sorted(numbered, key=lambda step: step["number"])
+
+
+def numbered_step_order(steps):
+    """Distinguish observed execution order from historical unnumbered exports."""
+    ordered = numbered_steps(steps)
     intervals = [(instant(step["started_at"]), instant(step["completed_at"]))
                  for step in ordered if outcome_of(step) == "success"]
     require(all(left[1] <= right[0] for left, right in zip(intervals, intervals[1:])),
@@ -196,9 +201,15 @@ def run_identity(run):
 
 def observed_completed_duration(job, outcome):
     """Missing timestamps or unfinished jobs are not zero-duration observations."""
-    if outcome == "pending" or job.get("started_at") is None or job.get("completed_at") is None:
+    start = instant(job["started_at"]) if job.get("started_at") is not None else None
+    if outcome == "pending":
         return None
-    return duration(job)
+    finish = instant(job["completed_at"]) if job.get("completed_at") is not None else None
+    if start is None or finish is None:
+        return None
+    elapsed = (finish - start).total_seconds()
+    require(elapsed >= 0, "negative duration")
+    return elapsed
 
 
 def validate_observed_job_timeline(job, outcome, steps, observed):
@@ -206,6 +217,8 @@ def validate_observed_job_timeline(job, outcome, steps, observed):
     begin = instant(job["started_at"]) if job.get("started_at") is not None else None
     end = instant(job["completed_at"]) if outcome != "pending" and job.get("completed_at") is not None else None
     require(begin is None or end is None or begin <= end, "negative job duration")
+    intervals = []
+    observed_times = {}
     for name, step in steps.items():
         step_outcome = observed[name]
         require(outcome == "pending" or step_outcome != "pending",
@@ -220,6 +233,25 @@ def validate_observed_job_timeline(job, outcome, steps, observed):
             if point is not None:
                 require((begin is None or begin <= point) and (end is None or point <= end),
                         "step outside job duration: " + name)
+        observed_times[name] = (start, finish)
+        if start is not None and finish is not None:
+            intervals.append((start, finish))
+    intervals.sort()
+    require(all(left[1] <= right[0] for left, right in zip(intervals, intervals[1:])),
+            "overlapping observed steps")
+    # Every known bound constrains subsequent numbered steps, even when
+    # a previous step has no completion timestamp. Missing values are not
+    # invented and cannot erase a known chronological bound.
+    last_bound = None
+    for step in numbered_steps(steps):
+        if step["name"] not in observed_times:
+            continue
+        for point in observed_times[step["name"]]:
+            if point is None:
+                continue
+            require(last_bound is None or last_bound <= point,
+                    "observed step timestamps contradict numbered order")
+            last_bound = point
 
 
 def observed_non_success_jobs(jobs):
