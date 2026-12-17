@@ -8,6 +8,7 @@ use axum::{
     Json, Router,
 };
 use std::collections::BTreeMap;
+use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::sync::{Arc, Mutex};
 
@@ -16,6 +17,7 @@ type Counts = Arc<Mutex<BTreeMap<String, usize>>>;
 #[derive(Clone)]
 struct Fixture {
     counts: Counts,
+    routes: Counts,
     origin: String,
 }
 
@@ -29,30 +31,50 @@ fn pr(number: i64) -> Value {
     })
 }
 
+fn unexpected(fixture: &Fixture, status: StatusCode) -> Response {
+    *fixture
+        .counts
+        .lock()
+        .unwrap()
+        .entry("unexpected".into())
+        .or_default() += 1;
+    status.into_response()
+}
+
 async fn serve(
     State(fixture): State<Fixture>,
     OriginalUri(uri): OriginalUri,
     method: Method,
 ) -> Response {
     if method != Method::GET {
-        *fixture
-            .counts
-            .lock()
-            .unwrap()
-            .entry("unexpected".into())
-            .or_default() += 1;
-        return StatusCode::METHOD_NOT_ALLOWED.into_response();
+        return unexpected(&fixture, StatusCode::METHOD_NOT_ALLOWED);
     }
     let path = uri.path();
     let parts: Vec<_> = path.split('/').collect();
     let query = uri.query().unwrap_or("");
     let second = query.split('&').any(|arg| arg == "page=2");
     let Some(repo) = parts.get(3).copied() else {
-        return StatusCode::NOT_FOUND.into_response();
+        return unexpected(&fixture, StatusCode::NOT_FOUND);
     };
     if parts.get(1) != Some(&"repos") || parts.get(2) != Some(&"fixture") {
-        return StatusCode::NOT_FOUND.into_response();
+        return unexpected(&fixture, StatusCode::NOT_FOUND);
     }
+    let (route, number) = match parts.as_slice() {
+        ["", "repos", "fixture", _, "issues", number, "timeline"] => ("timeline", Some(*number)),
+        ["", "repos", "fixture", _, "pulls"] => ("inventory", None),
+        ["", "repos", "fixture", _, "pulls", number] => ("detail", Some(*number)),
+        ["", "repos", "fixture", _, "pulls", number, "files"] => ("files", Some(*number)),
+        _ => return unexpected(&fixture, StatusCode::NOT_FOUND),
+    };
+    if number.is_some_and(|n| n.parse::<i64>().is_err()) {
+        return unexpected(&fixture, StatusCode::NOT_FOUND);
+    }
+    *fixture
+        .routes
+        .lock()
+        .unwrap()
+        .entry(format!("{repo}:{route}"))
+        .or_default() += 1;
     let request_number = {
         let mut counts = fixture.counts.lock().unwrap();
         let number = counts.entry(repo.to_owned()).or_default();
@@ -115,6 +137,39 @@ async fn serve(
         );
     }
     response
+}
+
+#[tokio::test]
+async fn fixture_counts_unexpected_requests() {
+    let fixture = Fixture {
+        counts: Counts::default(),
+        routes: Counts::default(),
+        origin: "http://127.0.0.1:1".into(),
+    };
+    for (path, method, status) in [
+        ("/", Method::GET, StatusCode::NOT_FOUND),
+        ("/repos/other/test/pulls", Method::GET, StatusCode::NOT_FOUND),
+        ("/repos/fixture/test/unknown", Method::GET, StatusCode::NOT_FOUND),
+        ("/repos/fixture/test/pulls/no", Method::GET, StatusCode::NOT_FOUND),
+        (
+            "/repos/fixture/test/pulls",
+            Method::POST,
+            StatusCode::METHOD_NOT_ALLOWED,
+        ),
+    ] {
+        let response = serve(
+            State(fixture.clone()),
+            OriginalUri(path.parse().unwrap()),
+            method,
+        )
+        .await;
+        assert_eq!(response.status(), status);
+    }
+    assert_eq!(
+        *fixture.counts.lock().unwrap(),
+        BTreeMap::from([("unexpected".into(), 5)])
+    );
+    assert!(fixture.routes.lock().unwrap().is_empty());
 }
 
 // The child owns all process-global environment variables. The parent test
@@ -255,8 +310,10 @@ os.execv(os.environ["APOLLO_FIXTURE_REAL_GH"], [os.environ["APOLLO_FIXTURE_REAL_
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let origin = format!("http://{}", listener.local_addr().unwrap());
     let counts = Counts::default();
+    let routes = Counts::default();
     let router = Router::new().fallback(serve).with_state(Fixture {
         counts: counts.clone(),
+        routes: routes.clone(),
         origin: origin.clone(),
     });
     let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
@@ -312,6 +369,38 @@ os.execv(os.environ["APOLLO_FIXTURE_REAL_GH"], [os.environ["APOLLO_FIXTURE_REAL_
             ("scout-single".into(), 18),
         ])
     );
-    eprintln!("real gh loopback HTTP counts: {observed:?}");
+    let observed_routes = routes.lock().unwrap().clone();
+    assert_eq!(
+        observed_routes,
+        BTreeMap::from([
+            ("guard:detail".into(), 4),
+            ("guard:files".into(), 4),
+            ("guard:inventory".into(), 12),
+            ("guard-drift:detail".into(), 4),
+            ("guard-drift:files".into(), 4),
+            ("guard-drift:inventory".into(), 12),
+            ("guard-failure:detail".into(), 3),
+            ("guard-failure:files".into(), 4),
+            ("guard-failure:inventory".into(), 2),
+            ("guard-independent:detail".into(), 8),
+            ("guard-independent:files".into(), 8),
+            ("guard-independent:inventory".into(), 8),
+            ("scout-batch:inventory".into(), 4),
+            ("scout-batch:timeline".into(), 6),
+            ("scout-drift:inventory".into(), 4),
+            ("scout-drift:timeline".into(), 6),
+            ("scout-failure:inventory".into(), 4),
+            ("scout-failure:timeline".into(), 6),
+            ("scout-single:inventory".into(), 12),
+            ("scout-single:timeline".into(), 6),
+        ])
+    );
+    // Write directly to stderr, as in E2E timing, so libtest cannot hide
+    // successful acceptance evidence. The keys are synthetic fixture labels.
+    writeln!(
+        std::io::stderr().lock(),
+        "real gh loopback HTTP counts: {observed:?}; routes: {observed_routes:?}"
+    )
+    .unwrap();
     cleanup.cleanup().unwrap();
 }
