@@ -2,6 +2,7 @@
 from concurrent.futures import ThreadPoolExecutor
 import os
 import secrets
+import stat
 from pathlib import Path
 import subprocess
 import sys
@@ -84,6 +85,27 @@ def capture_process_output(argv, log, *, limit=MAX_LOG_BYTES):
     return code, overflow
 
 
+def open_regular_log(path, mode):
+    """Open only a regular Linux fixture log without waiting on a FIFO."""
+    flags = {
+        "rb": os.O_RDONLY,
+        "wb": os.O_WRONLY | os.O_CREAT,
+        "ab": os.O_WRONLY | os.O_CREAT | os.O_APPEND,
+    }[mode]
+    # Check the opened descriptor rather than trusting a prior path stat.
+    # Do not truncate before verifying the file type.
+    fd = os.open(path, flags | os.O_NONBLOCK | os.O_NOFOLLOW, 0o600)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError("fixture log is not a regular file")
+        if mode == "wb":
+            os.ftruncate(fd, 0)
+        return os.fdopen(fd, mode)
+    except BaseException:
+        os.close(fd)
+        raise
+
+
 def receipt_matches(data, name):
     """Require the final, unique suite completion marker in bounded evidence."""
     marker = f"APOLLO_CI_PROCESS_COMPLETE {name}".encode("ascii")
@@ -103,7 +125,7 @@ def replay_log(log_path, *, expected_name=None):
         # Validate successful receipts against exactly the bytes replayed,
         # rather than relying on an earlier read of the same path.
         limit = MAX_LOG_BYTES if expected_name is not None else MAX_LOG_BYTES + 2048
-        with log_path.open("rb") as log:
+        with open_regular_log(log_path, "rb") as log:
             data = log.read(limit + 1)
         overflow = len(data) > limit
         print(data[:limit].decode("utf-8", errors="replace"), end="")
@@ -115,7 +137,7 @@ def replay_log(log_path, *, expected_name=None):
 
 
 def completed_receipt(log_path, name):
-    with log_path.open("rb") as log:
+    with open_regular_log(log_path, "rb") as log:
         return receipt_matches(log.read(MAX_LOG_BYTES + 1), name)
 
 
@@ -126,7 +148,7 @@ def run_case(root, binary, log_dir, name, seconds):
     if name == "steward_process_acceptance.py":
         capacity.mkdir(mode=0o700)
     print(f"CI starting {name} (timeout={seconds}s, workers={suite_workers(name)})", flush=True)
-    with log_path.open("wb") as log:
+    with open_regular_log(log_path, "wb") as log:
         code, overflow = capture_process_output(
             command(root, binary, name, seconds, capacity), log)
         if overflow:
@@ -134,7 +156,7 @@ def run_case(root, binary, log_dir, name, seconds):
             if code == 0:
                 code = 1
     if code == 0 and not completed_receipt(log_path, name):
-        with log_path.open("ab") as log:
+        with open_regular_log(log_path, "ab") as log:
             log.write(b"\n[CI terminal suite receipt missing, ambiguous or incomplete]\n")
         code = 1
     return name, code, time.monotonic() - started, log_path
@@ -151,9 +173,10 @@ def run_all(root, binary, log_dir, *, execute=run_case):
             except Exception as error:
                 log_path = log_dir / (name + ".log")
                 try:
-                    with log_path.open("a", encoding="utf-8") as log:
+                    with open_regular_log(log_path, "ab") as log:
                         # Keep even launcher diagnostics bounded.
-                        print(f"fixture launcher failed: {str(error)[:1024]}", file=log)
+                        message = f"fixture launcher failed: {str(error)[:1024]}\n"
+                        log.write(message.encode("utf-8", errors="replace"))
                 except OSError:
                     # An unavailable diagnostic sink cannot skip later suites.
                     # Replay will independently reject unavailable evidence.

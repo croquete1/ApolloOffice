@@ -1,6 +1,7 @@
 """CI orchestration regression tests without privileges or a daemon."""
 from contextlib import redirect_stdout
 import io
+import subprocess
 import sys
 from pathlib import Path
 import tempfile
@@ -234,6 +235,62 @@ class ProcessAcceptanceTests(unittest.TestCase):
                 self.assertIn(f"{target} log evidence unavailable or invalid", report)
                 self.assertIn("6/7 passed", report)
                 self.assertEqual(report.count("::endgroup::"), 7)
+
+    def test_special_log_paths_fail_without_blocking_or_following_links(self):
+        # A subprocess watchdog also bounds the regression if any open path
+        # accidentally returns to blocking FIFO I/O.
+        script = r"""
+import os
+from pathlib import Path
+import tempfile
+from ci_process_acceptance import LANES, open_regular_log, run_all
+
+target, next_suite = (name for name, _ in LANES[0][:2])
+with tempfile.TemporaryDirectory() as directory:
+    root = Path(directory)
+    outside = root / "ordinary"
+    outside.write_bytes(b"untouched")
+    fifo = root / "fifo"
+    os.mkfifo(fifo)
+    link = root / "link"
+    link.symlink_to(outside)
+    for path in (fifo, link):
+        for mode in ("rb", "wb", "ab"):
+            try:
+                with open_regular_log(path, mode):
+                    raise AssertionError("special path was accepted")
+            except OSError:
+                pass
+    assert outside.read_bytes() == b"untouched"
+    with open_regular_log(outside, "wb") as log:
+        log.write(b"positive")
+    with open_regular_log(outside, "ab") as log:
+        log.write(b" control")
+    with open_regular_log(outside, "rb") as log:
+        assert log.read() == b"positive control"
+
+    def execute(root, binary, log_dir, name, seconds):
+        path = log_dir / (name + ".log")
+        if name == target:
+            os.mkfifo(path)
+            raise OSError("fixture launch error")
+        path.write_text(f"APOLLO_CI_PROCESS_COMPLETE {name}\n")
+        if name == next_suite:
+            path.unlink()
+            path.symlink_to(outside)
+        return name, 0, 0.1, path
+
+    assert run_all(root, root / "binary", root, execute=execute) == 1
+    assert outside.read_bytes() == b"positive control"
+"""
+        result = subprocess.run(
+            [sys.executable, "-c", script],
+            cwd=Path(__file__).resolve().parent,
+            capture_output=True, text=True, timeout=10,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("5/7 passed", result.stdout)
+        self.assertEqual(result.stdout.count("::endgroup::"), 7)
 
     def test_all_gates_run_in_two_lanes(self):
         code, report = self.exercise()
