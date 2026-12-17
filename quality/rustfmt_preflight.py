@@ -27,6 +27,33 @@ FORMAT_PATHS = tuple(":(glob)**/" + name for name in (
 )) + ("quality/rust-version.txt",)
 
 
+def require_plain_attributes(root, tracked):
+    if not tracked:
+        return
+    # Git's clean/smudge, ident and encoding conversions can hide differences
+    # from git diff. Check both worktree and index attribute sources without
+    # invoking any filter. Ordinary text/EOL conversion remains supported.
+    attributes = (b"filter", b"ident", b"working-tree-encoding")
+    stdin = b"\0".join(sorted(tracked)) + b"\0"
+    for extra in ([], ["--cached"]):
+        raw = subprocess.run(
+            ["git", "check-attr", *extra, "-z", "--stdin",
+             *(attribute.decode("ascii") for attribute in attributes)],
+            input=stdin, cwd=root, check=True, capture_output=True,
+        ).stdout
+        fields = raw.split(b"\0")
+        if fields[-1] != b"" or len(fields) != 3 * len(tracked) * len(attributes) + 1:
+            raise ValueError("Incomplete formatting attribute inventory")
+        seen = set()
+        for path, attribute, value in zip(fields[0:-1:3], fields[1:-1:3], fields[2:-1:3]):
+            key = (path, attribute)
+            if path not in tracked or attribute not in attributes or key in seen:
+                raise ValueError("Invalid formatting attribute inventory")
+            seen.add(key)
+            if value not in (b"unspecified", b"unset"):
+                raise ValueError("Formatting inputs use Git content transformations; review attributes before formatting")
+
+
 def format_inventory(root, staged=b""):
     # Check even when no formatting input is staged: assume-unchanged and
     # skip-worktree can conceal the very difference we are checking for.
@@ -71,6 +98,7 @@ def format_inventory(root, staged=b""):
             candidate = directory / name
             if candidate not in paths and os.path.lexists(root / candidate):
                 raise ValueError("Untracked Rustfmt configuration affects formatting inputs; review and restage explicitly")
+    require_plain_attributes(root, tracked)
     return tracked
 
 
@@ -104,9 +132,9 @@ def preflight(root, apply=False):
         raise ValueError("Rust compiler version differs from CI pin")
     print(" ".join(actual), flush=True)
     subprocess.run([*prefix, "cargo", "fmt", "--version"], cwd=root, check=True)
+    # Inspect before invoking the formatter or diff (which may run a filter).
+    format_inventory(root)
     if apply:
-        # Refuse hidden inputs or local-only configuration before changing files.
-        format_inventory(root)
         subprocess.run([*prefix, "cargo", "fmt", "--all"], cwd=root, check=True)
     subprocess.run(
         [*prefix, "cargo", "fmt", "--all", "--", "--check"], cwd=root, check=True,

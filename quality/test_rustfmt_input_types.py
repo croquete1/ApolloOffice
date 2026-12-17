@@ -58,6 +58,41 @@ class RustfmtInputTypesTests(unittest.TestCase):
         self.config.write_text("max_width = 100\n", encoding="ascii")
         require_staged_format_snapshot(self.root)
 
+    def test_content_filter_hides_worktree_difference(self):
+        path = self.root / "a.rs"
+        path.write_text("fn main() {}\n", encoding="ascii")
+        self.git("add", "a.rs")
+        self.git("commit", "-qm", "source")
+        # A local clean filter always emits the original source.
+        self.git("config", "filter.mask.clean", "printf 'fn main() {}\\n'")
+        (self.root / ".git" / "info" / "attributes").write_text(
+            "a.rs filter=mask\n", encoding="ascii")
+        path.write_text("fn main(){println!(\"different\");}\n", encoding="ascii")
+        self.assertEqual(self.git("diff", "--name-only", "--", "a.rs"), b"")
+        with self.assertRaisesRegex(ValueError, "Git content transformations"):
+            require_staged_format_snapshot(self.root)
+        (self.root / ".git" / "info" / "attributes").unlink()
+        path.write_text("fn main() {}\n", encoding="ascii")
+        require_staged_format_snapshot(self.root)
+
+    def test_index_only_transformations_and_normal_eol(self):
+        path = self.root / "a.rs"
+        path.write_text("fn main() {}\n", encoding="ascii")
+        self.git("add", "a.rs")
+        self.git("commit", "-qm", "source")
+        attrs = self.root / ".gitattributes"
+        for transformation in ("filter=mask", "ident", "working-tree-encoding=UTF-8"):
+            with self.subTest(transformation=transformation):
+                attrs.write_text(f"a.rs {transformation}\n", encoding="ascii")
+                self.git("add", ".gitattributes")
+                attrs.write_text("a.rs -filter -ident -working-tree-encoding\n", encoding="ascii")
+                with self.assertRaisesRegex(ValueError, "Git content transformations"):
+                    require_staged_format_snapshot(self.root)
+        attrs.write_text("a.rs text eol=crlf\n", encoding="ascii")
+        self.git("add", ".gitattributes")
+        path.write_bytes(b"fn main() {}\r\n")
+        require_staged_format_snapshot(self.root)
+
     def test_apply_refuses_index_link_before_mutation(self):
         self.stage_link()
         real_run = subprocess.run
