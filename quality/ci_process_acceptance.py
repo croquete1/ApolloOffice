@@ -84,30 +84,39 @@ def capture_process_output(argv, log, *, limit=MAX_LOG_BYTES):
     return code, overflow
 
 
-def replay_log(log_path):
+def receipt_matches(data, name):
+    """Require the final, unique suite completion marker in bounded evidence."""
+    marker = f"APOLLO_CI_PROCESS_COMPLETE {name}".encode("ascii")
+    if len(data) > MAX_LOG_BYTES:
+        return False
+    lines = data.split(b"\n")
+    return lines[-2:] == [marker, b""] and lines.count(marker) == 1
+
+
+def replay_log(log_path, *, expected_name=None):
     # A fresh token is generated only after the fixture terminates, so its
     # output cannot know the token needed to re-enable workflow commands.
     token = secrets.token_hex(32)
     print(f"::stop-commands::{token}", flush=True)
     try:
-        with log_path.open("r", encoding="utf-8", errors="replace") as log:
-            for line in log:
-                print(line, end="")
+        # Failed suites may include the bounded launcher/overflow diagnostic.
+        # Validate successful receipts against exactly the bytes replayed,
+        # rather than relying on an earlier read of the same path.
+        limit = MAX_LOG_BYTES if expected_name is not None else MAX_LOG_BYTES + 2048
+        with log_path.open("rb") as log:
+            data = log.read(limit + 1)
+        overflow = len(data) > limit
+        print(data[:limit].decode("utf-8", errors="replace"), end="")
+        if overflow:
+            print("\n[CI replay log limit exceeded]")
+        return not overflow and (expected_name is None or receipt_matches(data, expected_name))
     finally:
         print(f"\n::{token}::", flush=True)
 
 
 def completed_receipt(log_path, name):
-    """Require the final, unique suite completion marker in bounded evidence."""
-    marker = f"APOLLO_CI_PROCESS_COMPLETE {name}".encode("ascii")
     with log_path.open("rb") as log:
-        data = log.read(MAX_LOG_BYTES + 1)
-    if len(data) > MAX_LOG_BYTES:
-        return False
-    lines = data.split(b"\n")
-    # Require a complete newline-terminated marker; do not infer completion
-    # from an empty log, a truncated marker, or another suite's receipt.
-    return lines[-2:] == [marker, b""] and lines.count(marker) == 1
+        return receipt_matches(log.read(MAX_LOG_BYTES + 1), name)
 
 
 def run_case(root, binary, log_dir, name, seconds):
@@ -166,13 +175,13 @@ def run_all(root, binary, log_dir, *, execute=run_case):
         print(f"::group::{name} (exit={code}, elapsed={elapsed:.3f}s)", flush=True)
         evidence_ok = True
         try:
-            replay_log(log_path)
+            evidence_ok = replay_log(log_path, expected_name=name if code == 0 else None)
         except OSError:
             evidence_ok = False
         finally:
             print("::endgroup::", flush=True)
         if not evidence_ok:
-            print(f"::error::{name} log evidence unavailable", flush=True)
+            print(f"::error::{name} log evidence unavailable or invalid", flush=True)
         if code:
             print(f"::error::{name} failed (exit={code})", flush=True)
         if code == 0 and evidence_ok:

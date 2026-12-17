@@ -154,7 +154,7 @@ class ProcessAcceptanceTests(unittest.TestCase):
                 if name == exception:
                     raise OSError("fixture launch error")
                 log = log_dir / (name + ".log")
-                log.write_text(name, encoding="utf-8")
+                log.write_text(f"APOLLO_CI_PROCESS_COMPLETE {name}\n", encoding="utf-8")
                 return name, 124 if name == failure else 0, 0.1, log
             finally:
                 with lock:
@@ -182,7 +182,7 @@ class ProcessAcceptanceTests(unittest.TestCase):
                 # A directory at the log path makes both append and replay fail.
                 log.mkdir()
                 raise OSError("fixture launch error")
-            log.write_text(name, encoding="utf-8")
+            log.write_text(f"APOLLO_CI_PROCESS_COMPLETE {name}\n", encoding="utf-8")
             return name, 0, 0.1, log
 
         with tempfile.TemporaryDirectory() as directory, redirect_stdout(io.StringIO()) as output:
@@ -201,7 +201,7 @@ class ProcessAcceptanceTests(unittest.TestCase):
         def execute(root, binary, log_dir, name, seconds):
             log = log_dir / (name + ".log")
             if name != missing:
-                log.write_text(name, encoding="utf-8")
+                log.write_text(f"APOLLO_CI_PROCESS_COMPLETE {name}\n", encoding="utf-8")
             return name, 0, 0.1, log
 
         with tempfile.TemporaryDirectory() as directory, redirect_stdout(io.StringIO()) as output:
@@ -212,6 +212,28 @@ class ProcessAcceptanceTests(unittest.TestCase):
         self.assertEqual(report.count("::endgroup::"), 7)
         self.assertIn(f"{missing} log evidence unavailable", report)
         self.assertIn("6/7 passed", report)
+
+    def test_replaced_or_oversized_success_receipt_fails_at_replay(self):
+        target = LANES[0][0][0]
+        next_suite = LANES[0][1][0]
+        marker = f"APOLLO_CI_PROCESS_COMPLETE {target}\n".encode()
+        for replacement in (b"truncated\n", marker + marker, marker.rstrip(b"\n"),
+                            b"x" * (MAX_LOG_BYTES + 1)):
+            with self.subTest(replacement_size=len(replacement)):
+                def execute(root, binary, log_dir, name, seconds):
+                    log = log_dir / (name + ".log")
+                    log.write_text(f"APOLLO_CI_PROCESS_COMPLETE {name}\n", encoding="utf-8")
+                    if name == next_suite:
+                        (log_dir / (target + ".log")).write_bytes(replacement)
+                    return name, 0, 0.1, log
+
+                with tempfile.TemporaryDirectory() as directory, redirect_stdout(io.StringIO()) as output:
+                    result = run_all(Path(directory), Path("/bin/daemon"), Path(directory), execute=execute)
+                    report = output.getvalue()
+                self.assertEqual(result, 1)
+                self.assertIn(f"{target} log evidence unavailable or invalid", report)
+                self.assertIn("6/7 passed", report)
+                self.assertEqual(report.count("::endgroup::"), 7)
 
     def test_all_gates_run_in_two_lanes(self):
         code, report = self.exercise()
@@ -236,12 +258,13 @@ class ProcessAcceptanceTests(unittest.TestCase):
                 clock.value = now() + 3.25
                 raise OSError("fixture launch error")
             log = log_dir / (name + ".log")
-            log.write_text(name, encoding="utf-8")
+            log.write_text(f"APOLLO_CI_PROCESS_COMPLETE {name}\n", encoding="utf-8")
             return name, 0, 0.1, log
 
-        def replay(log):
+        def replay(log, *, expected_name=None):
             self.assertTrue(log.is_file())
             clock.value = now() + 2.0
+            return True
 
         with tempfile.TemporaryDirectory() as directory, redirect_stdout(io.StringIO()) as output, \
                 patch("ci_process_acceptance.time.monotonic", side_effect=now), \
