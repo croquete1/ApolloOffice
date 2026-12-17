@@ -58,6 +58,45 @@ class RustfmtInputTypesTests(unittest.TestCase):
         self.config.write_text("max_width = 100\n", encoding="ascii")
         require_staged_format_snapshot(self.root)
 
+    def test_content_filter_hides_worktree_difference(self):
+        path = self.root / "a.rs"
+        path.write_text("fn main() {}\n", encoding="ascii")
+        self.git("add", "a.rs")
+        self.git("commit", "-qm", "source")
+        # Git's ordinary check-attr output also uses these driver names
+        # as sentinel strings. All three filters can hide changed content.
+        for driver in ("mask", "unspecified", "unset"):
+            with self.subTest(driver=driver):
+                self.git("config", f"filter.{driver}.clean", "printf 'fn main() {}\\n'")
+                info = self.root / ".git" / "info" / "attributes"
+                info.write_text(f"a.rs filter={driver}\n", encoding="ascii")
+                path.write_text("fn main(){println!(\"different\");}\n", encoding="ascii")
+                self.assertEqual(self.git("diff", "--name-only", "--", "a.rs"), b"")
+                with self.assertRaisesRegex(ValueError, "Git content transformations"):
+                    require_staged_format_snapshot(self.root)
+                info.unlink()
+                path.write_text("fn main() {}\n", encoding="ascii")
+                require_staged_format_snapshot(self.root)
+
+    def test_index_only_transformations_and_normal_eol(self):
+        path = self.root / "a.rs"
+        path.write_text("fn main() {}\n", encoding="ascii")
+        self.git("add", "a.rs")
+        self.git("commit", "-qm", "source")
+        attrs = self.root / ".gitattributes"
+        for transformation in ("filter=mask", "filter=unspecified", "filter=unset", "-filter",
+                               "ident", "-ident", "working-tree-encoding=UTF-8", "-working-tree-encoding"):
+            with self.subTest(transformation=transformation):
+                attrs.write_text(f"a.rs {transformation}\n", encoding="ascii")
+                self.git("add", ".gitattributes")
+                attrs.write_text("a.rs !filter !ident !working-tree-encoding\n", encoding="ascii")
+                with self.assertRaisesRegex(ValueError, "Git content transformations"):
+                    require_staged_format_snapshot(self.root)
+        attrs.write_text("a.rs text eol=crlf\n", encoding="ascii")
+        self.git("add", ".gitattributes")
+        path.write_bytes(b"fn main() {}\r\n")
+        require_staged_format_snapshot(self.root)
+
     def test_apply_refuses_index_link_before_mutation(self):
         self.stage_link()
         real_run = subprocess.run
