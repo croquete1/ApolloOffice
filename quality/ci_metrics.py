@@ -129,8 +129,8 @@ def step_inventory(job):
     return steps
 
 
-def numbered_step_order(steps):
-    """Distinguish observed execution order from historical unnumbered exports."""
+def numbered_steps(steps):
+    """Validate numbering without requiring timestamps in partial exports."""
     numbered = [step for step in steps.values() if "number" in step]
     if not numbered:
         return ()
@@ -138,7 +138,12 @@ def numbered_step_order(steps):
     numbers = [step["number"] for step in numbered]
     require(all(type(n) is int and n > 0 for n in numbers)
             and len(set(numbers)) == len(numbers), "invalid or duplicate step number")
-    ordered = sorted(numbered, key=lambda step: step["number"])
+    return sorted(numbered, key=lambda step: step["number"])
+
+
+def numbered_step_order(steps):
+    """Distinguish observed execution order from historical unnumbered exports."""
+    ordered = numbered_steps(steps)
     intervals = [(instant(step["started_at"]), instant(step["completed_at"]))
                  for step in ordered if outcome_of(step) == "success"]
     require(all(left[1] <= right[0] for left, right in zip(intervals, intervals[1:])),
@@ -206,6 +211,8 @@ def validate_observed_job_timeline(job, outcome, steps, observed):
     begin = instant(job["started_at"]) if job.get("started_at") is not None else None
     end = instant(job["completed_at"]) if outcome != "pending" and job.get("completed_at") is not None else None
     require(begin is None or end is None or begin <= end, "negative job duration")
+    intervals = []
+    observed_times = {}
     for name, step in steps.items():
         step_outcome = observed[name]
         require(outcome == "pending" or step_outcome != "pending",
@@ -220,6 +227,25 @@ def validate_observed_job_timeline(job, outcome, steps, observed):
             if point is not None:
                 require((begin is None or begin <= point) and (end is None or point <= end),
                         "step outside job duration: " + name)
+        observed_times[name] = (start, finish)
+        if start is not None and finish is not None:
+            intervals.append((start, finish))
+    intervals.sort()
+    require(all(left[1] <= right[0] for left, right in zip(intervals, intervals[1:])),
+            "overlapping observed steps")
+    # Compare only observed bounds; an unknown timestamp is not an invented
+    # zero or a reason to discard a previous known completion.
+    last_finish = None
+    for step in numbered_steps(steps):
+        if step["name"] not in observed_times:
+            continue
+        start, finish = observed_times[step["name"]]
+        require(last_finish is None or start is None or last_finish <= start,
+                "observed step timestamps contradict numbered order")
+        require(last_finish is None or finish is None or last_finish <= finish,
+                "observed step timestamps contradict numbered order")
+        if finish is not None:
+            last_finish = finish
 
 
 def observed_non_success_jobs(jobs):

@@ -226,6 +226,56 @@ class CiMetricsTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     summarize([record])
 
+    def test_non_success_job_rejects_overlaps_and_invalid_numbering(self):
+        for kind in ("overlap", "reverse", "partial", "duplicate", "boolean", "zero",
+                     "reverse_across_missing", "reverse_completion"):
+            with self.subTest(kind=kind):
+                record = fixture(outcome="failure")
+                steps = record["jobs"]["jobs"][0]["steps"]
+                for i, step in enumerate(steps, 1):
+                    step["number"] = i
+                steps[0]["conclusion"] = "failure"
+                if kind == "overlap":
+                    steps[0]["completed_at"] = "2026-12-16T09:00:11Z"
+                    for step in steps:
+                        del step["number"]
+                elif kind == "reverse":
+                    steps[0]["number"], steps[1]["number"] = 2, 1
+                elif kind == "partial":
+                    del steps[0]["number"]
+                elif kind == "duplicate":
+                    steps[0]["number"] = 2
+                elif kind == "boolean":
+                    steps[0]["number"] = True
+                elif kind == "zero":
+                    steps[0]["number"] = 0
+                else:
+                    steps[1].pop("started_at")
+                    steps[1].pop("completed_at")
+                    steps[0]["number"], steps[2]["number"] = 3, 1
+                    if kind == "reverse_completion":
+                        steps[0].pop("started_at")
+                with self.assertRaises(ValueError):
+                    summarize([record])
+
+    def test_non_success_numbering_preserves_partial_times_and_array_order(self):
+        for outcome in ("failure", "cancelled"):
+            with self.subTest(outcome=outcome):
+                record = fixture(outcome=outcome)
+                steps = record["jobs"]["jobs"][0]["steps"]
+                for i, step in enumerate(steps, 1):
+                    step["number"] = i
+                steps[0]["conclusion"] = outcome
+                steps[1].pop("started_at")
+                steps[1].pop("completed_at")
+                expected = summarize([record])
+                steps.reverse()
+                self.assertEqual(summarize([record]), expected)
+                # Legacy exports without numbering are still accepted.
+                for step in steps:
+                    del step["number"]
+                self.assertEqual(summarize([record]), expected)
+
     def test_non_success_job_preserves_partial_and_pending_observations(self):
         failed = fixture(1, outcome="failure")
         pending = fixture(2, outcome=None)
