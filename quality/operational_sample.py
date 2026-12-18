@@ -236,6 +236,7 @@ def collect(port, token, duration, interval, *, peer, allow_unverified=False, ou
                    "configured_binary_sha256": peer.digest} if peer is not None else {})
     session_id = uuid.uuid4().hex
     start = time.monotonic()
+    next_sample = start
     sequence = 0
     while True:
         observed = time.monotonic()
@@ -257,8 +258,16 @@ def collect(port, token, duration, interval, *, peer, allow_unverified=False, ou
         if terminal:
             return 0
         sequence += 1
-        remaining = max(0, duration - (time.monotonic() - start))
-        time.sleep(min(interval, remaining))
+        next_sample += interval
+        now = time.monotonic()
+        # Keep a start-to-start cadence without accumulating request and output
+        # time. If an observation overruns its slot, resume immediately and
+        # anchor the next slot to that start instead of issuing catch-up bursts.
+        if next_sample <= now:
+            next_sample = now
+        delay = next_sample - now
+        remaining = max(0, duration - (now - start))
+        time.sleep(min(delay, remaining))
 
 
 def main():

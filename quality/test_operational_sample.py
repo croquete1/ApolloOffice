@@ -5,7 +5,7 @@ import unittest
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from unittest.mock import patch
 
-from operational_sample import AuthenticationLost, main, project, sample
+from operational_sample import AuthenticationLost, collect, main, project, sample
 
 
 class SampleTests(unittest.TestCase):
@@ -253,6 +253,58 @@ class SampleTests(unittest.TestCase):
         self.assertTrue(summary["duration_reached"])
         self.assertEqual(summary["successful_observation_coverage"]["span_s"], 0)
         self.assertEqual(summary["last_completed_elapsed_s"], 10)
+
+    def test_collection_keeps_start_to_start_cadence(self):
+        import contextlib
+        import io
+
+        class Clock:
+            now = 100.0
+
+        clock = Clock()
+        starts = []
+
+        def observe(*_args, **_kwargs):
+            starts.append(clock.now)
+            clock.now += 2
+            return {"status": "ok"}
+
+        out = io.StringIO()
+        with (patch("operational_sample.time.monotonic", side_effect=lambda: clock.now),
+              patch("operational_sample.time.sleep",
+                    side_effect=lambda delay: setattr(clock, "now", clock.now + delay)),
+              patch("operational_sample.sample", side_effect=observe),
+              contextlib.redirect_stdout(out)):
+            self.assertEqual(collect(1, "fixture", 20, 10, peer=None,
+                                     allow_unverified=True, output=out), 0)
+
+        self.assertEqual(starts, [100.0, 110.0, 120.0])
+        rows = [json.loads(line) for line in out.getvalue().splitlines()]
+        self.assertEqual([row["sample_index"] for row in rows], [0, 1, 2])
+        self.assertIs(rows[-1]["terminal"], True)
+
+    def test_overrun_resumes_without_catch_up_burst(self):
+        import io
+
+        class Clock:
+            now = 100.0
+
+        clock = Clock()
+        starts = []
+
+        def slow_observation(*_args, **_kwargs):
+            starts.append(clock.now)
+            clock.now += 12
+            return {"status": "ok"}
+
+        with (patch("operational_sample.time.monotonic", side_effect=lambda: clock.now),
+              patch("operational_sample.time.sleep",
+                    side_effect=lambda delay: setattr(clock, "now", clock.now + delay)),
+              patch("operational_sample.sample", side_effect=slow_observation)):
+            self.assertEqual(collect(1, "fixture", 30, 10, peer=None,
+                                     allow_unverified=True, output=io.StringIO()), 0)
+
+        self.assertEqual(starts, [100.0, 112.0, 124.0])
 
     def test_real_loopback_get(self):
         port, requests = self.serve(200, b'{"t":123,"ops":{"waiting":4}}')
