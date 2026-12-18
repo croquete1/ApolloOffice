@@ -278,7 +278,15 @@ class SampleTests(unittest.TestCase):
             now = 100.0
 
         clock = Clock()
+        monotonic_calls = 0
         starts = []
+
+        def monotonic():
+            nonlocal monotonic_calls
+            monotonic_calls += 1
+            if monotonic_calls == 2:
+                clock.now += 0.5
+            return clock.now
 
         def observe(*_args, **_kwargs):
             starts.append(clock.now)
@@ -286,7 +294,7 @@ class SampleTests(unittest.TestCase):
             return {"status": "ok"}
 
         out = io.StringIO()
-        with (patch("operational_sample.time.monotonic", side_effect=lambda: clock.now),
+        with (patch("operational_sample.time.monotonic", side_effect=monotonic),
               patch("operational_sample.time.sleep",
                     side_effect=lambda delay: setattr(clock, "now", clock.now + delay)),
               patch("operational_sample.sample", side_effect=observe),
@@ -294,9 +302,11 @@ class SampleTests(unittest.TestCase):
             self.assertEqual(collect(1, "fixture", 20, 10, peer=None,
                                      allow_unverified=True, output=out), 0)
 
-        self.assertEqual(starts, [100.0, 110.0, 120.0])
+        self.assertEqual(starts, [100.5, 110.5, 120.5])
         rows = [json.loads(line) for line in out.getvalue().splitlines()]
         self.assertEqual([row["sample_index"] for row in rows], [0, 1, 2])
+        self.assertEqual([row["elapsed_s"] for row in rows], [0.5, 10.5, 20.5])
+        self.assertEqual([row["completed_elapsed_s"] for row in rows], [2.5, 12.5, 22.5])
         self.assertIs(rows[-1]["terminal"], True)
 
     def test_overrun_resumes_without_catch_up_burst(self):

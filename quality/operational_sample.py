@@ -257,10 +257,15 @@ def collect(port, token, duration, interval, *, peer, allow_unverified=False, ou
                    "configured_binary_sha256": peer.digest} if peer is not None else {})
     session_id = uuid.uuid4().hex
     start = time.monotonic()
-    next_sample = start
+    cadence_start = start
+    next_sample = None
     sequence = 0
     while True:
         observed = time.monotonic()
+        if next_sample is None:
+            # Anchor the interval to the first sample, not collector setup.
+            next_sample = observed
+            cadence_start = observed
         try:
             result = sample(port, token, peer=peer, allow_unverified=allow_unverified)
         except AuthenticationLost:
@@ -287,7 +292,7 @@ def collect(port, token, duration, interval, *, peer, allow_unverified=False, ou
         if next_sample <= now:
             next_sample = now
         delay = next_sample - now
-        remaining = max(0, duration - (now - start))
+        remaining = max(0, duration - (now - cadence_start))
         time.sleep(min(delay, remaining))
 
 
