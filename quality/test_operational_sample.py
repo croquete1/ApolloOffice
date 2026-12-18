@@ -306,6 +306,44 @@ class SampleTests(unittest.TestCase):
 
         self.assertEqual(starts, [100.0, 112.0, 124.0])
 
+    def test_collection_cadence_accounts_for_output_write_time(self):
+        import io
+
+        class Clock:
+            now = 100.0
+
+        class SlowOutput(io.StringIO):
+            def __init__(self, clock):
+                super().__init__()
+                self.clock = clock
+
+            def write(self, value):
+                written = super().write(value)
+                self.clock.now += 1
+                return written
+
+        clock = Clock()
+        starts = []
+
+        def observe(*_args, **_kwargs):
+            starts.append(clock.now)
+            clock.now += 2
+            return {"status": "ok"}
+
+        out = SlowOutput(clock)
+        with (patch("operational_sample.time.monotonic", side_effect=lambda: clock.now),
+              patch("operational_sample.time.sleep",
+                    side_effect=lambda delay: setattr(clock, "now", clock.now + delay)),
+              patch("operational_sample.sample", side_effect=observe)):
+            self.assertEqual(collect(1, "fixture", 25, 10, peer=None,
+                                     allow_unverified=True, output=out), 0)
+
+        rows = [json.loads(line) for line in out.getvalue().splitlines()]
+        self.assertEqual(starts, [100.0, 110.0, 120.0, 125.0])
+        self.assertEqual([row["sample_index"] for row in rows], [0, 1, 2, 3])
+        self.assertEqual([row["completed_elapsed_s"] for row in rows], [2, 12, 22, 27])
+        self.assertIs(rows[-1]["terminal"], True)
+
     def test_real_loopback_get(self):
         port, requests = self.serve(200, b'{"t":123,"ops":{"waiting":4}}')
         result = sample(port, "fixture-token", allow_unverified=True)
