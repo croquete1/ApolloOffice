@@ -23,6 +23,11 @@ from operational_peer_session import PeerReference, authorize, resolve_peer
 
 MAX_BYTES = 8 * 1024 * 1024
 REQUEST_TIMEOUT = 10
+SESSION_TOKEN_PATTERN = re.compile(r"[A-Za-z0-9._~-]{1,512}")
+MIN_DURATION_SECONDS = 10
+MAX_DURATION_SECONDS = 86400
+MIN_INTERVAL_SECONDS = 10
+MAX_INTERVAL_SECONDS = 3600
 ROLES = ("scout", "guard", "vet", "watcher", "hunter", "repro", "fixer", "ci", "reviewer", "submit")
 BLOCKS = ("draining", "paused", "retry_cooldown", "dependencies_pending", "budget", "assigned",
           "hunter_paused", "hunt_blocked", "hunter_quota", "repository_disabled", "repository_without_ci",
@@ -35,6 +40,19 @@ def obj(value):
 
 def count(value):
     return value if type(value) is int and value >= 0 else None
+
+
+def valid_collection_window(duration, interval):
+    return (
+        type(duration) is int
+        and MIN_DURATION_SECONDS <= duration <= MAX_DURATION_SECONDS
+        and type(interval) is int
+        and MIN_INTERVAL_SECONDS <= interval <= MAX_INTERVAL_SECONDS
+    )
+
+
+def valid_session_token(value):
+    return isinstance(value, str) and SESSION_TOKEN_PATTERN.fullmatch(value) is not None
 
 
 def queue_counts(eligible, unassigned, blocked):
@@ -176,7 +194,8 @@ def sample(port, token, *, peer=None, allow_unverified=False):
     if (type(allow_unverified) is not bool or (peer is None) != allow_unverified
             or (peer is not None and not isinstance(peer, PeerReference))):
         raise ValueError("verified peer or explicit unverified mode required")
-    if not 1 <= port <= 65535 or not re.fullmatch(r"[A-Za-z0-9._~-]{1,512}", token):
+    if (type(port) is not int or not 1 <= port <= 65535
+            or not valid_session_token(token)):
         raise ValueError("invalid port or session token")
     started = time.monotonic()
     conn = http.client.HTTPConnection("127.0.0.1", port, timeout=REQUEST_TIMEOUT)
@@ -225,17 +244,20 @@ def read_token():
             token = getpass.getpass("Existing local session token (ao): ")
     except (getpass.GetPassWarning, EOFError, OSError):
         raise ValueError("secure terminal input unavailable")
-    if not re.fullmatch(r"[A-Za-z0-9._~-]{1,512}", token):
+    if not valid_session_token(token):
         raise ValueError("invalid session token")
     return token
 
 
 def collect(port, token, duration, interval, *, peer, allow_unverified=False, output=None):
     """Use the same bounded sampler for stdout or a private evidence bundle."""
+    if not valid_collection_window(duration, interval):
+        raise ValueError("duration 10..86400 and interval 10..3600 required")
     configured = ({"configured_source_commit": peer.source_commit,
                    "configured_binary_sha256": peer.digest} if peer is not None else {})
     session_id = uuid.uuid4().hex
     start = time.monotonic()
+    next_sample = start
     sequence = 0
     while True:
         observed = time.monotonic()
@@ -257,8 +279,16 @@ def collect(port, token, duration, interval, *, peer, allow_unverified=False, ou
         if terminal:
             return 0
         sequence += 1
-        remaining = max(0, duration - (time.monotonic() - start))
-        time.sleep(min(interval, remaining))
+        next_sample += interval
+        now = time.monotonic()
+        # Keep a start-to-start cadence without accumulating request and output
+        # time. If an observation overruns its slot, resume immediately and
+        # anchor the next slot to that start instead of issuing catch-up bursts.
+        if next_sample <= now:
+            next_sample = now
+        delay = next_sample - now
+        remaining = max(0, duration - (now - start))
+        time.sleep(min(delay, remaining))
 
 
 def main():
@@ -275,7 +305,8 @@ def main():
     parser.add_argument("--allow-unverified-peer", action="store_true",
                         help="explicit legacy mode without process identity proof")
     args = parser.parse_args()
-    if not 1 <= args.port <= 65535 or not 10 <= args.duration_seconds <= 86400 or not 10 <= args.interval_seconds <= 3600:
+    if (not 1 <= args.port <= 65535
+            or not valid_collection_window(args.duration_seconds, args.interval_seconds)):
         parser.error("port 1..65535, duration 10..86400, interval 10..3600 required")
     selection = (args.peer_pid, args.peer_metadata, args.peer_public_key,
                  args.peer_asset, args.peer_version, args.peer_source_commit)
