@@ -254,6 +254,22 @@ class SampleTests(unittest.TestCase):
         self.assertEqual(summary["successful_observation_coverage"]["span_s"], 0)
         self.assertEqual(summary["last_completed_elapsed_s"], 10)
 
+    def test_collection_rejects_invalid_windows_before_sampling(self):
+        import io
+
+        for duration, interval in (
+                (9, 10), (86401, 10), (10, 9), (10, 3601), (True, 10), (10, 10.0)):
+            with self.subTest(duration=duration, interval=interval):
+                output = io.StringIO()
+                with (patch("operational_sample.sample") as sampler,
+                      patch("operational_sample.time.monotonic") as clock,
+                      self.assertRaisesRegex(ValueError, "duration.*interval")):
+                    collect(1, "fixture", duration, interval, peer=None,
+                            allow_unverified=True, output=output)
+                sampler.assert_not_called()
+                clock.assert_not_called()
+                self.assertEqual(output.getvalue(), "")
+
     def test_collection_keeps_start_to_start_cadence(self):
         import contextlib
         import io
