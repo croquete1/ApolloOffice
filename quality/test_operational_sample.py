@@ -435,6 +435,26 @@ class SampleTests(unittest.TestCase):
             sample(port, "fixture-token", allow_unverified=True)
         self.assertEqual(len(requests), 1)
 
+    def test_sample_rejects_wrong_port_and_token_types_before_io(self):
+        invalid_targets = (
+            (True, "fixture-token"),
+            (1.5, "fixture-token"),
+            ("1", "fixture-token"),
+            (0, "fixture-token"),
+            (65536, "fixture-token"),
+            (1, None),
+            (1, 123),
+            (1, b"fixture-token"),
+        )
+        for port, token in invalid_targets:
+            with self.subTest(port=port, token=token):
+                with (patch("operational_sample.time.monotonic") as clock,
+                      patch("operational_sample.http.client.HTTPConnection") as connection,
+                      self.assertRaisesRegex(ValueError, "invalid port or session token")):
+                    sample(port, token, allow_unverified=True)
+                clock.assert_not_called()
+                connection.assert_not_called()
+
     def test_errors_are_not_zero_or_raw(self):
         for status, payload, expected in ((503, b"secret", "http_error"), (200, b"secret", "unavailable")):
             port, _ = self.serve(status, payload)

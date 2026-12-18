@@ -23,6 +23,7 @@ from operational_peer_session import PeerReference, authorize, resolve_peer
 
 MAX_BYTES = 8 * 1024 * 1024
 REQUEST_TIMEOUT = 10
+SESSION_TOKEN_PATTERN = re.compile(r"[A-Za-z0-9._~-]{1,512}")
 MIN_DURATION_SECONDS = 10
 MAX_DURATION_SECONDS = 86400
 MIN_INTERVAL_SECONDS = 10
@@ -48,6 +49,10 @@ def valid_collection_window(duration, interval):
         and type(interval) is int
         and MIN_INTERVAL_SECONDS <= interval <= MAX_INTERVAL_SECONDS
     )
+
+
+def valid_session_token(value):
+    return isinstance(value, str) and SESSION_TOKEN_PATTERN.fullmatch(value) is not None
 
 
 def queue_counts(eligible, unassigned, blocked):
@@ -189,7 +194,8 @@ def sample(port, token, *, peer=None, allow_unverified=False):
     if (type(allow_unverified) is not bool or (peer is None) != allow_unverified
             or (peer is not None and not isinstance(peer, PeerReference))):
         raise ValueError("verified peer or explicit unverified mode required")
-    if not 1 <= port <= 65535 or not re.fullmatch(r"[A-Za-z0-9._~-]{1,512}", token):
+    if (type(port) is not int or not 1 <= port <= 65535
+            or not valid_session_token(token)):
         raise ValueError("invalid port or session token")
     started = time.monotonic()
     conn = http.client.HTTPConnection("127.0.0.1", port, timeout=REQUEST_TIMEOUT)
@@ -238,7 +244,7 @@ def read_token():
             token = getpass.getpass("Existing local session token (ao): ")
     except (getpass.GetPassWarning, EOFError, OSError):
         raise ValueError("secure terminal input unavailable")
-    if not re.fullmatch(r"[A-Za-z0-9._~-]{1,512}", token):
+    if not valid_session_token(token):
         raise ValueError("invalid session token")
     return token
 
