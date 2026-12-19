@@ -89,6 +89,17 @@ class PreflightTests(unittest.TestCase):
             with self.subTest(first=first, second=second):
                 self.execute(first, second, ready=False)
 
+    def test_preflight_reports_bounded_read_outcomes(self):
+        for first, second, outcomes in (
+                (self.first, self.second, ["ok", "ok"]),
+                (self.first, AuthenticationLost(), ["ok", "authentication_lost"]),
+                ({"status": "http_error", "http_status": 503}, self.second, ["http_error"]),
+                ({"status": "fixture-secret"}, self.second, ["unavailable"]),
+                (self.first, {"status": "response_too_large"}, ["ok", "response_too_large"])):
+            with self.subTest(outcomes=outcomes):
+                report = self.execute(first, second, ready=outcomes == ["ok", "ok"])
+                self.assertEqual(report["read_outcomes"], outcomes)
+
     def test_preflight_cli_does_not_collect_or_create_bundle(self):
         args = ["operational_run", "--preflight", "--port", "1234", "--peer-pid", "42",
                 "--peer-metadata", "fixture.json", "--peer-public-key", "fixture-key",

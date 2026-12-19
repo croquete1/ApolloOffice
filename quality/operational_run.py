@@ -70,14 +70,20 @@ def preflight(port, token, interval, peer):
     if type(interval) is not int or not 10 <= interval <= 3600:
         raise ValueError("invalid preflight interval")
     observations = []
+    outcomes = []
     for index in range(2):
         if index:
             time.sleep(10)
         try:
             result = sample(port, token, peer=peer)
         except AuthenticationLost:
+            outcomes.append("authentication_lost")
             break
-        if result.get("status") != "ok":
+        status = result.get("status")
+        # Só publicar rótulos conhecidos, nunca detalhes da resposta.
+        outcomes.append(status if status in ("ok", "http_error", "response_too_large")
+                        else "unavailable")
+        if status != "ok":
             break
         verified, fresh, counters = _preflight_observation(
             result, time.time_ns() // 1_000_000, interval, peer)
@@ -102,7 +108,7 @@ def preflight(port, token, interval, peer):
     checks["comparable_cli_counters"] = (complete and all(row is not None for row in counters)
         and comparable_delta(counters[0], counters[1], GH_COUNTERS) is not None)
     return {"scope": "readiness_probe_not_24h_acceptance", "checks": checks,
-            "ready": all(checks.values())}
+            "read_outcomes": outcomes, "ready": all(checks.values())}
 
 
 def private_file(path):
