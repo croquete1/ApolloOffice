@@ -15,7 +15,10 @@ from operational_counters import GH_COUNTERS, MAX_U64, comparable_delta
 from operational_evidence import MAX_REPORT, DigestReader, regular_file, validate_session
 from operational_freshness import epoch
 from operational_peer_session import resolve_peer
-from operational_sample import AuthenticationLost, collect, gh_observation, read_token, sample
+from operational_sample import (
+    AuthenticationLost, collect, gh_observation, read_token, sample,
+    valid_collection_window,
+)
 from operational_summary import MAX_LINE, MAX_ROWS, summarize
 
 DURATION = 86400
@@ -136,6 +139,9 @@ def publish_report(directory, report):
 
 
 def run(directory, port, token, interval, peer):
+    # A janela inválida não pode consumir o diretório exclusivo de evidência.
+    if not valid_collection_window(DURATION, interval):
+        raise ValueError("duration 10..86400 and interval 10..3600 required")
     # Exclusive directory: never resume/mix sessions or overwrite evidence.
     directory.mkdir(mode=0o700)
     samples = directory / "samples.jsonl"
