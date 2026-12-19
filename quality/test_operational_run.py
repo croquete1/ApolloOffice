@@ -115,6 +115,15 @@ class BundleTests(unittest.TestCase):
         self.directory = Path(self.temp.name) / "evidence"
         self.peer = SimpleNamespace(source_commit="a" * 40, digest="b" * 64)
 
+    def test_invalid_window_does_not_consume_evidence_directory(self):
+        for interval in (0, 9, 3601, True, 60.0):
+            with (self.subTest(interval=interval),
+                  patch("operational_run.collect") as collect_bundle):
+                with self.assertRaisesRegex(ValueError, "interval 10"):
+                    run(self.directory, 1234, "fixture-secret", interval, self.peer)
+                collect_bundle.assert_not_called()
+                self.assertFalse(self.directory.exists())
+
     def fake_collect(self, port, token, duration, interval, *, peer, output):
         self.assertEqual((port, token, duration, interval), (1234, "fixture-secret", DURATION, 3600))
         for index in range(25):
