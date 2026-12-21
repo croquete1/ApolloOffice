@@ -1,5 +1,9 @@
 # Apollo Office — Roadmap operacional
 
+**P4.5 — entrada ociosa coerente e workload de aceitação ativo (candidata)**
+
+/api/state passa a reutilizar o snapshot de bloqueios Hunter já produzido na resposta e calcula a capacidade de intake uma vez por repositório, mantendo a contagem da fila e a ordem de elegibilidade. Regressões cobrem o snapshot bloqueado, a entrada disponível e a retenção dos bloqueios de CI. A fixture P4 mantém 128 repositórios e hosts de preparação desligados, mas habilita o host local e liberta o Scout para exigir a passagem real por intake; a verificação semântica exige a razão de entrada disponível. Não há alteração de esquema ou dependências. CI integral e A/B incremental pendentes; a comparação só será reportada com hashes e ledger iguais. Isto não substitui medição de produção. Recolha real P4.3 de 24 horas permanece pendente por decisão do proprietário.
+
 **P4.4 — reduzir leituras SQLite no /api/state e medir a carga densa**
 
 A PR #670 foi integrada em `b9a16ff38c7a1cf46c6f536a1a19bbcc0a28b4e4`. A PR #671 agrupou prontidão e configuração de host, e a CI da PR passou em Ubuntu e Windows. O A/B sintético mostrou pequenas melhorias no controlo e na carga representativa, com resultado misto na fila densa; não prova ganho uniforme nem produção.
