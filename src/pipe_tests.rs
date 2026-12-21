@@ -10226,6 +10226,7 @@ print(json.dumps({"type":"turn.completed","usage":{"input_tokens":10,"output_tok
         std::fs::remove_dir_all(dd).unwrap();
     }
 
+    #[cfg(unix)]
     fn approve_lesson_sql(index: u32, note: &str) -> String {
         let at = crate::db::now();
         format!("insert or replace into kv(k,v) values('lesson:1:{index:064x}', json('{}'));",

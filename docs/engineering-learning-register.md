@@ -1,5 +1,9 @@
 # Registo de aprendizagem de engenharia
 
+**[perf-acceptance] [perf-incremental] P4.2 — reduzir leituras e corrigir amostras de /api/cost**
+
+Usar uma coorte comum para as três métricas de primeira tentativa. Agrupar recibos idênticos sem perder multiplicidade e calcular a média pela soma e contagem de durações presentes. Distinguir a indicação histórica de inclusão da prova de uso. Chaves duplicadas permanecem desconhecidas. Validar também a exposição no ensaio HTTP e distinguir medição SQL, latência do endpoint e comportamento em produção.
+
 **[perf-acceptance] [perf-websocket] P4.3 — validar o alvo antes de reservar a sessão e o diretório**
 
 Verificar pré-condições antes do primeiro efeito em cada ponto de entrada. Observar diretamente mkdir, geração do identificador e invocação do sampler. Conservar as fixtures de recolha simulada com a interface de PeerReference e a validação do processo real no CI Linux.

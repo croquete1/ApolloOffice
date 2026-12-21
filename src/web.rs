@@ -1890,24 +1890,26 @@ fn rst(a: &Ax, r: &str) -> Value {
 fn costs(a: &Ax) -> Value {
     let at = now();
     let t30 = at - 30 * 86_400_000;
-    let rows = a.db.all("select c.repo, c.w, c.md, count(distinct c.job) jobs, count(distinct case when j.pr is not null then c.job end) prs, count(distinct case when p.st='merged' then c.job end) mg, count(distinct case when p.st='closed' then c.job end) cl, sum(c.usd) usd, max(c.sub) sub from cost c join jobs j on j.id=c.job left join prs p on p.repo=j.repo and p.num=j.pr where c.job is not null and c.t>=? group by 1,2,3 order by 1,2,4 desc", pa![now() - 90 * 86_400_000]);
-    let mut st = vec![];
-    for r in &rows {
-        let mut x = r.clone();
-        x["nm"] = json!(crate::prov::name(r["md"].as_str().unwrap_or("")));
-        st.push(x);
+    let t90 = at - 90 * 86_400_000;
+    let rows = a.db.all("select c.repo, c.w, c.md, count(distinct c.job) jobs, count(distinct case when j.pr is not null then c.job end) prs, count(distinct case when p.st='merged' then c.job end) mg, count(distinct case when p.st='closed' then c.job end) cl, sum(c.usd) usd, max(c.sub) sub from cost c join jobs j on j.id=c.job left join prs p on p.repo=j.repo and p.num=j.pr where c.job is not null and c.t>=? group by 1,2,3 order by 1,2,4 desc", pa![t90]);
+    let hints = hints(&rows);
+    let mut st = rows;
+    for r in &mut st {
+        r["nm"] = json!(crate::prov::name(r["md"].as_str().unwrap_or("")));
     }
     let attempts = a.db.all(
         "select a.model, count(*) attempts, sum(case when a.outcome='accepted' then 1 else 0 end) accepted, sum(case when a.attempt=1 and a.outcome='accepted' then 1 else 0 end) first_pass, sum(case when a.attempt=1 and exists(select 1 from fix_attempts b where b.job=a.job and b.attempt>1 and b.model<>a.model) then 1 else 0 end) escalated, sum(case when a.gate='verification' and a.outcome in ('rejected','failed') then 1 else 0 end) verification_failures, sum(case when a.gate='ci' and a.outcome in ('rejected','failed') then 1 else 0 end) ci_failures, sum(case when a.gate='review' and a.outcome='rejected' then 1 else 0 end) review_rejections, avg(a.elapsed_ms) avg_ms from fix_attempts a where a.started>=? group by a.model order by attempts desc, a.model",
-        pa![now() - 90 * 86_400_000],
+        pa![t90],
     );
-    let mut fm = vec![];
-    for r in &attempts {
-        let mut x = r.clone();
-        x["nm"] = json!(crate::prov::name(r["model"].as_str().unwrap_or("")));
-        fm.push(x);
+    let mut fm = attempts;
+    for r in &mut fm {
+        r["nm"] = json!(crate::prov::name(r["model"].as_str().unwrap_or("")));
     }
-    // Computed under its own lock, before the other queries take theirs.
+    let settings = a.set();
+    let (first_pass, exposure, effect) = match lesson_metrics(a, at) {
+        Ok(metrics) => (metrics.first_pass, metrics.exposure, metrics.effect),
+        Err(_) => (Value::Null, Value::Null, Value::Null),
+    };
     let ops_metrics = {
         let c = a.db.0.lock().unwrap();
         crate::metrics::ops_metrics(&c, at).ok()
@@ -1919,26 +1921,19 @@ fn costs(a: &Ax) -> Value {
         "repos": a.db.all("select repo, sum(case when sub=0 then usd end) usd, sum(case when sub=1 then usd end) val, count(distinct job) jobs from cost where t>=? and repo<>'' group by repo order by 2 desc", pa![t30]),
         "stats": st,
         "fixer_metrics": fm,
-        "first_pass_by_repo": a.db.try_all("select j.repo,f.model,count(*) samples,sum(f.outcome='accepted') accepted,avg(f.elapsed_ms) avg_ms from fix_attempts f join jobs j on j.id=f.job where j.kind='fix' and f.attempt=1 and f.finished is not null and f.outcome in ('accepted','rejected','failed') and f.started>=? group by j.repo,f.model order by j.repo,f.model",pa![now()-90*86_400_000]).ok(),
-        "lesson_exposure_metrics": a.db.try_all("select j.repo,f.model,
-        case json_type(k.v,'$.included') when 'true' then 'included' when 'false' then 'not_included' else 'unknown' end exposure,
-        count(*) samples,sum(f.outcome='accepted') accepted,
-        sum(f.gate='verification' and f.outcome in ('failed','rejected')) verification_failures,
-        sum(f.gate='review' and f.outcome='rejected') review_rejections
-        from fix_attempts f join jobs j on j.id=f.job
-        left join kv k on k.k=printf('lesson_exposure:%lld:%lld:%lld',f.id,f.job,f.started)
-        and json_valid(k.v)
-        where j.kind='fix' and f.attempt=1 and f.started>0
-        and f.finished>=f.started and f.finished<=?2
-        and f.outcome in ('accepted','failed','rejected') and f.started>=?1
-        and not exists(select 1 from fix_attempts other
-          where other.job=f.job and other.attempt=1 and other.id<>f.id)
-        group by j.repo,f.model,exposure order by j.repo,f.model,exposure",pa![at-90*86_400_000,at]).ok(),
-        "lesson_effect": lesson_effect(a, at).ok(),
-        "hints": hints(&rows),
-        "budday": a.set()["budday"],
-        "px": a.set()["px"],
+        "first_pass_by_repo": first_pass,
+        "lesson_exposure_metrics": exposure,
+        "lesson_effect": effect,
+        "hints": hints,
+        "budday": settings["budday"],
+        "px": settings["px"],
     })
+}
+
+struct LessonMetrics {
+    first_pass: Value,
+    exposure: Value,
+    effect: Value,
 }
 
 /// Minimum first attempts per side before a difference is reported.
@@ -1949,15 +1944,7 @@ pub(crate) const LESSON_MIN_SAMPLES: i64 = 5;
 /// repository, model, job kind, attempt ordinal and 90-day window; a
 /// difference is shown only with enough samples on both sides. It is an
 /// observed association, never a causal effect.
-pub(crate) fn lesson_effect(a: &Ax, at: i64) -> rusqlite::Result<Value> {
-    let rows = a.db.try_all(
-        "select j.repo,f.model,f.outcome,f.gate,k.v exposure from fix_attempts f join jobs j on j.id=f.job
-         left join kv k on k.k=printf('lesson_exposure:%lld:%lld:%lld',f.id,f.job,f.started)
-         where j.kind='fix' and f.attempt=1 and f.started>=?1 and f.finished>=f.started and f.finished<=?2
-         and f.outcome in ('accepted','failed','rejected')
-         and not exists(select 1 from fix_attempts other where other.job=f.job and other.attempt=1 and other.id<>f.id)",
-        pa![at - 90 * 86_400_000, at],
-    )?;
+fn lesson_metrics(a: &Ax, at: i64) -> rusqlite::Result<LessonMetrics> {
     #[derive(Default, Clone, Copy)]
     struct Side {
         n: i64,
@@ -1966,13 +1953,11 @@ pub(crate) fn lesson_effect(a: &Ax, at: i64) -> rusqlite::Result<Value> {
         review_rejections: i64,
     }
     impl Side {
-        fn add(&mut self, row: &Value) {
-            self.n += 1;
-            self.accepted += (row["outcome"] == "accepted") as i64;
-            self.verification_failures +=
-                (row["gate"] == "verification" && row["outcome"] != "accepted") as i64;
-            self.review_rejections +=
-                (row["gate"] == "review" && row["outcome"] == "rejected") as i64;
+        fn add(&mut self, other: Self) {
+            self.n += other.n;
+            self.accepted += other.accepted;
+            self.verification_failures += other.verification_failures;
+            self.review_rejections += other.review_rejections;
         }
         fn json(&self) -> Value {
             json!({"samples":self.n,"accepted":self.accepted,"verification_failures":self.verification_failures,
@@ -1986,41 +1971,107 @@ pub(crate) fn lesson_effect(a: &Ax, at: i64) -> rusqlite::Result<Value> {
     let mut groups: std::collections::BTreeMap<(String, String, Option<bool>), Group> =
         Default::default();
     let mut per_lesson: std::collections::BTreeMap<String, Side> = Default::default();
+    #[derive(Default)]
+    struct Totals {
+        outcomes: Side,
+        elapsed_total: f64,
+        elapsed_count: i64,
+    }
+    use std::collections::BTreeMap;
+    let mut first = BTreeMap::<(Option<&str>, &str), Totals>::new();
+    let mut exposures = BTreeMap::<(Option<&str>, &str, &str), Side>::new();
+    struct AttemptGroup {
+        repo: Option<String>,
+        model: String,
+        exposure: Option<String>,
+        counts: Side,
+        elapsed_total: f64,
+        elapsed_count: i64,
+    }
+    let rows = {
+        let c = a.db.0.lock().unwrap();
+        // Use the same completed, unambiguous attempts in all three reports.
+        // Transfer one row per distinct receipt instead of one per job.
+        let mut stmt = c.prepare_cached(
+            "select j.repo,f.model,case when typeof(k.v)='text' then k.v end exposure,count(*) samples,
+            sum(f.outcome='accepted') accepted,
+            sum(f.gate='verification' and f.outcome in ('failed','rejected')) verification_failures,
+            sum(f.gate='review' and f.outcome='rejected') review_rejections,
+            total(f.elapsed_ms) elapsed_total,count(f.elapsed_ms) elapsed_count
+         from fix_attempts f join jobs j on j.id=f.job
+         left join kv k on k.k=printf('lesson_exposure:%lld:%lld:%lld',f.id,f.job,f.started)
+         where j.kind='fix' and f.attempt=1 and f.started>=?1 and f.started>0
+         and typeof(f.started)='integer' and typeof(f.finished)='integer'
+         and f.finished>=f.started and f.finished<=?2
+         and f.outcome in ('accepted','failed','rejected')
+         and not exists(select 1 from fix_attempts other where other.job=f.job and other.attempt=1 and other.id<>f.id)
+         group by j.repo,f.model,k.v",
+        )?;
+        let results = stmt.query_map(rusqlite::params![at - 90 * 86_400_000, at], |r| {
+            Ok(AttemptGroup {
+                repo: r.get(0)?,
+                model: r.get(1)?,
+                exposure: r.get(2)?,
+                counts: Side {
+                    n: r.get(3)?,
+                    accepted: r.get(4)?,
+                    verification_failures: r.get(5)?,
+                    review_rejections: r.get(6)?,
+                },
+                elapsed_total: r.get(7)?,
+                elapsed_count: r.get(8)?,
+            })
+        })?;
+        results.collect::<rusqlite::Result<Vec<_>>>()?
+    };
     for row in &rows {
         // Only structurally valid receipts are measurable; older boolean,
         // missing or inconsistent receipts are counted as unknown exposure.
-        let exposure = row["exposure"]
-            .as_str()
-            .and_then(|raw| crate::codex_usage::unique_json(raw).ok())
-            .filter(valid_lesson_receipt);
+        let exposure = row
+            .exposure
+            .as_deref()
+            .and_then(|raw| crate::codex_usage::unique_json(raw).ok());
+        let repo = row.repo.as_deref();
+        let model = row.model.as_str();
+        let totals = first.entry((repo, model)).or_default();
+        totals.outcomes.add(row.counts);
+        totals.elapsed_total += row.elapsed_total;
+        totals.elapsed_count += row.elapsed_count;
+        // Keep legacy included booleans for the descriptive breakdown only.
+        let label = match exposure.as_ref().and_then(|e| e["included"].as_bool()) {
+            Some(true) => "included",
+            Some(false) => "not_included",
+            None => "unknown",
+        };
+        exposures
+            .entry((repo, model, label))
+            .or_default()
+            .add(row.counts);
+        let exposure = exposure.filter(valid_lesson_receipt);
         let staged = exposure.as_ref().and_then(|e| e["staged"].as_bool());
-        let key = (
-            row["repo"].as_str().unwrap_or("").to_string(),
-            row["model"].as_str().unwrap_or("").to_string(),
-            staged,
-        );
+        let key = (repo.unwrap_or("").to_string(), model.to_string(), staged);
         let g = groups.entry(key).or_default();
         match exposure.as_ref().and_then(|e| e["used"].as_array()) {
             Some(used) if !used.is_empty() => {
-                g.0.add(row);
+                g.0.add(row.counts);
                 for k in used {
                     per_lesson
                         .entry(k.as_str().unwrap_or("").to_string())
                         .or_default()
-                        .add(row);
+                        .add(row.counts);
                 }
             }
             Some(_) => {
-                g.1.add(row);
+                g.1.add(row.counts);
                 if exposure
                     .as_ref()
                     .and_then(|e| e["available"].as_u64())
                     .is_some_and(|n| n > 0)
                 {
-                    g.3 += 1;
+                    g.3 += row.counts.n;
                 }
             }
-            None => g.2.add(row),
+            None => g.2.add(row.counts),
         }
     }
     let comparisons = groups.into_iter().map(|((repo, model, staged), (with, without, unknown, available_unused))| {
@@ -2034,11 +2085,30 @@ pub(crate) fn lesson_effect(a: &Ax, at: i64) -> rusqlite::Result<Value> {
                 json!(with.accepted as f64 / with.n as f64 - without.accepted as f64 / without.n as f64)
             } else { Value::Null }})
     }).collect::<Vec<_>>();
-    Ok(
-        json!({"min_samples":LESSON_MIN_SAMPLES,"comparisons":comparisons,
+    let first_pass = first
+        .into_iter()
+        .map(|((repo, model), totals)| {
+            let avg = (totals.elapsed_count > 0)
+                .then(|| totals.elapsed_total / totals.elapsed_count as f64);
+            json!({"repo":repo,"model":model,"samples":totals.outcomes.n,
+            "accepted":totals.outcomes.accepted,"avg_ms":avg})
+        })
+        .collect();
+    let exposure = exposures
+        .into_iter()
+        .map(|((repo, model, label), counts)| {
+            json!({"repo":repo,"model":model,"exposure":label,"samples":counts.n,
+            "accepted":counts.accepted,"verification_failures":counts.verification_failures,
+            "review_rejections":counts.review_rejections})
+        })
+        .collect();
+    Ok(LessonMetrics {
+        first_pass: Value::Array(first_pass),
+        exposure: Value::Array(exposure),
+        effect: json!({"min_samples":LESSON_MIN_SAMPLES,"comparisons":comparisons,
         "lessons": per_lesson.into_iter().map(|(k, s)| { let mut v = s.json(); v["key"] = json!(k); v }).collect::<Vec<_>>(),
         "interpretation":"observed_association_not_causal"}),
-    )
+    })
 }
 
 fn valid_lesson_receipt(e: &Value) -> bool {
@@ -2066,14 +2136,17 @@ fn valid_lesson_receipt(e: &Value) -> bool {
 pub fn hints(rows: &[Value]) -> Vec<String> {
     let f = |v: &Value, k: &str| v[k].as_f64().unwrap_or(0.0);
     let mut o = vec![];
-    for x in rows {
-        for y in rows {
-            if x["repo"] != y["repo"]
-                || x["w"] != y["w"]
-                || x["md"] == y["md"]
-                || f(x, "jobs") < 5.0
-                || f(y, "jobs") < 5.0
-            {
+    fn key(r: &Value) -> (Option<&str>, Option<&str>) {
+        (r["repo"].as_str(), r["w"].as_str())
+    }
+    let mut peers = std::collections::HashMap::new();
+    let eligible = rows.iter().filter(|r| f(r, "jobs") >= 5.0);
+    for row in eligible.clone() {
+        peers.entry(key(row)).or_insert_with(Vec::new).push(row);
+    }
+    for x in eligible {
+        for &y in &peers[&key(x)] {
+            if x["md"] == y["md"] {
                 continue;
             }
             let (cx, cy) = (f(x, "usd") / f(x, "jobs"), f(y, "usd") / f(y, "jobs"));
@@ -6364,6 +6437,65 @@ mod t {
     }
 
     #[test]
+    fn cost_groups_weight_elapsed_samples_and_reject_ambiguous_receipts() {
+        let db = crate::db::Db::mem();
+        let at = now();
+        for (i, elapsed) in [Some(10_i64), Some(20), None, Some(90)]
+            .into_iter()
+            .enumerate()
+        {
+            let job = db.jnew(
+                "o/r",
+                i as i64,
+                "fix",
+                "t",
+                "",
+                "done",
+                "",
+                json!({}),
+                None,
+                0.0,
+            );
+            let id = i as i64 + 1;
+            db.0.lock().unwrap().execute(
+                "insert into fix_attempts(id,job,attempt,model,started,finished,elapsed_ms,outcome)
+                 values(?,?,1,'model',?,?,?,'accepted')",
+                rusqlite::params![id,job,at-2,at-1,elapsed],
+            ).unwrap();
+            let receipt = if i == 3 {
+                r#"{"included":true,"included":false}"#
+            } else {
+                r#"{"included":true}"#
+            };
+            db.run(
+                "insert into kv(k,v) values(?,?)",
+                pa![
+                    format!("lesson_exposure:{id}:{job}:{}", at - 2),
+                    receipt.to_owned()
+                ],
+            );
+        }
+        let a = std::sync::Arc::new(crate::app::App::new(
+            db,
+            std::env::temp_dir(),
+            1,
+            "x".into(),
+        ));
+        let report = costs(&a);
+        let first = &report["first_pass_by_repo"][0];
+        assert_eq!(first["samples"], 4);
+        assert_eq!(first["avg_ms"], 40.0);
+        let exposures = &report["lesson_exposure_metrics"];
+        assert_eq!(exposures[0]["samples"], 3);
+        assert_eq!(exposures[1]["exposure"], "unknown");
+        assert_eq!(exposures[1]["samples"], 1);
+        assert_eq!(
+            report["lesson_effect"]["comparisons"][0]["unknown_exposure"],
+            4
+        );
+    }
+
+    #[test]
     fn lesson_effect_compares_only_equivalent_sufficient_samples() {
         let db = crate::db::Db::mem();
         let at = now();
@@ -6462,7 +6594,8 @@ mod t {
             1,
             "x".into(),
         ));
-        let v = lesson_effect(&a, at).unwrap();
+        let report = lesson_metrics(&a, at).unwrap();
+        let v = report.effect;
         assert_eq!(v["interpretation"], "observed_association_not_causal");
         let cohort = |m: &str, p: &str| {
             v["comparisons"]
@@ -6506,7 +6639,7 @@ mod t {
             .unwrap()
             .execute_batch("alter table fix_attempts rename to unavailable_attempts")
             .unwrap();
-        assert!(lesson_effect(&a, at).is_err());
+        assert!(lesson_metrics(&a, at).is_err());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -7509,6 +7642,19 @@ mod t {
     }
 
     #[test]
+    fn hints_only_compare_models_within_a_repository_and_role() {
+        let row = |repo: &str, role: &str, model: &str, usd: i64| json!({"repo":repo,"w":role,"md":model,"jobs":10,"mg":5,"usd":usd});
+        let rows = [
+            row("a", "fixer", "high", 40),
+            row("b", "fixer", "low", 1),
+            row("a", "review", "low", 1),
+            row("a", "fixer", "low", 10),
+        ];
+        assert!(hints(&rows[..3]).is_empty());
+        assert_eq!(hints(&rows).len(), 1);
+    }
+
+    #[test]
     fn hint() {
         let r = |md: &str, jobs: i64, mg: i64, usd: f64| json!({"repo": "o/r", "w": "fixer", "md": md, "jobs": jobs, "mg": mg, "usd": usd});
         let h = hints(&[
@@ -7861,6 +8007,11 @@ mod t {
             }
         }
         let report = costs(&a);
+        let first = report["first_pass_by_repo"].as_array().unwrap();
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0]["samples"], 3);
+        assert_eq!(first[0]["accepted"], 1);
+        assert!(first[0]["avg_ms"].is_null());
         let rows = report["lesson_exposure_metrics"].as_array().unwrap();
         assert_eq!(rows.len(), 3);
         assert_eq!(rows[0]["exposure"], "included");
