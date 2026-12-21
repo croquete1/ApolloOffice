@@ -1,5 +1,9 @@
 # Registo de aprendizagem de engenharia
 
+**/api/state — evitar consultas SQLite por host**
+
+Quando uma listagem síncrona é seguida por uma consulta individual a cada item, incorporar a existência derivada numa única consulta correlacionada. Preservar os estados ativo, pendente e incerto, com teste positivo e negativo. O A/B deve incluir muitos hosts desligados e validar o inventário e os diagnósticos, pois uma fixture sem hosts não mede esse caminho N+1. Distinguir comportamento assíncrono responsivo de redução comprovada de p50/p95.
+
 **/api/state, SQLite e limites de memória**
 
 Executar a montagem do estado e a serialização JSON fora do executor assíncrono quando o handler chama SQLite síncrono. A ligação SQLite única continua serializada por mutex, portanto medir p50/p95 e espera de lock antes de alterar queries ou índices. Limitar caches por contagem e orçamento estimado, expurgar entradas expiradas e não conservar valores muito grandes. Ao expulsar observações assíncronas por repositório, usar gerações que não reiniciam para impedir que uma resposta antiga seja aceite após recriar a chave. Validar o limite de memória, a validade das respostas e a recuperação do caminho /api/state.

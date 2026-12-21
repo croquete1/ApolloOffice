@@ -1605,9 +1605,13 @@ fn state(a: &Ax) -> Value {
     // may have hunting or issue intake switched off. These were previously
     // invisible, leaving the office looking idle for no stated reason.
     let (ens_ids, ing_ids) = crate::pipe::ensure_state(a);
-    let hosts_diag: Vec<Value> =
-        a.db.all(
-            "select id, dk, on_ from hs order by id='local' desc, id",
+    let hosts_diag: Vec<Value> = a
+        .db
+        .all(
+            "select id, dk, on_,
+                    exists(select 1 from kv where k='host_setup:' || hs.id) setup_pending,
+                    exists(select 1 from kv where k='up:' || hs.id and v='true') ready
+             from hs order by id='local' desc, id",
             pa![],
         )
         .into_iter()
@@ -1617,14 +1621,8 @@ fn state(a: &Ax) -> Value {
             let setup_active = a.host_setup.lock().unwrap().contains(&id) && !setup_uncertain;
             let setup_pending = !setup_active
                 && !setup_uncertain
-                && !matches!(
-                    a.db.try_n(
-                        "select exists(select 1 from kv where k=?)",
-                        pa![host_setup_key(&id)],
-                    ),
-                    Ok(0)
-                );
-            let up = a.db.kg(&format!("up:{id}")) == json!(true) || ens_ids.contains(&id);
+                && h["setup_pending"].as_i64().unwrap_or(1) != 0;
+            let up = h["ready"].as_i64().unwrap_or(0) == 1 || ens_ids.contains(&id);
             json!({
                 "id": id,
                 "dk": h["dk"].as_i64().unwrap_or(0) == 1,
@@ -5501,6 +5499,84 @@ mod t {
             json!([{"repo":"a","n":1},{"repo":"b","n":1}])
         );
         assert_eq!(snapshot["prod24"], json!([{"g":0,"n":2}]));
+    }
+
+    #[test]
+    fn state_host_setup_diagnostics_preserve_pending_active_and_uncertain_states() {
+        let db = crate::db::Db::mem();
+        db.run(
+            "insert into hs(id,on_) values('clear',0),('pending',0),('active',0),('uncertain',0)",
+            pa![],
+        );
+        for id in ["pending", "active", "uncertain"] {
+            db.ks(&host_setup_key(id), &json!({"host":id}));
+        }
+        let app = std::sync::Arc::new(crate::app::App::new(
+            db,
+            std::env::temp_dir(),
+            1,
+            "x".into(),
+        ));
+        app.host_setup.lock().unwrap().insert("active".into());
+        app.host_setup_uncertain
+            .lock()
+            .unwrap()
+            .insert("uncertain".into());
+
+        let hosts = state(&app)["diag"]["hosts"].as_array().unwrap().clone();
+        let host = |id: &str| {
+            hosts
+                .iter()
+                .find(|entry| entry["id"] == id)
+                .unwrap_or_else(|| panic!("missing host {id}"))
+        };
+        assert_eq!(host("clear")["setup_pending"], false);
+        assert_eq!(host("pending")["setup_pending"], true);
+        assert_eq!(host("active")["preparing"], true);
+        assert_eq!(host("active")["setup_pending"], false);
+        assert_eq!(host("uncertain")["setup_uncertain"], true);
+        assert_eq!(host("uncertain")["setup_pending"], false);
+    }
+
+    #[test]
+    fn state_host_diagnostics_batch_setup_and_readiness_lookups() {
+        let db = crate::db::Db::mem();
+        for id in ["clear", "pending", "active", "uncertain", "ready"] {
+            db.run("insert into hs(id,on_) values(?,0)", pa![id.to_string()]);
+        }
+        for id in ["pending", "active", "uncertain"] {
+            db.ks(&format!("host_setup:{id}"), &json!({}));
+        }
+        db.ks("up:ready", &json!(true));
+        let a = std::sync::Arc::new(crate::app::App::new(
+            db,
+            std::env::temp_dir(),
+            1,
+            "x".into(),
+        ));
+        a.host_setup.lock().unwrap().insert("active".into());
+        a.host_setup_uncertain
+            .lock()
+            .unwrap()
+            .insert("uncertain".into());
+
+        let snapshot = state(&a);
+        let host_state = |id: &str| {
+            snapshot["diag"]["hosts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|host| host["id"] == id)
+                .unwrap()
+        };
+        assert_eq!(host_state("clear")["setup_pending"], false);
+        assert_eq!(host_state("pending")["setup_pending"], true);
+        assert_eq!(host_state("active")["preparing"], true);
+        assert_eq!(host_state("active")["setup_pending"], false);
+        assert_eq!(host_state("uncertain")["setup_uncertain"], true);
+        assert_eq!(host_state("uncertain")["setup_pending"], false);
+        assert_eq!(host_state("ready")["up"], true);
+        assert_eq!(host_state("clear")["up"], false);
     }
 
     #[test]
