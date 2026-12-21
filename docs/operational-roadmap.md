@@ -1,5 +1,9 @@
 # Apollo Office — Roadmap operacional
 
+**P4.3 — preservar relatórios existentes e descodificar cada amostra uma vez**
+
+Base `3da2ec9a` da #667, com [CI de integração](https://github.com/croquete1/ApolloOffice/actions/runs/50865854992) e [pós-merge](https://github.com/croquete1/ApolloOffice/actions/runs/50868578232) aprovados. No ensaio de fila densa, as medianas de /api/state e /api/queue caíram 4,3% e 4,6%. A candidata P4.3 recusa substituir report.json e usa os campos temporais da mesma descodificação que alimenta o resumo. Em Windows, ensaio isolado de 8 641 linhas sintéticas, mediana de cinco passagens de 264 para 202 ms, preservando resumo, digest e alinhamento. 23 testes focados com operações POSIX de publicação e abertura substituídas no teste de verificação. CI Linux pendente na publicação. Checklist 39/39. Recolha real de 24 h permanece pendente por opção do proprietário.
+
 **[perf-acceptance] [perf-incremental] P4.2 — limitar os detalhes da fila e corrigir totais de 24 h**
 
 Base `7988669e` da #666. O [primeiro A/B de custos](https://github.com/croquete1/ApolloOffice/actions/runs/50859994401/attempts/1) e a [repetição](https://github.com/croquete1/ApolloOffice/actions/runs/50859994401/attempts/2) mediram uma redução de 11,1% na mediana de /api/cost em carga representativa. A variação anterior de 0,8% não permite identificar uma causa isolada. A fila densa mostrou aumento no p95 de /api/state nas duas execuções, com 10 amostras e mediana a variar menos de 1%. A candidata evita construir JSON de bloqueios fora da página e mantém as verificações de elegibilidade sobre a fila inteira. O total de 24 h passa a somar os dados por projeto, excluindo datas futuras também no resumo. CI incremental pendente na publicação. Checklist 39/39. A recolha real de 24 h continua pendente por opção do proprietário.

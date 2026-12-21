@@ -1,5 +1,9 @@
 # Registo de aprendizagem de engenharia
 
+**P4.3 — preservar relatórios existentes e descodificar cada amostra uma vez**
+
+Verificar a contagem de descodificações e comparar a saída integral. Para 25 amostras e um relatório, a base fez 51 descodificações e a candidata 26. Criar o nome final sem substituição e confirmar a identidade antes da limpeza. Testar colisão com ficheiro e ligação simbólica, falha de ligação e substituição durante a sincronização. A verificação seguida de unlink não isola escritores concorrentes maliciosos. Manter a pasta privada com escritor único.
+
 **[perf-acceptance] [perf-incremental] P4.2 — limitar os detalhes da fila e corrigir totais de 24 h**
 
 A existência de um bloqueio, a contribuição para a contagem de trabalhos sem atribuição e o detalhe apresentado são decisões distintas. Testar uma página com limite de um, resumo sem listagem e falha explícita se o código tentar renderizar detalhes omitidos. Na fixture diária, a versão anterior contou três conclusões e só duas no histograma. Partilhar o instante de corte e calcular o total a partir dos grupos exclui a data futura.

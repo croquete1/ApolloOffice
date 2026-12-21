@@ -111,8 +111,8 @@ def preflight(port, token, interval, peer):
             "read_outcomes": outcomes, "ready": all(checks.values())}
 
 
-def private_file(path):
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+def private_file(path, *, dir_fd=None):
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=dir_fd)
     return os.fdopen(fd, "w", encoding="utf-8", newline="\n")
 
 
@@ -121,25 +121,45 @@ def publish_report(directory, report):
     encoded = json.dumps(report, allow_nan=False, indent=2) + "\n"
     if len(encoded.encode("utf-8")) > MAX_REPORT:
         raise ValueError("report exceeds verification size limit")
-    pending = directory / ".report.pending"
-    final = directory / "report.json"
-    # Acquire the directory descriptor before the final name becomes visible.
-    fd = os.open(directory, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    pending, final = ".report.pending", "report.json"
+    fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
-        with private_file(pending) as output:
-            output.write(encoded)
-            output.flush()
-            os.fsync(output.fileno())
-        os.replace(pending, final)
-        try:
-            os.fsync(fd)
-        except OSError:
-            # Do not leave a completed report after a known sync failure.
-            # If retraction or its sync fails, propagate the error rather
-            # than claim durability. This is not a crash-proof transaction.
-            final.unlink()
-            os.fsync(fd)
-            raise
+        with private_file(pending, dir_fd=fd) as output:
+            created = os.fstat(output.fileno())
+
+            def owns(name):
+                try:
+                    current = os.stat(name, dir_fd=fd, follow_symlinks=False)
+                except FileNotFoundError:
+                    return False
+                return os.path.samestat(created, current)
+
+            linked = False
+            try:
+                output.write(encoded)
+                output.flush()
+                os.fsync(output.fileno())
+                if not owns(pending):
+                    raise OSError("pending report changed")
+                # Linking is atomic and refuses an existing destination, including
+                # a dangling symlink. Never fall back to replacing another report.
+                os.link(pending, final, src_dir_fd=fd, dst_dir_fd=fd, follow_symlinks=False)
+                linked = True
+                if not owns(final) or not owns(pending):
+                    raise OSError("report changed during publication")
+                os.unlink(pending, dir_fd=fd)
+                os.fsync(fd)
+                if not owns(final) or not os.path.samestat(os.fstat(fd), os.lstat(directory)):
+                    raise OSError("report destination changed")
+            except (OSError, KeyboardInterrupt):
+                # Retract only our own entries on known failure. This does not
+                # provide isolation from a writer racing the check and unlink.
+                if linked and owns(final):
+                    os.unlink(final, dir_fd=fd)
+                if owns(pending):
+                    os.unlink(pending, dir_fd=fd)
+                os.fsync(fd)
+                raise
     finally:
         os.close(fd)
 

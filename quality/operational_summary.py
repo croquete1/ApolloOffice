@@ -54,7 +54,8 @@ def observed_range(values):
             "max": max(values, default=None)}
 
 
-def summarize(stream, interval, duration, *, expected_commit=None, expected_digest=None):
+def summarize(stream, interval, duration, *, expected_commit=None, expected_digest=None,
+              observe_timing=None):
     if not valid_collection_window(duration, interval):
         raise ValueError("invalid observation settings")
     counts = dict.fromkeys(STATUSES, 0)
@@ -148,6 +149,8 @@ def summarize(stream, interval, duration, *, expected_commit=None, expected_dige
             gaps += gap > 2 * interval
         previous = elapsed
         counts[status] += 1
+        if observe_timing is not None:
+            observe_timing(item.get("observed_epoch_ms"), item.get("completed_elapsed_s"))
         source_clock.observe(item)
         peer_evidence.observe(item, sequenced)
         if status != "ok":

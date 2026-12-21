@@ -260,6 +260,58 @@ class BundleTests(unittest.TestCase):
                 self.assertEqual((self.directory / "samples.jsonl").read_text(), "invalid\n")
                 self.assertFalse((self.directory / "report.json").exists())
 
+    def test_publication_preserves_existing_report_and_allows_retry(self):
+        self.directory.mkdir(mode=0o700)
+        final = self.directory / "report.json"
+        final.write_bytes(b"previous")
+        with self.assertRaises(FileExistsError):
+            publish_report(self.directory, {"new": True})
+        self.assertEqual(final.read_bytes(), b"previous")
+        self.assertFalse((self.directory / ".report.pending").exists())
+        final.unlink()
+        final.symlink_to("missing")
+        with self.assertRaises(FileExistsError):
+            publish_report(self.directory, {"new": True})
+        self.assertTrue(final.is_symlink())
+        final.unlink()
+        publish_report(self.directory, {"new": True})
+        self.assertEqual(json.loads(final.read_bytes()), {"new": True})
+
+    def test_concurrent_report_survives_failed_directory_sync(self):
+        self.directory.mkdir(mode=0o700)
+        final = self.directory / "report.json"
+        replacement = self.directory / "replacement"
+        replacement.write_bytes(b"concurrent")
+        sync = os.fsync
+
+        def switch_on_sync(fd):
+            if stat.S_ISDIR(os.fstat(fd).st_mode) and replacement.exists():
+                replacement.replace(final)
+                raise OSError("directory sync failed")
+            return sync(fd)
+
+        with patch("operational_run.os.fsync", side_effect=switch_on_sync):
+            with self.assertRaisesRegex(OSError, "directory sync failed"):
+                publish_report(self.directory, {"new": True})
+        self.assertEqual(final.read_bytes(), b"concurrent")
+        self.assertFalse((self.directory / ".report.pending").exists())
+
+    def test_existing_pending_report_is_not_reused_or_removed(self):
+        self.directory.mkdir(mode=0o700)
+        pending = self.directory / ".report.pending"
+        pending.write_bytes(b"other writer")
+        with self.assertRaises(FileExistsError):
+            publish_report(self.directory, {"new": True})
+        self.assertEqual(pending.read_bytes(), b"other writer")
+        self.assertFalse((self.directory / "report.json").exists())
+
+    def test_publication_removes_own_pending_file_on_link_failure(self):
+        self.directory.mkdir(mode=0o700)
+        with patch("operational_run.os.link", side_effect=OSError("unsupported")):
+            with self.assertRaisesRegex(OSError, "unsupported"):
+                publish_report(self.directory, {"new": True})
+        self.assertEqual(list(self.directory.iterdir()), [])
+
     def test_writer_bound_matches_verifier_after_serialization(self):
         self.directory.mkdir(mode=0o700)
         # Escaped Unicode expands to six bytes per character in JSON.

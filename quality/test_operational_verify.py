@@ -67,6 +67,15 @@ class EvidenceVerificationTests(unittest.TestCase):
         return {"daemon_version": version, "gh_cli": {
             "generation": generation * 32, **dict.fromkeys(GH_COUNTERS, value)}}
 
+    def test_verify_decodes_each_line_once_and_keeps_clock_alignment(self):
+        self.assertEqual(self.generate(telemetry=self.telemetry), 0)
+        with patch("operational_json.json.loads", wraps=json.loads) as decode:
+            result = verify(self.bundle, COMMIT, DIGEST)
+        self.assertEqual(decode.call_count, 26)  # 25 samples and one report
+        self.assertEqual(result["clock_alignment"]["observed_offsets"], 25)
+        self.assertEqual(result["clock_alignment"]["offset_spread_ms"], 0)
+        self.assertTrue(result["observed_stability"]["all_checks_pass"])
+
     def test_stability_positive_and_legacy_unknown(self):
         self.assertEqual(self.generate(telemetry=self.telemetry), 0)
         stable = verify(self.bundle, COMMIT, DIGEST)["observed_stability"]
