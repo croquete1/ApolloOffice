@@ -1,5 +1,9 @@
 # Registo de aprendizagem de engenharia
 
+**P4.3 — corrigir identidade de ficheiros no Windows e publicação da cópia SQLite**
+
+Em Windows, lstat e fstat do mesmo ficheiro SQLite podem devolver tempos de criação e alteração distintos. Comparar identidade, modo, tamanho, mtime e ligações entre as duas fontes, verificar cada ctime antes e depois e preservar a comparação cruzada em POSIX. Resolver apenas a pasta antes de inspecionar o nome final. Testar colisão, mutação durante a publicação, falha de sincronização com e sem substituição e preservação da origem.
+
 **P4.3 — preservar relatórios existentes e descodificar cada amostra uma vez**
 
 Verificar a contagem de descodificações e comparar a saída integral. Para 25 amostras e um relatório, a base fez 51 descodificações e a candidata 26. Criar o nome final sem substituição e confirmar a identidade antes da limpeza. Testar colisão com ficheiro e ligação simbólica, falha de ligação e substituição durante a sincronização. A verificação seguida de unlink não isola escritores concorrentes maliciosos. Manter a pasta privada com escritor único.

@@ -35,6 +35,28 @@ class SnapshotTests(unittest.TestCase):
     def verify_phase(self):
         return phase_report(self.path, {"from_ms": 100, "to_ms_exclusive": 200})
 
+    def test_invalid_window_fails_before_reading_input(self):
+        with patch.object(phases, "snapshot_identity") as inspect:
+            with self.assertRaisesRegex(ValueError, "invalid phase window"):
+                phases.summarize_snapshot(self.path, 200, 100)
+            inspect.assert_not_called()
+
+    def test_hard_linked_snapshot_rejected_before_connection(self):
+        os.link(self.path, self.path.with_suffix(".alias"))
+        with patch.object(phases.sqlite3, "connect") as connect:
+            with self.assertRaises(ValueError):
+                self.verify_phase()
+            connect.assert_not_called()
+
+    @unittest.skipUnless(os.name == "posix", "requires symbolic links")
+    def test_symbolic_snapshot_rejected_by_both_consumers(self):
+        alias = self.path.with_suffix(".alias")
+        alias.symlink_to(self.path)
+        self.path = alias
+        with self.assertRaises(ValueError):
+            self.verify_phase()
+        self.assertEqual(self.cli().returncode, 2)
+
     def test_positive_both_consumers_and_no_mutation(self):
         before = hashlib.sha256(self.path.read_bytes()).digest()
         expected = phases.summarize_snapshot(self.path, 100, 200)

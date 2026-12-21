@@ -39,6 +39,69 @@ class PrepareSnapshotTests(unittest.TestCase):
         self.assertFalse(any(Path(str(source) + suffix).exists()
                              for suffix in ("-wal", "-shm", "-journal")))
 
+    def test_final_created_during_copy_is_preserved(self):
+        final = self.output / "snapshot.sqlite"
+        original = preparation.copy_exact
+
+        def create_final(reader, writer, remaining):
+            original(reader, writer, remaining)
+            final.write_bytes(b"other writer")
+
+        with patch.object(preparation, "copy_exact", side_effect=create_final):
+            with self.assertRaises(FileExistsError):
+                preparation.prepare(self.source, self.output)
+        self.assertEqual(final.read_bytes(), b"other writer")
+
+    def test_directory_sync_failure_retracts_only_own_snapshot(self):
+        for replace in (False, True):
+            with self.subTest(replace=replace):
+                output = self.root / str(replace)
+                final = output / "snapshot.sqlite"
+
+                def fail_sync(directory):
+                    if final.exists():
+                        if replace:
+                            alternate = directory / "other"
+                            alternate.write_bytes(b"replacement")
+                            alternate.replace(final)
+                        raise OSError("sync failed")
+
+                with patch.object(preparation, "sync_directory", side_effect=fail_sync):
+                    with self.assertRaisesRegex(OSError, "sync failed"):
+                        preparation.prepare(self.source, output)
+                if replace:
+                    self.assertEqual(final.read_bytes(), b"replacement")
+                else:
+                    self.assertFalse(final.exists())
+
+    def test_hard_linked_source_refused_before_copy(self):
+        alias = self.root / "alias.sqlite"
+        os.link(self.source, alias)
+        with self.assertRaises(ValueError):
+            preparation.prepare(alias, self.output)
+        self.assertFalse(self.output.exists())
+
+    @unittest.skipUnless(os.name == "posix", "requires symbolic links")
+    def test_symbolic_source_refused_before_copy(self):
+        alias = self.root / "alias.sqlite"
+        alias.symlink_to(self.source)
+        with self.assertRaises(ValueError):
+            preparation.prepare(alias, self.output)
+        self.assertFalse(self.output.exists())
+
+    def test_change_during_link_is_rejected(self):
+        link = os.link
+
+        def change_before_link(pending, result, **kwargs):
+            with pending.open("ab") as output:
+                output.write(b"changed")
+            link(pending, result, **kwargs)
+
+        with patch.object(preparation.os, "link", side_effect=change_before_link):
+            with self.assertRaisesRegex(ValueError, "content changed"):
+                preparation.prepare(self.source, self.output)
+        self.assertFalse((self.output / "snapshot.sqlite").exists())
+
     def test_existing_rollback_backup(self):
         self.assert_copy(self.source)
 
