@@ -1558,10 +1558,13 @@ fn state(a: &Ax) -> Value {
     // A queued submission is not running merely because its state is 'submit'.
     // Snapshot IDs before DB reads to avoid reversing the lock order.
     let admitted_ids: Vec<i64> = a.lk.lock().unwrap().iter().copied().collect();
-    let active_submits: Vec<i64> = admitted_ids
-        .iter()
-        .copied()
-        .filter(|id| a.db.jg(*id).is_some_and(|job| job.st == "submit"))
+    let active_submits: Vec<i64> =
+        a.db.all(
+            "select id from jobs where st='submit' and id in (select value from json_each(?))",
+            pa![json!(admitted_ids).to_string()],
+        )
+        .into_iter()
+        .filter_map(|job| job["id"].as_i64())
         .collect();
     for x in a.db.all("select st, count(*) n, max(id) j from jobs where st in ('hunt','repro','fix','ci','review','gate','submit') group by st", pa![]) {
         let w = match x["st"].as_str().unwrap_or("") {
@@ -5732,14 +5735,19 @@ mod t {
             admitted.extend([ids[0], ids[1], ids[3], i64::MAX]);
         }
         let admitted = a.lk.lock().unwrap().clone();
-        assert_eq!(state(&a)["ops"]["waiting"], 1);
+        let admitted_state = state(&a);
+        assert_eq!(admitted_state["ops"]["waiting"], 1);
+        assert_eq!(admitted_state["w"]["submit"]["n"], 1);
+        assert_eq!(admitted_state["w"]["submit"]["job"], ids[1]);
         assert_eq!(*a.lk.lock().unwrap(), admitted);
         assert_eq!(a.db.jg(ids[0]).unwrap().st, "ready");
         assert_eq!(a.db.jg(ids[1]).unwrap().st, "submit");
         a.lk.lock().unwrap().insert(ids[2]);
         assert_eq!(state(&a)["ops"]["waiting"], 0);
         a.lk.lock().unwrap().remove(&ids[1]);
-        assert_eq!(state(&a)["ops"]["waiting"], 1);
+        let unsubmitted_state = state(&a);
+        assert_eq!(unsubmitted_state["ops"]["waiting"], 1);
+        assert!(unsubmitted_state["w"]["submit"]["n"].is_null());
     }
 
     #[test]

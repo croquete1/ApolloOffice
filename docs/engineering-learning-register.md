@@ -2,7 +2,7 @@
 
 **/api/state — evitar consultas SQLite por host**
 
-Quando uma listagem síncrona é seguida por uma consulta individual a cada item, incorporar a existência derivada numa única consulta correlacionada. Preservar os estados ativo, pendente e incerto, com teste positivo e negativo. O A/B deve incluir muitos hosts desligados e validar o inventário e os diagnósticos, pois uma fixture sem hosts não mede esse caminho N+1. Distinguir comportamento assíncrono responsivo de redução comprovada de p50/p95.
+Quando uma listagem síncrona é seguida por leituras individuais, incorporar os campos derivados numa consulta correlacionada ou obter os itens necessários em lote. Preservar os estados ativo, pendente e incerto, com teste positivo e negativo; validar também quais trabalhos admitidos estão ativos. O A/B deve incluir muitos hosts desligados e validar o inventário e os diagnósticos, pois uma fixture sem hosts não mede esse caminho N+1. Distinguir comportamento assíncrono responsivo de redução comprovada de p50/p95.
 
 **/api/state, SQLite e limites de memória**
 
