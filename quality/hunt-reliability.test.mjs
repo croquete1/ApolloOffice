@@ -23,6 +23,26 @@ test("diagnostic UI scripts parse and expose authenticated error history", () =>
   assert.match(panels, /Diagnóstico técnico/);
 });
 
+test("state diagnostics batch repository observations", () => {
+  const backlog = web.slice(web.indexOf("fn issue_backlog("), web.indexOf("fn pr_steward_state("));
+  const steward = web.slice(web.indexOf("fn pr_steward_state("), web.indexOf("const WORK_CLASS_SQL"));
+  const blocked = health.slice(health.indexOf("pub fn blocked_repos("), health.indexOf("pub fn fail("));
+  assert.match(web, /fn batch_kv_json\(/);
+  assert.match(web, /select k,v from kv where k in \(select value from json_each\(\?\)\)/);
+  assert.match(backlog, /batch_kv_json\(&a\.db, &scan_keys\)/);
+  assert.doesNotMatch(backlog, /a\.db\.kg\(/);
+  assert.match(steward, /select rp\.full,report\.v,error\.v/);
+  assert.match(steward, /query_map\(\[\], \|row\|/);
+  assert.match(steward, /map\(std::mem::take\)/);
+  assert.match(steward, /const PREVIEW_LIMIT: usize = 40/);
+  assert.match(steward, /prs\.partition_point/);
+  assert.doesNotMatch(steward, /json_each\(/);
+  assert.doesNotMatch(steward, /a\.db\.kg\(/);
+  assert.match(blocked, /\.try_all\(/);
+  assert.match(blocked, /snapshot_status\(a, repo, values\.as_ref\(\)\)/);
+  assert.doesNotMatch(blocked, /status\(a, repo\)/);
+});
+
 test("failure diagnostics exclude intentional drops without hiding execution failures", () => {
   const query = web.match(/select id,repo,kind,title,why,t1,[^"\n]*from jobs where st='drop'[^"\n]*limit 80/)?.[0];
   assert.ok(query, "the authenticated failures endpoint must keep its bounded query");

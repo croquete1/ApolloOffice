@@ -2,9 +2,18 @@
 
 **P4.4 — reduzir leituras SQLite no /api/state e medir a carga densa**
 
-A PR #670 foi integrada em `b9a16ff38c7a1cf46c6f536a1a19bbcc0a28b4e4`. O [CI da PR](https://github.com/croquete1/ApolloOffice/actions/runs/50891451032) e o [CI pós-merge](https://github.com/croquete1/ApolloOffice/actions/runs/50893393085) passaram em Ubuntu e Windows, incluindo Rustfmt, Clippy, testes Rust e aceitação Docker/SSH. A medição P4 A/B foi ignorada porque o título não incluía o marcador exigido. Portanto, ainda não há ganho de latência medido para /api/state.
+A PR #670 foi integrada em `b9a16ff38c7a1cf46c6f536a1a19bbcc0a28b4e4`. A PR #671 agrupou prontidão e configuração de host, e a CI da PR passou em Ubuntu e Windows. O A/B sintético mostrou pequenas melhorias no controlo e na carga representativa, com resultado misto na fila densa; não prova ganho uniforme nem produção.
 
-A candidata atual remove as leituras SQLite por host para prontidão e existência de configuração, e substitui por uma consulta em lote a leitura individual de cada trabalho admitido. Mantém a semântica de configuração pendente/ativa/incerta; os testes cobrem estes estados e a submissão ativa. A fixture A/B exercita 128 hosts e compara os 16 estados pendentes. Não altera o esquema. CI e benchmark incremental com `[perf-acceptance]` pendentes. Próximo passo: comparar p50/p95 de /api/state em fila densa, confirmar a igualdade dos diagnósticos e medir CPU e bytes da resposta.
+A PR #672 agrupa scans de issues, estado e erros do Steward e diagnósticos dos disjuntores de Hunter; o batch mantém fail-closed, preserva marcadores em memória e em ficheiro e valida 128 repositórios ativos. O caminho do Steward lê cada relatório uma vez, calcula os agregados durante a leitura e conserva no máximo 40 previews. A primeira variante que repetia a travessia JSON no SQLite piorou o p50 representativo; foi substituída antes da validação final por leitura sequencial e parse único.
+
+No SHA funcional `3ff6287284991af4718a4ca6b12997aef32dd46a`, CI [50914842675](https://github.com/croquete1/ApolloOffice/actions/runs/50914842675) passou em Ubuntu e Windows. O A/B autenticado de loopback [50914842675](https://github.com/croquete1/ApolloOffice/actions/runs/50914842675) teve fingerprints de seed e ledger iguais:
+| Cenário /api/state | p50 base → candidato | p95 base → candidato |
+| --- | ---: | ---: |
+| Controlo | 9,98 → 8,93 ms | 10,21 → 10,95 ms |
+| Representativo | 48,14 → 47,41 ms | 51,05 → 51,67 ms |
+| Fila densa | 123,05 → 121,39 ms | 136,53 → 123,58 ms |
+
+RSS representativo: base 30 236–30 764 KiB e candidato 31 260–31 472 KiB. São resultados sintéticos, sem alegação de latência de produção. Sem alteração de esquema. A explicação de entrada ociosa ainda consulta capacidade, fila e arrefecimento por repositório; será auditada em separado sem mudar elegibilidade. A recolha real P4.3 de 24 horas permanece pendente por decisão do proprietário.
 **P4.3 — cópia de snapshot SQLite e publicação sem substituição**
 
 A #669 corrigiu a identidade de ficheiros no Windows e a publicação atómica dos snapshots. O [CI da PR](https://github.com/croquete1/ApolloOffice/actions/runs/50876733380) e o [CI pós-merge](https://github.com/croquete1/ApolloOffice/actions/runs/50878558742) passaram em Ubuntu e Windows. Merge SHA `e8c288f60032c814b7dbd62f29a39e12c5b3dbf9`. Publicação requer suporte de hard links. Recolha real de 24 h pendente por decisão do proprietário.

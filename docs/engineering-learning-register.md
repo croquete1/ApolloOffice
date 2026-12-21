@@ -4,6 +4,10 @@
 
 Quando uma listagem síncrona é seguida por leituras individuais, incorporar os campos derivados numa consulta correlacionada ou obter os itens necessários em lote. Preservar os estados ativo, pendente e incerto, com teste positivo e negativo; validar também quais trabalhos admitidos estão ativos. O A/B deve incluir muitos hosts desligados e validar o inventário e os diagnósticos, pois uma fixture sem hosts não mede esse caminho N+1. Distinguir comportamento assíncrono responsivo de redução comprovada de p50/p95.
 
+**/api/state — agrupar leituras por repositório**
+
+Quando o estado agrega dados por repositório, preparar as chaves e ler os valores JSON numa única consulta parametrizada. Preservar valores ausentes e JSON inválido como antes. Para o disjuntor de Hunter, manter os marcadores em memória e em ficheiro, e falhar fechado quando o batch SQLite falha. Medir com uma fixture de muitos repositórios e validar todos os diagnósticos. Um batch não deve repetir JSON1 sobre arrays grandes: na #672 três travessias do mesmo relatório elevaram o p50 representativo de 56,20 para 84,84 ms; a leitura sequencial com um parse ficou em 47,41 contra 48,14 ms no baseline. O RSS representativo terminou 0,7–1,0 MiB acima da base. A/B com hashes iguais, em loopback sintético; validar p50, p95, RSS e paridade, sem extrapolar para produção. A explicação de entrada ociosa ainda contém leituras por repositório e deve ser avaliada separadamente sem alterar elegibilidade de trabalho.
+
 **/api/state, SQLite e limites de memória**
 
 Executar a montagem do estado e a serialização JSON fora do executor assíncrono quando o handler chama SQLite síncrono. A ligação SQLite única continua serializada por mutex, portanto medir p50/p95 e espera de lock antes de alterar queries ou índices. Limitar caches por contagem e orçamento estimado, expurgar entradas expiradas e não conservar valores muito grandes. Ao expulsar observações assíncronas por repositório, usar gerações que não reiniciam para impedir que uma resposta antiga seja aceite após recriar a chave. Validar o limite de memória, a validade das respostas e a recuperação do caminho /api/state.
