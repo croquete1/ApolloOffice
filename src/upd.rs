@@ -600,6 +600,16 @@ fn read_bounded_update(reader: impl Read, limit: usize) -> std::io::Result<Vec<u
     Ok(bin)
 }
 
+fn create_recovery_dir(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new().mode(0o700).create(path)
+    }
+    #[cfg(not(unix))]
+    std::fs::create_dir(path)
+}
+
 /// Retain a consistent logical SQLite snapshot before replacing an executable.
 /// The directory is new and private; never overwrite an earlier recovery copy.
 fn backup_update_database(a: &Ax) -> std::io::Result<PathBuf> {
@@ -607,13 +617,7 @@ fn backup_update_database(a: &Ax) -> std::io::Result<PathBuf> {
         "update-backup-{}",
         hex::encode(rand::random::<[u8; 16]>())
     ));
-    let mut builder = std::fs::DirBuilder::new();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        builder.mode(0o700);
-    }
-    builder.create(&dir)?;
+    create_recovery_dir(&dir)?;
     let path = dir.join("office.db");
     let name = path
         .to_str()
@@ -748,13 +752,7 @@ fn read_recovery_receipt(dir: &Path) -> std::io::Result<Value> {
 // credentials are replaced; the operator can inspect the restored pair first.
 pub fn export_recovery(source: &Path, destination: &Path) -> std::io::Result<()> {
     let expected = read_recovery_receipt(source)?;
-    let mut builder = std::fs::DirBuilder::new();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        builder.mode(0o700);
-    }
-    builder.create(destination)?;
+    create_recovery_dir(destination)?;
     for (from, to) in [
         (source.join("office.db"), destination.join("office.db")),
         (
@@ -1059,13 +1057,7 @@ pub fn rollback_in_place(dd: &Path, me: &Path) -> std::io::Result<PathBuf> {
         "update-failed-{}",
         hex::encode(rand::random::<[u8; 16]>())
     ));
-    let mut builder = std::fs::DirBuilder::new();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        builder.mode(0o700);
-    }
-    builder.create(&failed)?;
+    create_recovery_dir(&failed)?;
     let mut note = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)

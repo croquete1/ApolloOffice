@@ -4184,7 +4184,7 @@ async fn staged_resume(a: &Ax, j: &mut Job, base: &str, br: &str) -> R<Resume> {
 /// two model phases, checks each one and creates the test-only then fix-only commit
 /// itself. A preserved RED checkpoint is resumed rather than rebuilt. On a
 /// controlled rejection it returns Ok(None) with `fb` set so the caller retries.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 async fn staged_author(a: &Ax, j: &mut Job, fb: &mut String, md: &str) -> R<Option<Value>> {
     let mut lessons = LessonGate::snapshot(a, j, 0, 0).map_err(X::Defer)?;
     staged_author_with_lessons(a, j, fb, md, &mut lessons).await

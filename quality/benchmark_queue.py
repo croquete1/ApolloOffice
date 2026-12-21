@@ -271,6 +271,7 @@ def expected_cost_history(history, cost_rows):
 COST_BREAKDOWN_KEYS = {
     "stats": ("repo", "w", "md"), "repos": ("repo",),
     "fixer_metrics": ("model",), "first_pass_by_repo": ("repo", "model"),
+    "lesson_exposure_metrics": ("repo", "model", "exposure"),
 }
 
 
@@ -296,6 +297,11 @@ def expected_cost_breakdown(history, cost_rows, repos):
             "samples": 0, "accepted": 0, "avg_ms": 1.0})
         first["samples"] += 1
         first["accepted"] += 1
+        # The fixture has no lesson receipts. Missing evidence is not a negative observation.
+        exposure = expected["lesson_exposure_metrics"].setdefault((repo, model, "unknown"), {
+            "samples": 0, "accepted": 0, "verification_failures": 0, "review_rejections": 0})
+        exposure["samples"] += 1
+        exposure["accepted"] += 1
         if age <= 30:
             expected["repos"].setdefault((repo,), {"jobs": 0, "usd": None, "val": None})["jobs"] += 1
     for i in range(cost_rows):

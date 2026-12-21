@@ -1,5 +1,9 @@
 # Apollo Office — Roadmap de continuidade e handoff para Codex
 
+**[perf-acceptance] [perf-incremental] P4.2 — reduzir leituras e corrigir amostras de /api/cost**
+
+Base `42caa38c` com [CI aprovado após #665](https://github.com/croquete1/ApolloOffice/actions/runs/50855509974). No [ensaio histórico](https://github.com/croquete1/ApolloOffice/actions/runs/50852632278) a mediana de /api/cost passou de 111,218 para 112,095 ms. Uma medição isolada não estabelece a causa. A candidata agrupa três leituras de primeiras tentativas numa consulta. Com 10 000 registos sintéticos, a passagem de SQLite para a aplicação caiu de 6 748 para 40 linhas. A média ponderada exclui durações ausentes. O relatório por projeto exclui também duplicados, datas invertidas e conclusões futuras. A comparação de modelos usa apenas o mesmo projeto e função. CI incremental pedido contra a base exata. Checklist 39/39. Recolha P4.3 de 24 h pendente por decisão do proprietário.
+
 **[perf-acceptance] [perf-websocket] P4.3 — validar o alvo antes de reservar a sessão e o diretório**
 
 Base `4cfc95a2`. A #663 passou [CI pós-merge](https://github.com/croquete1/ApolloOffice/actions/runs/50850254081). A #664 passou [CI da PR](https://github.com/croquete1/ApolloOffice/actions/runs/50850849171). A validação de porta, token e modo de verificação é partilhada pelo sampler, coletor e escritor. Oito entradas inválidas atingiram mkdir na base. A candidata rejeita-as antes de criar a pasta. Em Windows com Python 3.14, 51 testes focados passaram incluindo quatro casos antes da reserva da sessão. O resumo rejeita quatro janelas de tipo errado antes de ler o ficheiro. Preflight, recolha e verificação partilham a validação da janela. CI completo pendente na publicação. Checklist 39/39. O proprietário optou por manter pendente a recolha Linux de 24 h com referência assinada.

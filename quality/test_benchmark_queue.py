@@ -286,6 +286,8 @@ class QueueBenchmarkTests(unittest.TestCase):
                          {"jobs": 1, "usd": 0.125, "val": 0.125})
         self.assertEqual(expected["fixer_metrics"][("fixture-0",)]["attempts"], 3)
         self.assertEqual(expected["fixer_metrics"][("fixture-1",)]["attempts"], 2)
+        self.assertEqual(expected["lesson_exposure_metrics"][("fixture/r001", "fixture-0", "unknown")],
+                         {"samples": 2, "accepted": 2, "verification_failures": 0, "review_rejections": 0})
         self.assertEqual(expected["first_pass_by_repo"][("fixture/r001", "fixture-0")]["samples"], 2)
         payload = {section: [dict(zip(keys, key)) | values
                              for key, values in expected[section].items()]
