@@ -3438,7 +3438,7 @@ async fn api(a: &Ax, m: &Method, p: &str, q: &str, b: Value) -> Response<Body> {
                     )
                 }
             }
-        },
+        }
         ("GET", "/api/cfg") => js(cfg(a)),
         ("GET", "/api/check") => js(checks(a).await),
         ("GET", "/api/queue") => match crate::pipe::queue_explain(a, 50) {

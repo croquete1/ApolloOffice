@@ -102,13 +102,7 @@ mod cache_retention_tests {
             assert_eq!(cache.len(), MAX_APP_CACHE_ENTRIES);
             assert!(!cache.contains_key("key:0"));
             assert!(cache.contains_key("newest"));
-            assert!(
-                cache
-                    .values()
-                    .map(|(_, size, _)| *size)
-                    .sum::<usize>()
-                    <= MAX_APP_CACHE_BYTES
-            );
+            assert!(cache.values().map(|(_, size, _)| *size).sum::<usize>() <= MAX_APP_CACHE_BYTES);
         }
 
         let oversized = Value::String("x".repeat(MAX_APP_CACHE_VALUE_BYTES));
@@ -192,7 +186,9 @@ pub(crate) fn begin_head_observation(a: &App, repo: &str) -> u64 {
     }
     let generation = a
         .head_observation_generation
-        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| current.checked_add(1))
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+            current.checked_add(1)
+        })
         .expect("HEAD observation generation exhausted")
         + 1;
     observations.insert(
@@ -241,9 +237,7 @@ mod head_observation_retention_tests {
             current_generation,
             &head
         ));
-        assert!(
-            app.head_observations.lock().unwrap().len() <= MAX_HEAD_OBSERVATIONS
-        );
+        assert!(app.head_observations.lock().unwrap().len() <= MAX_HEAD_OBSERVATIONS);
     }
 }
 
@@ -321,8 +315,7 @@ pub(crate) fn with_current_head_observation<T>(
 ) -> Option<T> {
     let observations = a.head_observations.lock().unwrap();
     let observation = observations.get(repo)?;
-    if observation.generation != generation
-        || observation.started.elapsed() >= HEAD_OBSERVATION_TTL
+    if observation.generation != generation || observation.started.elapsed() >= HEAD_OBSERVATION_TTL
     {
         return None;
     }
