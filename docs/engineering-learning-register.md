@@ -1,5 +1,9 @@
 # Registo de aprendizagem de engenharia
 
+**/api/state, SQLite e limites de memória**
+
+Executar a montagem do estado e a serialização JSON fora do executor assíncrono quando o handler chama SQLite síncrono. A ligação SQLite única continua serializada por mutex, portanto medir p50/p95 e espera de lock antes de alterar queries ou índices. Limitar caches por contagem e orçamento estimado, expurgar entradas expiradas e não conservar valores muito grandes. Ao expulsar observações assíncronas por repositório, usar gerações que não reiniciam para impedir que uma resposta antiga seja aceite após recriar a chave. Validar o limite de memória, a validade das respostas e a recuperação do caminho /api/state.
+
 **P4.3 — corrigir identidade de ficheiros no Windows e publicação da cópia SQLite**
 
 Em Windows, lstat e fstat do mesmo ficheiro SQLite podem devolver tempos de criação e alteração distintos. Comparar identidade, modo, tamanho, mtime e ligações entre as duas fontes, verificar cada ctime antes e depois e preservar a comparação cruzada em POSIX. Resolver apenas a pasta antes de inspecionar o nome final. Testar colisão, mutação durante a publicação, falha de sincronização com e sem substituição e preservação da origem.

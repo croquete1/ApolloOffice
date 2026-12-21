@@ -2,22 +2,121 @@ use crate::app::App;
 use crate::db::{now, CiMarkerRow};
 use crate::sh::{apip, ghj};
 use serde_json::{json, Value};
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
+
+const MAX_APP_CACHE_ENTRIES: usize = 256;
+const MAX_APP_CACHE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_APP_CACHE_VALUE_BYTES: usize = 4 * 1024 * 1024;
+const MAX_HEAD_OBSERVATIONS: usize = 256;
+const HEAD_OBSERVATION_TTL: Duration = Duration::from_secs(600);
 
 fn cache_is_fresh(at: i64, stored: i64, ttl: i64) -> bool {
     at.checked_sub(stored)
         .is_some_and(|age| (0..ttl).contains(&age))
 }
 
+fn cached_value_size(value: &Value) -> usize {
+    let value_size = std::mem::size_of::<Value>();
+    match value {
+        Value::String(text) => value_size.saturating_add(text.len().saturating_mul(2)),
+        Value::Array(values) => values.iter().fold(
+            value_size.saturating_add(values.len().saturating_mul(value_size)),
+            |total, child| {
+                total.saturating_add(cached_value_size(child).saturating_sub(value_size))
+            },
+        ),
+        Value::Object(fields) => fields.iter().fold(value_size, |total, (key, child)| {
+            total
+                .saturating_add(64)
+                .saturating_add(key.len().saturating_mul(2))
+                .saturating_add(cached_value_size(child))
+        }),
+        Value::Null | Value::Bool(_) | Value::Number(_) => value_size,
+    }
+}
+
 pub fn cg(a: &App, k: &str, ttl: i64) -> Option<Value> {
-    let c = a.cache.lock().unwrap();
-    c.get(k)
-        .filter(|(t, _)| cache_is_fresh(now(), *t, ttl))
-        .map(|(_, v)| v.clone())
+    let at = now();
+    let mut cache = a.cache.lock().unwrap();
+    let (fresh, value) = cache
+        .get(k)
+        .map(|(stored, _, value)| (cache_is_fresh(at, *stored, ttl), value.clone()))?;
+    if fresh {
+        Some(value)
+    } else {
+        cache.remove(k);
+        None
+    }
 }
 
 pub fn cs(a: &App, k: &str, v: &Value) {
-    a.cache.lock().unwrap().insert(k.into(), (now(), v.clone()));
+    let size = cached_value_size(v);
+    let mut cache = a.cache.lock().unwrap();
+    cache.remove(k);
+    if size > MAX_APP_CACHE_VALUE_BYTES {
+        return;
+    }
+    while cache.len() >= MAX_APP_CACHE_ENTRIES
+        || cache
+            .values()
+            .fold(0usize, |total, (_, bytes, _)| total.saturating_add(*bytes))
+            .saturating_add(size)
+            > MAX_APP_CACHE_BYTES
+    {
+        let oldest = cache
+            .iter()
+            .min_by_key(|(_, (stored, _, _))| *stored)
+            .map(|(key, _)| key.clone());
+        let Some(oldest) = oldest else {
+            return;
+        };
+        cache.remove(&oldest);
+    }
+    cache.insert(k.into(), (now(), size, v.clone()));
+}
+
+#[cfg(test)]
+mod cache_retention_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn application_cache_is_bounded_and_releases_expired_or_oversized_values() {
+        let app = App::new(
+            crate::db::Db::mem(),
+            std::env::temp_dir(),
+            47320,
+            std::env::temp_dir(),
+        );
+        {
+            let mut cache = app.cache.lock().unwrap();
+            for index in 0..MAX_APP_CACHE_ENTRIES {
+                cache.insert(format!("key:{index}"), (index as i64, 1, json!(index)));
+            }
+        }
+
+        cs(&app, "newest", &json!("retained"));
+        {
+            let cache = app.cache.lock().unwrap();
+            assert_eq!(cache.len(), MAX_APP_CACHE_ENTRIES);
+            assert!(!cache.contains_key("key:0"));
+            assert!(cache.contains_key("newest"));
+            assert!(cache.values().map(|(_, size, _)| *size).sum::<usize>() <= MAX_APP_CACHE_BYTES);
+        }
+
+        let oversized = Value::String("x".repeat(MAX_APP_CACHE_VALUE_BYTES));
+        cs(&app, "oversized", &oversized);
+        assert!(!app.cache.lock().unwrap().contains_key("oversized"));
+
+        let expired_at = now().saturating_sub(100);
+        app.cache
+            .lock()
+            .unwrap()
+            .insert("expired".into(), (expired_at, 1, json!(true)));
+        assert!(cg(&app, "expired", 10).is_none());
+        assert!(!app.cache.lock().unwrap().contains_key("expired"));
+    }
 }
 
 // Serialize only misses for the same existing metadata cache key. Weak
@@ -76,20 +175,70 @@ pub(crate) struct HeadObservation {
 /// Order requests per repository without holding a mutex across remote I/O.
 pub(crate) fn begin_head_observation(a: &App, repo: &str) -> u64 {
     let mut observations = a.head_observations.lock().unwrap();
-    let observation = observations
-        .entry(repo.to_owned())
-        .or_insert_with(|| HeadObservation {
-            generation: 0,
+    if !observations.contains_key(repo) && observations.len() >= MAX_HEAD_OBSERVATIONS {
+        let oldest = observations
+            .iter()
+            .min_by_key(|(_, observation)| observation.started)
+            .map(|(key, _)| key.clone());
+        if let Some(oldest) = oldest {
+            observations.remove(&oldest);
+        }
+    }
+    let generation = a
+        .head_observation_generation
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+            current.checked_add(1)
+        })
+        .expect("HEAD observation generation exhausted")
+        + 1;
+    observations.insert(
+        repo.to_owned(),
+        HeadObservation {
+            generation,
             started: Instant::now(),
             ci_proof: None,
-        });
-    observation.generation = observation
-        .generation
-        .checked_add(1)
-        .expect("HEAD observation generation exhausted");
-    observation.started = Instant::now();
-    observation.ci_proof = None;
-    observation.generation
+        },
+    );
+    generation
+}
+
+#[cfg(test)]
+mod head_observation_retention_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn eviction_is_bounded_and_never_reuses_an_in_flight_generation() {
+        let app = App::new(
+            crate::db::Db::mem(),
+            std::env::temp_dir(),
+            47321,
+            std::env::temp_dir(),
+        );
+        let repo = "org/old";
+        let stale_generation = begin_head_observation(&app, repo);
+
+        for index in 0..MAX_HEAD_OBSERVATIONS {
+            begin_head_observation(&app, &format!("org/repo-{index}"));
+        }
+        let current_generation = begin_head_observation(&app, repo);
+        assert_ne!(stale_generation, current_generation);
+
+        let head = json!({"s":"a".repeat(40)});
+        assert!(!publish_head_observation(
+            &app,
+            repo,
+            stale_generation,
+            &head
+        ));
+        assert!(publish_head_observation(
+            &app,
+            repo,
+            current_generation,
+            &head
+        ));
+        assert!(app.head_observations.lock().unwrap().len() <= MAX_HEAD_OBSERVATIONS);
+    }
 }
 
 /// Reject malformed responses and results superseded by a later request.
@@ -148,7 +297,7 @@ pub(crate) fn with_cached_ci_head<T>(
     let observations = a.head_observations.lock().unwrap();
     let observation = observations.get(repo)?;
     let (observed, head) = observation.ci_proof.as_ref()?;
-    if observation.started.elapsed() >= Duration::from_secs(600) || observed.as_slice() != markers {
+    if observation.started.elapsed() >= HEAD_OBSERVATION_TTL || observed.as_slice() != markers {
         return None;
     }
     let result = use_proof(observation.generation, head);
@@ -166,8 +315,7 @@ pub(crate) fn with_current_head_observation<T>(
 ) -> Option<T> {
     let observations = a.head_observations.lock().unwrap();
     let observation = observations.get(repo)?;
-    if observation.generation != generation
-        || observation.started.elapsed() >= Duration::from_secs(600)
+    if observation.generation != generation || observation.started.elapsed() >= HEAD_OBSERVATION_TTL
     {
         return None;
     }

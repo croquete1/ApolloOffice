@@ -3426,7 +3426,19 @@ async fn api(a: &Ax, m: &Method, p: &str, q: &str, b: Value) -> Response<Body> {
             .to_string()
     };
     match (m.as_str(), p) {
-        ("GET", "/api/state") => js(state(a)),
+        ("GET", "/api/state") => {
+            let office = a.clone();
+            match tokio::task::spawn_blocking(move || js(state(&office))).await {
+                Ok(response) => response,
+                Err(error) => {
+                    eprintln!("state snapshot task failed: {error}");
+                    er(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "state is temporarily unavailable",
+                    )
+                }
+            }
+        }
         ("GET", "/api/cfg") => js(cfg(a)),
         ("GET", "/api/check") => js(checks(a).await),
         ("GET", "/api/queue") => match crate::pipe::queue_explain(a, 50) {
