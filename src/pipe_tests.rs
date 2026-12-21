@@ -9919,8 +9919,9 @@ print(json.dumps({"type":"turn.completed","usage":{"input_tokens":10,"output_tok
         status.push_str(" C target.class\0src/kept.rs\0?? end.txt\0");
         let paths = parse_status_z(&status);
         assert_eq!(paths.len(), 1026);
-        for pair in paths[..1024].chunks_exact(2) {
-            assert_eq!(pair, ["tests/new.rs", "src/old.rs"]);
+        for [new_path, old_path] in paths[..1024].as_chunks::<2>().0 {
+            assert_eq!(new_path, "tests/new.rs");
+            assert_eq!(old_path, "src/old.rs");
         }
         assert_eq!(&paths[1024..], ["src/kept.rs", "end.txt"]);
         assert!(runner_cfg("ui/VITEST.config.ts"));
