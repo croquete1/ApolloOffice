@@ -186,7 +186,7 @@ pub(crate) fn begin_head_observation(a: &App, repo: &str) -> u64 {
     }
     let generation = a
         .head_observation_generation
-        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
             current.checked_add(1)
         })
         .expect("HEAD observation generation exhausted")
