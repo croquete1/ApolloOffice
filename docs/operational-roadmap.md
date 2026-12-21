@@ -1,8 +1,15 @@
 # Apollo Office — Roadmap operacional
 
-**P4.3 — corrigir identidade de ficheiros no Windows e publicação da cópia SQLite**
+**P4.4 — estabilizar /api/state e limitar retenção em memória**
 
-Base `ee5b8ba5` da #668, com [CI da PR](https://github.com/croquete1/ApolloOffice/actions/runs/50871791006) e [pós-merge](https://github.com/croquete1/ApolloOffice/actions/runs/50873475653) aprovados. A leitura de evidência e a cópia de fases passam a comparar cada ctime com a leitura inicial da mesma origem em Windows. A cópia recusa aliases, valida a janela antes de abrir o snapshot e publica sem substituir o destino. Em Windows com Python 3.14, a base falhou um teste e deu quatro erros em 13 casos de fases e preparação. Na candidata passaram 23 de 24 casos focados, com um caso POSIX ignorado. CI completo pendente na publicação. Checklist funcional 39/39. Recolha real de 24 h pendente por decisão do proprietário.
+A auditoria identificou trabalho síncrono de SQLite e serialização JSON em `GET /api/state`, executado dentro do handler assíncrono. A candidata transfere a construção e serialização do estado para `spawn_blocking`. O cache global passa a limitar entradas, valor por item e total estimado; expurgar leitura expirada; e recusar reter valores acima do limite. Observações GitHub por repositório passam a ter limite e gerações globais monotónicas, para que a expulsão de uma observação não aceite uma resposta antiga após recriação da chave.
+
+A revisão de SQLite confirmou uma única ligação protegida por mutex, com leituras do estado serializadas. Não alterei esquema nem queries sem medição que mostre um ganho seguro. A latência p95 sob fila densa permanece por medir. A recolha P4.3 de 24 h continua pendente por decisão do proprietário. CI da candidata pendente. Próximo passo após integração: comparar p50/p95 de `/api/state` sob carga e analisar espera de SQLite e tamanho de resposta.
+
+**P4.3 — cópia de snapshot SQLite e publicação sem substituição**
+
+A #669 corrigiu a identidade de ficheiros no Windows e a publicação atómica dos snapshots. O [CI da PR](https://github.com/croquete1/ApolloOffice/actions/runs/50876733380) e o [CI pós-merge](https://github.com/croquete1/ApolloOffice/actions/runs/50878558742) passaram em Ubuntu e Windows. Merge SHA `e8c288f60032c814b7dbd62f29a39e12c5b3dbf9`. Publicação requer suporte de hard links. Recolha real de 24 h pendente por decisão do proprietário.
+
 
 **P4.3 — preservar relatórios existentes e descodificar cada amostra uma vez**
 
