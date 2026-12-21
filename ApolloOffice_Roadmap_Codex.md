@@ -1,5 +1,9 @@
 # Apollo Office — Roadmap de continuidade e handoff para Codex
 
+**P4.5 — estabilização da entrada ociosa**
+
+Candidata na branch `codex/p45-idle-intake-20261221`: `/api/state` reutiliza os bloqueios Hunter já observados e elimina uma segunda leitura de capacidade por repositório. A fixture incremental mantém 128 repositórios e exige Scout ativo com host local habilitado. CI integral e A/B ainda pendentes; não alegar ganho até os resultados do HEAD exato. Recolha real P4.3 de 24 horas continua pendente por decisão do proprietário.
+
 **P4.4 — reduzir leituras SQLite no /api/state e medir a carga densa**
 
 A PR #670 foi integrada em `b9a16ff38c7a1cf46c6f536a1a19bbcc0a28b4e4`. A PR #671 agrupou prontidão e configuração de host, e a CI da PR passou em Ubuntu e Windows. O A/B sintético mostrou pequenas melhorias no controlo e na carga representativa, com resultado misto na fila densa; não prova ganho uniforme nem produção.
