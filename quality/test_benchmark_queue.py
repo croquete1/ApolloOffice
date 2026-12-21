@@ -14,8 +14,9 @@ from contextlib import closing
 from benchmark_queue import (
     DAY, PATHS, ROLES, benchmark, check_live_holds, compare, cpu_ticks, dashboard_fixture,
     COST_BREAKDOWN_KEYS, dashboard_ledger, expected_cost_breakdown, expected_cost_history,
-    expected_dashboard, expected_host_setup, expected_state_repositories, fixture_controls,
-    ledger_fingerprint, request, seed_admission_history, seed_cost_history, seed_dashboard, semantic_cost,
+    expected_dashboard, expected_host_setup, expected_state_repositories, expected_worker_holds,
+    fixture_controls, ledger_fingerprint, request, seed_admission_history, seed_cost_history,
+    seed_dashboard, semantic_cost,
     semantic_dashboard, semantic_queue, summarize, validate_cost_breakdown, write_fixture_gh,
 )
 
@@ -409,10 +410,14 @@ class QueueBenchmarkTests(unittest.TestCase):
             benchmark(None, history=10, cost_rows=9, include_cost=True)
 
     def test_fixture_controls_reject_live_and_durable_admission_changes(self):
-        live = {"w": {role: {"hold": True, "job": None} for role in ROLES}}
+        expected_holds = expected_worker_holds()
+        live = {"w": {role: {"hold": expected_holds[role], "job": None} for role in ROLES}}
         check_live_holds(live)
         for role in ROLES:
-            for field, value in (("hold", False), ("hold", 1), ("job", 1)):
+            for field, value in (
+                    ("hold", not expected_holds[role]),
+                    ("hold", int(expected_holds[role])),
+                    ("job", 1)):
                 bad = copy.deepcopy(live)
                 bad["w"][role][field] = value
                 with self.assertRaises(RuntimeError):
@@ -423,12 +428,13 @@ class QueueBenchmarkTests(unittest.TestCase):
                 check_live_holds(bad)
         with closing(sqlite3.connect(":memory:")) as db:
             db.executescript("create table kv(k text primary key,v text);"
-                             "create table hs(on_ int); create table rp(full text,on_ int);"
-                             "insert into hs values(0);"
+                             "create table hs(id text primary key,on_ int);"
+                             "create table rp(full text,on_ int);"
+                             "insert into hs values('local',1),('fixture/host-000',0);"
                              "insert into rp values('disabled',0),('enabled',1);")
             db.executemany("insert into rp values(?,1)",
                            ((repo,) for repo in expected_state_repositories()))
-            db.execute("insert into kv values('hold',?)", (json.dumps(dict.fromkeys(ROLES, True)),))
+            db.execute("insert into kv values('hold',?)", (json.dumps(expected_holds),))
             fixture_controls(db, {"enabled": []})
             for sql in ("delete from kv",
                         "update kv set v=json_set(v,'$.scout',1) where k='hold'",
@@ -466,6 +472,9 @@ class QueueBenchmarkTests(unittest.TestCase):
         self.assertEqual(names[0], "fixture/state-000")
         self.assertEqual(names[-1], "fixture/state-127")
         payload = {
+            "w": {"scout": {
+                "idle_reason": "Sem tarefa atribuída; entrada de trabalho disponível para avaliação",
+            }},
             "ops": {
                 "waiting": 1,
                 "paused": False,
@@ -485,8 +494,9 @@ class QueueBenchmarkTests(unittest.TestCase):
                 },
             },
             "diag": {"hosts": [
-                {"id": host, "setup_pending": pending}
-                for host, pending in expected_host_setup()
+                {"id": "local", "on": True},
+                *({"id": host, "setup_pending": pending}
+                  for host, pending in expected_host_setup()),
             ]},
         }
         semantic_queue("/api/state", payload, 1)
