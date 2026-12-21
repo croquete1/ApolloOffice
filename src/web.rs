@@ -1198,15 +1198,74 @@ fn issue_backlog(a: &Ax) -> (Vec<Value>, Vec<Value>) {
 fn pr_steward_state(a: &Ax) -> Value {
     let repos =
         a.db.all("select full from rp where on_=1 order by full", pa![]);
-    let state_keys: Vec<String> = repos
-        .iter()
-        .filter_map(|row| row["full"].as_str())
-        .flat_map(|repo| [format!("steward:{repo}"), format!("steward:error:{repo}")])
-        .collect();
-    let repo_state = batch_kv_json(&a.db, &state_keys);
-    let mut summaries = Vec::with_capacity(repos.len());
-    const PREVIEW_LIMIT: usize = 40;
-    let mut prs: Vec<(i64, String, Value)> = Vec::with_capacity(PREVIEW_LIMIT);
+    let report_rows = a.db.all(
+        "select rp.full repo,
+                case when json_valid(report.v) then json_extract(report.v,'$.at') end at,
+                case when json_valid(report.v) then
+                    case when json_type(report.v,'$.summary')='object'
+                         then json_extract(report.v,'$.summary') else '{}' end
+                    else '{}' end d,
+                case when json_valid(report.v) then
+                    case when json_type(report.v,'$.prs')='array'
+                         then json_array_length(json_extract(report.v,'$.prs')) else 0 end
+                    else 0 end pr_count,
+                error.v error_json
+         from rp
+         left join kv report on report.k='steward:' || rp.full
+         left join kv error on error.k='steward:error:' || rp.full
+         where rp.on_=1 order by rp.full",
+        pa![],
+    );
+    let report_rows = if report_rows.is_empty() && !repos.is_empty() {
+        repos
+            .iter()
+            .map(|row| {
+                json!({
+                    "repo": row["full"],
+                    "at": null,
+                    "d": {},
+                    "pr_count": 0,
+                    "error_json": null,
+                })
+            })
+            .collect()
+    } else {
+        report_rows
+    };
+    let fallback_rows = a.db.all(
+        "select rp.full repo,
+                case when pr.type='object' then json_extract(pr.value,'$.state') end state,
+                count(*) n
+         from rp
+         join kv report on report.k='steward:' || rp.full
+         join json_each(
+             case when json_valid(report.v) then
+                 case when json_type(report.v,'$.prs')='array'
+                      then json_extract(report.v,'$.prs') else '[]' end
+                 else '[]' end
+         ) pr
+         where rp.on_=1
+           and case when json_valid(report.v) then
+               case when json_type(report.v,'$.summary.states')='object' then 0 else 1 end
+               else 1 end = 1
+         group by rp.full, case when pr.type='object' then json_extract(pr.value,'$.state') end",
+        pa![],
+    );
+    let mut fallback_states = std::collections::HashMap::new();
+    for row in fallback_rows {
+        let (Some(repo), Some(state)) = (row["repo"].as_str(), row["state"].as_str()) else {
+            continue;
+        };
+        if !crate::steward::STATES.contains(&state) {
+            continue;
+        }
+        let counts = fallback_states
+            .entry(repo.to_owned())
+            .or_insert_with(|| crate::steward::state_counts(&[]));
+        counts[state] = row["n"].clone();
+    }
+
+    let mut summaries = Vec::with_capacity(report_rows.len());
     let mut total = 0_i64;
     let mut review_requested = 0_i64;
     let mut ci_failed = 0_i64;
@@ -1215,24 +1274,20 @@ fn pr_steward_state(a: &Ax) -> Value {
     let mut blocked = 0_i64;
     let mut final_check = 0_i64;
     let mut states = crate::steward::state_counts(&[]);
-    for row in repos {
-        let repo = row["full"].as_str().unwrap_or("");
-        let mut report = repo_state
-            .get(&format!("steward:{repo}"))
-            .cloned()
-            .unwrap_or(Value::Null);
-        let report_prs = report
-            .get_mut("prs")
-            .and_then(Value::as_array_mut)
-            .map(std::mem::take)
-            .unwrap_or_default();
-        let summary = &report["summary"];
-        let report_total = summary["total"].as_i64().unwrap_or(report_prs.len() as i64);
+    for row in report_rows {
+        let repo = row["repo"].as_str().unwrap_or("");
+        let summary = &row["d"];
+        let report_total = summary["total"].as_i64().unwrap_or_else(|| {
+            row["pr_count"].as_i64().unwrap_or(0)
+        });
         let report_blocked = summary["blocked"].as_i64().unwrap_or(report_total);
         let report_states = if summary["states"].is_object() {
             summary["states"].clone()
         } else {
-            crate::steward::state_counts(&report_prs)
+            fallback_states
+                .get(repo)
+                .cloned()
+                .unwrap_or_else(|| crate::steward::state_counts(&[]))
         };
         total += report_total;
         review_requested += summary["review_requested"].as_i64().unwrap_or(0);
@@ -1246,9 +1301,13 @@ fn pr_steward_state(a: &Ax) -> Value {
                 states[state].as_i64().unwrap_or(0) + report_states[state].as_i64().unwrap_or(0)
             );
         }
+        let error = row["error_json"]
+            .as_str()
+            .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+            .unwrap_or(Value::Null);
         summaries.push(json!({
             "repo": repo,
-            "at": report["at"],
+            "at": row["at"],
             "total": report_total,
             "review_requested": summary["review_requested"],
             "ci_failed": summary["ci_failed"],
@@ -1257,42 +1316,43 @@ fn pr_steward_state(a: &Ax) -> Value {
             "blocked": report_blocked,
             "final_check": (report_total - report_blocked).max(0),
             "states": report_states,
-            "error": repo_state
-                .get(&format!("steward:error:{repo}"))
-                .cloned()
-                .unwrap_or(Value::Null),
+            "error": error,
         }));
-        // Retain only the best preview candidates. Insert after equal
-        // priorities to preserve the stable sort's original encounter order.
-        for pr in report_prs {
-            let priority = pr["priority"].as_i64().unwrap_or(9);
-            if prs.len() == PREVIEW_LIMIT
-                && prs.last().is_some_and(|(rank, _, _)| priority >= *rank)
-            {
-                continue;
-            }
-            let index = prs.partition_point(|(rank, _, _)| *rank <= priority);
-            if prs.len() == PREVIEW_LIMIT {
-                let _ = prs.pop();
-            }
-            prs.insert(index, (priority, repo.to_owned(), pr));
-        }
     }
-    // Project fields only for the final bounded preview, not every PR.
-    let prs: Vec<Value> = prs
-        .into_iter()
-        .map(|(_, repo, pr)| {
-            json!({
-                "repo": repo,
-                "num": pr["number"],
-                "title": pr["title"],
-                "url": pr["url"],
-                "state": pr["state"],
-                "priority": pr["priority"],
-                "next_action": pr["next_action"],
-            })
+    let prs: Vec<Value> = a.db.all(
+        "select rp.full repo, pr.value d,
+                case when pr.type='object' then
+                    case when json_type(pr.value,'$.priority')='integer'
+                              and typeof(json_extract(pr.value,'$.priority'))='integer'
+                         then json_extract(pr.value,'$.priority') else 9 end
+                    else 9 end priority
+         from rp
+         join kv report on report.k='steward:' || rp.full
+         join json_each(
+             case when json_valid(report.v) then
+                 case when json_type(report.v,'$.prs')='array'
+                      then json_extract(report.v,'$.prs') else '[]' end
+                 else '[]' end
+         ) pr
+         where rp.on_=1
+         order by priority, rp.full, cast(pr.key as integer)
+         limit 40",
+        pa![],
+    )
+    .into_iter()
+    .map(|row| {
+        let pr = &row["d"];
+        json!({
+            "repo": row["repo"],
+            "num": pr["number"],
+            "title": pr["title"],
+            "url": pr["url"],
+            "state": pr["state"],
+            "priority": pr["priority"],
+            "next_action": pr["next_action"],
         })
-        .collect();
+    })
+    .collect();
     json!({
         "total": total,
         "review_requested": review_requested,
@@ -1306,7 +1366,6 @@ fn pr_steward_state(a: &Ax) -> Value {
         "prs": prs,
     })
 }
-
 const WORK_CLASS_SQL: &str = r#"case
   when kind='hunt' then 'discovered_bug'
   when kind='mergecheck' then 'pr_recheck'
