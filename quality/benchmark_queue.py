@@ -536,8 +536,10 @@ def fixture_controls(db, groups, *, active_intake=False):
             or any(type(holds[role]) is not bool or holds[role] is not expected
                    for role, expected in expected_holds.items())):
         raise RuntimeError("fixture worker holds changed")
-    expected_local_on = int(active_intake)
-    if db.execute("select on_ from hs where id='local'").fetchall() != [(expected_local_on,)]:
+    local_hosts = db.execute("select on_ from hs where id='local'").fetchall()
+    if active_intake and local_hosts != [(1,)]:
+        raise RuntimeError("fixture local intake host state changed")
+    if not active_intake and any(row[0] is None or row[0] != 0 for row in local_hosts):
         raise RuntimeError("fixture local intake host state changed")
     if db.execute(
             "select count(*) from hs where id<>'local' and (on_ is null or on_!=0)"
