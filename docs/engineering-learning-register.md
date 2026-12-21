@@ -1,5 +1,7 @@
 # Registo de aprendizagem de engenharia
 
+**P4.3 — diagnóstico das leituras no preflight (19/12/2026):** o relatório JSON passa a listar resultados limitados das leituras tentadas, sem conservar corpos, tokens ou detalhes HTTP. Distingue perda de autenticação, erro HTTP, resposta demasiado grande e indisponibilidade, sem alterar checks nem decisão de prontidão. Regressão focada RED/GREEN com respostas simuladas em Linux; CI e ensaio real de 24 h pendentes. Base: `77d1406`.
+
 **P4.3 — validar antes de criar um destino exclusivo (19/12/2026):** `run()` reutiliza `valid_collection_window()` antes de `mkdir`, para que intervalos inválidos não consumam o destino exclusivo. A regressão cobre cinco valores e confirma ausência de `collect()`/diretório; teste focado local Windows/Python 3.14: 1/1 PASS. A suite completa não é compatível com este Windows (14 testes, 7 erros e 1 falha em operações POSIX/guarda Linux). CI do HEAD funcional `8dfdadd` [50443780945](https://github.com/croquete1/ApolloOffice/actions/runs/50443780945) passou em Ubuntu/Windows. P4.3 continua aberta; falta preflight e captura autorizada de 24 h no host Linux.
 
 **P4.3 — enquadramento HTTP e limites (21/12/2026)**
