@@ -9914,6 +9914,21 @@ print(json.dumps({"type":"turn.completed","usage":{"input_tokens":10,"output_tok
     }
 
     #[test]
+    fn status_keeps_both_paths_and_alignment_across_ignored_entries() {
+        let mut status = "?? build/a.o\0R  tests/new.rs\0src/old.rs\0".repeat(512);
+        status.push_str(" C target.class\0src/kept.rs\0?? end.txt\0");
+        let paths = parse_status_z(&status);
+        assert_eq!(paths.len(), 1026);
+        for pair in paths[..1024].chunks_exact(2) {
+            assert_eq!(pair, ["tests/new.rs", "src/old.rs"]);
+        }
+        assert_eq!(&paths[1024..], ["src/kept.rs", "end.txt"]);
+        assert!(runner_cfg("ui/VITEST.config.ts"));
+        assert!(!runner_cfg("ui/vitest.txt"));
+        assert!(!junk("src/__pycache__extra/main.py"));
+    }
+
+    #[test]
     fn parse_status_z_handles_modify_rename_untracked_and_spaces() {
         assert_eq!(parse_status_z(" M add.sh\0"), vec!["add.sh"]);
         assert_eq!(parse_status_z("R  test/x.sh\0src/x.sh\0"), vec!["test/x.sh", "src/x.sh"]);

@@ -11,22 +11,57 @@ pub fn repo() -> String {
         .unwrap_or_else(|| "Silvertree2010/ApolloOffice".into())
 }
 
+const STAR_QUERY: &str = "query($owner:String!,$name:String!){repository(owner:$owner,name:$name){nameWithOwner visibility viewerHasStarred}}";
+
+fn observation(repo: &str, result: &serde_json::Value) -> Option<(bool, bool)> {
+    if result.get("errors").is_some() {
+        return None;
+    }
+    let entry = &result["data"]["repository"];
+    if !entry["nameWithOwner"].as_str()?.eq_ignore_ascii_case(repo) {
+        return None;
+    }
+    let public = match entry["visibility"].as_str()? {
+        "PUBLIC" => true,
+        "PRIVATE" | "INTERNAL" => false,
+        _ => return None,
+    };
+    Some((public, entry["viewerHasStarred"].as_bool()?))
+}
+
 pub async fn check(a: &Ax) {
     let r = repo();
-    let pb = crate::sh::gh(&["api", &format!("repos/{r}"), "--jq", ".visibility"], 30)
-        .await
-        .map(|v| v.trim() == "public")
-        .unwrap_or(false);
-    let has = crate::sh::gh(&["api", &format!("user/starred/{r}")], 30)
-        .await
-        .is_ok();
-    a.db.ks("star", &json!({"pub": pb, "has": has, "t": now()}));
+    let Some((owner, name)) = r.split_once('/') else {
+        return;
+    };
+    let result = crate::sh::ghj(
+        &[
+            "api",
+            "graphql",
+            "-f",
+            &format!("query={STAR_QUERY}"),
+            "-f",
+            &format!("owner={owner}"),
+            "-f",
+            &format!("name={name}"),
+        ],
+        30,
+    )
+    .await;
+    let state = match result.ok().and_then(|v| observation(&r, &v)) {
+        Some((public, has)) => json!({"repo":r,"pub":public,"has":has,"t":now()}),
+        None => json!({"repo":r,"t":now()}),
+    };
+    a.db.ks("star", &state);
 }
 
 pub fn show(a: &Ax) -> bool {
     let s = a.db.kg("star");
     s["pub"].as_bool() == Some(true)
         && s["has"].as_bool() == Some(false)
+        && s["repo"]
+            .as_str()
+            .is_some_and(|name| name.eq_ignore_ascii_case(&repo()))
         && a.db.kg("star_later").as_i64().unwrap_or(0) < now()
         && a.db.n("select count(*) from prs where st='merged'", pa![]) > 0
 }
@@ -55,4 +90,31 @@ pub fn spawn(a: Ax) {
             tokio::time::sleep(Duration::from_secs(6 * 3600)).await;
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_complete_matching_observation_can_prompt() {
+        let mut result = json!({"data":{"repository":{
+            "nameWithOwner":"Org/Repo","visibility":"PUBLIC","viewerHasStarred":false
+        }}});
+        assert_eq!(observation("org/repo", &result), Some((true, false)));
+        assert_eq!(observation("org/other", &result), None);
+        result["data"]["repository"]["viewerHasStarred"] = json!(true);
+        assert_eq!(observation("org/repo", &result), Some((true, true)));
+        result["errors"] = json!([{"message":"unavailable"}]);
+        assert_eq!(observation("org/repo", &result), None);
+        assert_eq!(
+            observation(
+                "org/repo",
+                &json!({"data":{"repository":{
+                    "nameWithOwner":"Org/Repo","visibility":"PUBLIC"
+                }}})
+            ),
+            None
+        );
+    }
 }

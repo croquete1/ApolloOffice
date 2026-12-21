@@ -1,5 +1,9 @@
 # Registo de aprendizagem de engenharia
 
+**Rust — evitar reenvios confirmados e trabalho repetido na classificação Git**
+
+Testar uma entrega confirmada em paralelo com outra que falha. Com transporte simulado, as tentativas no destino confirmado passaram de três para uma, mantendo três no outro. A espera acumulada solicitada passou de 180 para 90 segundos ao eliminar a pausa após a última tentativa. Sem garantia de entrega única após falha ambígua do transporte. Vincular a observação da estrela ao repositório devolvido e nunca deduzir ausência de erro de rede.
+
 **OpenCode — validar identidade e pedidos HTTP e evitar cópias do catálogo**
 
 Verificar full_id antes de normalizar. Testar a retenção exata do catálogo anterior após contradição e rejeitar cabeçalhos ambíguos antes de ler o corpo. Usar raw_decode com índice no texto original para evitar cópias sucessivas do restante inventário.

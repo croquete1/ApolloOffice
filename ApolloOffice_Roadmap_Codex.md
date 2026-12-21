@@ -1,5 +1,9 @@
 # Apollo Office — Roadmap de continuidade e handoff para Codex
 
+**Rust — evitar reenvios confirmados e trabalho repetido na classificação Git**
+
+Base `b3b39655`. #661 integrada e [validada em main](https://github.com/croquete1/ApolloOffice/actions/runs/50848182487). O pipeline reutiliza as três expressões fixas e lê os campos NUL sem vetor intermédio. Regras configuráveis mantidas. No ensaio Windows release com regex 1.13.1 (7 execuções, 1 539 caminhos, após aquecimento), mediana de 79,98 ms para 0,125 ms e saída idêntica. Cada canal de notificação mantém o seu limite de três tentativas e para ao obter sucesso. Uma leitura GraphQL substitui duas chamadas CLI para consultar visibilidade e estrela. Uma resposta parcial, contraditória ou ausente não ativa o aviso. CI completo pendente na publicação. Checklist 39/39. P4.3 permanece aberta.
+
 **OpenCode — validar identidade e pedidos HTTP e evitar cópias do catálogo**
 
 Base `5ade8645` com #661 integrada. #662 passou [CI pós-merge](https://github.com/croquete1/ApolloOffice/actions/runs/50843991703) e #661 passou [CI pré-merge](https://github.com/croquete1/ApolloOffice/actions/runs/50846313750). O adaptador verifica a identidade declarada na atualização e leitura do catálogo, preserva o formato legado sem id e rejeita mensagens ambíguas ou incompletas antes de chamar o fornecedor. Windows, Python 3.14, 36 testes focados com classe base Unix simulada, 15 falhas na base e zero na candidata. Mediana de cinco leituras de 3 000 registos sintéticos (333 780 caracteres) de 47,1 para 6,1 ms. CI Linux e Windows pendente na publicação. Checklist 39/39. P4.3 ainda exige recolha Linux autorizada de 24 h com referência assinada.
