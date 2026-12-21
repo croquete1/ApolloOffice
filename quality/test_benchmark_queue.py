@@ -456,6 +456,8 @@ class QueueBenchmarkTests(unittest.TestCase):
             db.execute("update kv set v=? where k='hold'",
                        (json.dumps(expected_worker_holds()),))
             fixture_controls(db, {"enabled": []})
+            db.execute("delete from hs where id='local'")
+            fixture_controls(db, {"enabled": []})
 
     @unittest.skipUnless(os.name == "posix" and Path("/bin/sh").is_file(), "POSIX benchmark harness")
     def test_fixture_gh_allows_only_read_only_probes_and_records_other_calls(self):
