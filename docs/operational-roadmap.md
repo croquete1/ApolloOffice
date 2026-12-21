@@ -1,5 +1,9 @@
 # Apollo Office — Roadmap operacional
 
+**[perf-acceptance] [perf-incremental] P4.2 — limitar os detalhes da fila e corrigir totais de 24 h**
+
+Base `7988669e` da #666. O [primeiro A/B de custos](https://github.com/croquete1/ApolloOffice/actions/runs/50859994401/attempts/1) e a [repetição](https://github.com/croquete1/ApolloOffice/actions/runs/50859994401/attempts/2) mediram uma redução de 11,1% na mediana de /api/cost em carga representativa. A variação anterior de 0,8% não permite identificar uma causa isolada. A fila densa mostrou aumento no p95 de /api/state nas duas execuções, com 10 amostras e mediana a variar menos de 1%. A candidata evita construir JSON de bloqueios fora da página e mantém as verificações de elegibilidade sobre a fila inteira. O total de 24 h passa a somar os dados por projeto, excluindo datas futuras também no resumo. CI incremental pendente na publicação. Checklist 39/39. A recolha real de 24 h continua pendente por opção do proprietário.
+
 **[perf-acceptance] [perf-incremental] P4.2 — reduzir leituras e corrigir amostras de /api/cost**
 
 Base `42caa38c` com [CI aprovado após #665](https://github.com/croquete1/ApolloOffice/actions/runs/50855509974). No [ensaio histórico](https://github.com/croquete1/ApolloOffice/actions/runs/50852632278) a mediana de /api/cost passou de 111,218 para 112,095 ms. Uma medição isolada não estabelece a causa. A candidata agrupa três leituras de primeiras tentativas numa consulta. Com 10 000 registos sintéticos, a passagem de SQLite para a aplicação caiu de 6 748 para 40 linhas. A média ponderada exclui durações ausentes. O relatório por projeto exclui também duplicados, datas invertidas e conclusões futuras. A comparação de modelos usa apenas o mesmo projeto e função. CI incremental pedido contra a base exata. Checklist 39/39. Recolha P4.3 de 24 h pendente por decisão do proprietário.

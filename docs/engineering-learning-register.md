@@ -1,5 +1,9 @@
 # Registo de aprendizagem de engenharia
 
+**[perf-acceptance] [perf-incremental] P4.2 — limitar os detalhes da fila e corrigir totais de 24 h**
+
+A existência de um bloqueio, a contribuição para a contagem de trabalhos sem atribuição e o detalhe apresentado são decisões distintas. Testar uma página com limite de um, resumo sem listagem e falha explícita se o código tentar renderizar detalhes omitidos. Na fixture diária, a versão anterior contou três conclusões e só duas no histograma. Partilhar o instante de corte e calcular o total a partir dos grupos exclui a data futura.
+
 **[perf-acceptance] [perf-incremental] P4.2 — reduzir leituras e corrigir amostras de /api/cost**
 
 Usar uma coorte comum para as três métricas de primeira tentativa. Agrupar recibos idênticos sem perder multiplicidade e calcular a média pela soma e contagem de durações presentes. Distinguir a indicação histórica de inclusão da prova de uso. Chaves duplicadas permanecem desconhecidas. Validar também a exposição no ensaio HTTP e distinguir medição SQL, latência do endpoint e comportamento em produção.

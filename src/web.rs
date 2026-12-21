@@ -1735,6 +1735,15 @@ fn state(a: &Ax) -> Value {
         .unwrap_or_else(|e| e.into_inner())
         .clone();
     let at = now();
+    let day_start = at - 86_400_000;
+    let done_by_repo = a.db.all(
+        "select repo,count(*) n from jobs where st='done' and t1 between ? and ? group by repo",
+        pa![day_start, at],
+    );
+    let done_total: i64 = done_by_repo
+        .iter()
+        .filter_map(|row| row["n"].as_i64())
+        .sum();
     codex_usage["background_policy"] = match settings {
         Ok(settings) => {
             let mut status = crate::codex_usage::background_status(&codex_usage, at, &settings);
@@ -1783,9 +1792,9 @@ fn state(a: &Ax) -> Value {
         "ev": a.db.all("select t,w,m,j from ev order by id desc limit 60", pa![]),
         "n": Value::Object(a.db.all("select st, count(*) n from jobs group by st", pa![]).into_iter().map(|x| (x["st"].as_str().unwrap_or("").to_string(), x["n"].clone())).collect()),
         "byRepo": a.db.all("select repo,st,count(*) n from jobs group by repo,st order by repo,st", pa![]),
-        "done24": a.db.n("select count(*) from jobs where st='done' and t1>=?", pa![now() - 86_400_000]),
-        "done24ByRepo": a.db.all("select repo,count(*) n from jobs where st='done' and t1>=? group by repo", pa![now() - 86_400_000]),
-        "prod24": a.db.all("select cast((?1 - t1)/3600000 as int) g, count(*) n from jobs where st='done' and t1 between ?2 and ?1 group by g", pa![now(), now() - 86_400_000]),
+        "done24": done_total,
+        "done24ByRepo": done_by_repo,
+        "prod24": a.db.all("select cast((?1 - t1)/3600000 as int) g, count(*) n from jobs where st='done' and t1 between ?2 and ?1 group by g", pa![at, day_start]),
         "tdd": crate::pipe::staged_ui_config(a),
         "lm": if now() - lm["t"].as_i64().unwrap_or(0) < 180_000 { lm } else { Value::Null },
         "nr": a.db.n("select count(*) from rp", pa![]),
@@ -5453,6 +5462,36 @@ mod t {
     }
 
     #[test]
+    fn state_daily_totals_exclude_future_completions() {
+        let db = crate::db::Db::mem();
+        let at = now();
+        for (repo, stamp) in [
+            ("a", at - 1000),
+            ("b", at - 2000),
+            ("b", at + 600_000),
+            ("c", at - 90_000_000),
+        ] {
+            db.run(
+                "insert into jobs(repo,st,t0,t1) values(?,'done',?,?)",
+                pa![repo.to_owned(), stamp - 1, stamp],
+            );
+        }
+        let a = std::sync::Arc::new(crate::app::App::new(
+            db,
+            std::env::temp_dir(),
+            1,
+            "x".into(),
+        ));
+        let snapshot = state(&a);
+        assert_eq!(snapshot["done24"], 2);
+        assert_eq!(
+            snapshot["done24ByRepo"],
+            json!([{"repo":"a","n":1},{"repo":"b","n":1}])
+        );
+        assert_eq!(snapshot["prod24"], json!([{"g":0,"n":2}]));
+    }
+
+    #[test]
     fn state_queue_summary_matches_detailed_blockers_without_listing() {
         let db = crate::db::Db::mem();
         db.run(
@@ -5536,6 +5575,11 @@ mod t {
         a.lk.lock().unwrap().insert(assigned);
         let detailed = crate::pipe::queue_explain(&a, 50).unwrap();
         let summary = crate::pipe::queue_summary(&a).unwrap();
+        let limited = crate::pipe::queue_explain(&a, 1).unwrap();
+        assert_eq!(limited["jobs"].as_array().unwrap().len(), 1);
+        assert_eq!(limited["blocked_counts"], detailed["blocked_counts"]);
+        assert_eq!(limited["eligible_total"], detailed["eligible_total"]);
+        assert_eq!(limited["next"], detailed["next"]);
         let diagnostics = state(&a)["ops"]["queue_diagnostics"].clone();
         for key in [
             "unassigned_total",
