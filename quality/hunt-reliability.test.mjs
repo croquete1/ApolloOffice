@@ -31,9 +31,12 @@ test("state diagnostics batch repository observations", () => {
   assert.match(web, /select k,v from kv where k in \(select value from json_each\(\?\)\)/);
   assert.match(backlog, /batch_kv_json\(&a\.db, &scan_keys\)/);
   assert.doesNotMatch(backlog, /a\.db\.kg\(/);
-  assert.match(steward, /json_array_length\(json_extract\(report\.v,'\$\.prs'\)\)/);
-  assert.match(steward, /json_each\(/);
-  assert.match(steward, /limit 40/);
+  assert.match(steward, /select rp\.full,report\.v,error\.v/);
+  assert.match(steward, /query_map\(\[\], \|row\|/);
+  assert.match(steward, /map\(std::mem::take\)/);
+  assert.match(steward, /const PREVIEW_LIMIT: usize = 40/);
+  assert.match(steward, /prs\.partition_point/);
+  assert.doesNotMatch(steward, /json_each\(/);
   assert.doesNotMatch(steward, /a\.db\.kg\(/);
   assert.match(blocked, /\.try_all\(/);
   assert.match(blocked, /snapshot_status\(a, repo, values\.as_ref\(\)\)/);
