@@ -1,29 +1,42 @@
 """Read OpenCode's actual verbose metadata; never infer pricing from model names."""
 import json,pathlib,subprocess,time,os,tempfile
-from opencode_bridge import CATALOG,allowed_models,catalog_json_options
+from opencode_bridge import CATALOG,allowed_models,catalog_json_options,model_identity
 from launch import STATE
 
 def parse_models(text):
- decoder=json.JSONDecoder(**catalog_json_options());rows=[];rest=text
- while rest.strip():
-  # `models --verbose` prints an ID line followed by its complete JSON object.
-  header,separator,body=rest.lstrip().partition('\n')
-  body=body.lstrip()
-  if not separator or not body.startswith('{'):
+ decoder = json.JSONDecoder(**catalog_json_options())
+ rows = []
+ cursor = 0
+ while cursor < len(text):
+  while cursor < len(text) and text[cursor].isspace():
+   cursor += 1
+  if cursor == len(text):
+   break
+  end = text.find('\n', cursor)
+  if end < 0:
    raise ValueError('Incomplete model metadata record')
-  try:value,used=decoder.raw_decode(body)
-  except RecursionError as exc:raise ValueError('Free-model catalog nesting too deep') from exc
-  rest=body[used:]
-  if rest.split('\n',1)[0].strip():
+  header = text[cursor:end].strip()
+  cursor = end + 1
+  while cursor < len(text) and text[cursor].isspace():
+   cursor += 1
+  if not text.startswith('{', cursor):
+   raise ValueError('Incomplete model metadata record')
+  # Decode in place so each record only scans its own portion of stdout.
+  try:
+   value, cursor = decoder.raw_decode(text, cursor)
+  except RecursionError as exc:
+   raise ValueError('Free-model catalog nesting too deep') from exc
+  end = text.find('\n', cursor)
+  if end < 0:
+   end = len(text)
+  if text[cursor:end].strip():
    raise ValueError('Unexpected text after model metadata')
-  if not isinstance(value,dict):raise ValueError('Expected model object')
-  ident=value.get('id');provider=value.get('providerID')
-  if not isinstance(ident,str) or not ident.strip() or not isinstance(provider,str) or not provider.strip():
-   raise ValueError('Invalid model identity in returned metadata')
-  full_id=provider+'/'+ident
-  if header.strip()!=full_id:
+  cursor = end + 1
+  full_id = model_identity(value)
+  if header != full_id:
    raise ValueError('Model metadata identity does not match CLI header')
-  value['full_id']=full_id;rows.append(value)
+  value['full_id'] = full_id
+  rows.append(value)
  if not rows:raise ValueError('No model metadata returned')
  return rows
 

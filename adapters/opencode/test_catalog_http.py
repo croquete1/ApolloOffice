@@ -29,11 +29,11 @@ class CatalogHttpTests(unittest.TestCase):
         self.addCleanup(thread.join, 5)
         self.addCleanup(server.shutdown)
 
-    def request(self, method, path, body=b''):
+    def request(self, method, path, body=b'', extra_headers=''):
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
             conn.settimeout(5)
             conn.connect(self.address)
-            conn.sendall(f'{method} {path} HTTP/1.0\r\nHost: localhost\r\nContent-Length: {len(body)}\r\n\r\n'.encode() + body)
+            conn.sendall(f'{method} {path} HTTP/1.0\r\nHost: localhost\r\n{extra_headers}Content-Length: {len(body)}\r\n\r\n'.encode() + body)
             response = http.client.HTTPResponse(conn)
             try:
                 response.begin()
@@ -52,6 +52,13 @@ class CatalogHttpTests(unittest.TestCase):
         self.assertIsNone(self.bridge.session)
         self.assertTrue(self.bridge.busy.acquire(blocking=False))
         self.bridge.busy.release()
+
+    def test_ambiguous_request_skips_catalog_lookup(self):
+        for header in ('Content-Length: 2\r\n', 'Transfer-Encoding:\r\n'):
+            with self.subTest(header=header):
+                status, _ = self.request('POST', '/chat/completions', b'{}', header)
+                self.assertEqual(status, 400)
+                self.assert_no_provider()
 
     def test_catalog_unavailable_across_http(self):
         self.assertEqual(self.request('GET', '/health'), (503, {'ok': False}))

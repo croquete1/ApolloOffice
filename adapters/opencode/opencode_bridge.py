@@ -4,6 +4,7 @@ from __future__ import annotations
 import http.server
 import hashlib
 import json
+import math
 import os
 from pathlib import Path, PurePosixPath
 import re
@@ -47,23 +48,40 @@ When the actual work and command checks are complete, return {"final": YOUR_REQU
 
 
 def catalog_json_options():
+    def invalid_number(_):
+        raise ValueError('Non-finite JSON number')
+
     def unique_object(pairs):
         result = {}
         for key, value in pairs:
             if key in result:
-                raise ValueError('Ambiguous free-model catalog JSON key')
+                raise ValueError('Ambiguous JSON key')
             result[key] = value
         return result
 
     def bounded_float(raw):
         value = float(raw)
+        if not math.isfinite(value):
+            raise ValueError("Non-finite JSON number")
         # A nonzero JSON number must never become a free price by underflow.
         mantissa = raw.lower().split('e', 1)[0]
         if value == 0.0 and any(digit in mantissa for digit in '123456789'):
             raise ValueError('Free-model catalog number underflow')
         return value
 
-    return {"object_pairs_hook": unique_object, "parse_float": bounded_float}
+    return {"object_pairs_hook": unique_object, "parse_float": bounded_float,
+            "parse_constant": invalid_number}
+
+
+def model_identity(row):
+    provider, ident = row.get('providerID'), row.get('id')
+    if not all(isinstance(part, str) and part.strip() == part and part
+               for part in (provider, ident)):
+        raise ValueError('Invalid model identity in returned metadata')
+    full_id = provider + '/' + ident
+    if row.get('full_id', full_id) != full_id:
+        raise ValueError('Conflicting model identity')
+    return full_id
 
 
 def allowed_models(path=CATALOG, now=None):
@@ -97,11 +115,11 @@ def allowed_models(path=CATALOG, now=None):
     # A model with multiple metadata rows is ambiguous, even if one row is free.
     seen, ambiguous = set(), set()
     for row in rows:
-        ident = row.get('full_id')
-        if isinstance(ident, str):
-            if ident in seen:
-                ambiguous.add(ident)
-            seen.add(ident)
+        # Legacy catalogs omit id and retain only the qualified name.
+        ident = model_identity(row) if 'id' in row else row['full_id']
+        if ident in seen:
+            ambiguous.add(ident)
+        seen.add(ident)
     return {row['full_id'] for row in rows
             if row.get('providerID') == 'opencode' and row.get('status') == 'active'
             and row['full_id'].startswith('opencode/') and len(row['full_id']) > len('opencode/')
@@ -632,12 +650,21 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.send_json(404, {'error': {'message': 'Unknown endpoint'}})
             return
         try:
-            size = int(self.headers.get('Content-Length', '0'))
-            if not 0 < size <= MAX_BODY or self.headers.get('Transfer-Encoding'):
+            lengths = self.headers.get_all('Content-Length', [])
+            if len(lengths) != 1 or 'Transfer-Encoding' in self.headers:
+                raise ValueError('Ambiguous request framing')
+            length = lengths[0].strip(' \t')
+            if not re.fullmatch(r'[0-9]{1,20}', length):
+                raise ValueError('Invalid request length')
+            size = int(length)
+            if not 0 < size <= MAX_BODY:
                 self.send_json(413, {'error': {'message': 'Request too large or unsupported framing'}})
                 return
             try:
-                body = json.loads(self.rfile.read(size))
+                raw = self.rfile.read(size)
+                if len(raw) != size:
+                    raise ValueError('Incomplete request body')
+                body = json.loads(raw, **catalog_json_options())
             except RecursionError as exc:
                 raise ValueError('Request JSON nesting too deep') from exc
             status, result, retry = self.server.bridge.complete(body)
