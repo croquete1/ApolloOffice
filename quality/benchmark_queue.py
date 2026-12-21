@@ -95,8 +95,18 @@ def semantic_queue(path, payload, expected):
         ops = payload["ops"]
         if ops["waiting"] != expected or ops["paused"] is not False:
             raise ValueError("state did not evaluate the expected queue")
+        workers = payload.get("w")
+        scout = workers.get("scout") if isinstance(workers, dict) else None
+        if (not isinstance(scout, dict)
+                or scout.get("idle_reason")
+                != "Sem tarefa atribuída; entrada de trabalho disponível para avaliação"):
+            raise ValueError("state did not exercise active Scout intake")
         queue = ops["queue_diagnostics"]
         hosts = payload.get("diag", {}).get("hosts")
+        local_hosts = [host for host in hosts if isinstance(host, dict)
+                       and host.get("id") == "local"] if isinstance(hosts, list) else []
+        if len(local_hosts) != 1 or local_hosts[0].get("on") is not True:
+            raise ValueError("state local intake host changed")
         expected_hosts = expected_host_setup()
         fixture_hosts = [host for host in hosts if isinstance(host, dict)
                          and isinstance(host.get("id"), str)
@@ -190,8 +200,8 @@ def memory_kib(pid):
 def seed(db, jobs, history, cost_rows, repos, day, at, *, admission_history=False):
     db.execute("insert into ses(id,exp) values(?,?)", (TOKEN, at + 3_600_000))
     db.execute("insert into kv(k,v) values('hold',?) on conflict(k) do update set v=excluded.v",
-               (json.dumps(dict.fromkeys(ROLES, True)),))
-    db.execute("update hs set on_=0")
+               (json.dumps(expected_worker_holds()),))
+    db.execute("update hs set on_=case when id='local' then 1 else 0 end")
     host_setup = expected_host_setup()
     db.executemany("insert into hs(id,on_) values(?,0)",
                    ((host,) for host, _ in host_setup))
@@ -508,14 +518,24 @@ def ledger_fingerprint(db, *, seeded_fields_only=False, include_cost=False, admi
     return fingerprint.hexdigest()
 
 
+def expected_worker_holds():
+    return {role: role != "scout" for role in ROLES}
+
+
 def fixture_controls(db, groups):
     row = db.execute("select v from kv where k='hold'").fetchone()
     holds = loads(row[0]) if row is not None else None
+    expected_holds = expected_worker_holds()
     if (not isinstance(holds, dict) or set(holds) != set(ROLES)
-            or any(value is not True for value in holds.values())):
+            or any(type(holds[role]) is not bool or holds[role] is not expected
+                   for role, expected in expected_holds.items())):
         raise RuntimeError("fixture worker holds changed")
-    if db.execute("select count(*) from hs where on_ is null or on_!=0").fetchone() != (0,):
-        raise RuntimeError("fixture host enabled")
+    if db.execute("select on_ from hs where id='local'").fetchall() != [(1,)]:
+        raise RuntimeError("fixture local intake host disabled")
+    if db.execute(
+            "select count(*) from hs where id<>'local' and (on_ is null or on_!=0)"
+    ).fetchone() != (0,):
+        raise RuntimeError("fixture non-local host enabled")
     enabled = [row[0] for row in db.execute("select full from rp where on_=1 order by full")]
     if enabled != sorted([*groups, *expected_state_repositories()]):
         raise RuntimeError("fixture enabled repositories changed")
@@ -523,11 +543,12 @@ def fixture_controls(db, groups):
 
 def check_live_holds(payload):
     workers = payload.get("w")
+    expected_holds = expected_worker_holds()
     if not isinstance(workers, dict) or any(
             not isinstance(workers.get(role), dict)
-            or workers[role].get("hold") is not True
+            or workers[role].get("hold") is not expected
             or "job" not in workers[role] or workers[role]["job"] is not None
-            for role in ROLES):
+            for role, expected in expected_holds.items()):
         raise RuntimeError("fixture live worker holds or admissions changed")
 
 
