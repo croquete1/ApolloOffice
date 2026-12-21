@@ -6,12 +6,8 @@ from pathlib import Path
 import sqlite3
 import sys
 
+from operational_files import regular_file
 from operational_phases import snapshot_identity
-
-
-def descriptor_identity(info):
-    return (info.st_dev, info.st_ino, info.st_mode, info.st_size,
-            info.st_mtime_ns, info.st_ctime_ns)
 
 
 def copy_exact(reader, writer, remaining):
@@ -29,11 +25,10 @@ def copy_exact(reader, writer, remaining):
 
 
 def prepare(source, directory):
-    source = source.resolve(strict=True)
+    source = source.parent.resolve(strict=True) / source.name
     before = snapshot_identity(source)
-    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0)
-    with os.fdopen(os.open(source, flags), "rb") as reader:
-        if descriptor_identity(os.fstat(reader.fileno())) != before:
+    with regular_file(source, before[3]) as reader:
+        if snapshot_identity(source) != before:
             raise ValueError("source backup changed before copying")
         header = reader.read(100)
         if (len(header) != 100 or header[:16] != b"SQLite format 3\x00"
@@ -49,12 +44,15 @@ def prepare(source, directory):
             os.fsync(writer.fileno())
             if writer.tell() != before[3]:
                 raise ValueError("source backup size changed")
-        if (descriptor_identity(os.fstat(reader.fileno())) != before
-                or snapshot_identity(source) != before):
+            created = os.fstat(writer.fileno())
+        if snapshot_identity(source) != before:
             raise ValueError("source backup changed during copying")
     # Never open the source through SQLite: a clean WAL header can cause
     # SQLite to create auxiliary files. All conversion is on the new copy.
-    with closing(sqlite3.connect(pending.resolve().as_uri() + "?mode=rw", uri=True, timeout=5)) as conn:
+    snapshot_identity(pending)
+    if not os.path.samestat(created, pending.lstat()):
+        raise ValueError("pending snapshot replaced")
+    with closing(sqlite3.connect(pending.absolute().as_uri() + "?mode=rw", uri=True, timeout=5)) as conn:
         conn.execute("pragma trusted_schema=off")
         if conn.execute("pragma journal_mode=delete").fetchone() != ("delete",):
             raise ValueError("copy could not be converted to rollback journal")
@@ -62,21 +60,57 @@ def prepare(source, directory):
         if conn.execute("pragma quick_check").fetchall() != [("ok",)]:
             raise ValueError("invalid SQLite copy")
         conn.execute("select id,job,st,t,origin from job_phase_log limit 0")
-    snapshot_identity(pending)
+    converted = snapshot_identity(pending)
+    if not os.path.samestat(created, pending.lstat()):
+        raise ValueError("converted snapshot replaced")
     with pending.open("rb+") as stream:
+        if not os.path.samestat(created, os.fstat(stream.fileno())):
+            raise ValueError("converted snapshot replaced")
         header = stream.read(100)
         if len(header) != 100 or header[18:20] != b"\x01\x01":
             raise ValueError("copy remains in WAL mode")
         os.fsync(stream.fileno())
     result = directory / "snapshot.sqlite"
-    os.replace(pending, result)
+    if snapshot_identity(pending) != converted:
+        raise ValueError("converted snapshot changed")
+    publish_snapshot(pending, result, created, converted)
+    return result
+
+
+def sync_directory(directory):
     if os.name == "posix":
-        fd = os.open(directory, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+        fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         try:
             os.fsync(fd)
         finally:
             os.close(fd)
-    return result
+
+
+def publish_snapshot(pending, result, created, converted):
+    """Refuse collisions, including a final name created during conversion."""
+    os.link(pending, result, follow_symlinks=False)
+    try:
+        if not all(os.path.samestat(created, path.lstat()) for path in (pending, result)):
+            raise ValueError("snapshot replaced during publication")
+        pending.unlink()
+        published = snapshot_identity(result)
+        # Adding/removing a link can change ctime, but not data or mtime.
+        if published[:-1] != converted[:-1]:
+            raise ValueError("published snapshot content changed")
+        sync_directory(result.parent)
+        if snapshot_identity(result) != published or not os.path.samestat(created, result.lstat()):
+            raise ValueError("published snapshot changed")
+    except (OSError, ValueError, KeyboardInterrupt):
+        # The operator must keep the directory private. Never retract a known
+        # replacement when a sync or identity check fails.
+        try:
+            current = result.lstat()
+        except FileNotFoundError:
+            current = None
+        if current is not None and os.path.samestat(created, current):
+            result.unlink()
+            sync_directory(result.parent)
+        raise
 
 
 def main():

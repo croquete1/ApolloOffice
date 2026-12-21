@@ -1,5 +1,9 @@
 # Apollo Office — Roadmap de continuidade e handoff para Codex
 
+**P4.3 — corrigir identidade de ficheiros no Windows e publicação da cópia SQLite**
+
+Base `ee5b8ba5` da #668, com [CI da PR](https://github.com/croquete1/ApolloOffice/actions/runs/50871791006) e [pós-merge](https://github.com/croquete1/ApolloOffice/actions/runs/50873475653) aprovados. A leitura de evidência e a cópia de fases passam a comparar cada ctime com a leitura inicial da mesma origem em Windows. A cópia recusa aliases, valida a janela antes de abrir o snapshot e publica sem substituir o destino. Em Windows com Python 3.14, a base falhou um teste e deu quatro erros em 13 casos de fases e preparação. Na candidata passaram 23 de 24 casos focados, com um caso POSIX ignorado. CI completo pendente na publicação. Checklist funcional 39/39. Recolha real de 24 h pendente por decisão do proprietário.
+
 **P4.3 — preservar relatórios existentes e descodificar cada amostra uma vez**
 
 Base `3da2ec9a` da #667, com [CI de integração](https://github.com/croquete1/ApolloOffice/actions/runs/50865854992) e [pós-merge](https://github.com/croquete1/ApolloOffice/actions/runs/50868578232) aprovados. No ensaio de fila densa, as medianas de /api/state e /api/queue caíram 4,3% e 4,6%. A candidata P4.3 recusa substituir report.json e usa os campos temporais da mesma descodificação que alimenta o resumo. Em Windows, ensaio isolado de 8 641 linhas sintéticas, mediana de cinco passagens de 264 para 202 ms, preservando resumo, digest e alinhamento. 23 testes focados com operações POSIX de publicação e abertura substituídas no teste de verificação. CI Linux pendente na publicação. Checklist 39/39. Recolha real de 24 h permanece pendente por opção do proprietário.

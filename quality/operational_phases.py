@@ -8,6 +8,8 @@ import sqlite3
 import stat
 import sys
 
+from operational_files import identity, regular_file
+
 DAY_MS = 86_400_000
 MAX_MS = 253_402_300_799_999
 # Parked jobs are a known non-executing state, not an unknown or terminal phase.
@@ -28,10 +30,14 @@ where e.origin='update' and typeof(e.t)='integer' and e.t>=? and e.t<?
 """
 
 
-def summarize(conn, start, end):
+def validate_window(start, end):
     if not (type(start) is int and type(end) is int
             and 0 < start < end <= MAX_MS and end - start <= DAY_MS):
         raise ValueError("invalid phase window")
+
+
+def summarize(conn, start, end):
+    validate_window(start, end)
     phases = {phase: {"samples": 0, "min_ms": None, "max_ms": None, "total_ms": None}
               for phase in PHASES}
     excluded = dict.fromkeys(("missing_predecessor", "invalid_predecessor",
@@ -61,22 +67,22 @@ def summarize(conn, start, end):
 
 def snapshot_identity(snapshot):
     info = snapshot.lstat()
-    if (not stat.S_ISREG(info.st_mode) or info.st_size <= 0
+    if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size <= 0
             or any(os.path.lexists(str(snapshot) + suffix)
                    for suffix in ("-wal", "-shm", "-journal"))):
         raise ValueError("use a standalone disposable SQLite backup, not a live database")
-    return (info.st_dev, info.st_ino, info.st_mode, info.st_size,
-            info.st_mtime_ns, info.st_ctime_ns)
+    return identity(info)
 
 
 def summarize_snapshot(snapshot, start, end):
     """Use the same guarded read for standalone and bundled observations."""
-    snapshot = snapshot.resolve(strict=True)
+    validate_window(start, end)
+    snapshot = snapshot.parent.resolve(strict=True) / snapshot.name
     before = snapshot_identity(snapshot)
     # A clean WAL-mode database can have no sidecars until SQLite opens it.
     # Reject that format before opening a connection; use a rollback-journal
     # backup for offline inspection so the reader cannot create WAL/SHM files.
-    with snapshot.open("rb") as stream:
+    with regular_file(snapshot, before[3]) as stream:
         header = stream.read(100)
     if (len(header) != 100 or header[:16] != b"SQLite format 3\x00"
             or header[18:20] != b"\x01\x01" or snapshot_identity(snapshot) != before):

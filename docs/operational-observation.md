@@ -92,7 +92,11 @@ python3 quality/prepare_phase_snapshot.py \
   --output ./apollo-phase-copy
 ```
 
-Usar `--phase-snapshot ./apollo-phase-copy/snapshot.sqlite` após exit 0.
+Use uma cópia regular independente, sem ligações simbólicas no nome do ficheiro
+nem nomes adicionais ligados ao mesmo ficheiro. Mantenha a pasta de destino
+privada e sem outros escritores. A publicação requer suporte a ligações físicas,
+recusa um destino ocupado e sincroniza o diretório em POSIX. Após o código de
+saída 0, use `--phase-snapshot ./apollo-phase-copy/snapshot.sqlite`.
 O comando nunca abre a origem através de SQLite; copia para um diretório novo,
 converte apenas a cópia para journal_mode=DELETE e valida quick_check e as
 colunas necessárias. Reservar espaço para uma cópia adicional. Em erro,

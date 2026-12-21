@@ -1,33 +1,11 @@
 """Bind operational summaries to the exact stable bytes consumed."""
-from contextlib import contextmanager
 import hashlib
 import os
-import stat
 
+from operational_files import regular_file
 from operational_summary import MAX_LINE, MAX_ROWS
 
 MAX_REPORT = 1024 * 1024
-
-
-def identity(info):
-    return (info.st_dev, info.st_ino, info.st_mode, info.st_size,
-            info.st_mtime_ns, info.st_ctime_ns)
-
-
-@contextmanager
-def regular_file(path, maximum):
-    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
-                 | getattr(os, "O_NOFOLLOW", 0))
-    with os.fdopen(fd, "rb") as stream:
-        before = os.fstat(stream.fileno())
-        if (not stat.S_ISREG(before.st_mode) or not 0 < before.st_size <= maximum
-                or identity(os.lstat(path)) != identity(before)):
-            raise ValueError("invalid evidence file")
-        yield stream
-        after = os.fstat(stream.fileno())
-        if (identity(after) != identity(before)
-                or identity(os.lstat(path)) != identity(before)):
-            raise ValueError("evidence changed while reading")
 
 
 class DigestReader:
