@@ -24,12 +24,24 @@ class CatalogRefreshIdentityTests(unittest.TestCase):
             with self.subTest(overrides=overrides), self.assertRaises(ValueError):
                 refresh_catalog.parse_models(self.metadata() + self.metadata(**overrides))
 
+    def test_conflicting_full_id_preserves_previous_catalog(self):
+        self.assert_preserved(self.metadata(id='paid', full_id='opencode/free',
+                                            cost={'input': 1, 'output': 1}))
+
+    def test_matching_full_id_and_multiline_inventory(self):
+        raw = self.metadata(full_id='opencode/free') + self.metadata(id='second')
+        rows = refresh_catalog.parse_models(raw.replace('{', '{\n').rstrip())
+        self.assertEqual([row['id'] for row in rows], ['free', 'second'])
+
     def test_invalid_identity_preserves_previous_catalog(self):
+        self.assert_preserved(self.metadata(id=None, cost={'input': 1, 'output': 1}))
+
+    def assert_preserved(self, invalid):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / 'catalog.json'
             original = b'{"previous":"catalog"}'
             path.write_bytes(original)
-            raw = self.metadata() + self.metadata(id=None, cost={'input': 1, 'output': 1})
+            raw = self.metadata() + invalid
             with patch.object(refresh_catalog, 'CATALOG', path), \
                  patch.object(refresh_catalog.subprocess, 'run', return_value=SimpleNamespace(stdout=raw)), \
                  contextlib.redirect_stdout(io.StringIO()):

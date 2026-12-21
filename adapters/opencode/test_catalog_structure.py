@@ -1,5 +1,6 @@
 """Reject malformed free-model catalogs with a controlled policy error."""
 import io
+from http.client import HTTPMessage
 import json
 from pathlib import Path
 import tempfile
@@ -20,6 +21,49 @@ class CatalogStructureTests(unittest.TestCase):
     def row(self, ident='opencode/free'):
         return {'full_id': ident, 'providerID': 'opencode', 'status': 'active',
                 'cost': {'input': 0, 'output': 0}}
+
+    def test_explicit_id_must_match_catalog_identity(self):
+        for ident in ('paid', None, ' free', 1):
+            with self.subTest(ident=ident), self.assertRaises(ValueError):
+                self.allowed({'updated_at': 100, 'models': [dict(self.row(), id=ident)]})
+        self.assertEqual(self.allowed({'updated_at': 100, 'models': [dict(self.row(), id='free')]}),
+                         {'opencode/free'})
+
+    def request_handler(self):
+        handler = Handler.__new__(Handler)
+        handler.path = '/chat/completions'
+        handler.server = SimpleNamespace(bridge=Mock())
+        handler.server.bridge.complete.return_value = (200, {}, None)
+        handler.headers = HTTPMessage()
+        handler.send_json = Mock()
+        return handler
+
+    def test_invalid_framing_stops_before_bridge(self):
+        for lengths, transfer, consumed in [
+                (['2', '2'], False, 0), (['2', '3'], False, 0),
+                (['2'], True, 0), (['+2'], False, 0), (['3'], False, 2)]:
+            with self.subTest(lengths=lengths, transfer=transfer):
+                handler = self.request_handler()
+                for length in lengths:
+                    handler.headers['Content-Length'] = length
+                if transfer:
+                    handler.headers['Transfer-Encoding'] = ''
+                handler.rfile = io.BytesIO(b'{}')
+                handler.do_POST()
+                handler.server.bridge.complete.assert_not_called()
+                self.assertEqual(handler.rfile.tell(), consumed)
+                self.assertEqual(handler.send_json.call_args.args[0], 400)
+
+    def test_ambiguous_json_does_not_reach_bridge(self):
+        for raw in (b'{"model":"a","model":"b"}', b'{"a":{"b":1,"b":2}}',
+                    b'{"a":NaN}', b'{"a":Infinity}', b'{"a":1e999}'):
+            with self.subTest(raw=raw):
+                handler = self.request_handler()
+                handler.headers['Content-Length'] = str(len(raw))
+                handler.rfile = io.BytesIO(raw)
+                handler.do_POST()
+                handler.server.bridge.complete.assert_not_called()
+                self.assertEqual(handler.send_json.call_args.args[0], 400)
 
     def test_valid_catalog_remains_available(self):
         self.assertEqual(self.allowed({'updated_at': 100, 'models': [self.row()]}),
@@ -75,7 +119,8 @@ class CatalogAvailabilityTests(unittest.TestCase):
                     handler.path = '/chat/completions'
                     payload = json.dumps({'model': 'opencode/free',
                                           'messages': [{'role': 'user', 'content': 'test'}]}).encode()
-                    handler.headers = {'Content-Length': str(len(payload))}
+                    handler.headers = HTTPMessage()
+                    handler.headers['Content-Length'] = str(len(payload))
                     handler.rfile = io.BytesIO(payload)
                     handler.send_json = Mock()
                     handler.do_POST()
