@@ -1113,10 +1113,7 @@ with issue_state as (
 )
 "#;
 
-fn batch_kv_json(
-    db: &crate::db::Db,
-    keys: &[String],
-) -> std::collections::HashMap<String, Value> {
+fn batch_kv_json(db: &crate::db::Db, keys: &[String]) -> std::collections::HashMap<String, Value> {
     if keys.is_empty() {
         return std::collections::HashMap::new();
     }

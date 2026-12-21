@@ -200,17 +200,16 @@ pub fn blocked_repos(a: &Ax) -> Vec<Value> {
     let values = if keys.is_empty() {
         Some(std::collections::HashMap::new())
     } else {
-        a.db
-            .try_all(
-                "select k,v from kv where k in (select value from json_each(?))",
-                crate::pa![json!(keys).to_string()],
-            )
-            .ok()
-            .map(|rows| {
-                rows.into_iter()
-                    .filter_map(|row| Some((row["k"].as_str()?.to_owned(), row["v"].clone())))
-                    .collect()
-            })
+        a.db.try_all(
+            "select k,v from kv where k in (select value from json_each(?))",
+            crate::pa![json!(keys).to_string()],
+        )
+        .ok()
+        .map(|rows| {
+            rows.into_iter()
+                .filter_map(|row| Some((row["k"].as_str()?.to_owned(), row["v"].clone())))
+                .collect()
+        })
     };
     repos
         .into_iter()
@@ -486,7 +485,8 @@ mod tests {
 
     #[test]
     fn blocked_repository_snapshot_preserves_breaker_and_storage_holds() {
-        let dir = std::env::temp_dir().join(format!("apollo-blocked-repos-{}", rand::random::<u64>()));
+        let dir =
+            std::env::temp_dir().join(format!("apollo-blocked-repos-{}", rand::random::<u64>()));
         std::fs::create_dir(&dir).unwrap();
         let a = Arc::new(App::new(
             Db::mem(),
@@ -508,7 +508,10 @@ mod tests {
         a.db.ks(&hold_key("o/held"), &json!(true));
         a.db.run(
             "insert into kv(k,v) values(?,?)",
-            crate::pa![key("o/bad"), "{\"failures\":\"bad\",\"until\":0}".to_string()],
+            crate::pa![
+                key("o/bad"),
+                "{\"failures\":\"bad\",\"until\":0}".to_string()
+            ],
         );
         write_file_hold(&a, "o/file").unwrap();
 
