@@ -1,5 +1,9 @@
 # Registo de aprendizagem de engenharia
 
+**P4.5 — snapshot e medição de intake ativo**
+
+Uma explicação de estado pode reutilizar o snapshot de bloqueios que já integra a mesma resposta. Para capacidade, obter lanes uma vez e comparar com a contagem scoped da fila evita repetir o caminho host/CI sem alterar a admissão autoritativa. Um A/B com todos os hosts desligados e Scout em hold não mede esse caminho; habilitar apenas o host local, libertar Scout e validar a razão exata de entrada força o workload relevante sem iniciar fornecedores ou jobs. Manter as verificações de identidade do fixture e comparar hashes/ledger iguais; p50/p95 sintéticos não provam produção.
+
 **/api/state — evitar consultas SQLite por host**
 
 Quando uma listagem síncrona é seguida por leituras individuais, incorporar os campos derivados numa consulta correlacionada ou obter os itens necessários em lote. Preservar os estados ativo, pendente e incerto, com teste positivo e negativo; validar também quais trabalhos admitidos estão ativos. O A/B deve incluir muitos hosts desligados e validar o inventário e os diagnósticos, pois uma fixture sem hosts não mede esse caminho N+1. Distinguir comportamento assíncrono responsivo de redução comprovada de p50/p95.
