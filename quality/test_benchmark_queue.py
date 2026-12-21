@@ -154,10 +154,10 @@ class QueueBenchmarkTests(unittest.TestCase):
             },
         }
         first_state = semantic_queue("/api/state", state, 1)
-        state["diag"]["hosts"][0]["setup_pending"] = False
+        state["diag"]["hosts"][1]["setup_pending"] = False
         with self.assertRaises(ValueError):
             semantic_queue("/api/state", state, 1)
-        state["diag"]["hosts"][0]["setup_pending"] = True
+        state["diag"]["hosts"][1]["setup_pending"] = True
         state["ops"]["paused"] = True
         with self.assertRaises(ValueError):
             semantic_queue("/api/state", state, 1)
