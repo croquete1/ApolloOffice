@@ -186,7 +186,8 @@ def validate_response_framing(response):
         raise ValueError("ambiguous HTTP response framing")
     if lengths and not re.fullmatch(r"[0-9]{1,20}", lengths[0].strip(" \t")):
         raise ValueError("invalid Content-Length")
-    if transfers and transfers[0].strip(" \t").lower() != "chunked":
+    if transfers and (transfers[0].strip(" \t").lower() != "chunked"
+                      or not response.chunked):
         raise ValueError("unsupported Transfer-Encoding")
 
 
@@ -211,6 +212,8 @@ def sample(port, token, *, peer=None, allow_unverified=False):
                 if response.status != 200:
                     return {"status": "http_error", "http_status": response.status}
                 validate_response_framing(response)
+                if response.length is not None and response.length > MAX_BYTES:
+                    return {"status": "response_too_large"}
                 raw = response.read(MAX_BYTES + 1)
                 check()
                 http_completed = time.monotonic()

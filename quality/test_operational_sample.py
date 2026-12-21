@@ -407,6 +407,17 @@ class SampleTests(unittest.TestCase):
         port, _ = self.serve(200, b'{"t":123,"ops":{"waiting":4,"waiting":0}}')
         self.assertEqual(sample(port, "fixture-token", allow_unverified=True), {"status": "unavailable"})
 
+    def test_declared_size_limit_before_body_read(self):
+        payload = b'{"t":123,"ops":{"waiting":4}}'
+        with patch("operational_sample.MAX_BYTES", len(payload)):
+            port, _ = self.serve(200, payload, len(payload))
+            self.assertEqual(sample(port, "fixture-token", allow_unverified=True)["waiting"], 4)
+            port, _ = self.serve(200, payload, len(payload) + 1)
+            with patch("http.client.HTTPResponse.read", return_value=payload) as read:
+                result = sample(port, "fixture-token", allow_unverified=True)
+                read.assert_not_called()
+                self.assertEqual(result, {"status": "response_too_large"})
+
     def test_http_framing_rejects_ambiguous_or_invalid_headers(self):
         payload = b'{"t":123,"ops":{"waiting":4}}'
         length = str(len(payload))
@@ -417,6 +428,7 @@ class SampleTests(unittest.TestCase):
             ((("Content-Length", "invalid"),), payload),
             ((("Content-Length", "+" + length),), payload),
             ((("Transfer-Encoding", "gzip"),), payload),
+            ((("Transfer-Encoding", "chunked "),), payload),
             ((("Content-Length", length), ("Transfer-Encoding", "chunked")), chunked),
             ((("Transfer-Encoding", "chunked"), ("Transfer-Encoding", "chunked")), chunked),
         ):
