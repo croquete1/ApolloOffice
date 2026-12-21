@@ -1277,9 +1277,9 @@ fn pr_steward_state(a: &Ax) -> Value {
     for row in report_rows {
         let repo = row["repo"].as_str().unwrap_or("");
         let summary = &row["d"];
-        let report_total = summary["total"].as_i64().unwrap_or_else(|| {
-            row["pr_count"].as_i64().unwrap_or(0)
-        });
+        let report_total = summary["total"]
+            .as_i64()
+            .unwrap_or_else(|| row["pr_count"].as_i64().unwrap_or(0));
         let report_blocked = summary["blocked"].as_i64().unwrap_or(report_total);
         let report_states = if summary["states"].is_object() {
             summary["states"].clone()
@@ -1319,40 +1319,41 @@ fn pr_steward_state(a: &Ax) -> Value {
             "error": error,
         }));
     }
-    let prs: Vec<Value> = a.db.all(
-        "select rp.full repo, pr.value d,
-                case when pr.type='object' then
-                    case when json_type(pr.value,'$.priority')='integer'
-                              and typeof(json_extract(pr.value,'$.priority'))='integer'
-                         then json_extract(pr.value,'$.priority') else 9 end
-                    else 9 end priority
-         from rp
-         join kv report on report.k='steward:' || rp.full
-         join json_each(
-             case when json_valid(report.v) then
-                 case when json_type(report.v,'$.prs')='array'
-                      then json_extract(report.v,'$.prs') else '[]' end
-                 else '[]' end
-         ) pr
-         where rp.on_=1
-         order by priority, rp.full, cast(pr.key as integer)
-         limit 40",
-        pa![],
-    )
-    .into_iter()
-    .map(|row| {
-        let pr = &row["d"];
-        json!({
-            "repo": row["repo"],
-            "num": pr["number"],
-            "title": pr["title"],
-            "url": pr["url"],
-            "state": pr["state"],
-            "priority": pr["priority"],
-            "next_action": pr["next_action"],
+    let prs: Vec<Value> =
+        a.db.all(
+            "select rp.full repo, pr.value d,
+                    case when pr.type='object' then
+                        case when json_type(pr.value,'$.priority')='integer'
+                                  and typeof(json_extract(pr.value,'$.priority'))='integer'
+                             then json_extract(pr.value,'$.priority') else 9 end
+                        else 9 end priority
+             from rp
+             join kv report on report.k='steward:' || rp.full
+             join json_each(
+                 case when json_valid(report.v) then
+                     case when json_type(report.v,'$.prs')='array'
+                          then json_extract(report.v,'$.prs') else '[]' end
+                     else '[]' end
+             ) pr
+             where rp.on_=1
+             order by priority, rp.full, cast(pr.key as integer)
+             limit 40",
+            pa![],
+        )
+        .into_iter()
+        .map(|row| {
+            let pr = &row["d"];
+            json!({
+                "repo": row["repo"],
+                "num": pr["number"],
+                "title": pr["title"],
+                "url": pr["url"],
+                "state": pr["state"],
+                "priority": pr["priority"],
+                "next_action": pr["next_action"],
+            })
         })
-    })
-    .collect();
+        .collect();
     json!({
         "total": total,
         "review_requested": review_requested,
