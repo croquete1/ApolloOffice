@@ -9,6 +9,19 @@ from operational_sample import AuthenticationLost, collect, main, project, sampl
 
 
 class SampleTests(unittest.TestCase):
+    def test_collect_validates_target_before_session_setup(self):
+        for port, token, peer, unverified in (
+                (0, "fixture", None, True), (1, "", None, True),
+                (1, "fixture", object(), False), (1, "fixture", None, False)):
+            with (self.subTest(port=port, peer_type=type(peer)),
+                  patch("operational_sample.uuid.uuid4") as session,
+                  patch("operational_sample.sample") as read):
+                with self.assertRaises(ValueError):
+                    collect(port, token, 20, 10, peer=peer, allow_unverified=unverified)
+                session.assert_not_called()
+                read.assert_not_called()
+
+
     def test_projection_is_allowlisted_and_unknown_not_zero(self):
         state = {"t": 123, "ops": {"waiting": 0, "paused": False,
             "queue_diagnostics": {"eligible_total": True, "blocked_counts": {"retry_cooldown": 2, "private": 9}}},

@@ -191,13 +191,17 @@ def validate_response_framing(response):
         raise ValueError("unsupported Transfer-Encoding")
 
 
-def sample(port, token, *, peer=None, allow_unverified=False):
+def validate_sample_target(port, token, *, peer, allow_unverified=False):
     if (type(allow_unverified) is not bool or (peer is None) != allow_unverified
             or (peer is not None and not isinstance(peer, PeerReference))):
         raise ValueError("verified peer or explicit unverified mode required")
     if (type(port) is not int or not 1 <= port <= 65535
             or not valid_session_token(token)):
         raise ValueError("invalid port or session token")
+
+
+def sample(port, token, *, peer=None, allow_unverified=False):
+    validate_sample_target(port, token, peer=peer, allow_unverified=allow_unverified)
     started = time.monotonic()
     conn = http.client.HTTPConnection("127.0.0.1", port, timeout=REQUEST_TIMEOUT)
     try:
@@ -256,6 +260,7 @@ def collect(port, token, duration, interval, *, peer, allow_unverified=False, ou
     """Use the same bounded sampler for stdout or a private evidence bundle."""
     if not valid_collection_window(duration, interval):
         raise ValueError("duration 10..86400 and interval 10..3600 required")
+    validate_sample_target(port, token, peer=peer, allow_unverified=allow_unverified)
     configured = ({"configured_source_commit": peer.source_commit,
                    "configured_binary_sha256": peer.digest} if peer is not None else {})
     session_id = uuid.uuid4().hex

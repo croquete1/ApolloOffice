@@ -10,7 +10,9 @@ from operational_json import loads
 from operational_freshness import SourceClock
 from operational_peer_evidence import PeerEvidence
 from operational_pagination import PaginationObservations
-from operational_sample import BLOCKS, GH_COUNTERS, ROLES, gh_observation, queue_counts, version
+from operational_sample import (
+    BLOCKS, GH_COUNTERS, ROLES, gh_observation, queue_counts, valid_collection_window, version,
+)
 
 STATUSES = ("ok", "unavailable", "http_error", "response_too_large", "authentication_lost")
 MAX_LINE = 64 * 1024
@@ -53,7 +55,7 @@ def observed_range(values):
 
 
 def summarize(stream, interval, duration, *, expected_commit=None, expected_digest=None):
-    if not 10 <= interval <= 3600 or not 10 <= duration <= 86400:
+    if not valid_collection_window(duration, interval):
         raise ValueError("invalid observation settings")
     counts = dict.fromkeys(STATUSES, 0)
     source_clock = SourceClock(interval)

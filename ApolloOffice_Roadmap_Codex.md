@@ -1,5 +1,9 @@
 # Apollo Office — Roadmap de continuidade e handoff para Codex
 
+**[perf-acceptance] [perf-websocket] P4.3 — validar o alvo antes de reservar a sessão e o diretório**
+
+Base `4cfc95a2`. A #663 passou [CI pós-merge](https://github.com/croquete1/ApolloOffice/actions/runs/50850254081). A #664 passou [CI da PR](https://github.com/croquete1/ApolloOffice/actions/runs/50850849171). A validação de porta, token e modo de verificação é partilhada pelo sampler, coletor e escritor. Oito entradas inválidas atingiram mkdir na base. A candidata rejeita-as antes de criar a pasta. Em Windows com Python 3.14, 51 testes focados passaram incluindo quatro casos antes da reserva da sessão. O resumo rejeita quatro janelas de tipo errado antes de ler o ficheiro. Preflight, recolha e verificação partilham a validação da janela. CI completo pendente na publicação. Checklist 39/39. O proprietário optou por manter pendente a recolha Linux de 24 h com referência assinada.
+
 **Rust — evitar reenvios confirmados e trabalho repetido na classificação Git**
 
 Base `b3b39655`. #661 integrada e [validada em main](https://github.com/croquete1/ApolloOffice/actions/runs/50848182487). O pipeline reutiliza as três expressões fixas e lê os campos NUL sem vetor intermédio. Regras configuráveis mantidas. No ensaio Windows release com regex 1.13.1 (7 execuções, 1 539 caminhos, após aquecimento), mediana de 79,98 ms para 0,125 ms e saída idêntica. Cada canal de notificação mantém o seu limite de três tentativas e para ao obter sucesso. Uma leitura GraphQL substitui duas chamadas CLI para consultar visibilidade e estrela. Uma resposta parcial, contraditória ou ausente não ativa o aviso. CI completo pendente na publicação. Checklist 39/39. P4.3 permanece aberta.

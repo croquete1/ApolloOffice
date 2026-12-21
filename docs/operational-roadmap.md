@@ -1,5 +1,23 @@
 # Apollo Office — Roadmap operacional
 
+**[perf-acceptance] [perf-websocket] P4.3 — validar o alvo antes de reservar a sessão e o diretório**
+
+Base `4cfc95a2`. A #663 passou [CI pós-merge](https://github.com/croquete1/ApolloOffice/actions/runs/50850254081). A #664 passou [CI da PR](https://github.com/croquete1/ApolloOffice/actions/runs/50850849171). A validação de porta, token e modo de verificação é partilhada pelo sampler, coletor e escritor. Oito entradas inválidas atingiram mkdir na base. A candidata rejeita-as antes de criar a pasta. Em Windows com Python 3.14, 51 testes focados passaram incluindo quatro casos antes da reserva da sessão. O resumo rejeita quatro janelas de tipo errado antes de ler o ficheiro. Preflight, recolha e verificação partilham a validação da janela. CI completo pendente na publicação. Checklist 39/39. O proprietário optou por manter pendente a recolha Linux de 24 h com referência assinada.
+
+### Auditoria de 21/12/2026
+
+A revisão combinou inventário dos módulos, leitura dos caminhos alterados e testes em GitHub Actions. A contagem de testes não indica cobertura de linhas. Os resultados de cada execução pertencem ao SHA respetivo.
+
+| Área | Prova ou correção | Limites |
+| --- | --- | --- |
+| Coletor e relatório | #661 expõe resultados limitados por leitura. #662 rejeita respostas excessivas e enquadramento inconsistente. A nova regressão interceta mkdir e verifica a posição do fluxo. | P4.3 precisa de host autorizado, PID, manifesto e chave independente. [Procedimento](operational-observation.md). |
+| Catálogo e adaptador | #663 preserva o catálogo após contradições. [CI Linux e Windows](https://github.com/croquete1/ApolloOffice/actions/runs/50848261142) com 71 testes do adaptador no Linux. | Os testes usam fornecedores simulados. |
+| Pipeline, avisos e consulta GitHub | #664 testa renomeações e cópias, tentativas por canal e identidade da resposta. [CI após correção Clippy](https://github.com/croquete1/ApolloOffice/actions/runs/50850849171). | Os ensaios isolados não medem a duração de um job completo. |
+| SQLite, recuperação, scheduler, revisão, rede, atualizações e workers | [Matriz na main após #663](https://github.com/croquete1/ApolloOffice/actions/runs/50850254081) com testes Rust e aceitação de processos, Docker e SSH isolados. | Não valida instalação, recuperação de equipamento real ou rollback em produção. |
+| Interface e controlo | Suite Node e Chromium no workflow Linux. Sem alterações ao canvas ou às interações. | Não inclui ensaio manual em todos os dispositivos. |
+
+Os testes de fornecedor real assinalados como ignorados ficam fora da aceitação automática. A verificação de produção e a recolha de 24 h permanecem separadas da checklist funcional.
+
 **Rust — evitar reenvios confirmados e trabalho repetido na classificação Git**
 
 Base `b3b39655`. #661 integrada e [validada em main](https://github.com/croquete1/ApolloOffice/actions/runs/50848182487). O pipeline reutiliza as três expressões fixas e lê os campos NUL sem vetor intermédio. Regras configuráveis mantidas. No ensaio Windows release com regex 1.13.1 (7 execuções, 1 539 caminhos, após aquecimento), mediana de 79,98 ms para 0,125 ms e saída idêntica. Cada canal de notificação mantém o seu limite de três tentativas e para ao obter sucesso. Uma leitura GraphQL substitui duas chamadas CLI para consultar visibilidade e estrela. Uma resposta parcial, contraditória ou ausente não ativa o aviso. CI completo pendente na publicação. Checklist 39/39. P4.3 permanece aberta.

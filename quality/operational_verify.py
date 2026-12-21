@@ -17,6 +17,7 @@ from operational_peer_evidence import reference
 from operational_phases import DAY_MS, summarize_snapshot
 from operational_release_identity import trusted_reference
 from operational_run import DURATION, coverage_checks
+from operational_sample import valid_collection_window
 from operational_summary import MAX_LINE, MAX_ROWS, summarize
 
 CLOCK_SPREAD_MS = 2000
@@ -146,7 +147,7 @@ def verify(directory, commit, digest, *, snapshot=None, expected_version=None):
     elapsed = report["collection_elapsed_s"]
     interval = report["summary"].get("requested_interval_s")
     if (type(elapsed) not in (int, float) or not 0 <= elapsed <= 1e15
-            or type(interval) is not int or not 10 <= interval <= 3600):
+            or not valid_collection_window(DURATION, interval)):
         raise ValueError("invalid report timing")
     with regular_file(directory / "samples.jsonl", MAX_LINE * MAX_ROWS) as stream:
         reader = EvidenceReader(stream)

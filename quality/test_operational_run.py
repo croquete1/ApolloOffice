@@ -10,7 +10,9 @@ from pathlib import Path
 import tempfile
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
+
+from operational_peer_session import PeerReference
 
 from operational_counters import GH_COUNTERS, MAX_U64
 from operational_evidence import MAX_REPORT
@@ -124,7 +126,22 @@ class BundleTests(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.directory = Path(self.temp.name) / "evidence"
-        self.peer = SimpleNamespace(source_commit="a" * 40, digest="b" * 64)
+        self.peer = Mock(spec=PeerReference, source_commit="a" * 40, digest="b" * 64)
+
+    def test_invalid_target_preserves_evidence_directory(self):
+        for port, token, peer in (
+                (True, "fixture", self.peer), (0, "fixture", self.peer),
+                (65536, "fixture", self.peer), (1234, "", self.peer),
+                (1234, "bad\nheader", self.peer), (1234, None, self.peer),
+                (1234, "fixture", None), (1234, "fixture", object())):
+            with (self.subTest(port=port, peer_type=type(peer)),
+                  patch("operational_run.collect") as collect_bundle,
+                  patch.object(Path, "mkdir", side_effect=AssertionError("unexpected mkdir")) as mkdir):
+                with self.assertRaises(ValueError):
+                    run(self.directory, port, token, 60, peer)
+                collect_bundle.assert_not_called()
+                mkdir.assert_not_called()
+                self.assertFalse(self.directory.exists())
 
     def test_invalid_window_does_not_consume_evidence_directory(self):
         for interval in (0, 9, 3601, True, 60.0):
