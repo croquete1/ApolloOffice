@@ -452,6 +452,12 @@ class QueueBenchmarkTests(unittest.TestCase):
                 db.execute("rollback to mutation")
                 db.execute("release mutation")
             fixture_controls(db, {"enabled": []}, active_intake=True)
+            db.execute("savepoint missing_local")
+            db.execute("delete from hs where id='local'")
+            with self.assertRaises(RuntimeError):
+                fixture_controls(db, {"enabled": []}, active_intake=True)
+            db.execute("rollback to missing_local")
+            db.execute("release missing_local")
             db.execute("update hs set on_=0 where id='local'")
             db.execute("update kv set v=? where k='hold'",
                        (json.dumps(expected_worker_holds()),))
