@@ -1502,6 +1502,11 @@ fn idle_hunter_intake_reuses_the_state_health_snapshot() {
         idle_intake_reason(&a, false, &blocked_hunts).unwrap(),
         "Hunter em espera por recuperação das pesquisas"
     );
+    let no_blocked_hunts = std::collections::HashSet::new();
+    assert_eq!(
+        idle_intake_reason(&a, false, &no_blocked_hunts).unwrap(),
+        "Sem tarefa atribuída; entrada de trabalho disponível para avaliação"
+    );
 }
 
 #[cfg(test)]
