@@ -27,6 +27,8 @@ DAY = 86_400_000
 TOKEN = "fixture-performance-owner"
 ROLES = ("scout", "guard", "vet", "watcher", "hunter", "repro",
          "fixer", "ci", "reviewer", "submit")
+FIXTURE_HOST_COUNT = 128
+FIXTURE_SETUP_PENDING_EVERY = 8
 MAX_BODY = 8 * 1024 * 1024
 
 
@@ -43,12 +45,25 @@ def summarize(samples):
             "p95": ordered[math.ceil(0.95 * len(ordered)) - 1]}
 
 
+def expected_host_setup():
+    return [(f"fixture/host-{index:03}", index % FIXTURE_SETUP_PENDING_EVERY == 0)
+            for index in range(FIXTURE_HOST_COUNT)]
+
+
 def semantic_queue(path, payload, expected):
     if path == "/api/state":
         ops = payload["ops"]
         if ops["waiting"] != expected or ops["paused"] is not False:
             raise ValueError("state did not evaluate the expected queue")
         queue = ops["queue_diagnostics"]
+        hosts = payload.get("diag", {}).get("hosts")
+        expected_hosts = expected_host_setup()
+        fixture_hosts = [host for host in hosts if isinstance(host, dict)
+                         and isinstance(host.get("id"), str)
+                         and host["id"].startswith("fixture/host-")] if isinstance(hosts, list) else []
+        if ([(host.get("id"), host.get("setup_pending")) for host in fixture_hosts]
+                != expected_hosts):
+            raise ValueError("state host setup inventory changed")
     elif path == "/api/queue":
         queue = payload
         if queue["total"] != expected or len(queue["jobs"]) != min(expected, 50):
@@ -61,6 +76,8 @@ def semantic_queue(path, payload, expected):
         raise ValueError("fixture eligibility or coverage changed")
     result = {key: queue[key] for key in
               ("unassigned_total", "eligible_total", "job_age_known", "blocked_counts")}
+    if path == "/api/state":
+        result["hosts"] = expected_host_setup()
     if path == "/api/queue":
         result.update({key: queue[key] for key in
                        ("total", "next", "paused", "draining", "reconciling_hunter_results")})
@@ -119,6 +136,12 @@ def seed(db, jobs, history, cost_rows, repos, day, at, *, admission_history=Fals
     db.execute("insert into kv(k,v) values('hold',?) on conflict(k) do update set v=excluded.v",
                (json.dumps(dict.fromkeys(ROLES, True)),))
     db.execute("update hs set on_=0")
+    host_setup = expected_host_setup()
+    db.executemany("insert into hs(id,on_) values(?,0)",
+                   ((host,) for host, _ in host_setup))
+    db.executemany("insert into kv(k,v) values(?,?)",
+                   ((f"host_setup:{host}", "{}")
+                    for host, pending in host_setup if pending))
     names = [f"fixture/r{i:03}" for i in range(repos)]
     db.executemany("insert into rp(full,on_,hunt,iss,auto_merge,ci,maxo,maxd,bud) "
                    "values(?,0,0,0,0,'true',0,0,100000.0)", [(name,) for name in names])

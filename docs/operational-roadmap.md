@@ -1,11 +1,10 @@
 # Apollo Office — Roadmap operacional
 
-**P4.4 — estabilizar /api/state e limitar retenção em memória**
+**P4.4 — reduzir leituras SQLite no /api/state e medir a carga densa**
 
-A auditoria identificou trabalho síncrono de SQLite e serialização JSON em `GET /api/state`, executado dentro do handler assíncrono. A candidata transfere a construção e serialização do estado para `spawn_blocking`. O cache global passa a limitar entradas, valor por item e total estimado; expurgar leitura expirada; e recusar reter valores acima do limite. Observações GitHub por repositório passam a ter limite e gerações globais monotónicas, para que a expulsão de uma observação não aceite uma resposta antiga após recriação da chave.
+A PR #670 foi integrada em `b9a16ff38c7a1cf46c6f536a1a19bbcc0a28b4e4`. O [CI da PR](https://github.com/croquete1/ApolloOffice/actions/runs/50891451032) e o [CI pós-merge](https://github.com/croquete1/ApolloOffice/actions/runs/50893393085) passaram em Ubuntu e Windows, incluindo Rustfmt, Clippy, testes Rust e aceitação Docker/SSH. A medição P4 A/B foi ignorada porque o título não incluía o marcador exigido. Portanto, ainda não há ganho de latência medido para /api/state.
 
-A revisão de SQLite confirmou uma única ligação protegida por mutex, com leituras do estado serializadas. Não alterei esquema nem queries sem medição que mostre um ganho seguro. A latência p95 sob fila densa permanece por medir. A recolha P4.3 de 24 h continua pendente por decisão do proprietário. CI da candidata pendente. Próximo passo após integração: comparar p50/p95 de `/api/state` sob carga e analisar espera de SQLite e tamanho de resposta.
-
+A candidata atual remove as leituras SQLite por host para prontidão e existência de configuração, e substitui por uma consulta em lote a leitura individual de cada trabalho admitido. Mantém a semântica de configuração pendente/ativa/incerta; os testes cobrem estes estados e a submissão ativa. A fixture A/B exercita 128 hosts e compara os 16 estados pendentes. Não altera o esquema. CI e benchmark incremental com `[perf-acceptance]` pendentes. Próximo passo: comparar p50/p95 de /api/state em fila densa, confirmar a igualdade dos diagnósticos e medir CPU e bytes da resposta.
 **P4.3 — cópia de snapshot SQLite e publicação sem substituição**
 
 A #669 corrigiu a identidade de ficheiros no Windows e a publicação atómica dos snapshots. O [CI da PR](https://github.com/croquete1/ApolloOffice/actions/runs/50876733380) e o [CI pós-merge](https://github.com/croquete1/ApolloOffice/actions/runs/50878558742) passaram em Ubuntu e Windows. Merge SHA `e8c288f60032c814b7dbd62f29a39e12c5b3dbf9`. Publicação requer suporte de hard links. Recolha real de 24 h pendente por decisão do proprietário.

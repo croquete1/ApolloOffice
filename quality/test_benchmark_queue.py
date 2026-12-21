@@ -14,7 +14,7 @@ from contextlib import closing
 from benchmark_queue import (
     DAY, PATHS, ROLES, benchmark, check_live_holds, compare, cpu_ticks, dashboard_fixture,
     COST_BREAKDOWN_KEYS, dashboard_ledger, expected_cost_breakdown, expected_cost_history,
-    expected_dashboard, fixture_controls,
+    expected_dashboard, expected_host_setup, fixture_controls,
     ledger_fingerprint, request, seed_admission_history, seed_cost_history, seed_dashboard, semantic_cost,
     semantic_dashboard, semantic_queue, summarize, validate_cost_breakdown, write_fixture_gh,
 )
@@ -128,11 +128,22 @@ class QueueBenchmarkTests(unittest.TestCase):
         self.assertEqual(semantic_queue("/api/queue", queue, 1), first)
         queue["jobs"][0]["id"] = 2
         self.assertNotEqual(semantic_queue("/api/queue", queue, 1), first)
-        state = {"ops": {"waiting": 1, "paused": False, "queue_diagnostics": queue}}
-        semantic_queue("/api/state", state, 1)
+        state = {
+            "ops": {"waiting": 1, "paused": False, "queue_diagnostics": queue},
+            "diag": {
+                "hosts": [{"id": host, "setup_pending": pending}
+                          for host, pending in expected_host_setup()]
+            },
+        }
+        first_state = semantic_queue("/api/state", state, 1)
+        state["diag"]["hosts"][0]["setup_pending"] = False
+        with self.assertRaises(ValueError):
+            semantic_queue("/api/state", state, 1)
+        state["diag"]["hosts"][0]["setup_pending"] = True
         state["ops"]["paused"] = True
         with self.assertRaises(ValueError):
             semantic_queue("/api/state", state, 1)
+        self.assertTrue(first_state)
 
     def test_ledger_fingerprint_detects_changes_without_count_changes(self):
         with closing(sqlite3.connect(":memory:")) as db:

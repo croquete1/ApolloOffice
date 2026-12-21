@@ -1558,10 +1558,13 @@ fn state(a: &Ax) -> Value {
     // A queued submission is not running merely because its state is 'submit'.
     // Snapshot IDs before DB reads to avoid reversing the lock order.
     let admitted_ids: Vec<i64> = a.lk.lock().unwrap().iter().copied().collect();
-    let active_submits: Vec<i64> = admitted_ids
-        .iter()
-        .copied()
-        .filter(|id| a.db.jg(*id).is_some_and(|job| job.st == "submit"))
+    let active_submits: Vec<i64> =
+        a.db.all(
+            "select id from jobs where st='submit' and id in (select value from json_each(?))",
+            pa![json!(admitted_ids).to_string()],
+        )
+        .into_iter()
+        .filter_map(|job| job["id"].as_i64())
         .collect();
     for x in a.db.all("select st, count(*) n, max(id) j from jobs where st in ('hunt','repro','fix','ci','review','gate','submit') group by st", pa![]) {
         let w = match x["st"].as_str().unwrap_or("") {
@@ -1607,7 +1610,10 @@ fn state(a: &Ax) -> Value {
     let (ens_ids, ing_ids) = crate::pipe::ensure_state(a);
     let hosts_diag: Vec<Value> =
         a.db.all(
-            "select id, dk, on_ from hs order by id='local' desc, id",
+            "select id, dk, on_,
+                    exists(select 1 from kv where k='host_setup:' || hs.id) setup_pending,
+                    exists(select 1 from kv where k='up:' || hs.id and v='true') ready
+             from hs order by id='local' desc, id",
             pa![],
         )
         .into_iter()
@@ -1615,16 +1621,9 @@ fn state(a: &Ax) -> Value {
             let id = h["id"].as_str().unwrap_or("").to_string();
             let setup_uncertain = a.host_setup_uncertain.lock().unwrap().contains(&id);
             let setup_active = a.host_setup.lock().unwrap().contains(&id) && !setup_uncertain;
-            let setup_pending = !setup_active
-                && !setup_uncertain
-                && !matches!(
-                    a.db.try_n(
-                        "select exists(select 1 from kv where k=?)",
-                        pa![host_setup_key(&id)],
-                    ),
-                    Ok(0)
-                );
-            let up = a.db.kg(&format!("up:{id}")) == json!(true) || ens_ids.contains(&id);
+            let setup_pending =
+                !setup_active && !setup_uncertain && h["setup_pending"].as_i64().unwrap_or(1) != 0;
+            let up = h["ready"].as_i64().unwrap_or(0) == 1 || ens_ids.contains(&id);
             json!({
                 "id": id,
                 "dk": h["dk"].as_i64().unwrap_or(0) == 1,
@@ -5504,6 +5503,84 @@ mod t {
     }
 
     #[test]
+    fn state_host_setup_diagnostics_preserve_pending_active_and_uncertain_states() {
+        let db = crate::db::Db::mem();
+        db.run(
+            "insert into hs(id,on_) values('clear',0),('pending',0),('active',0),('uncertain',0)",
+            pa![],
+        );
+        for id in ["pending", "active", "uncertain"] {
+            db.ks(&host_setup_key(id), &json!({"host":id}));
+        }
+        let app = std::sync::Arc::new(crate::app::App::new(
+            db,
+            std::env::temp_dir(),
+            1,
+            "x".into(),
+        ));
+        app.host_setup.lock().unwrap().insert("active".into());
+        app.host_setup_uncertain
+            .lock()
+            .unwrap()
+            .insert("uncertain".into());
+
+        let hosts = state(&app)["diag"]["hosts"].as_array().unwrap().clone();
+        let host = |id: &str| {
+            hosts
+                .iter()
+                .find(|entry| entry["id"] == id)
+                .unwrap_or_else(|| panic!("missing host {id}"))
+        };
+        assert_eq!(host("clear")["setup_pending"], false);
+        assert_eq!(host("pending")["setup_pending"], true);
+        assert_eq!(host("active")["preparing"], true);
+        assert_eq!(host("active")["setup_pending"], false);
+        assert_eq!(host("uncertain")["setup_uncertain"], true);
+        assert_eq!(host("uncertain")["setup_pending"], false);
+    }
+
+    #[test]
+    fn state_host_diagnostics_batch_setup_and_readiness_lookups() {
+        let db = crate::db::Db::mem();
+        for id in ["clear", "pending", "active", "uncertain", "ready"] {
+            db.run("insert into hs(id,on_) values(?,0)", pa![id.to_string()]);
+        }
+        for id in ["pending", "active", "uncertain"] {
+            db.ks(&format!("host_setup:{id}"), &json!({}));
+        }
+        db.ks("up:ready", &json!(true));
+        let a = std::sync::Arc::new(crate::app::App::new(
+            db,
+            std::env::temp_dir(),
+            1,
+            "x".into(),
+        ));
+        a.host_setup.lock().unwrap().insert("active".into());
+        a.host_setup_uncertain
+            .lock()
+            .unwrap()
+            .insert("uncertain".into());
+
+        let snapshot = state(&a);
+        let host_state = |id: &str| {
+            snapshot["diag"]["hosts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|host| host["id"] == id)
+                .unwrap()
+        };
+        assert_eq!(host_state("clear")["setup_pending"], false);
+        assert_eq!(host_state("pending")["setup_pending"], true);
+        assert_eq!(host_state("active")["preparing"], true);
+        assert_eq!(host_state("active")["setup_pending"], false);
+        assert_eq!(host_state("uncertain")["setup_uncertain"], true);
+        assert_eq!(host_state("uncertain")["setup_pending"], false);
+        assert_eq!(host_state("ready")["up"], true);
+        assert_eq!(host_state("clear")["up"], false);
+    }
+
+    #[test]
     fn state_queue_summary_matches_detailed_blockers_without_listing() {
         let db = crate::db::Db::mem();
         db.run(
@@ -5658,14 +5735,19 @@ mod t {
             admitted.extend([ids[0], ids[1], ids[3], i64::MAX]);
         }
         let admitted = a.lk.lock().unwrap().clone();
-        assert_eq!(state(&a)["ops"]["waiting"], 1);
+        let admitted_state = state(&a);
+        assert_eq!(admitted_state["ops"]["waiting"], 1);
+        assert_eq!(admitted_state["w"]["submit"]["n"], 1);
+        assert_eq!(admitted_state["w"]["submit"]["job"], ids[1]);
         assert_eq!(*a.lk.lock().unwrap(), admitted);
         assert_eq!(a.db.jg(ids[0]).unwrap().st, "ready");
         assert_eq!(a.db.jg(ids[1]).unwrap().st, "submit");
         a.lk.lock().unwrap().insert(ids[2]);
         assert_eq!(state(&a)["ops"]["waiting"], 0);
         a.lk.lock().unwrap().remove(&ids[1]);
-        assert_eq!(state(&a)["ops"]["waiting"], 1);
+        let unsubmitted_state = state(&a);
+        assert_eq!(unsubmitted_state["ops"]["waiting"], 1);
+        assert!(unsubmitted_state["w"]["submit"]["n"].is_null());
     }
 
     #[test]
