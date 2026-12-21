@@ -1781,9 +1781,10 @@ async fn repro(a: &Ax, j: &mut Job) -> R<()> {
 }
 
 pub fn junk(p: &str) -> bool {
-    Regex::new(r"(^|/)__pycache__/|\.py[co]$|\.class$|\.o$")
-        .unwrap()
-        .is_match(p)
+    static JUNK: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
+        Regex::new(r"(^|/)__pycache__/|\.py[co]$|\.class$|\.o$").unwrap()
+    });
+    JUNK.is_match(p)
 }
 
 async fn dirty(a: &Ax, j: &Job) -> R<Option<String>> {
@@ -3610,7 +3611,10 @@ fn runner_cfg(p: &str) -> bool {
     if EXACT.iter().any(|x| x.eq_ignore_ascii_case(base)) {
         return true;
     }
-    p.starts_with(".github/workflows/") || Regex::new(r"(?i)^(jest|vitest|karma|playwright|cypress|babel|mocha|ava|nyc|tsconfig|wdio|jasmine)[.\-].*\.(c?js|mjs|ts|json|ya?ml)$|^\.(mocharc|babelrc|nycrc|ava)([.\-].*)?$|\.config\.(c?js|mjs|ts)$").unwrap().is_match(base)
+    static RUNNER: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
+        Regex::new(r"(?i)^(jest|vitest|karma|playwright|cypress|babel|mocha|ava|nyc|tsconfig|wdio|jasmine)[.\-].*\.(c?js|mjs|ts|json|ya?ml)$|^\.(mocharc|babelrc|nycrc|ava)([.\-].*)?$|\.config\.(c?js|mjs|ts)$").unwrap()
+    });
+    p.starts_with(".github/workflows/") || RUNNER.is_match(base)
 }
 
 /// Classify a repo path as a test file. Repo config `tests` (a regex) wins; the
@@ -3622,7 +3626,10 @@ fn testish(a: &Ax, j: &Job, p: &str) -> bool {
             return rx.is_match(p);
         }
     }
-    Regex::new(r"(?i)(^|/)(tests?|specs?|__tests__|testing)/|(^|/)conftest\.py$|_test|_spec|test_|spec_|\.test\.|\.spec\.|(^|/)test[^/]*$|Tests?\.(java|kt|kts|cs|scala|go|rb|py|php|swift)$").unwrap().is_match(p)
+    static DEFAULT_TEST: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
+        Regex::new(r"(?i)(^|/)(tests?|specs?|__tests__|testing)/|(^|/)conftest\.py$|_test|_spec|test_|spec_|\.test\.|\.spec\.|(^|/)test[^/]*$|Tests?\.(java|kt|kts|cs|scala|go|rb|py|php|swift)$").unwrap()
+    });
+    DEFAULT_TEST.is_match(p)
 }
 
 /// Parse `git status --porcelain=v1 -z -uall` output. NUL-delimited and `-uall`
@@ -3631,12 +3638,9 @@ fn testish(a: &Ax, j: &Job, p: &str) -> bool {
 /// and the destination are returned, so renaming production into a test directory
 /// still surfaces the production path for classification.
 pub(crate) fn parse_status_z(st: &str) -> Vec<String> {
-    let fields: Vec<&str> = st.split('\0').collect();
+    let mut fields = st.split('\0');
     let mut out = Vec::new();
-    let mut i = 0;
-    while i < fields.len() {
-        let f = fields[i];
-        i += 1;
+    while let Some(f) = fields.next() {
         if f.len() < 4 {
             continue;
         }
@@ -3647,8 +3651,7 @@ pub(crate) fn parse_status_z(st: &str) -> Vec<String> {
             out.push(path.to_string());
         }
         if x == 'R' || x == 'C' || y == 'R' || y == 'C' {
-            if let Some(orig) = fields.get(i) {
-                i += 1;
+            if let Some(orig) = fields.next() {
                 let orig = orig.trim();
                 if !orig.is_empty() && !junk(orig) {
                     out.push(orig.to_string());
