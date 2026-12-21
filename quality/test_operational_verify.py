@@ -4,9 +4,10 @@ import json
 from pathlib import Path
 import sqlite3
 import tempfile
-from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
+
+from operational_peer_session import PeerReference
 
 from operational_run import DURATION, run
 from operational_verify import verify
@@ -23,7 +24,7 @@ class EvidenceVerificationTests(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
         self.bundle = self.root / "evidence"
-        self.peer = SimpleNamespace(source_commit=COMMIT, digest=DIGEST)
+        self.peer = Mock(spec=PeerReference, source_commit=COMMIT, digest=DIGEST)
 
     def generate(self, drift=0, authentication_lost=False, elapsed_override=None,
                  telemetry=None, source_timestamp=None):

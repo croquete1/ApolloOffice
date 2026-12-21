@@ -17,7 +17,7 @@ from operational_freshness import epoch
 from operational_peer_session import resolve_peer
 from operational_sample import (
     AuthenticationLost, collect, gh_observation, read_token, sample,
-    valid_collection_window,
+    valid_collection_window, validate_sample_target,
 )
 from operational_summary import MAX_LINE, MAX_ROWS, summarize
 
@@ -67,7 +67,7 @@ def _preflight_observation(row, observed, interval, peer):
 
 def preflight(port, token, interval, peer):
     """Up to two verified reads; no bundle or operational acceptance claim."""
-    if type(interval) is not int or not 10 <= interval <= 3600:
+    if not valid_collection_window(DURATION, interval):
         raise ValueError("invalid preflight interval")
     observations = []
     outcomes = []
@@ -148,6 +148,7 @@ def run(directory, port, token, interval, peer):
     # A janela inválida não pode consumir o diretório exclusivo de evidência.
     if not valid_collection_window(DURATION, interval):
         raise ValueError("duration 10..86400 and interval 10..3600 required")
+    validate_sample_target(port, token, peer=peer)
     # Exclusive directory: never resume/mix sessions or overwrite evidence.
     directory.mkdir(mode=0o700)
     samples = directory / "samples.jsonl"
@@ -199,7 +200,7 @@ def main():
     parser.add_argument("--peer-version", required=True)
     parser.add_argument("--peer-source-commit", required=True)
     args = parser.parse_args()
-    if sys.platform != "linux" or not 1 <= args.port <= 65535 or not 10 <= args.interval_seconds <= 3600:
+    if sys.platform != "linux" or not 1 <= args.port <= 65535 or not valid_collection_window(DURATION, args.interval_seconds):
         parser.error("Linux, port 1..65535 and interval 10..3600 required")
     if args.output is not None and os.path.lexists(args.output):
         parser.error("output already exists")

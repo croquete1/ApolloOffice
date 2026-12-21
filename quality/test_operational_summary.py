@@ -15,6 +15,15 @@ def good(t, **fields):
 
 
 class SummaryTests(unittest.TestCase):
+    def test_invalid_window_rejected_before_stream_consumption(self):
+        for interval, duration in ((60.0, 86400), (60, 10.5), (None, 10), (10, "60")):
+            source = stream(good(0))
+            with self.subTest(interval=interval, duration=duration):
+                with self.assertRaisesRegex(ValueError, "invalid observation settings"):
+                    summarize(source, interval, duration)
+                self.assertEqual(source.tell(), 0)
+
+
     def test_empty_and_unknown_are_not_zero(self):
         result = summarize(stream(), 60, 86400)
         self.assertIsNone(result["successful_sample_fraction"])

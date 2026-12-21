@@ -1,5 +1,9 @@
 # Registo de aprendizagem de engenharia
 
+**[perf-acceptance] [perf-websocket] P4.3 — validar o alvo antes de reservar a sessão e o diretório**
+
+Verificar pré-condições antes do primeiro efeito em cada ponto de entrada. Observar diretamente mkdir, geração do identificador e invocação do sampler. Conservar as fixtures de recolha simulada com a interface de PeerReference e a validação do processo real no CI Linux.
+
 **Rust — evitar reenvios confirmados e trabalho repetido na classificação Git**
 
 Clippy 1.100.1 rejeitou chunks_exact com largura constante no teste da #664 (run 50850339661). Usar as_chunks com dimensão estática e testar os dois caminhos de cada par. Testar uma entrega confirmada em paralelo com outra que falha. Com transporte simulado, as tentativas no destino confirmado passaram de três para uma, mantendo três no outro. A espera acumulada solicitada passou de 180 para 90 segundos ao eliminar a pausa após a última tentativa. Sem garantia de entrega única após falha ambígua do transporte. Vincular a observação da estrela ao repositório devolvido e nunca deduzir ausência de erro de rede.

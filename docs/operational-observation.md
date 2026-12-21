@@ -4,6 +4,32 @@ Executar apenas num host Linux autorizado, com o daemon já instalado e em funci
 o PID e SHA selecionados independentemente e o manifesto assinado correspondente.
 O comando é somente leitura; não instala, não inicia agentes, não altera quotas nem publica releases.
 
+## Verificação prévia
+
+Antes de reservar a pasta, execute o comando abaixo substituindo a linha
+`--output ./apollo-evidence-session` por `--preflight`. Use o mesmo host,
+porta, intervalo, identidade e referência assinada em ambas as execuções.
+Introduza o token apenas no terminal protegido.
+
+O preflight faz no máximo duas leituras verificadas, com uma pausa de dez
+segundos antes da segunda. Termina cedo se a primeira leitura falhar ou
+não cumprir os requisitos. Não cria ficheiros. O JSON apresenta `checks`,
+`ready` e `read_outcomes` na ordem das tentativas.
+
+| Resultado da leitura | O que verificar |
+| --- | --- |
+| `ok` | Consulte também os indicadores de identidade, relógio e contadores. |
+| `authentication_lost` | Verifique a sessão local antes de tentar novamente. |
+| `http_error` | Verifique a disponibilidade do serviço na porta selecionada. |
+| `response_too_large` | A dimensão declarada ou lida ultrapassa o limite de 8 MiB. |
+| `unavailable` | Verifique o processo, a referência e a validade da resposta. |
+
+O código 0 indica prontidão nesse instante. O código 1 indica verificações
+insuficientes. O código 2 indica erro de configuração ou execução. O código
+130 indica interrupção. Só a recolha completa permite avaliar a cobertura.
+
+## Recolha de 24 horas
+
 ```bash
 python3 quality/operational_run.py \
   --output ./apollo-evidence-session \
