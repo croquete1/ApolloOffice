@@ -1196,76 +1196,9 @@ fn issue_backlog(a: &Ax) -> (Vec<Value>, Vec<Value>) {
 }
 
 fn pr_steward_state(a: &Ax) -> Value {
-    let repos =
-        a.db.all("select full from rp where on_=1 order by full", pa![]);
-    let report_rows = a.db.all(
-        "select rp.full repo,
-                case when json_valid(report.v) then json_extract(report.v,'$.at') end at,
-                case when json_valid(report.v) then
-                    case when json_type(report.v,'$.summary')='object'
-                         then json_extract(report.v,'$.summary') else '{}' end
-                    else '{}' end d,
-                case when json_valid(report.v) then
-                    case when json_type(report.v,'$.prs')='array'
-                         then json_array_length(json_extract(report.v,'$.prs')) else 0 end
-                    else 0 end pr_count,
-                error.v error_json
-         from rp
-         left join kv report on report.k='steward:' || rp.full
-         left join kv error on error.k='steward:error:' || rp.full
-         where rp.on_=1 order by rp.full",
-        pa![],
-    );
-    let report_rows = if report_rows.is_empty() && !repos.is_empty() {
-        repos
-            .iter()
-            .map(|row| {
-                json!({
-                    "repo": row["full"],
-                    "at": null,
-                    "d": {},
-                    "pr_count": 0,
-                    "error_json": null,
-                })
-            })
-            .collect()
-    } else {
-        report_rows
-    };
-    let fallback_rows = a.db.all(
-        "select rp.full repo,
-                case when pr.type='object' then json_extract(pr.value,'$.state') end state,
-                count(*) n
-         from rp
-         join kv report on report.k='steward:' || rp.full
-         join json_each(
-             case when json_valid(report.v) then
-                 case when json_type(report.v,'$.prs')='array'
-                      then json_extract(report.v,'$.prs') else '[]' end
-                 else '[]' end
-         ) pr
-         where rp.on_=1
-           and case when json_valid(report.v) then
-               case when json_type(report.v,'$.summary.states')='object' then 0 else 1 end
-               else 1 end = 1
-         group by rp.full, case when pr.type='object' then json_extract(pr.value,'$.state') end",
-        pa![],
-    );
-    let mut fallback_states = std::collections::HashMap::new();
-    for row in fallback_rows {
-        let (Some(repo), Some(state)) = (row["repo"].as_str(), row["state"].as_str()) else {
-            continue;
-        };
-        if !crate::steward::STATES.contains(&state) {
-            continue;
-        }
-        let counts = fallback_states
-            .entry(repo.to_owned())
-            .or_insert_with(|| crate::steward::state_counts(&[]));
-        counts[state] = row["n"].clone();
-    }
-
-    let mut summaries = Vec::with_capacity(report_rows.len());
+    const PREVIEW_LIMIT: usize = 40;
+    let mut summaries = Vec::new();
+    let mut prs: Vec<(i64, String, Value)> = Vec::with_capacity(PREVIEW_LIMIT);
     let mut total = 0_i64;
     let mut review_requested = 0_i64;
     let mut ci_failed = 0_i64;
@@ -1274,77 +1207,134 @@ fn pr_steward_state(a: &Ax) -> Value {
     let mut blocked = 0_i64;
     let mut final_check = 0_i64;
     let mut states = crate::steward::state_counts(&[]);
-    for row in report_rows {
-        let repo = row["repo"].as_str().unwrap_or("");
-        let summary = &row["d"];
-        let report_total = summary["total"]
-            .as_i64()
-            .unwrap_or_else(|| row["pr_count"].as_i64().unwrap_or(0));
-        let report_blocked = summary["blocked"].as_i64().unwrap_or(report_total);
-        let report_states = if summary["states"].is_object() {
-            summary["states"].clone()
-        } else {
-            fallback_states
-                .get(repo)
-                .cloned()
-                .unwrap_or_else(|| crate::steward::state_counts(&[]))
-        };
-        total += report_total;
-        review_requested += summary["review_requested"].as_i64().unwrap_or(0);
-        ci_failed += summary["ci_failed"].as_i64().unwrap_or(0);
-        draft += summary["draft"].as_i64().unwrap_or(0);
-        overlap += summary["overlap"].as_i64().unwrap_or(0);
-        blocked += report_blocked;
-        final_check += (report_total - report_blocked).max(0);
-        for state in crate::steward::STATES {
-            states[state] = json!(
-                states[state].as_i64().unwrap_or(0) + report_states[state].as_i64().unwrap_or(0)
-            );
-        }
-        let error = row["error_json"]
-            .as_str()
-            .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
-            .unwrap_or(Value::Null);
-        summaries.push(json!({
-            "repo": repo,
-            "at": row["at"],
-            "total": report_total,
-            "review_requested": summary["review_requested"],
-            "ci_failed": summary["ci_failed"],
-            "draft": summary["draft"],
-            "overlap": summary["overlap"],
-            "blocked": report_blocked,
-            "final_check": (report_total - report_blocked).max(0),
-            "states": report_states,
-            "error": error,
-        }));
-    }
-    let prs: Vec<Value> =
-        a.db.all(
-            "select rp.full repo, pr.value d,
-                    case when pr.type='object' then
-                        case when json_type(pr.value,'$.priority')='integer'
-                                  and typeof(json_extract(pr.value,'$.priority'))='integer'
-                             then json_extract(pr.value,'$.priority') else 9 end
-                        else 9 end priority
+
+    let read_result = (|| -> rusqlite::Result<()> {
+        let connection = a.db.0.lock().unwrap();
+        let mut statement = connection.prepare(
+            "select rp.full,report.v,error.v
              from rp
-             join kv report on report.k='steward:' || rp.full
-             join json_each(
-                 case when json_valid(report.v) then
-                     case when json_type(report.v,'$.prs')='array'
-                          then json_extract(report.v,'$.prs') else '[]' end
-                     else '[]' end
-             ) pr
-             where rp.on_=1
-             order by priority, rp.full, cast(pr.key as integer)
-             limit 40",
-            pa![],
-        )
+             left join kv report on report.k='steward:' || rp.full
+             left join kv error on error.k='steward:error:' || rp.full
+             where rp.on_=1 order by rp.full",
+        )?;
+        let rows = statement.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, Option<String>>(1)?,
+                row.get::<_, Option<String>>(2)?,
+            ))
+        })?;
+
+        for row in rows {
+            let (repo, raw_report, raw_error) = row?;
+            let mut report = raw_report
+                .as_deref()
+                .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+                .unwrap_or(Value::Null);
+            let summary = report.get("summary").cloned().unwrap_or(Value::Null);
+            let report_prs = report
+                .get_mut("prs")
+                .and_then(Value::as_array_mut)
+                .map(std::mem::take)
+                .unwrap_or_default();
+            let report_total = summary["total"]
+                .as_i64()
+                .unwrap_or(report_prs.len() as i64);
+            let report_blocked = summary["blocked"].as_i64().unwrap_or(report_total);
+            let report_states = if summary["states"].is_object() {
+                summary["states"].clone()
+            } else {
+                crate::steward::state_counts(&report_prs)
+            };
+            let at = report.get("at").cloned().unwrap_or(Value::Null);
+            let error = raw_error
+                .as_deref()
+                .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+                .unwrap_or(Value::Null);
+
+            total += report_total;
+            review_requested += summary["review_requested"].as_i64().unwrap_or(0);
+            ci_failed += summary["ci_failed"].as_i64().unwrap_or(0);
+            draft += summary["draft"].as_i64().unwrap_or(0);
+            overlap += summary["overlap"].as_i64().unwrap_or(0);
+            blocked += report_blocked;
+            final_check += (report_total - report_blocked).max(0);
+            for state in crate::steward::STATES {
+                states[state] = json!(
+                    states[state].as_i64().unwrap_or(0)
+                        + report_states[state].as_i64().unwrap_or(0)
+                );
+            }
+            summaries.push(json!({
+                "repo": repo,
+                "at": at,
+                "total": report_total,
+                "review_requested": summary["review_requested"],
+                "ci_failed": summary["ci_failed"],
+                "draft": summary["draft"],
+                "overlap": summary["overlap"],
+                "blocked": report_blocked,
+                "final_check": (report_total - report_blocked).max(0),
+                "states": report_states,
+                "error": error,
+            }));
+
+            for pr in report_prs {
+                let priority = pr["priority"].as_i64().unwrap_or(9);
+                if prs.len() == PREVIEW_LIMIT
+                    && prs.last().is_some_and(|(rank, _, _)| priority >= *rank)
+                {
+                    continue;
+                }
+                let index = prs.partition_point(|(rank, _, _)| *rank <= priority);
+                if prs.len() == PREVIEW_LIMIT {
+                    let _ = prs.pop();
+                }
+                prs.insert(index, (priority, repo.clone(), pr));
+            }
+        }
+        Ok(())
+    })();
+
+    if let Err(error) = read_result {
+        eprintln!("steward state unavailable: {error}");
+        summaries.clear();
+        prs.clear();
+        total = 0;
+        review_requested = 0;
+        ci_failed = 0;
+        draft = 0;
+        overlap = 0;
+        blocked = 0;
+        final_check = 0;
+        states = crate::steward::state_counts(&[]);
+        summaries = a
+            .db
+            .all("select full from rp where on_=1 order by full", pa![])
+            .into_iter()
+            .map(|row| {
+                json!({
+                    "repo": row["full"],
+                    "at": null,
+                    "total": 0,
+                    "review_requested": 0,
+                    "ci_failed": 0,
+                    "draft": 0,
+                    "overlap": 0,
+                    "blocked": 0,
+                    "final_check": 0,
+                    "states": crate::steward::state_counts(&[]),
+                    "error": null,
+                })
+            })
+            .collect();
+    }
+
+    let prs: Vec<Value> = prs
         .into_iter()
-        .map(|row| {
-            let pr = &row["d"];
+        .map(|(_, repo, pr)| {
             json!({
-                "repo": row["repo"],
+                "repo": repo,
                 "num": pr["number"],
                 "title": pr["title"],
                 "url": pr["url"],
