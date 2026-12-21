@@ -4,7 +4,16 @@
 
 A PR #670 foi integrada em `b9a16ff38c7a1cf46c6f536a1a19bbcc0a28b4e4`. A PR #671 agrupou prontidão e configuração de host, e a CI da PR passou em Ubuntu e Windows. O A/B sintético mostrou pequenas melhorias no controlo e na carga representativa, com resultado misto na fila densa; não prova ganho uniforme nem produção.
 
-A PR #672 agrupa scans de issues, estado e erros do steward e diagnósticos dos disjuntores de Hunter, eliminando leituras SQLite por repositório. O batch falha fechado quando o estado de saúde não pode ser lido e preserva os marcadores de suspensão em ficheiro e memória. A fixture valida 128 repositórios ativos e estados válidos, expirados, suspensos e malformados. A CI e as medições incrementais de HEAD estão ligadas à PR; são dados sintéticos de loopback, sem alegação de resultado de produção. Sem alteração de esquema. A recolha real P4.3 de 24 horas permanece pendente por decisão do proprietário.
+A PR #672 agrupa scans de issues, estado e erros do Steward e diagnósticos dos disjuntores de Hunter; o batch mantém fail-closed, preserva marcadores em memória e em ficheiro e valida 128 repositórios ativos. O caminho do Steward lê cada relatório uma vez, calcula os agregados durante a leitura e conserva no máximo 40 previews. A primeira variante que repetia a travessia JSON no SQLite piorou o p50 representativo; foi substituída antes da validação final por leitura sequencial e parse único.
+
+No SHA funcional `3ff6287284991af4718a4ca6b12997aef32dd46a`, CI [50914842675](https://github.com/croquete1/ApolloOffice/actions/runs/50914842675) passou em Ubuntu e Windows. O A/B autenticado de loopback [50914842675](https://github.com/croquete1/ApolloOffice/actions/runs/50914842675) teve fingerprints de seed e ledger iguais:
+| Cenário /api/state | p50 base → candidato | p95 base → candidato |
+| --- | ---: | ---: |
+| Controlo | 9,98 → 8,93 ms | 10,21 → 10,95 ms |
+| Representativo | 48,14 → 47,41 ms | 51,05 → 51,67 ms |
+| Fila densa | 123,05 → 121,39 ms | 136,53 → 123,58 ms |
+
+RSS representativo: base 30 236–30 764 KiB e candidato 31 260–31 472 KiB. São resultados sintéticos, sem alegação de latência de produção. Sem alteração de esquema. A explicação de entrada ociosa ainda consulta capacidade, fila e arrefecimento por repositório; será auditada em separado sem mudar elegibilidade. A recolha real P4.3 de 24 horas permanece pendente por decisão do proprietário.
 **P4.3 — preservar relatórios existentes e descodificar cada amostra uma vez**
 
 Base `3da2ec9a` da #667, com [CI de integração](https://github.com/croquete1/ApolloOffice/actions/runs/50865854992) e [pós-merge](https://github.com/croquete1/ApolloOffice/actions/runs/50868578232) aprovados. No ensaio de fila densa, as medianas de /api/state e /api/queue caíram 4,3% e 4,6%. A candidata P4.3 recusa substituir report.json e usa os campos temporais da mesma descodificação que alimenta o resumo. Em Windows, ensaio isolado de 8 641 linhas sintéticas, mediana de cinco passagens de 264 para 202 ms, preservando resumo, digest e alinhamento. 23 testes focados com operações POSIX de publicação e abertura substituídas no teste de verificação. CI Linux pendente na publicação. Checklist 39/39. Recolha real de 24 h permanece pendente por opção do proprietário.
