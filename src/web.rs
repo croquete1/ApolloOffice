@@ -1237,9 +1237,7 @@ fn pr_steward_state(a: &Ax) -> Value {
                 .and_then(Value::as_array_mut)
                 .map(std::mem::take)
                 .unwrap_or_default();
-            let report_total = summary["total"]
-                .as_i64()
-                .unwrap_or(report_prs.len() as i64);
+            let report_total = summary["total"].as_i64().unwrap_or(report_prs.len() as i64);
             let report_blocked = summary["blocked"].as_i64().unwrap_or(report_total);
             let report_states = if summary["states"].is_object() {
                 summary["states"].clone()
@@ -1308,26 +1306,25 @@ fn pr_steward_state(a: &Ax) -> Value {
         blocked = 0;
         final_check = 0;
         states = crate::steward::state_counts(&[]);
-        summaries = a
-            .db
-            .all("select full from rp where on_=1 order by full", pa![])
-            .into_iter()
-            .map(|row| {
-                json!({
-                    "repo": row["full"],
-                    "at": null,
-                    "total": 0,
-                    "review_requested": 0,
-                    "ci_failed": 0,
-                    "draft": 0,
-                    "overlap": 0,
-                    "blocked": 0,
-                    "final_check": 0,
-                    "states": crate::steward::state_counts(&[]),
-                    "error": null,
+        summaries =
+            a.db.all("select full from rp where on_=1 order by full", pa![])
+                .into_iter()
+                .map(|row| {
+                    json!({
+                        "repo": row["full"],
+                        "at": null,
+                        "total": 0,
+                        "review_requested": 0,
+                        "ci_failed": 0,
+                        "draft": 0,
+                        "overlap": 0,
+                        "blocked": 0,
+                        "final_check": 0,
+                        "states": crate::steward::state_counts(&[]),
+                        "error": null,
+                    })
                 })
-            })
-            .collect();
+                .collect();
     }
 
     let prs: Vec<Value> = prs
