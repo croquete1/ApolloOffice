@@ -9581,6 +9581,32 @@ pub(crate) fn queue_summary(a: &Ax) -> rusqlite::Result<Value> {
     queue_observation(a, None)
 }
 
+// Count every unassigned blocker but allocate details only for the visible page.
+struct QueueBlockers<'a> {
+    counts: Option<&'a mut std::collections::BTreeMap<&'static str, usize>>,
+    listed: bool,
+    any: bool,
+    details: Vec<Value>,
+}
+
+impl QueueBlockers<'_> {
+    fn add(&mut self, reason: &'static str) {
+        self.detail(reason, |_| {});
+    }
+
+    fn detail(&mut self, reason: &'static str, populate: impl FnOnce(&mut Value)) {
+        self.any = true;
+        if let Some(counts) = &mut self.counts {
+            *counts.entry(reason).or_default() += 1;
+        }
+        if self.listed {
+            let mut item = json!({"reason":reason});
+            populate(&mut item);
+            self.details.push(item);
+        }
+    }
+}
+
 fn queue_observation(a: &Ax, listing: Option<usize>) -> rusqlite::Result<Value> {
     let at = now();
     let limit = listing.unwrap_or(0);
@@ -9600,13 +9626,27 @@ fn queue_observation(a: &Ax, listing: Option<usize>) -> rusqlite::Result<Value> 
     let draining = a.drain.load(std::sync::atomic::Ordering::Relaxed);
     let assigned = a.lk.lock().unwrap().clone();
     // Same holds the lanes wait on before pick (manual pause included).
-    let paused: Vec<&str> = ["repro", "fixer", "submit"].into_iter().filter(|w| a.hold(w)).collect();
+    let paused: Vec<&str> = ["repro", "fixer", "submit"]
+        .into_iter()
+        .filter(|w| a.hold(w))
+        .collect();
     // Durable Hunter results are reconciled locally, never new work (as pick).
-    let reconciling = rows.iter().filter(|j| j["kind"] == "hunt" && j["d"].get("hunter_result").is_some()).count();
+    let reconciling = rows
+        .iter()
+        .filter(|j| j["kind"] == "hunt" && j["d"].get("hunter_result").is_some())
+        .count();
     rows.retain(|j| !(j["kind"] == "hunt" && j["d"].get("hunter_result").is_some()));
     let mut dependencies_by_job = queue_dependencies(a, &rows)?;
     let repo_configs = queue_repo_configs(a, &rows)?;
-    let requested = rows.iter().map(|j| Ok((j["id"].as_i64().ok_or(rusqlite::Error::InvalidQuery)?,j["repo"].as_str().unwrap_or("")))).collect::<rusqlite::Result<Vec<_>>>()?;
+    let requested = rows
+        .iter()
+        .map(|j| {
+            Ok((
+                j["id"].as_i64().ok_or(rusqlite::Error::InvalidQuery)?,
+                j["repo"].as_str().unwrap_or(""),
+            ))
+        })
+        .collect::<rusqlite::Result<Vec<_>>>()?;
     let mut job_budgets = crate::ai::queue_budgets(a, &requested);
     let mut attempt_summaries = queue_attempts(a, &rows[..limit.min(rows.len())])?;
     let mut next = Value::Null;
@@ -9615,7 +9655,7 @@ fn queue_observation(a: &Ax, listing: Option<usize>) -> rusqlite::Result<Value> 
     let mut unassigned_total = 0usize;
     let mut age_known = 0usize;
     let mut oldest_job_age_ms: Option<i64> = None;
-    let mut blocked_counts = std::collections::BTreeMap::<String, usize>::new();
+    let mut blocked_counts = std::collections::BTreeMap::<&str, usize>::new();
     let mut repo_capacity = std::collections::BTreeMap::<String, bool>::new();
     // One preliminary quota observation per repository in this read-only view.
     // Never reuse it across views or in the transactional admission gate.
@@ -9627,69 +9667,121 @@ fn queue_observation(a: &Ax, listing: Option<usize>) -> rusqlite::Result<Value> 
         let repo = j["repo"].as_str().unwrap_or("").to_string();
         let d = &j["d"];
         let pin = j["st"] == "submit" || d["rs"] == true || d["rp"] == true;
-        let mut blocked = Vec::new();
-        if draining { blocked.push(json!({"reason":"draining"})); }
-        if !paused.is_empty() { blocked.push(json!({"reason":"paused","lanes":paused})); }
+        let is_assigned = assigned.contains(&id);
+        let mut blocked = QueueBlockers {
+            counts: (!is_assigned).then_some(&mut blocked_counts),
+            listed: position < limit,
+            any: false,
+            details: Vec::new(),
+        };
+        if draining {
+            blocked.add("draining");
+        }
+        if !paused.is_empty() {
+            blocked.detail("paused", |v| v["lanes"] = json!(paused));
+        }
         let retry_after = j["retry_after"].as_i64().unwrap_or(0);
         if retry_after > at {
-            blocked.push(json!({"reason":"retry_cooldown","until":retry_after,"detail":j["retry_reason"]}));
+            blocked.detail("retry_cooldown", |v| {
+                v["until"] = json!(retry_after);
+                v["detail"] = j["retry_reason"].clone();
+            });
         }
         let dependencies = dependencies_by_job.remove(&id).unwrap_or_default();
-        let pending: Vec<Value> = dependencies.iter().filter(|x| x["satisfied"] != 1).map(|x| x["prerequisite"].clone()).collect();
-        if !pending.is_empty() { blocked.push(json!({"reason":"dependencies_pending","jobs":pending})); }
-        if let Some(reason) = job_budgets.remove(&id).ok_or(rusqlite::Error::InvalidQuery)? { blocked.push(json!({"reason":"budget","detail":reason})); }
-        if assigned.contains(&id) { blocked.push(json!({"reason":"assigned"})); }
+        let mut pending = dependencies
+            .iter()
+            .filter(|x| x["satisfied"] != 1)
+            .peekable();
+        if pending.peek().is_some() {
+            blocked.detail("dependencies_pending", |v| {
+                v["jobs"] = Value::Array(pending.map(|x| x["prerequisite"].clone()).collect());
+            });
+        }
+        if let Some(reason) = job_budgets
+            .remove(&id)
+            .ok_or(rusqlite::Error::InvalidQuery)?
+        {
+            blocked.detail("budget", |v| v["detail"] = json!(reason));
+        }
+        if is_assigned {
+            blocked.add("assigned");
+        }
         if j["kind"] == "hunt" {
-            if a.hold("hunter") { blocked.push(json!({"reason":"hunter_paused"})); }
-            if crate::hunt_health::blocked(a, &repo) { blocked.push(json!({"reason":"hunt_blocked"})); }
-            if a.hunter_quota_blocked() { blocked.push(json!({"reason":"hunter_quota"})); }
+            if a.hold("hunter") {
+                blocked.add("hunter_paused");
+            }
+            if crate::hunt_health::blocked(a, &repo) {
+                blocked.add("hunt_blocked");
+            }
+            if a.hunter_quota_blocked() {
+                blocked.add("hunter_quota");
+            }
         }
         if !pin {
-            let rr = repo_configs.get(&repo).map(Vec::as_slice).unwrap_or_default();
+            let rr = repo_configs
+                .get(&repo)
+                .map(Vec::as_slice)
+                .unwrap_or_default();
             match rr {
                 [r] => {
-                    if r["on_"] != 1 { blocked.push(json!({"reason":"repository_disabled"})); }
-                    if r["ci"].as_str().unwrap_or("").trim().is_empty() { blocked.push(json!({"reason":"repository_without_ci"})); }
+                    if r["on_"] != 1 {
+                        blocked.add("repository_disabled");
+                    }
+                    if r["ci"].as_str().unwrap_or("").trim().is_empty() {
+                        blocked.add("repository_without_ci");
+                    }
                 }
-                _ => blocked.push(json!({"reason":"repository_unknown"})),
+                _ => blocked.add("repository_unknown"),
             }
             if j["kind"] == "fix" {
-                match *repo_quotas.entry(repo.clone()).or_insert_with(|| pick_quota_available(a, &repo).ok()) {
-                    Some(false) => blocked.push(json!({"reason":"repository_quota"})),
-                    None => blocked.push(json!({"reason":"repository_quota_unavailable"})),
+                match *repo_quotas
+                    .entry(repo.clone())
+                    .or_insert_with(|| pick_quota_available(a, &repo).ok())
+                {
+                    Some(false) => blocked.add("repository_quota"),
+                    None => blocked.add("repository_quota_unavailable"),
                     Some(true) => {}
                 }
             }
-            if rr.first().is_some_and(|r| r["on_"] == 1 && r["ci"].as_str().is_some_and(|ci| !ci.trim().is_empty())) {
+            if rr.first().is_some_and(|r| {
+                r["on_"] == 1 && r["ci"].as_str().is_some_and(|ci| !ci.trim().is_empty())
+            }) {
                 let capacity = match repo_capacity.entry(repo.clone()) {
                     std::collections::btree_map::Entry::Occupied(entry) => *entry.get(),
-                    std::collections::btree_map::Entry::Vacant(entry) => *entry.insert(bl(a, &repo)? > 0),
+                    std::collections::btree_map::Entry::Vacant(entry) => {
+                        *entry.insert(bl(a, &repo)? > 0)
+                    }
                 };
-                if !capacity { blocked.push(json!({"reason":"ci_or_host_capacity"})); }
+                if !capacity {
+                    blocked.add("ci_or_host_capacity");
+                }
             }
         }
-        let eligible = blocked.is_empty();
-        if eligible { eligible_total += 1; }
-        if listing.is_some() && eligible && next.is_null() { next = json!(id); }
+        let eligible = !blocked.any;
+        if eligible {
+            eligible_total += 1;
+        }
+        if listing.is_some() && eligible && next.is_null() {
+            next = json!(id);
+        }
         let t0 = j["t0"].as_i64().filter(|t| *t > 0 && *t <= at);
-        if !assigned.contains(&id) {
+        if !is_assigned {
             unassigned_total += 1;
             if let Some(created) = t0 {
                 let age = at - created;
                 age_known += 1;
                 oldest_job_age_ms = Some(oldest_job_age_ms.map_or(age, |oldest| oldest.max(age)));
             }
-            for reason in &blocked {
-                if let Some(reason) = reason["reason"].as_str() {
-                    *blocked_counts.entry(reason.to_owned()).or_default() += 1;
-                }
-            }
         }
-        if position >= limit { continue; }
-        let attempts = attempt_summaries.remove(&id).ok_or(rusqlite::Error::InvalidQuery)?;
+        if position >= limit {
+            continue;
+        }
+        let attempts = attempt_summaries
+            .remove(&id)
+            .ok_or(rusqlite::Error::InvalidQuery)?;
         jobs.push(json!({"id":id,"repo":repo,"kind":j["kind"],"st":j["st"],"title":j["title"],
             "priority":pick_rank(j, at).0,"manual_priority":j["manual_priority"],
-            "eligible":eligible,"blocked":blocked,
+            "eligible":eligible,"blocked":blocked.details,
             "pending_admission_checks": if eligible {json!(["worker_capacity","worker_ci_state","host_repository_skip"])} else {json!([])},
             "dependencies":dependencies,
             "age_ms": t0.map(|t| at - t),
@@ -9700,15 +9792,19 @@ fn queue_observation(a: &Ax, listing: Option<usize>) -> rusqlite::Result<Value> 
             "phase_ms":{"fixer":attempts["fixer_ms"],"repro":null,"review":null,"ci":null,"submit":null}}));
     }
     if listing.is_none() {
-        return Ok(json!({"generated_at":at,"unassigned_total":unassigned_total,
+        return Ok(
+            json!({"generated_at":at,"unassigned_total":unassigned_total,
             "eligible_total":eligible_total,"blocked_counts":blocked_counts,
-            "job_age_known":age_known,"oldest_unassigned_job_age_ms":oldest_job_age_ms}));
+            "job_age_known":age_known,"oldest_unassigned_job_age_ms":oldest_job_age_ms}),
+        );
     }
-    Ok(json!({"generated_at":at,"draining":draining,"paused":paused,"next":next,"total":rows.len(),
+    Ok(
+        json!({"generated_at":at,"draining":draining,"paused":paused,"next":next,"total":rows.len(),
         "eligible_total":eligible_total,"reconciling_hunter_results":reconciling,
         "unassigned_total":unassigned_total,"blocked_counts":blocked_counts,
         "job_age_known":age_known,"oldest_unassigned_job_age_ms":oldest_job_age_ms,
-        "jobs":jobs,"providers":if limit == 0 {Value::Null} else {a.provider_status(at)}}))
+        "jobs":jobs,"providers":if limit == 0 {Value::Null} else {a.provider_status(at)}}),
+    )
 }
 
 /// Selects eligible work, reserving the final admission under update_transition.

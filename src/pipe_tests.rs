@@ -799,6 +799,23 @@ open(os.path.join(d, "finished"), "w").write("0")
     }
 
     #[test]
+    fn queue_blocker_counts_do_not_require_rendering_details() {
+        let mut counts = std::collections::BTreeMap::new();
+        let mut summary = QueueBlockers {
+            counts: Some(&mut counts),
+            listed: false,
+            any: false,
+            details: Vec::new(),
+        };
+        summary.detail("paused", |_| panic!("rendered outside page"));
+        summary.add("repository_disabled");
+        assert!(summary.any);
+        assert!(summary.details.is_empty());
+        assert_eq!(counts["paused"], 1);
+        assert_eq!(counts["repository_disabled"], 1);
+    }
+
+    #[test]
     fn queue_age_summary_covers_unassigned_inventory_without_listing() {
         let db=crate::db::Db::mem();
         db.run("insert into rp(full,ci,on_) values('o/r','true',0)",pa![]);
