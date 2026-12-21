@@ -1605,9 +1605,8 @@ fn state(a: &Ax) -> Value {
     // may have hunting or issue intake switched off. These were previously
     // invisible, leaving the office looking idle for no stated reason.
     let (ens_ids, ing_ids) = crate::pipe::ensure_state(a);
-    let hosts_diag: Vec<Value> = a
-        .db
-        .all(
+    let hosts_diag: Vec<Value> =
+        a.db.all(
             "select id, dk, on_,
                     exists(select 1 from kv where k='host_setup:' || hs.id) setup_pending,
                     exists(select 1 from kv where k='up:' || hs.id and v='true') ready
@@ -1619,9 +1618,8 @@ fn state(a: &Ax) -> Value {
             let id = h["id"].as_str().unwrap_or("").to_string();
             let setup_uncertain = a.host_setup_uncertain.lock().unwrap().contains(&id);
             let setup_active = a.host_setup.lock().unwrap().contains(&id) && !setup_uncertain;
-            let setup_pending = !setup_active
-                && !setup_uncertain
-                && h["setup_pending"].as_i64().unwrap_or(1) != 0;
+            let setup_pending =
+                !setup_active && !setup_uncertain && h["setup_pending"].as_i64().unwrap_or(1) != 0;
             let up = h["ready"].as_i64().unwrap_or(0) == 1 || ens_ids.contains(&id);
             json!({
                 "id": id,
