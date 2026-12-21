@@ -130,6 +130,9 @@ class QueueBenchmarkTests(unittest.TestCase):
         queue["jobs"][0]["id"] = 2
         self.assertNotEqual(semantic_queue("/api/queue", queue, 1), first)
         state = {
+            "w": {"scout": {
+                "idle_reason": "Sem tarefa atribuída; entrada de trabalho disponível para avaliação",
+            }},
             "ops": {
                 "waiting": 1, "paused": False,
                 "blocked_hunts": [
@@ -145,8 +148,9 @@ class QueueBenchmarkTests(unittest.TestCase):
                 "queue_diagnostics": queue,
             },
             "diag": {
-                "hosts": [{"id": host, "setup_pending": pending}
-                          for host, pending in expected_host_setup()]
+                "hosts": [{"id": "local", "on": True},
+                          *({"id": host, "setup_pending": pending}
+                            for host, pending in expected_host_setup())]
             },
         }
         first_state = semantic_queue("/api/state", state, 1)
