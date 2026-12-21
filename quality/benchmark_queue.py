@@ -29,6 +29,7 @@ ROLES = ("scout", "guard", "vet", "watcher", "hunter", "repro",
          "fixer", "ci", "reviewer", "submit")
 FIXTURE_HOST_COUNT = 128
 FIXTURE_SETUP_PENDING_EVERY = 8
+FIXTURE_STATE_REPO_COUNT = 128
 MAX_BODY = 8 * 1024 * 1024
 
 
@@ -50,6 +51,45 @@ def expected_host_setup():
             for index in range(FIXTURE_HOST_COUNT)]
 
 
+def expected_state_repositories():
+    return [f"fixture/state-{index:03}" for index in range(FIXTURE_STATE_REPO_COUNT)]
+
+
+def seed_state_repositories(db, at):
+    names = expected_state_repositories()
+    db.executemany(
+        "insert into rp(full,on_,hunt,iss,auto_merge,ci,maxo,maxd,bud) "
+        "values(?,1,1,1,0,'true',0,0,100000.0)",
+        ((name,) for name in names),
+    )
+    db.executemany(
+        "insert into kv(k,v) values(?,?)",
+        ((f"iscan:{name}", json.dumps({"at": at - index, "cursor": f"cursor-{index}"}))
+         for index, name in enumerate(names) if index % 2 == 0),
+    )
+    empty_report = {"summary": {"total": 0, "blocked": 0}, "prs": []}
+    db.executemany(
+        "insert into kv(k,v) values(?,?)",
+        ((f"steward:{name}", json.dumps(empty_report))
+         for index, name in enumerate(names) if index % 8 == 0),
+    )
+    db.executemany(
+        "insert into kv(k,v) values(?,?)",
+        ((f"steward:error:{name}", json.dumps("fixture warning"))
+         for index, name in enumerate(names) if index % 16 == 0),
+    )
+    db.execute(
+        "insert into kv(k,v) values(?,?)",
+        (f"hunt-fail:{names[0]}",
+         json.dumps({"failures": 3, "until": at + 3_600_000, "stage": "fixture", "exit_code": 17})),
+    )
+    db.execute("insert into kv(k,v) values(?,?)", (f"hunt-storage-hold:{names[1]}", "true"))
+    db.execute(
+        "insert into kv(k,v) values(?,?)",
+        (f"hunt-fail:{names[2]}", '{"failures":"bad","until":0}'),
+    )
+
+
 def semantic_queue(path, payload, expected):
     if path == "/api/state":
         ops = payload["ops"]
@@ -64,6 +104,22 @@ def semantic_queue(path, payload, expected):
         if ([(host.get("id"), host.get("setup_pending")) for host in fixture_hosts]
                 != expected_hosts):
             raise ValueError("state host setup inventory changed")
+        expected_hunts = [
+            ("fixture/state-000", True, 3, "fixture", 17),
+            ("fixture/state-001", True, None, "storage_write_failed", None),
+            ("fixture/state-002", True, None, "state_unavailable", None),
+        ]
+        blocked_hunts = ops.get("blocked_hunts")
+        fixture_hunts = [
+            (row.get("repo"), row.get("health", {}).get("blocked"),
+             row.get("health", {}).get("failures"), row.get("health", {}).get("stage"),
+             row.get("health", {}).get("exit_code"))
+            for row in blocked_hunts if isinstance(row, dict)
+            and isinstance(row.get("repo"), str)
+            and row["repo"].startswith("fixture/state-")
+        ] if isinstance(blocked_hunts, list) else []
+        if fixture_hunts != expected_hunts:
+            raise ValueError("state repository breaker inventory changed")
     elif path == "/api/queue":
         queue = payload
         if queue["total"] != expected or len(queue["jobs"]) != min(expected, 50):
@@ -145,6 +201,7 @@ def seed(db, jobs, history, cost_rows, repos, day, at, *, admission_history=Fals
     names = [f"fixture/r{i:03}" for i in range(repos)]
     db.executemany("insert into rp(full,on_,hunt,iss,auto_merge,ci,maxo,maxd,bud) "
                    "values(?,0,0,0,0,'true',0,0,100000.0)", [(name,) for name in names])
+    seed_state_repositories(db, at)
     db.executemany("insert into jobs(id,repo,num,kind,st,title,d,t0,t1) "
                    "values(?,?,?,'fix',?,'Fixture','{}',?,?)",
                    ((i + 1, names[i % repos], i + 1,
@@ -202,7 +259,7 @@ def expected_dashboard(groups):
     states = dict.fromkeys(("draft", "conflito", "duplicado_possivel", "sobreposicao",
                             "ci_falhou", "ci_pendente", "revisao_pendente",
                             "revisao_final_necessaria"), 0)
-    for repo, entries in groups.items():
+    for repo, entries in sorted(groups.items()):
         waiting = sum(status == "waiting" for _, status, _, _ in entries)
         summary.append([repo, len(entries), waiting, len(entries) - waiting])
         for num, status, updated, pr in entries:
@@ -213,7 +270,8 @@ def expected_dashboard(groups):
     issues.sort()
     prs.sort(key=lambda pr: pr["priority"])
     return {"summary": summary, "issues": [[repo, num, status] for _, _, repo, num, status in issues[:80]],
-            "total": len(issues), "states": states, "prs": prs[:40]}
+            "total": len(issues), "states": states, "prs": prs[:40],
+            "steward_repos": [[repo, len(entries), len(entries)] for repo, entries in sorted(groups.items())]}
 
 
 def semantic_dashboard(payload, expected):
@@ -221,8 +279,10 @@ def semantic_dashboard(payload, expected):
                for row in payload["issue_summary"]]
     issues = [[row[k] for k in ("repo", "num", "status")] for row in payload["issue_backlog"]]
     steward = payload["pr_steward"]
+    steward_repos = [[row["repo"], row["total"], row["blocked"]] for row in steward["repos"]]
     actual = {"summary": summary, "issues": issues, "total": steward["total"],
-              "states": steward["states"], "prs": steward["prs"]}
+              "states": steward["states"], "prs": steward["prs"],
+              "steward_repos": steward_repos}
     if actual != expected or steward["blocked"] != expected["total"]:
         raise ValueError("dashboard fixture semantics mismatch")
     return hashlib.sha256(json.dumps({key: payload[key] for key in
@@ -234,11 +294,14 @@ def semantic_dashboard(payload, expected):
 def dashboard_ledger(db):
     fingerprint = hashlib.sha256()
     for sql in ("select full,on_,iss,hunt,auto_merge,ci,maxo,maxd,bud from rp "
-                "where full like 'fixture/dashboard-%' order by full",
+                "where full like 'fixture/dashboard-%' or full like 'fixture/state-%' order by full",
                 "select repo,num,title,url,author,updated,labels,assignees,seen_at,is_open,skip_reason "
                 "from github_issues where repo like 'fixture/dashboard-%' order by repo,num",
                 "select k,v from kv where k like 'steward:fixture/dashboard-%' "
-                "or k like 'steward:error:fixture/dashboard-%' order by k"):
+                "or k like 'steward:error:fixture/dashboard-%' "
+                "or k like 'iscan:fixture/state-%' or k like 'steward:fixture/state-%' "
+                "or k like 'steward:error:fixture/state-%' or k like 'hunt-fail:fixture/state-%' "
+                "or k like 'hunt-storage-hold:fixture/state-%' order by k"):
         for row in db.execute(sql):
             fingerprint.update(json.dumps(row, separators=(",", ":"), allow_nan=False).encode())
             fingerprint.update(b"\n")
@@ -454,7 +517,7 @@ def fixture_controls(db, groups):
     if db.execute("select count(*) from hs where on_ is null or on_!=0").fetchone() != (0,):
         raise RuntimeError("fixture host enabled")
     enabled = [row[0] for row in db.execute("select full from rp where on_=1 order by full")]
-    if enabled != sorted(groups):
+    if enabled != sorted([*groups, *expected_state_repositories()]):
         raise RuntimeError("fixture enabled repositories changed")
 
 
@@ -495,7 +558,8 @@ def run_fixture(source, *, jobs, history, cost_rows, repos, samples, day, at,
     expected_costs = expected_cost_history(history, cost_rows) if include_cost else None
     breakdown = expected_cost_breakdown(history, cost_rows, repos) if include_cost else None
     groups = dashboard_fixture(dashboard_rows, repos, at)
-    expected_dash = expected_dashboard(groups) if groups else None
+    semantic_groups = {**groups, **dict.fromkeys(expected_state_repositories(), [])}
+    expected_dash = expected_dashboard(semantic_groups)
 
     def semantic(path, payload):
         if path == COST_PATH:
@@ -537,9 +601,8 @@ def run_fixture(source, *, jobs, history, cost_rows, repos, samples, day, at,
                                                admission_history=admission_history)
             seed_hash = ledger_fingerprint(db, seeded_fields_only=True, include_cost=include_cost,
                                            admission_history=admission_history)
-            before_dashboard = dashboard_ledger(db) if groups else None
-            if before_dashboard is not None:
-                seed_hash = hashlib.sha256((seed_hash + before_dashboard).encode()).hexdigest()
+            before_dashboard = dashboard_ledger(db)
+            seed_hash = hashlib.sha256((seed_hash + before_dashboard).encode()).hexdigest()
         with socket.socket() as sock:
             sock.bind(("127.0.0.1", 0))
             port = sock.getsockname()[1]
@@ -587,10 +650,9 @@ def run_fixture(source, *, jobs, history, cost_rows, repos, samples, day, at,
             if ledger_fingerprint(db, include_cost=include_cost,
                                   admission_history=admission_history) != before_ledger:
                 raise RuntimeError("fixture job or cost row contents changed")
-            if before_dashboard is not None and dashboard_ledger(db) != before_dashboard:
+            if dashboard_ledger(db) != before_dashboard:
                 raise RuntimeError("fixture dashboard inventory changed")
-        if before_dashboard is not None:
-            before_ledger = hashlib.sha256((before_ledger + before_dashboard).encode()).hexdigest()
+        before_ledger = hashlib.sha256((before_ledger + before_dashboard).encode()).hexdigest()
         return {"sha256": binary_hash, "observations": observations,
                 "fingerprints": fingerprints, "memory": memory,
                 "seed_sha256": seed_hash, "ledger_sha256": before_ledger,

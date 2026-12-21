@@ -74,12 +74,10 @@ fn hold_storage(a: &Ax, repo: &str) {
 }
 
 // An absent record is healthy; malformed or unreadable evidence is not.
-fn read_health(db: &crate::db::Db, repo: &str) -> rusqlite::Result<Value> {
-    let rows = db.try_all("select v from kv where k=?", crate::pa![key(repo)])?;
-    let Some(row) = rows.first() else {
+fn decode_health(raw: Option<&str>) -> rusqlite::Result<Value> {
+    let Some(raw) = raw else {
         return Ok(json!({"failures":0,"until":0}));
     };
-    let raw = row["v"].as_str().ok_or(rusqlite::Error::InvalidQuery)?;
     let value: Value = serde_json::from_str(raw).map_err(|_| rusqlite::Error::InvalidQuery)?;
     let failures = value["failures"].as_i64().filter(|n| *n >= 0);
     let until = value["until"].as_i64().filter(|n| *n >= 0);
@@ -87,6 +85,15 @@ fn read_health(db: &crate::db::Db, repo: &str) -> rusqlite::Result<Value> {
         return Err(rusqlite::Error::InvalidQuery);
     }
     Ok(value)
+}
+
+fn read_health(db: &crate::db::Db, repo: &str) -> rusqlite::Result<Value> {
+    let rows = db.try_all("select v from kv where k=?", crate::pa![key(repo)])?;
+    let Some(row) = rows.first() else {
+        return decode_health(None);
+    };
+    let raw = row["v"].as_str().ok_or(rusqlite::Error::InvalidQuery)?;
+    decode_health(Some(raw))
 }
 
 /// Devolve as falhas acumuladas e a suspensão efetiva da pesquisa.
@@ -133,23 +140,86 @@ pub fn blocked(a: &Ax, repo: &str) -> bool {
     status(a, repo)["blocked"] == true
 }
 
+fn snapshot_status(
+    a: &Ax,
+    repo: &str,
+    values: Option<&std::collections::HashMap<String, Value>>,
+) -> Value {
+    let unavailable = || {
+        json!({"blocked":true,"failures":null,"until":null,"stage":"state_unavailable","exit_code":null})
+    };
+    let storage_failed = || {
+        json!({"blocked":true,"failures":null,"until":null,"stage":"storage_write_failed","exit_code":null})
+    };
+    if a.hunt_storage_holds.lock().unwrap().contains(repo) {
+        return storage_failed();
+    }
+    match std::fs::symlink_metadata(hold_file(a, repo)) {
+        Ok(_) => return storage_failed(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return unavailable(),
+    }
+    let Some(values) = values else {
+        return unavailable();
+    };
+    if values.contains_key(&hold_key(repo)) {
+        return storage_failed();
+    }
+    let health_key = key(repo);
+    let raw = match values.get(&health_key) {
+        Some(value) => match value.as_str() {
+            Some(raw) => Some(raw),
+            None => return unavailable(),
+        },
+        None => None,
+    };
+    let Ok(value) = decode_health(raw) else {
+        return unavailable();
+    };
+    let until = value["until"].as_i64().unwrap_or(0);
+    json!({
+        "blocked": until > now(),
+        "failures": value["failures"],
+        "until": until,
+        "stage": value["stage"],
+        "exit_code": value["exit_code"],
+    })
+}
+
 /// Lista suspensões ativas para o painel autenticado.
 pub fn blocked_repos(a: &Ax) -> Vec<Value> {
-    a.db.all(
+    let repos = a.db.all(
         "select full from rp where on_=1 and hunt=1 order by full",
         crate::pa![],
-    )
-    .into_iter()
-    .filter_map(|v| {
-        let repo = v["full"].as_str()?;
-        let h = status(a, repo);
-        if h["blocked"] == true {
-            Some(json!({"repo": repo, "health": h}))
-        } else {
-            None
-        }
-    })
-    .collect()
+    );
+    let keys: Vec<String> = repos
+        .iter()
+        .filter_map(|row| row["full"].as_str())
+        .flat_map(|repo| [key(repo), hold_key(repo)])
+        .collect();
+    let values = if keys.is_empty() {
+        Some(std::collections::HashMap::new())
+    } else {
+        a.db
+            .try_all(
+                "select k,v from kv where k in (select value from json_each(?))",
+                crate::pa![json!(keys).to_string()],
+            )
+            .ok()
+            .map(|rows| {
+                rows.into_iter()
+                    .filter_map(|row| Some((row["k"].as_str()?.to_owned(), row["v"].clone())))
+                    .collect()
+            })
+    };
+    repos
+        .into_iter()
+        .filter_map(|row| {
+            let repo = row["full"].as_str()?;
+            let health = snapshot_status(a, repo, values.as_ref());
+            (health["blocked"] == true).then(|| json!({"repo": repo, "health": health}))
+        })
+        .collect()
 }
 
 /// Regista uma falha técnica, suspendendo novos Hunts após o limiar.
@@ -412,6 +482,69 @@ mod tests {
         assert!(blocked(&a, repo));
         reset(&a, repo).unwrap();
         assert!(!blocked(&a, repo));
+    }
+
+    #[test]
+    fn blocked_repository_snapshot_preserves_breaker_and_storage_holds() {
+        let dir = std::env::temp_dir().join(format!("apollo-blocked-repos-{}", rand::random::<u64>()));
+        std::fs::create_dir(&dir).unwrap();
+        let a = Arc::new(App::new(
+            Db::mem(),
+            dir.clone(),
+            0,
+            dir.join("apollo-office"),
+        ));
+        a.db.run(
+            "insert into rp(full,on_,hunt) values
+             ('o/active',1,1),('o/expired',1,1),('o/held',1,1),
+             ('o/bad',1,1),('o/file',1,1),('o/off',0,1)",
+            crate::pa![],
+        );
+        a.db.ks(
+            &key("o/active"),
+            &json!({"failures":3,"until":now()+60_000,"stage":"setup","exit_code":17}),
+        );
+        a.db.ks(&key("o/expired"), &json!({"failures":2,"until":0}));
+        a.db.ks(&hold_key("o/held"), &json!(true));
+        a.db.run(
+            "insert into kv(k,v) values(?,?)",
+            crate::pa![key("o/bad"), "{\"failures\":\"bad\",\"until\":0}".to_string()],
+        );
+        write_file_hold(&a, "o/file").unwrap();
+
+        let blocked = blocked_repos(&a);
+        let repos: Vec<&str> = blocked
+            .iter()
+            .filter_map(|row| row["repo"].as_str())
+            .collect();
+        assert_eq!(repos, vec!["o/active", "o/bad", "o/file", "o/held"]);
+        assert_eq!(blocked[0]["health"]["stage"], "setup");
+        assert_eq!(blocked[0]["health"]["failures"], 3);
+        assert_eq!(blocked[1]["health"]["stage"], "state_unavailable");
+        assert_eq!(blocked[2]["health"]["stage"], "storage_write_failed");
+        assert_eq!(blocked[3]["health"]["stage"], "storage_write_failed");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn blocked_repository_batch_failure_fails_closed() {
+        let a = app();
+        a.db.run(
+            "insert into rp(full,on_,hunt) values('o/a',1,1),('o/b',1,1)",
+            crate::pa![],
+        );
+        a.db.0
+            .lock()
+            .unwrap()
+            .execute_batch("alter table kv rename to kv_unavailable")
+            .unwrap();
+
+        let blocked = blocked_repos(&a);
+        assert_eq!(blocked.len(), 2);
+        assert!(blocked
+            .iter()
+            .all(|row| row["health"]["blocked"] == true
+                && row["health"]["stage"] == "state_unavailable"));
     }
 
     #[test]

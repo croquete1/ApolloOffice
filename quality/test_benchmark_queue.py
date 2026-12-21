@@ -14,7 +14,7 @@ from contextlib import closing
 from benchmark_queue import (
     DAY, PATHS, ROLES, benchmark, check_live_holds, compare, cpu_ticks, dashboard_fixture,
     COST_BREAKDOWN_KEYS, dashboard_ledger, expected_cost_breakdown, expected_cost_history,
-    expected_dashboard, expected_host_setup, fixture_controls,
+    expected_dashboard, expected_host_setup, expected_state_repositories, fixture_controls,
     ledger_fingerprint, request, seed_admission_history, seed_cost_history, seed_dashboard, semantic_cost,
     semantic_dashboard, semantic_queue, summarize, validate_cost_breakdown, write_fixture_gh,
 )
@@ -129,7 +129,20 @@ class QueueBenchmarkTests(unittest.TestCase):
         queue["jobs"][0]["id"] = 2
         self.assertNotEqual(semantic_queue("/api/queue", queue, 1), first)
         state = {
-            "ops": {"waiting": 1, "paused": False, "queue_diagnostics": queue},
+            "ops": {
+                "waiting": 1, "paused": False,
+                "blocked_hunts": [
+                    {"repo": "fixture/state-000", "health": {
+                        "blocked": True, "failures": 3, "stage": "fixture", "exit_code": 17}},
+                    {"repo": "fixture/state-001", "health": {
+                        "blocked": True, "failures": None, "stage": "storage_write_failed",
+                        "exit_code": None}},
+                    {"repo": "fixture/state-002", "health": {
+                        "blocked": True, "failures": None, "stage": "state_unavailable",
+                        "exit_code": None}},
+                ],
+                "queue_diagnostics": queue,
+            },
             "diag": {
                 "hosts": [{"id": host, "setup_pending": pending}
                           for host, pending in expected_host_setup()]
@@ -413,6 +426,8 @@ class QueueBenchmarkTests(unittest.TestCase):
                              "create table hs(on_ int); create table rp(full text,on_ int);"
                              "insert into hs values(0);"
                              "insert into rp values('disabled',0),('enabled',1);")
+            db.executemany("insert into rp values(?,1)",
+                           ((repo,) for repo in expected_state_repositories()))
             db.execute("insert into kv values('hold',?)", (json.dumps(dict.fromkeys(ROLES, True)),))
             fixture_controls(db, {"enabled": []})
             for sql in ("delete from kv",
@@ -445,6 +460,40 @@ class QueueBenchmarkTests(unittest.TestCase):
                 self.assertEqual(result.returncode, 99)
             self.assertEqual(marker.read_text().splitlines(), ["unexpected"] * 4)
 
+    def test_state_repository_fixture_is_bounded_and_semantically_checked(self):
+        names = expected_state_repositories()
+        self.assertEqual(len(names), 128)
+        self.assertEqual(names[0], "fixture/state-000")
+        self.assertEqual(names[-1], "fixture/state-127")
+        payload = {
+            "ops": {
+                "waiting": 1,
+                "paused": False,
+                "blocked_hunts": [
+                    {"repo": "fixture/state-000", "health": {
+                        "blocked": True, "failures": 3, "stage": "fixture", "exit_code": 17}},
+                    {"repo": "fixture/state-001", "health": {
+                        "blocked": True, "failures": None, "stage": "storage_write_failed",
+                        "exit_code": None}},
+                    {"repo": "fixture/state-002", "health": {
+                        "blocked": True, "failures": None, "stage": "state_unavailable",
+                        "exit_code": None}},
+                ],
+                "queue_diagnostics": {
+                    "unassigned_total": 1, "eligible_total": 0, "job_age_known": 1,
+                    "blocked_counts": {"repository_disabled": 1},
+                },
+            },
+            "diag": {"hosts": [
+                {"id": host, "setup_pending": pending}
+                for host, pending in expected_host_setup()
+            ]},
+        }
+        semantic_queue("/api/state", payload, 1)
+        payload["ops"]["blocked_hunts"].pop()
+        with self.assertRaises(ValueError):
+            semantic_queue("/api/state", payload, 1)
+
     def test_dashboard_fixture_exercises_full_counts_and_bounded_previews(self):
         for rows, repos in ((1, 1), (39, 2), (40, 3), (41, 3), (79, 2),
                             (80, 20), (81, 20), (1000, 20), (3, 20)):
@@ -474,8 +523,13 @@ class QueueBenchmarkTests(unittest.TestCase):
                         prs.append({"repo": key.removeprefix("steward:"), "num": pr.pop("number"), **pr})
                 states = {key: sum(pr["state"] == key for pr in prs) for key in expected["states"]}
                 payload = {"issue_summary": summary, "issue_backlog": issues,
-                           "pr_steward": {"total": len(prs), "blocked": len(prs), "states": states,
-                                          "prs": sorted(prs, key=lambda pr: pr["priority"])[:40]}}
+                           "pr_steward": {
+                               "total": len(prs), "blocked": len(prs), "states": states,
+                               "prs": sorted(prs, key=lambda pr: pr["priority"])[:40],
+                               "repos": [{"repo": repo, "total": len(entries),
+                                          "blocked": len(entries)}
+                                         for repo, entries in groups.items()],
+                           }}
                 semantic_dashboard(payload, expected)
                 for key in ("issue_summary", "issue_backlog"):
                     bad = copy.deepcopy(payload)

@@ -1113,6 +1113,29 @@ with issue_state as (
 )
 "#;
 
+fn batch_kv_json(
+    db: &crate::db::Db,
+    keys: &[String],
+) -> std::collections::HashMap<String, Value> {
+    if keys.is_empty() {
+        return std::collections::HashMap::new();
+    }
+    db.all(
+        "select k,v from kv where k in (select value from json_each(?))",
+        pa![json!(keys).to_string()],
+    )
+    .into_iter()
+    .filter_map(|row| {
+        let key = row["k"].as_str()?.to_owned();
+        let value = row["v"]
+            .as_str()
+            .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+            .unwrap_or(Value::Null);
+        Some((key, value))
+    })
+    .collect()
+}
+
 fn issue_backlog(a: &Ax) -> (Vec<Value>, Vec<Value>) {
     let counts = a.db.all(
         &format!("{ISSUE_STATE_CTE} select repo,status,count(*) n from issue_state group by repo,status order by repo,status"),
@@ -1131,9 +1154,19 @@ fn issue_backlog(a: &Ax) -> (Vec<Value>, Vec<Value>) {
         "select full,ci from rp where on_=1 and iss=1 order by full",
         pa![],
     );
+    let scan_keys: Vec<String> = repos
+        .iter()
+        .filter_map(|row| row["full"].as_str())
+        .map(|repo| format!("iscan:{repo}"))
+        .collect();
+    let scans = batch_kv_json(&a.db, &scan_keys);
     let mut summary = Vec::with_capacity(repos.len());
     for row in repos {
         let repo = row["full"].as_str().unwrap_or("");
+        let scan = scans
+            .get(&format!("iscan:{repo}"))
+            .cloned()
+            .unwrap_or(Value::Null);
         let mut item = json!({
             "repo": repo,
             "intake_ready": !row["ci"].as_str().unwrap_or("").trim().is_empty(),
@@ -1146,7 +1179,7 @@ fn issue_backlog(a: &Ax) -> (Vec<Value>, Vec<Value>) {
             "pr_open": 0,
             "integrated": 0,
             "done": 0,
-            "scan": a.db.kg(&format!("iscan:{repo}")),
+            "scan": scan,
         });
         for count in counts_by_repo.get(repo).into_iter().flatten() {
             let status = count["status"].as_str().unwrap_or("");
@@ -1168,6 +1201,12 @@ fn issue_backlog(a: &Ax) -> (Vec<Value>, Vec<Value>) {
 fn pr_steward_state(a: &Ax) -> Value {
     let repos =
         a.db.all("select full from rp where on_=1 order by full", pa![]);
+    let state_keys: Vec<String> = repos
+        .iter()
+        .filter_map(|row| row["full"].as_str())
+        .flat_map(|repo| [format!("steward:{repo}"), format!("steward:error:{repo}")])
+        .collect();
+    let repo_state = batch_kv_json(&a.db, &state_keys);
     let mut summaries = Vec::with_capacity(repos.len());
     const PREVIEW_LIMIT: usize = 40;
     let mut prs: Vec<(i64, String, Value)> = Vec::with_capacity(PREVIEW_LIMIT);
@@ -1181,7 +1220,10 @@ fn pr_steward_state(a: &Ax) -> Value {
     let mut states = crate::steward::state_counts(&[]);
     for row in repos {
         let repo = row["full"].as_str().unwrap_or("");
-        let mut report = a.db.kg(&format!("steward:{repo}"));
+        let mut report = repo_state
+            .get(&format!("steward:{repo}"))
+            .cloned()
+            .unwrap_or(Value::Null);
         let report_prs = report
             .get_mut("prs")
             .and_then(Value::as_array_mut)
@@ -1218,7 +1260,10 @@ fn pr_steward_state(a: &Ax) -> Value {
             "blocked": report_blocked,
             "final_check": (report_total - report_blocked).max(0),
             "states": report_states,
-            "error": a.db.kg(&format!("steward:error:{repo}")),
+            "error": repo_state
+                .get(&format!("steward:error:{repo}"))
+                .cloned()
+                .unwrap_or(Value::Null),
         }));
         // Retain only the best preview candidates. Insert after equal
         // priorities to preserve the stable sort's original encounter order.
@@ -5333,6 +5378,8 @@ mod t {
             "steward:o/legacy",
             &json!({"summary":{"total":2},"prs":[{"state":"conflito"},{"state":"draft"}]}),
         );
+        db.ks("steward:error:o/large", &json!("fixture error"));
+        db.ks("steward:error:o/legacy", &json!({"code":"fixture"}));
         let a = std::sync::Arc::new(crate::app::App::new(
             db,
             std::env::temp_dir(),
@@ -5349,6 +5396,8 @@ mod t {
         assert_eq!(state["prs"].as_array().unwrap().len(), 40);
         assert_eq!(state["repos"][0]["total"], 112);
         assert_eq!(state["repos"][0]["states"]["revisao_pendente"], 18);
+        assert_eq!(state["repos"][0]["error"], "fixture error");
+        assert_eq!(state["repos"][1]["error"], json!({"code":"fixture"}));
     }
 
     #[test]
@@ -5382,6 +5431,7 @@ mod t {
             pa![],
         );
         db.ks("iscan:o/b", &json!({"at":123}));
+        db.run("insert into kv(k,v) values('iscan:o/empty','{')", pa![]);
         let a = std::sync::Arc::new(crate::app::App::new(
             db,
             std::env::temp_dir(),
@@ -5407,6 +5457,7 @@ mod t {
         assert_eq!(summary[1]["intake_ready"], false);
         assert_eq!(summary[1]["scan"], json!({"at":123}));
         assert_eq!(summary[2]["repo"], "o/empty");
+        assert_eq!(summary[2]["scan"], Value::Null);
         assert_eq!(summary[2]["open"], 0);
         assert_eq!(summary[2]["waiting"], 0);
         assert!(rows
