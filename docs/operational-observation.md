@@ -41,6 +41,11 @@ python3 quality/operational_run.py \
 ```
 
 O token local existente é pedido no terminal sem eco. A duração é fixa: 86400 segundos.
+Use um diretório privado em Linux, num sistema de ficheiros que suporte ligações
+físicas e sincronização de diretórios. A publicação recusa nomes finais ou
+temporários já ocupados. Se falhar, preserve a pasta para diagnóstico e escolha
+outra para a próxima recolha. Não modifique ficheiros durante a operação.
+
 O diretório de saída tem de ser novo; contém apenas `samples.jsonl` sanitizado e, se
 a leitura e análise terminarem, `report.json` com hash SHA-256, referência assinada
 esperada, métricas e verificações de cobertura. Uma interrupção conserva amostras
@@ -67,6 +72,12 @@ verificações de cobertura; rejeita divergências e identidade inesperada. Exit
 0: cobertura reproduzida; 1: cobertura insuficiente; 2: evidência inválida.
 Não autentica retroativamente os samples nem prova que o relatório não foi
 fabricado integralmente; o manifesto autentica a referência do executável.
+
+Para exigir estabilidade nas observações, acrescente `--require-stable-observation`.
+O código 0 passa a exigir também todas as verificações de `observed_stability`,
+incluindo progressão do relógio da origem, versão esperada, geração única e
+contadores comparáveis. O código 1 inclui falhas destes critérios. A estabilidade
+das amostras não demonstra funcionamento contínuo entre leituras.
 
 Opcionalmente, acrescentar `--phase-snapshot /caminho/backup.sqlite` (cópia
 SQLite autónoma e descartável, criada pelo operador, nunca o DB em produção).

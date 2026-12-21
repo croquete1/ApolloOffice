@@ -28,31 +28,27 @@ class EvidenceReader(DigestReader):
 
     def __init__(self, stream):
         super().__init__(stream)
+        self.timings = 0
         self.unknown_clocks = 0
         self.low = self.high = None
 
-    def readline(self, limit):
-        raw = super().readline(limit)
-        if not raw:
-            return raw
-        item = loads(raw)
-        if not isinstance(item, dict):
-            raise ValueError("invalid sample")
-        observed = item.get("observed_epoch_ms")
-        completed = item.get("completed_elapsed_s")
+    def observe_timing(self, observed, completed):
+        """Use the exact decoded fields already checked by the summarizer."""
+        self.timings += 1
         if (not epoch(observed) or type(completed) not in (int, float)
                 or not 0 <= completed <= 1e15):
             self.unknown_clocks += 1
-            return raw
+            return
         anchor = observed - round(completed * 1000)
         if not epoch(anchor):
             self.unknown_clocks += 1
-            return raw
+            return
         self.low = anchor if self.low is None else min(self.low, anchor)
         self.high = anchor if self.high is None else max(self.high, anchor)
-        return raw
 
     def window(self, complete):
+        if self.timings != self.rows:
+            raise ValueError("incomplete sample timing observations")
         spread = None if self.low is None else self.high - self.low
         # These are observed wall/monotonic offsets, not an attested clock.
         # Intersect the estimated 24h windows instead of extrapolating beyond
@@ -151,7 +147,8 @@ def verify(directory, commit, digest, *, snapshot=None, expected_version=None):
         raise ValueError("invalid report timing")
     with regular_file(directory / "samples.jsonl", MAX_LINE * MAX_ROWS) as stream:
         reader = EvidenceReader(stream)
-        summary = summarize(reader, interval, DURATION, expected_commit=commit, expected_digest=digest)
+        summary = summarize(reader, interval, DURATION, expected_commit=commit,
+                            expected_digest=digest, observe_timing=reader.observe_timing)
         raw_digest = reader.hexdigest()
     if report["samples_sha256"] != raw_digest:
         raise ValueError("sample digest mismatch")
