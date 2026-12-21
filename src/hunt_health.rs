@@ -145,12 +145,8 @@ fn snapshot_status(
     repo: &str,
     values: Option<&std::collections::HashMap<String, Value>>,
 ) -> Value {
-    let unavailable = || {
-        json!({"blocked":true,"failures":null,"until":null,"stage":"state_unavailable","exit_code":null})
-    };
-    let storage_failed = || {
-        json!({"blocked":true,"failures":null,"until":null,"stage":"storage_write_failed","exit_code":null})
-    };
+    let unavailable = || json!({"blocked":true,"failures":null,"until":null,"stage":"state_unavailable","exit_code":null});
+    let storage_failed = || json!({"blocked":true,"failures":null,"until":null,"stage":"storage_write_failed","exit_code":null});
     if a.hunt_storage_holds.lock().unwrap().contains(repo) {
         return storage_failed();
     }
