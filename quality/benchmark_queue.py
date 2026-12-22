@@ -23,6 +23,7 @@ from operational_sample import validate_response_framing
 
 PATHS = ("/api/queue", "/api/state")
 COST_PATH = "/api/cost"
+SCOUT_INTAKE_AVAILABLE = "Sem tarefa atribuída; entrada de trabalho disponível para avaliação"
 DAY = 86_400_000
 TOKEN = "fixture-performance-owner"
 ROLES = ("scout", "guard", "vet", "watcher", "hunter", "repro",
@@ -90,13 +91,26 @@ def seed_state_repositories(db, at):
     )
 
 
-def semantic_queue(path, payload, expected):
+def semantic_queue(path, payload, expected, *, active_intake=False):
     if path == "/api/state":
         ops = payload["ops"]
         if ops["waiting"] != expected or ops["paused"] is not False:
             raise ValueError("state did not evaluate the expected queue")
+        if active_intake:
+            workers = payload.get("w")
+            scout = workers.get("scout") if isinstance(workers, dict) else None
+            reason = scout.get("idle_reason") if isinstance(scout, dict) else None
+            if reason != SCOUT_INTAKE_AVAILABLE:
+                raise ValueError(f"state did not exercise active Scout intake: {reason!r}")
         queue = ops["queue_diagnostics"]
         hosts = payload.get("diag", {}).get("hosts")
+        local_hosts = [host for host in hosts if isinstance(host, dict)
+                       and host.get("id") == "local"] if isinstance(hosts, list) else []
+        if active_intake:
+            if len(local_hosts) != 1 or local_hosts[0].get("on") is not True:
+                raise ValueError("state local intake host changed")
+        elif len(local_hosts) > 1 or any(host.get("on") is not False for host in local_hosts):
+            raise ValueError("state local intake host changed")
         expected_hosts = expected_host_setup()
         fixture_hosts = [host for host in hosts if isinstance(host, dict)
                          and isinstance(host.get("id"), str)
@@ -187,11 +201,17 @@ def memory_kib(pid):
     return {"rss_kib": fields["VmRSS"], "peak_rss_kib": fields["VmHWM"]}
 
 
-def seed(db, jobs, history, cost_rows, repos, day, at, *, admission_history=False):
+def seed(db, jobs, history, cost_rows, repos, day, at, *, admission_history=False,
+         active_intake=False):
     db.execute("insert into ses(id,exp) values(?,?)", (TOKEN, at + 3_600_000))
     db.execute("insert into kv(k,v) values('hold',?) on conflict(k) do update set v=excluded.v",
-               (json.dumps(dict.fromkeys(ROLES, True)),))
+               (json.dumps(expected_worker_holds(active_intake=active_intake)),))
     db.execute("update hs set on_=0")
+    if active_intake:
+        db.execute(
+            "insert into hs(id,ln,on_) values('local',1,1) "
+            "on conflict(id) do update set ln=excluded.ln,on_=excluded.on_"
+        )
     host_setup = expected_host_setup()
     db.executemany("insert into hs(id,on_) values(?,0)",
                    ((host,) for host, _ in host_setup))
@@ -508,33 +528,47 @@ def ledger_fingerprint(db, *, seeded_fields_only=False, include_cost=False, admi
     return fingerprint.hexdigest()
 
 
-def fixture_controls(db, groups):
+def expected_worker_holds(*, active_intake=False):
+    return {role: not active_intake or role != "scout" for role in ROLES}
+
+
+def fixture_controls(db, groups, *, active_intake=False):
     row = db.execute("select v from kv where k='hold'").fetchone()
     holds = loads(row[0]) if row is not None else None
+    expected_holds = expected_worker_holds(active_intake=active_intake)
     if (not isinstance(holds, dict) or set(holds) != set(ROLES)
-            or any(value is not True for value in holds.values())):
+            or any(type(holds[role]) is not bool or holds[role] is not expected
+                   for role, expected in expected_holds.items())):
         raise RuntimeError("fixture worker holds changed")
-    if db.execute("select count(*) from hs where on_ is null or on_!=0").fetchone() != (0,):
-        raise RuntimeError("fixture host enabled")
+    local_hosts = db.execute("select on_ from hs where id='local'").fetchall()
+    if active_intake and local_hosts != [(1,)]:
+        raise RuntimeError("fixture local intake host state changed")
+    if not active_intake and any(row[0] is None or row[0] != 0 for row in local_hosts):
+        raise RuntimeError("fixture local intake host state changed")
+    if db.execute(
+            "select count(*) from hs where id<>'local' and (on_ is null or on_!=0)"
+    ).fetchone() != (0,):
+        raise RuntimeError("fixture non-local host enabled")
     enabled = [row[0] for row in db.execute("select full from rp where on_=1 order by full")]
     if enabled != sorted([*groups, *expected_state_repositories()]):
         raise RuntimeError("fixture enabled repositories changed")
 
 
-def check_live_holds(payload):
+def check_live_holds(payload, *, active_intake=False):
     workers = payload.get("w")
+    expected_holds = expected_worker_holds(active_intake=active_intake)
     if not isinstance(workers, dict) or any(
             not isinstance(workers.get(role), dict)
-            or workers[role].get("hold") is not True
+            or workers[role].get("hold") is not expected
             or "job" not in workers[role] or workers[role]["job"] is not None
-            for role in ROLES):
+            for role, expected in expected_holds.items()):
         raise RuntimeError("fixture live worker holds or admissions changed")
 
 
 def write_fixture_gh(root):
     fake = root / "gh"
-    # Permit the two read-only startup probes with their actual argument
-    # shapes. Record every other invocation without retaining its arguments.
+    # Permit read-only startup probes and empty Scout inventories for fixture
+    # repositories. Record every other invocation without retaining its arguments.
     fake.write_text(
         "#!/bin/sh\n"
         "if [ \"$#\" -eq 2 ] && [ \"$1\" = api ] && [ \"$2\" = user ]; then\n"
@@ -542,6 +576,14 @@ def write_fixture_gh(root):
         "elif [ \"$#\" -eq 4 ] && [ \"$1\" = api ] && [ \"$2\" = rate_limit ] "
         "&& [ \"$3\" = --jq ] && [ \"$4\" = .rate.remaining ]; then\n"
         "  echo 5000\n"
+        "elif [ \"$#\" -eq 5 ] && [ \"$1\" = api ] && [ \"$2\" = --paginate ] "
+        "&& [ \"$3\" = -H ] && [ \"$4\" = 'Accept: application/vnd.github+json' ]; then\n"
+        "  case \"$5\" in\n"
+        "    repos/fixture/state-*/issues\\?state=open\\&sort=created\\&direction=asc\\&per_page=100|"
+        "repos/fixture/dashboard-*/issues\\?state=open\\&sort=created\\&direction=asc\\&per_page=100)\n"
+        "      echo '[]' ;;\n"
+        "    *) printf '%s\\n' unexpected >> \"$0.unexpected\"; exit 99 ;;\n"
+        "  esac\n"
         "else\n"
         "  printf '%s\\n' unexpected >> \"$0.unexpected\"\n"
         "  exit 99\n"
@@ -553,7 +595,7 @@ def write_fixture_gh(root):
 
 def run_fixture(source, *, jobs, history, cost_rows, repos, samples, day, at,
                 include_cost=False, dashboard_rows=0, websocket_measure=None,
-                admission_history=False):
+                admission_history=False, active_intake=False):
     paths = (*PATHS, COST_PATH) if include_cost else PATHS
     expected_costs = expected_cost_history(history, cost_rows) if include_cost else None
     breakdown = expected_cost_breakdown(history, cost_rows, repos) if include_cost else None
@@ -564,9 +606,9 @@ def run_fixture(source, *, jobs, history, cost_rows, repos, samples, day, at,
     def semantic(path, payload):
         if path == COST_PATH:
             return semantic_cost(payload, jobs, expected_costs, breakdown)
-        signature = semantic_queue(path, payload, jobs)
+        signature = semantic_queue(path, payload, jobs, active_intake=active_intake)
         if path == "/api/state":
-            check_live_holds(payload)
+            check_live_holds(payload, active_intake=active_intake)
             if expected_dash is not None:
                 signature = hashlib.sha256((signature + semantic_dashboard(payload, expected_dash)).encode()).hexdigest()
         return signature
@@ -590,13 +632,13 @@ def run_fixture(source, *, jobs, history, cost_rows, repos, samples, day, at,
                        env=env, cwd=root, check=True, capture_output=True, timeout=30)
         with closing(db_connection(root)) as db, db:
             seed(db, jobs, history, cost_rows, repos, day, at,
-                 admission_history=admission_history)
+                 admission_history=admission_history, active_intake=active_intake)
             if admission_history:
                 seed_admission_history(db, jobs, history, at)
             if include_cost:
                 seed_cost_history(db, jobs, history, repos, at)
             seed_dashboard(db, groups, at)
-            fixture_controls(db, groups)
+            fixture_controls(db, groups, active_intake=active_intake)
             before_ledger = ledger_fingerprint(db, include_cost=include_cost,
                                                admission_history=admission_history)
             seed_hash = ledger_fingerprint(db, seeded_fields_only=True, include_cost=include_cost,
@@ -609,7 +651,12 @@ def run_fixture(source, *, jobs, history, cost_rows, repos, samples, day, at,
         observations = {path: {"wall_ms": [], "process_cpu_ms": [], "body_bytes": []}
                         for path in paths}
         fingerprints = {}
-        with running(binary, root, env, port=port) as process:
+        server_env = {**env}
+        if active_intake:
+            # The idle diagnostic uses SQLite only. Keep the Scout worker from
+            # mutating its issue-scan ledger while the benchmark samples state.
+            server_env["APOLLO_OFFICE_GH"] = "/bin/false"
+        with running(binary, root, server_env, port=port) as process:
             deadline = time.monotonic() + 45
             while True:
                 if process.poll() is not None or time.monotonic() >= deadline:
@@ -619,8 +666,29 @@ def run_fixture(source, *, jobs, history, cost_rows, repos, samples, day, at,
                     break
                 except OSError:
                     time.sleep(0.1)
-            # Warm both paths before timing, and establish semantic evidence.
+            # Let Scout settle after the disabled-provider startup probe.
+            # Idle intake diagnostics remain read-only and use the seeded SQLite data.
+            if active_intake:
+                deadline = time.monotonic() + 30
+                while True:
+                    if process.poll() is not None:
+                        raise RuntimeError("benchmark daemon exited during Scout warmup")
+                    payload, _, _ = request(port, "/api/state")
+                    workers = payload.get("w")
+                    scout = workers.get("scout") if isinstance(workers, dict) else None
+                    reason = scout.get("idle_reason") if isinstance(scout, dict) else None
+                    if reason == SCOUT_INTAKE_AVAILABLE:
+                        fingerprints["/api/state"] = semantic("/api/state", payload)
+                        break
+                    if time.monotonic() >= deadline:
+                        raise RuntimeError(
+                            f"active Scout intake did not settle: {reason!r}"
+                        )
+                    time.sleep(0.1)
+            # Warm each remaining path before timing, and establish semantic evidence.
             for path in paths:
+                if active_intake and path == "/api/state":
+                    continue
                 payload, _, _ = request(port, path)
                 fingerprints[path] = semantic(path, payload)
             for i in range(samples):
@@ -642,7 +710,7 @@ def run_fixture(source, *, jobs, history, cost_rows, repos, samples, day, at,
         if datetime.now(timezone.utc).date().isoformat() != day:
             raise RuntimeError("benchmark crossed UTC midnight")
         with closing(db_connection(root)) as db:
-            fixture_controls(db, groups)
+            fixture_controls(db, groups, active_intake=active_intake)
             counts = dict(db.execute("select st,count(*) from jobs group by st"))
             expected = {"ready": jobs, **({"done": history} if history else {})}
             if counts != expected or db.execute("select count(*) from cost").fetchone() != (cost_rows,):
@@ -740,7 +808,7 @@ def compare(runs, paths=PATHS, *, samples=None, rounds=None):
 
 def benchmark(candidate, baseline=None, *, jobs=500, history=10000, cost_rows=20000,
               repos=20, samples=7, rounds=2, include_cost=False, dashboard_rows=0,
-              admission_history=False):
+              admission_history=False, active_intake=False):
     max_jobs = 20000 if admission_history else 2000
     if not (1 <= repos <= jobs <= max_jobs and 0 <= history <= 50000
             and 0 <= cost_rows <= 100000 and 3 <= samples <= 20 and 1 <= rounds <= 5
@@ -765,7 +833,8 @@ def benchmark(candidate, baseline=None, *, jobs=500, history=10000, cost_rows=20
                                           cost_rows=cost_rows, repos=repos, samples=samples,
                                           day=day, at=at, include_cost=include_cost,
                                           dashboard_rows=dashboard_rows,
-                                          admission_history=admission_history))
+                                          admission_history=admission_history,
+                                          active_intake=active_intake))
     return {"fixture": {"jobs": jobs, "history": history, "cost_rows": cost_rows,
                         "repos": repos, "samples_per_endpoint": samples, "rounds": rounds,
                         "include_cost": include_cost, "dashboard_rows_per_inventory": dashboard_rows,
@@ -790,6 +859,8 @@ def main():
                         help="also seed this many issues and Steward PRs in enabled repositories")
     parser.add_argument("--admission-history", action="store_true",
                         help="seed scheduling rows and retained admissions; queue-only dense workload")
+    parser.add_argument("--active-intake", action="store_true",
+                        help="enable the local host and exercise Scout's idle intake path")
     args = vars(parser.parse_args())
     args["candidate"] = args["candidate"].resolve(strict=True)
     if args["baseline"] is not None:

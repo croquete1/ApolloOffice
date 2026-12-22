@@ -14,8 +14,9 @@ from contextlib import closing
 from benchmark_queue import (
     DAY, PATHS, ROLES, benchmark, check_live_holds, compare, cpu_ticks, dashboard_fixture,
     COST_BREAKDOWN_KEYS, dashboard_ledger, expected_cost_breakdown, expected_cost_history,
-    expected_dashboard, expected_host_setup, expected_state_repositories, fixture_controls,
-    ledger_fingerprint, request, seed_admission_history, seed_cost_history, seed_dashboard, semantic_cost,
+    expected_dashboard, expected_host_setup, expected_state_repositories, expected_worker_holds,
+    fixture_controls, ledger_fingerprint, request, seed_admission_history, seed_cost_history,
+    seed_dashboard, semantic_cost,
     semantic_dashboard, semantic_queue, summarize, validate_cost_breakdown, write_fixture_gh,
 )
 
@@ -129,6 +130,9 @@ class QueueBenchmarkTests(unittest.TestCase):
         queue["jobs"][0]["id"] = 2
         self.assertNotEqual(semantic_queue("/api/queue", queue, 1), first)
         state = {
+            "w": {"scout": {
+                "idle_reason": "Sem tarefa atribuída; entrada de trabalho disponível para avaliação",
+            }},
             "ops": {
                 "waiting": 1, "paused": False,
                 "blocked_hunts": [
@@ -144,18 +148,22 @@ class QueueBenchmarkTests(unittest.TestCase):
                 "queue_diagnostics": queue,
             },
             "diag": {
-                "hosts": [{"id": host, "setup_pending": pending}
-                          for host, pending in expected_host_setup()]
+                "hosts": [{"id": "local", "on": True},
+                          *({"id": host, "setup_pending": pending}
+                            for host, pending in expected_host_setup())]
             },
         }
-        first_state = semantic_queue("/api/state", state, 1)
-        state["diag"]["hosts"][0]["setup_pending"] = False
+        first_state = semantic_queue("/api/state", state, 1, active_intake=True)
+        inactive_state = copy.deepcopy(state)
+        inactive_state["diag"]["hosts"].pop(0)
+        self.assertTrue(semantic_queue("/api/state", inactive_state, 1))
+        state["diag"]["hosts"][1]["setup_pending"] = False
         with self.assertRaises(ValueError):
-            semantic_queue("/api/state", state, 1)
-        state["diag"]["hosts"][0]["setup_pending"] = True
+            semantic_queue("/api/state", state, 1, active_intake=True)
+        state["diag"]["hosts"][1]["setup_pending"] = True
         state["ops"]["paused"] = True
         with self.assertRaises(ValueError):
-            semantic_queue("/api/state", state, 1)
+            semantic_queue("/api/state", state, 1, active_intake=True)
         self.assertTrue(first_state)
 
     def test_ledger_fingerprint_detects_changes_without_count_changes(self):
@@ -409,27 +417,32 @@ class QueueBenchmarkTests(unittest.TestCase):
             benchmark(None, history=10, cost_rows=9, include_cost=True)
 
     def test_fixture_controls_reject_live_and_durable_admission_changes(self):
-        live = {"w": {role: {"hold": True, "job": None} for role in ROLES}}
-        check_live_holds(live)
+        expected_holds = expected_worker_holds(active_intake=True)
+        live = {"w": {role: {"hold": expected_holds[role], "job": None} for role in ROLES}}
+        check_live_holds(live, active_intake=True)
         for role in ROLES:
-            for field, value in (("hold", False), ("hold", 1), ("job", 1)):
+            for field, value in (
+                    ("hold", not expected_holds[role]),
+                    ("hold", int(expected_holds[role])),
+                    ("job", 1)):
                 bad = copy.deepcopy(live)
                 bad["w"][role][field] = value
                 with self.assertRaises(RuntimeError):
-                    check_live_holds(bad)
+                    check_live_holds(bad, active_intake=True)
             bad = copy.deepcopy(live)
             del bad["w"][role]["job"]
             with self.assertRaises(RuntimeError):
-                check_live_holds(bad)
+                check_live_holds(bad, active_intake=True)
         with closing(sqlite3.connect(":memory:")) as db:
             db.executescript("create table kv(k text primary key,v text);"
-                             "create table hs(on_ int); create table rp(full text,on_ int);"
-                             "insert into hs values(0);"
+                             "create table hs(id text primary key,on_ int);"
+                             "create table rp(full text,on_ int);"
+                             "insert into hs values('local',1),('fixture/host-000',0);"
                              "insert into rp values('disabled',0),('enabled',1);")
             db.executemany("insert into rp values(?,1)",
                            ((repo,) for repo in expected_state_repositories()))
-            db.execute("insert into kv values('hold',?)", (json.dumps(dict.fromkeys(ROLES, True)),))
-            fixture_controls(db, {"enabled": []})
+            db.execute("insert into kv values('hold',?)", (json.dumps(expected_holds),))
+            fixture_controls(db, {"enabled": []}, active_intake=True)
             for sql in ("delete from kv",
                         "update kv set v=json_set(v,'$.scout',1) where k='hold'",
                         "update hs set on_=1", "update hs set on_=null",
@@ -438,27 +451,55 @@ class QueueBenchmarkTests(unittest.TestCase):
                 db.execute("savepoint mutation")
                 db.execute(sql)
                 with self.assertRaises(RuntimeError):
-                    fixture_controls(db, {"enabled": []})
+                    fixture_controls(db, {"enabled": []}, active_intake=True)
                 db.execute("rollback to mutation")
                 db.execute("release mutation")
+            fixture_controls(db, {"enabled": []}, active_intake=True)
+            db.execute("savepoint missing_local")
+            db.execute("delete from hs where id='local'")
+            with self.assertRaises(RuntimeError):
+                fixture_controls(db, {"enabled": []}, active_intake=True)
+            db.execute("rollback to missing_local")
+            db.execute("release missing_local")
+            db.execute("update hs set on_=0 where id='local'")
+            db.execute("update kv set v=? where k='hold'",
+                       (json.dumps(expected_worker_holds()),))
+            fixture_controls(db, {"enabled": []})
+            db.execute("delete from hs where id='local'")
             fixture_controls(db, {"enabled": []})
 
     @unittest.skipUnless(os.name == "posix" and Path("/bin/sh").is_file(), "POSIX benchmark harness")
-    def test_fixture_gh_allows_only_read_only_probes_and_records_other_calls(self):
+    def test_fixture_gh_allows_read_only_fixture_scans_and_records_other_calls(self):
         with tempfile.TemporaryDirectory() as directory:
             fake = write_fixture_gh(Path(directory))
-            for args, expected in ((["api", "user"], '{"login":"tester","id":1}'),
-                                   (["api", "rate_limit", "--jq", ".rate.remaining"], "5000")):
+            read_only_calls = (
+                (["api", "user"], '{"login":"tester","id":1}'),
+                (["api", "rate_limit", "--jq", ".rate.remaining"], "5000"),
+                (["api", "--paginate", "-H", "Accept: application/vnd.github+json",
+                  "repos/fixture/state-000/issues?state=open&sort=created&direction=asc&per_page=100"],
+                 "[]"),
+                (["api", "--paginate", "-H", "Accept: application/vnd.github+json",
+                  "repos/fixture/dashboard-0000/issues?state=open&sort=created&direction=asc&per_page=100"],
+                 "[]"),
+            )
+            for args, expected in read_only_calls:
                 result = subprocess.run([str(fake), *args], capture_output=True, text=True, check=True)
                 self.assertEqual(result.stdout.strip(), expected)
             marker = fake.with_suffix(".unexpected")
             self.assertFalse(marker.exists())
-            for args in (["api", "user", "--method", "POST"],
-                         ["api", "rate_limit", "--jq", "unexpected"],
-                         ["pr", "merge", "private"], ["api", "user", "--paginate"]):
+            invalid_calls = (
+                ["api", "user", "--method", "POST"],
+                ["api", "rate_limit", "--jq", "unexpected"],
+                ["pr", "merge", "private"],
+                ["api", "user", "--paginate"],
+                ["api", "--paginate", "-H", "Accept: application/vnd.github+json",
+                 "repos/external/private/issues?state=open&sort=created&direction=asc&per_page=100"],
+                ["api", "--method", "POST", "repos/fixture/state-000/issues"],
+            )
+            for args in invalid_calls:
                 result = subprocess.run([str(fake), *args], capture_output=True, text=True)
                 self.assertEqual(result.returncode, 99)
-            self.assertEqual(marker.read_text().splitlines(), ["unexpected"] * 4)
+            self.assertEqual(marker.read_text().splitlines(), ["unexpected"] * len(invalid_calls))
 
     def test_state_repository_fixture_is_bounded_and_semantically_checked(self):
         names = expected_state_repositories()
@@ -466,6 +507,9 @@ class QueueBenchmarkTests(unittest.TestCase):
         self.assertEqual(names[0], "fixture/state-000")
         self.assertEqual(names[-1], "fixture/state-127")
         payload = {
+            "w": {"scout": {
+                "idle_reason": "Sem tarefa atribuída; entrada de trabalho disponível para avaliação",
+            }},
             "ops": {
                 "waiting": 1,
                 "paused": False,
@@ -485,14 +529,15 @@ class QueueBenchmarkTests(unittest.TestCase):
                 },
             },
             "diag": {"hosts": [
-                {"id": host, "setup_pending": pending}
-                for host, pending in expected_host_setup()
+                {"id": "local", "on": True},
+                *({"id": host, "setup_pending": pending}
+                  for host, pending in expected_host_setup()),
             ]},
         }
-        semantic_queue("/api/state", payload, 1)
+        semantic_queue("/api/state", payload, 1, active_intake=True)
         payload["ops"]["blocked_hunts"].pop()
         with self.assertRaises(ValueError):
-            semantic_queue("/api/state", payload, 1)
+            semantic_queue("/api/state", payload, 1, active_intake=True)
 
     def test_dashboard_fixture_exercises_full_counts_and_bounded_previews(self):
         for rows, repos in ((1, 1), (39, 2), (40, 3), (41, 3), (79, 2),

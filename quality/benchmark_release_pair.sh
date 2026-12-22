@@ -82,12 +82,12 @@ run_pair() {
   local scenario="$1"
   shift
   local script="$root/quality/benchmark_queue.py"
-  local options=(--samples 7 --rounds 2 --include-cost)
+  local options=(--samples 7 --rounds 2 --include-cost --active-intake)
   if [[ "$scenario" == websocket ]]; then
     script="$root/quality/benchmark_websocket.py"
     options=(--rounds 2 --updates 3)
   elif [[ "$scenario" == dense_queue ]]; then
-    options=(--samples 5 --rounds 2 --admission-history)
+    options=(--samples 5 --rounds 2 --admission-history --active-intake)
   fi
   # Check both executables before and after each independently isolated case.
   verify_binaries

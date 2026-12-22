@@ -1410,7 +1410,11 @@ const WORK_CLASS_SQL: &str = r#"case
 
 // Explain a lack of new intake even when there are no ready jobs. This is
 // an observation, never permission to start a provider or clear a CI hold.
-fn idle_intake_reason(a: &Ax, scout: bool) -> rusqlite::Result<&'static str> {
+fn idle_intake_reason(
+    a: &Ax,
+    scout: bool,
+    blocked_hunts: &std::collections::HashSet<&str>,
+) -> rusqlite::Result<&'static str> {
     let sql = if scout {
         "select full from rp where on_=1 and iss=1 and trim(ci)<>''"
     } else {
@@ -1429,11 +1433,13 @@ fn idle_intake_reason(a: &Ax, scout: bool) -> rusqlite::Result<&'static str> {
             .as_str()
             .filter(|repo| !repo.trim().is_empty())
             .ok_or(rusqlite::Error::InvalidQuery)?;
-        if crate::pipe::bl(a, repo)? == 0 {
+        let capacity = crate::pipe::fix_queue_capacity(a, repo, 4)?;
+        if capacity == 0 {
             no_capacity += 1;
             continue;
         }
-        if crate::pipe::fix_queue_room(a, repo, 4, crate::pipe::FixQueueScope::VetOrReady)? == 0 {
+        let queued = crate::pipe::qn(a, repo, crate::pipe::FixQueueScope::VetOrReady)?;
+        if capacity.saturating_sub(queued).max(0) == 0 {
             full += 1;
             continue;
         }
@@ -1446,7 +1452,7 @@ fn idle_intake_reason(a: &Ax, scout: bool) -> rusqlite::Result<&'static str> {
                 cooling += 1;
                 continue;
             }
-        } else if crate::hunt_health::blocked(a, repo) {
+        } else if blocked_hunts.contains(repo) {
             breaker += 1;
             continue;
         }
@@ -1467,6 +1473,44 @@ fn idle_intake_reason(a: &Ax, scout: bool) -> rusqlite::Result<&'static str> {
 
 #[cfg(test)]
 #[test]
+fn idle_hunter_intake_reuses_the_state_health_snapshot() {
+    let db = crate::db::Db::mem();
+    db.run("insert into hs(id,ln,dk,on_) values('local',1,0,1)", pa![]);
+    db.run(
+        "insert into rp(full,ci,on_,hunt) values('o/idle-snapshot','true',1,1)",
+        pa![],
+    );
+    let dir = std::env::temp_dir().join(format!("apollo-idle-snapshot-{}", now()));
+    let a = std::sync::Arc::new(crate::app::App::new(db, dir, 1, "x".into()));
+    let until = now().saturating_add(60_000);
+    a.db.ks(
+        "hunt-fail:o/idle-snapshot",
+        &json!({"failures":3,"until":until,"stage":"fixture","exit_code":17}),
+    );
+
+    let snapshot = crate::hunt_health::blocked_repos(&a);
+    let blocked_hunts: std::collections::HashSet<&str> = snapshot
+        .iter()
+        .filter_map(|row| row["repo"].as_str())
+        .collect();
+    assert!(blocked_hunts.contains("o/idle-snapshot"));
+
+    // The full response already observed this hold. Reusing the snapshot keeps
+    // both diagnostics consistent and avoids a second health query.
+    a.db.kd("hunt-fail:o/idle-snapshot");
+    assert_eq!(
+        idle_intake_reason(&a, false, &blocked_hunts).unwrap(),
+        "Hunter em espera por recuperação das pesquisas"
+    );
+    let no_blocked_hunts = std::collections::HashSet::new();
+    assert_eq!(
+        idle_intake_reason(&a, false, &no_blocked_hunts).unwrap(),
+        "Sem tarefa atribuída; entrada de trabalho disponível para avaliação"
+    );
+}
+
+#[cfg(test)]
+#[test]
 fn idle_intake_reports_ci_holds_even_with_empty_queue() {
     let db = crate::db::Db::mem();
     db.run("insert into hs(id,ln,dk,on_) values('local',1,0,1)", pa![]);
@@ -1481,21 +1525,22 @@ fn idle_intake_reports_ci_holds_even_with_empty_queue() {
         "x".into(),
     ));
     a.db.ks("cired:o/r", &json!({"sha":"a".repeat(40)}));
+    let blocked_hunts = std::collections::HashSet::new();
     for scout in [true, false] {
         assert_eq!(
-            idle_intake_reason(&a, scout).unwrap(),
+            idle_intake_reason(&a, scout, &blocked_hunts).unwrap(),
             "Entrada bloqueada: CI ou capacidade dos hosts"
         );
     }
     assert_eq!(a.db.n("select count(*) from jobs", pa![]), 0);
     a.db.kd("cired:o/r");
     assert_eq!(
-        idle_intake_reason(&a, true).unwrap(),
+        idle_intake_reason(&a, true, &blocked_hunts).unwrap(),
         "Sem tarefa atribuída; entrada de trabalho disponível para avaliação"
     );
     a.db.run("update rp set iss=0", pa![]);
     assert_eq!(
-        idle_intake_reason(&a, true).unwrap(),
+        idle_intake_reason(&a, true, &blocked_hunts).unwrap(),
         "Nenhum repositório ativo com entrada e CI configurados"
     );
 }
@@ -1693,6 +1738,10 @@ fn state(a: &Ax) -> Value {
     );
     let paused = o["man"] == true || o["pause"].as_str().is_some_and(|reason| !reason.is_empty());
     let blocked_hunts = crate::hunt_health::blocked_repos(a);
+    let blocked_hunt_repos: std::collections::HashSet<&str> = blocked_hunts
+        .iter()
+        .filter_map(|row| row["repo"].as_str())
+        .collect();
     // Diagnostics: a host may be ready or still running `ensure`; a repository
     // may have hunting or issue intake switched off. These were previously
     // invisible, leaving the office looking idle for no stated reason.
@@ -1798,7 +1847,8 @@ fn state(a: &Ax) -> Value {
         {
             idle_queue_reason(queue_summary.as_ref())
         } else if *role == "scout" || *role == "hunter" {
-            idle_intake_reason(a, *role == "scout").unwrap_or("Diagnóstico da entrada indisponível")
+            idle_intake_reason(a, *role == "scout", &blocked_hunt_repos)
+                .unwrap_or("Diagnóstico da entrada indisponível")
         } else {
             "Sem tarefa atribuída"
         };
