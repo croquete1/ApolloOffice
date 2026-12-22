@@ -147,6 +147,7 @@ fn hunter_cap_for_profile(profile: &str, configured: i64) -> i64 {
 }
 
 /// Reports observed capacity, not a promise that a task will pass every gate.
+#[cfg(test)]
 pub fn status(a: &App) -> Value {
     let hosts = crate::sh::hosts(a);
     status_with_hosts(a, &hosts)
