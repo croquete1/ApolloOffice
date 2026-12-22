@@ -168,6 +168,7 @@ impl HostCapacitySnapshot {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn status_with_hosts(
     a: &App,
     hosts: &[crate::sh::Ho],
