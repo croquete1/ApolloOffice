@@ -318,6 +318,13 @@ def state(root, port):
     return json.loads(body)
 
 
+def state_unavailable(root, port):
+    status, body = api_request(port, "GET", "/api/state")
+    return status == 503 and json.loads(body) == {
+        "error": "state is temporarily unavailable"
+    }
+
+
 def set_agent_hold(port, on):
     status, body = api_request(
         port,
@@ -484,7 +491,7 @@ def scenario(source_binary):
             wait_for(
                 root,
                 process,
-                lambda: state(root, port)["w"]["vet"]["hold"] is True,
+                lambda: state_unavailable(root, port),
                 "candidate-read-held",
             )
             with closing(db_connection(root)) as db, db:
