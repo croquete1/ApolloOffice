@@ -2,7 +2,7 @@
 
 **P4.8 — snapshot de capacidade por lote no /api/state (PR #676)**
 
-A capacidade diagnóstica estava a reler a lista completa de hosts e a confiança para cada repositório. Reutilizar o inventário de hosts e obter os níveis de confiança numa consulta JSON1 remove trabalho repetido do snapshot. O helper mantém os mesmos gates por host e repositório; a admissão continua no caminho `bl()`. A regressão compara os dois caminhos com trust misto, setup pendente e hold CI. Medir a latência p50/p95 e conferir os fingerprints no A/B incremental antes de afirmar melhoria. O CI e a medição autenticada em loopback estão pendentes; P4.3 real continua pendente por decisão do proprietário.
+A capacidade diagnóstica relia inventário de hosts e trust para cada repositório, e consultava setup e holds CI por host. O novo snapshot agrupa trust, setup e as linhas exatas dos marcadores CI, reutilizando a política e prova existentes por scope. A admissão continua no caminho `bl()`. A regressão compara o resultado individual e em lote com hosts de trust misto, setup pendente, hold CI global e repositório ausente. Medir p50/p95 e conferir fingerprints no A/B incremental antes de afirmar melhoria. O CI e a medição autenticada em loopback estão pendentes; P4.3 real continua pendente por decisão do proprietário.
 
 **P4.7 — limitar estados OAuth Google pendentes (PR #675; validada)**
 
