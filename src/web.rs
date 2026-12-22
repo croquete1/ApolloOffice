@@ -1462,10 +1462,7 @@ fn idle_intake_observations(
          group by input.repo
     "#;
     let rows = if scout {
-        a.db.try_all(
-            scout_sql,
-            pa![encoded, at.saturating_sub(14 * 86_400_000)],
-        )?
+        a.db.try_all(scout_sql, pa![encoded, at.saturating_sub(14 * 86_400_000)])?
     } else {
         a.db.try_all(hunter_sql, pa![encoded])?
     };
@@ -1505,10 +1502,8 @@ fn idle_intake_observations(
 }
 
 fn idle_intake_marker(raw: Option<&str>) -> rusqlite::Result<Option<Value>> {
-    raw.map(|value| {
-        serde_json::from_str(value).map_err(|_| rusqlite::Error::InvalidQuery)
-    })
-    .transpose()
+    raw.map(|value| serde_json::from_str(value).map_err(|_| rusqlite::Error::InvalidQuery))
+        .transpose()
 }
 
 // Explain a lack of new intake even when there are no ready jobs. This is
@@ -1549,7 +1544,9 @@ fn idle_intake_reason(
             no_capacity += 1;
             continue;
         }
-        let observation = observations.get(repo).ok_or(rusqlite::Error::InvalidQuery)?;
+        let observation = observations
+            .get(repo)
+            .ok_or(rusqlite::Error::InvalidQuery)?;
         if capacity.saturating_sub(observation.queued).max(0) == 0 {
             full += 1;
             continue;
@@ -1567,12 +1564,8 @@ fn idle_intake_reason(
                 continue;
             }
             let attempt = idle_intake_marker(observation.last_attempt.as_deref())?;
-            if crate::wk::scout_cooling(
-                crate::wk::SCOUT_ATTEMPT_INTERVAL,
-                attempt.as_ref(),
-                at,
-            )
-            .map_err(|_| rusqlite::Error::InvalidQuery)?
+            if crate::wk::scout_cooling(crate::wk::SCOUT_ATTEMPT_INTERVAL, attempt.as_ref(), at)
+                .map_err(|_| rusqlite::Error::InvalidQuery)?
             {
                 cooling += 1;
                 continue;
@@ -1650,12 +1643,7 @@ fn idle_intake_batches_queue_and_scout_history_reads() {
     );
     assert_eq!(
         batch.queued,
-        crate::pipe::qn(
-            &app,
-            "o/batch",
-            crate::pipe::FixQueueScope::VetOrReady
-        )
-        .unwrap()
+        crate::pipe::qn(&app, "o/batch", crate::pipe::FixQueueScope::VetOrReady).unwrap()
     );
 }
 
