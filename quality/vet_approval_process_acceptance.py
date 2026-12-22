@@ -533,6 +533,11 @@ def scenario(source_binary):
             with closing(db_connection(root)) as db, db:
                 db.execute("drop view jobs")
                 db.execute("alter table vet_fixture_jobs rename to jobs")
+                db.execute("update jobs set d='{}' where id=2")
+            assert state_unavailable(root, port)
+            with closing(db_connection(root)) as db, db:
+                db.execute("update jobs set title='Restored fixture' where id=4")
+            state(root, port)
             print(
                 "Vet process acceptance: failed candidate read was explicit and had no provider or job effects",
                 flush=True,
