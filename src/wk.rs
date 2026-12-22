@@ -661,7 +661,7 @@ fn scout_local_candidates(
     Ok(result)
 }
 
-const SCOUT_ATTEMPT_INTERVAL: i64 = 300_000;
+pub(crate) const SCOUT_ATTEMPT_INTERVAL: i64 = 300_000;
 
 fn scout_cadence_ready(a: &Ax, repo: &str, at: i64) -> Result<bool, String> {
     let interval = try_ivl(a, repo).map_err(|error| error.to_string())?;
@@ -1276,13 +1276,17 @@ pub fn try_ivl(a: &Ax, r: &str) -> rusqlite::Result<i64> {
         rusqlite::params![r, t],
         |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
-    Ok(if n >= 30 && k == 0 {
+    Ok(scout_interval_from_counts(n, k))
+}
+
+pub(crate) fn scout_interval_from_counts(n: i64, nonterminal: i64) -> i64 {
+    if n >= 30 && nonterminal == 0 {
         6 * 3_600_000
-    } else if n >= 30 && k * 20 < n {
+    } else if n >= 30 && nonterminal * 20 < n {
         3_600_000
     } else {
         0
-    })
+    }
 }
 
 pub async fn scout(a: Ax) {

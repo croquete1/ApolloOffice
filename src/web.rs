@@ -1408,6 +1408,105 @@ const WORK_CLASS_SQL: &str = r#"case
     else 'issue_bug' end
   else 'other' end"#;
 
+// One read supplies queue and cadence observations for every candidate repo.
+// Capacity remains a live per-repository policy check in the existing admission path.
+#[derive(Debug)]
+struct IdleIntakeObservation {
+    queued: i64,
+    recent_fix_jobs: i64,
+    recent_nonterminal_fix_jobs: i64,
+    last_scan: Option<String>,
+    last_attempt: Option<String>,
+}
+
+fn idle_intake_observations(
+    a: &Ax,
+    repos: &[String],
+    scout: bool,
+    at: i64,
+) -> rusqlite::Result<std::collections::HashMap<String, IdleIntakeObservation>> {
+    if repos.iter().any(|repo| repo.trim().is_empty())
+        || repos.iter().collect::<std::collections::HashSet<_>>().len() != repos.len()
+    {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
+    let encoded = serde_json::to_string(repos).map_err(|_| rusqlite::Error::InvalidQuery)?;
+    let scout_sql = r#"
+        with input(repo) as (
+            select distinct value from json_each(?1) where type='text'
+        )
+        select input.repo,
+               coalesce(sum(case when j.st in ('vet','ready') then 1 else 0 end),0) queued,
+               coalesce(sum(case when j.num>0 and j.t0>?2 then 1 else 0 end),0) recent_fix_jobs,
+               coalesce(sum(case when j.num>0 and j.t0>?2
+                                      and j.st not in ('drop','vet') then 1 else 0 end),0)
+                   recent_nonterminal_fix_jobs,
+               (select v from kv where k='sc:' || input.repo) last_scan,
+               (select v from kv where k='sc_attempt:' || input.repo) last_attempt
+          from input
+          left join jobs j on j.repo=input.repo and j.kind='fix'
+         group by input.repo
+    "#;
+    let hunter_sql = r#"
+        with input(repo) as (
+            select distinct value from json_each(?1) where type='text'
+        )
+        select input.repo,
+               coalesce(sum(case when j.st in ('vet','ready') then 1 else 0 end),0) queued,
+               0 recent_fix_jobs,
+               0 recent_nonterminal_fix_jobs,
+               null last_scan,
+               null last_attempt
+          from input
+          left join jobs j on j.repo=input.repo and j.kind='fix'
+         group by input.repo
+    "#;
+    let rows = a.db.try_all(
+        if scout { scout_sql } else { hunter_sql },
+        pa![encoded, at.saturating_sub(14 * 86_400_000)],
+    )?;
+    let mut observations = std::collections::HashMap::with_capacity(repos.len());
+    for row in rows {
+        let repo = row["repo"]
+            .as_str()
+            .filter(|repo| !repo.trim().is_empty())
+            .ok_or(rusqlite::Error::InvalidQuery)?
+            .to_string();
+        let count = |key: &str| {
+            row[key]
+                .as_i64()
+                .filter(|count| *count >= 0)
+                .ok_or(rusqlite::Error::InvalidQuery)
+        };
+        let raw_marker = |key: &str| match &row[key] {
+            Value::Null => Ok(None),
+            Value::String(raw) => Ok(Some(raw.clone())),
+            _ => Err(rusqlite::Error::InvalidQuery),
+        };
+        let observation = IdleIntakeObservation {
+            queued: count("queued")?,
+            recent_fix_jobs: count("recent_fix_jobs")?,
+            recent_nonterminal_fix_jobs: count("recent_nonterminal_fix_jobs")?,
+            last_scan: raw_marker("last_scan")?,
+            last_attempt: raw_marker("last_attempt")?,
+        };
+        if observations.insert(repo, observation).is_some() {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
+    }
+    if observations.len() != repos.len() {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
+    Ok(observations)
+}
+
+fn idle_intake_marker(raw: Option<&str>) -> rusqlite::Result<Option<Value>> {
+    raw.map(|value| {
+        serde_json::from_str(value).map_err(|_| rusqlite::Error::InvalidQuery)
+    })
+    .transpose()
+}
+
 // Explain a lack of new intake even when there are no ready jobs. This is
 // an observation, never permission to start a provider or clear a CI hold.
 fn idle_intake_reason(
@@ -1424,35 +1523,57 @@ fn idle_intake_reason(
     if repos.is_empty() {
         return Ok("Nenhum repositório ativo com entrada e CI configurados");
     }
+    let repo_names = repos
+        .iter()
+        .map(|row| {
+            row["full"]
+                .as_str()
+                .filter(|repo| !repo.trim().is_empty())
+                .map(str::to_owned)
+                .ok_or(rusqlite::Error::InvalidQuery)
+        })
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let at = now();
+    let observations = idle_intake_observations(a, &repo_names, scout, at)?;
     let mut no_capacity = 0;
     let mut full = 0;
     let mut cooling = 0;
     let mut breaker = 0;
-    for row in &repos {
-        let repo = row["full"]
-            .as_str()
-            .filter(|repo| !repo.trim().is_empty())
-            .ok_or(rusqlite::Error::InvalidQuery)?;
+    for repo in &repo_names {
         let capacity = crate::pipe::fix_queue_capacity(a, repo, 4)?;
         if capacity == 0 {
             no_capacity += 1;
             continue;
         }
-        let queued = crate::pipe::qn(a, repo, crate::pipe::FixQueueScope::VetOrReady)?;
-        if capacity.saturating_sub(queued).max(0) == 0 {
+        let observation = observations.get(repo).ok_or(rusqlite::Error::InvalidQuery)?;
+        if capacity.saturating_sub(observation.queued).max(0) == 0 {
             full += 1;
             continue;
         }
         if scout {
-            let interval = crate::wk::try_ivl(a, repo)?;
-            let last = a.db.try_kg(&format!("sc:{repo}"))?;
-            if crate::wk::scout_cooling(interval, last.as_ref(), now())
+            let interval = crate::wk::scout_interval_from_counts(
+                observation.recent_fix_jobs,
+                observation.recent_nonterminal_fix_jobs,
+            );
+            let last = idle_intake_marker(observation.last_scan.as_deref())?;
+            if crate::wk::scout_cooling(interval, last.as_ref(), at)
                 .map_err(|_| rusqlite::Error::InvalidQuery)?
             {
                 cooling += 1;
                 continue;
             }
-        } else if blocked_hunts.contains(repo) {
+            let attempt = idle_intake_marker(observation.last_attempt.as_deref())?;
+            if crate::wk::scout_cooling(
+                crate::wk::SCOUT_ATTEMPT_INTERVAL,
+                attempt.as_ref(),
+                at,
+            )
+            .map_err(|_| rusqlite::Error::InvalidQuery)?
+            {
+                cooling += 1;
+                continue;
+            }
+        } else if blocked_hunts.contains(repo.as_str()) {
             breaker += 1;
             continue;
         }
@@ -1469,6 +1590,103 @@ fn idle_intake_reason(
     } else {
         Ok("Entrada com bloqueios distintos; consultar diagnóstico dos repositórios")
     }
+}
+
+#[cfg(test)]
+#[test]
+fn idle_intake_batches_queue_and_scout_history_reads() {
+    let db = crate::db::Db::mem();
+    let at = now();
+    db.run(
+        "insert into rp(full,ci,on_,iss) values('o/batch','true',1,1),('o/empty','true',1,1)",
+        pa![],
+    );
+    for num in 1..=30 {
+        db.run(
+            "insert into jobs(repo,num,kind,st,t0,t1) values('o/batch',?,'fix','drop',?,?)",
+            pa![num, at - 1_000, at - 1_000],
+        );
+    }
+    db.run(
+        "insert into jobs(repo,num,kind,st,t0,t1) values
+         ('o/batch',31,'fix','ready',?,?),('o/batch',32,'fix','vet',?,?)",
+        pa![at - 1_000, at - 1_000, at - 1_000, at - 1_000],
+    );
+    db.ks("sc:o/batch", &json!(at - 2_000));
+    db.ks("sc_attempt:o/batch", &json!(at - 1_000));
+
+    let app = std::sync::Arc::new(crate::app::App::new(
+        db,
+        std::env::temp_dir(),
+        1,
+        "x".into(),
+    ));
+    let repos = vec!["o/batch".to_string(), "o/empty".to_string()];
+    let observations = idle_intake_observations(&app, &repos, true, at).unwrap();
+    let batch = observations.get("o/batch").unwrap();
+    assert_eq!(batch.queued, 2);
+    assert_eq!(batch.recent_fix_jobs, 32);
+    assert_eq!(batch.recent_nonterminal_fix_jobs, 1);
+    let last_scan = json!(at - 2_000).to_string();
+    let last_attempt = json!(at - 1_000).to_string();
+    assert_eq!(batch.last_scan.as_deref(), Some(last_scan.as_str()));
+    assert_eq!(batch.last_attempt.as_deref(), Some(last_attempt.as_str()));
+    let empty = observations.get("o/empty").unwrap();
+    assert_eq!(empty.queued, 0);
+    assert_eq!(
+        crate::wk::scout_interval_from_counts(
+            batch.recent_fix_jobs,
+            batch.recent_nonterminal_fix_jobs
+        ),
+        crate::wk::try_ivl(&app, "o/batch").unwrap()
+    );
+    assert_eq!(
+        batch.queued,
+        crate::pipe::qn(
+            &app,
+            "o/batch",
+            crate::pipe::FixQueueScope::VetOrReady
+        )
+        .unwrap()
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn idle_intake_reports_scout_attempt_cooldown() {
+    let db = crate::db::Db::mem();
+    db.run("insert into hs(id,ln,dk,on_) values('local',1,0,1)", pa![]);
+    db.run(
+        "insert into rp(full,ci,on_,iss) values('o/attempt-cooldown','true',1,1)",
+        pa![],
+    );
+    let a = std::sync::Arc::new(crate::app::App::new(
+        db,
+        std::env::temp_dir().join(format!("apollo-idle-attempt-{}", now())),
+        1,
+        "x".into(),
+    ));
+    let blocked_hunts = std::collections::HashSet::new();
+    a.db.ks(
+        "sc_attempt:o/attempt-cooldown",
+        &json!(now().saturating_sub(1_000)),
+    );
+    assert_eq!(
+        idle_intake_reason(&a, true, &blocked_hunts).unwrap(),
+        "Scout em espera pelo intervalo de retentativa"
+    );
+
+    a.db.ks(
+        "sc_attempt:o/attempt-cooldown",
+        &json!(now().saturating_sub(crate::wk::SCOUT_ATTEMPT_INTERVAL + 1)),
+    );
+    assert_eq!(
+        idle_intake_reason(&a, true, &blocked_hunts).unwrap(),
+        "Sem tarefa atribuída; entrada de trabalho disponível para avaliação"
+    );
+
+    a.db.ks("sc_attempt:o/attempt-cooldown", &json!("invalid"));
+    assert!(idle_intake_reason(&a, true, &blocked_hunts).is_err());
 }
 
 #[cfg(test)]
