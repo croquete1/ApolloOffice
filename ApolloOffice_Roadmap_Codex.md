@@ -1,5 +1,18 @@
 # Apollo Office — Roadmap de continuidade e handoff para Codex
 
+**P4.6 — lote de fila e cooldown do Scout no diagnóstico de /api/state (CI/A/B validados; sem ganho mensurável)**
+
+A PR #674 (846d4f438ffe45baa59457cdf7c080f9a126ea7d), sobre a base e2cc3c76ac3d0b560671dd824def0053803e49a3, passou o CI completo [2309](https://github.com/croquete1/ApolloOffice/actions/runs/50950647603) em Ubuntu e Windows. O diagnóstico agrupa contagens de fila e histórico de cadência/cooldown do Scout por worker e inclui o marcador sc_attempt:, corrigindo a indicação de entrada disponível durante o cooldown curto. As verificações autoritativas de capacidade continuam por repositório.
+
+O A/B autenticado em loopback usou a base exata e o HEAD da PR; fingerprints de seed e ledger coincidiram por cenário. Não se observou redução consistente de latência:
+| Cenário /api/state (ms) | p50 base → candidato | p95 base → candidato |
+| --- | ---: | ---: |
+| Controlo (14 amostras) | 9,37 → 9,69 | 9,70 → 9,85 |
+| Representativo (14 amostras) | 48,08 → 48,02 | 48,74 → 49,22 |
+| Fila densa (10 amostras) | 123,57 → 123,89 | 125,86 → 128,08 |
+
+Resultados sintéticos: p50 ficou praticamente estável, com pequenas variações; p95 subiu cerca de 1–2%. Não alegar ganho de desempenho nem extrapolar para produção. Permanecem pendentes a otimização das leituras autoritativas de capacidade por repositório e, por decisão do proprietário, a recolha real P4.3 de 24 horas.
+
 **P4.5 — estabilização da entrada ociosa (CI e A/B sintético validados)**
 
 Na PR #673, o código do HEAD `ba994b1aaca086f75d82149511527095089fecef` foi comparado com a base `a8195c5380fe36065fda8a195a12c24cf2909a5c`; o CI 2304 passou em Ubuntu e Windows. Com Scout ativo, host local habilitado e 128 repositórios, os hashes de seed e ledger coincidiram entre baseline e candidato em cada cenário. Em `/api/state`, p50/p95 passou de 8,62/8,72 para 8,42/8,56 ms no controlo; 42,42/44,41 para 40,98/53,30 ms no representativo; e 113,91/140,56 para 111,81/113,27 ms na fila densa. O p50 melhorou pouco; o p95 teve resultado misto, com regressão no representativo e melhoria no denso. A medição é HTTP autenticado em loopback com dados sintéticos e não demonstra ganho em produção. A recolha real P4.3 de 24 horas continua pendente por decisão do proprietário.
