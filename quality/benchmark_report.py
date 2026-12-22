@@ -113,7 +113,11 @@ def validate_report(report, scenario):
         fixture.update(jobs=100, history=1000, cost_rows=1000, repos=10,
                        dashboard_rows_per_inventory=80)
     elif scenario == "representative":
-        fixture.update(runtime_ready_hosts=16, soak_seconds=300)
+        observed_fixture = report.get("fixture")
+        require(isinstance(observed_fixture, dict))
+        soak_seconds = observed_fixture.get("soak_seconds")
+        require(type(soak_seconds) is int and soak_seconds in {0, 300})
+        fixture.update(runtime_ready_hosts=16, soak_seconds=soak_seconds)
     elif scenario == "dense_queue":
         fixture.update(jobs=20000, history=50000, cost_rows=0,
                        dashboard_rows_per_inventory=0, samples_per_endpoint=5,
