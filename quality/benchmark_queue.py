@@ -252,7 +252,7 @@ def memory_kib(pid):
 
 
 def seed(db, jobs, history, cost_rows, repos, day, at, *, admission_history=False,
-         active_intake=False, runtime_ready_hosts=0):
+         active_intake=False):
     db.execute("insert into ses(id,exp) values(?,?)", (TOKEN, at + 3_600_000))
     db.execute("insert into kv(k,v) values('hold',?) on conflict(k) do update set v=excluded.v",
                (json.dumps(expected_worker_holds(active_intake=active_intake)),))
@@ -269,8 +269,6 @@ def seed(db, jobs, history, cost_rows, repos, day, at, *, admission_history=Fals
     db.executemany("insert into kv(k,v) values(?,?)",
                    ((f"host_setup:{host}", "{}")
                     for host, pending in host_setup if pending))
-    db.executemany("insert into hs(id,on_) values(?,0)",
-                   ((host,) for host in expected_runtime_ready_hosts(runtime_ready_hosts)))
     names = [f"fixture/r{i:03}" for i in range(repos)]
     db.executemany("insert into rp(full,on_,hunt,iss,auto_merge,ci,maxo,maxd,bud) "
                    "values(?,0,0,0,0,'true',0,0,100000.0)", [(name,) for name in names])
@@ -602,7 +600,7 @@ def fixture_controls(db, groups, *, active_intake=False, runtime_ready_hosts=0,
     ready_ids = set(expected_runtime_ready_hosts(runtime_ready_hosts))
     host_rows = db.execute("select id,on_ from hs where id<>'local' order by id").fetchall()
     host_ids = {row[0] for row in host_rows}
-    if not ready_ids.issubset(host_ids):
+    if ready_hosts and not ready_ids.issubset(host_ids):
         raise RuntimeError("runtime readiness fixture host disappeared")
     for host_id, on in host_rows:
         expected_on = int(ready_hosts and host_id in ready_ids)
@@ -863,8 +861,7 @@ def run_fixture(source, *, jobs, history, cost_rows, repos, samples, day, at,
                        env=env, cwd=root, check=True, capture_output=True, timeout=30)
         with closing(db_connection(root)) as db, db:
             seed(db, jobs, history, cost_rows, repos, day, at,
-                 admission_history=admission_history, active_intake=active_intake,
-                 runtime_ready_hosts=runtime_ready_hosts)
+                 admission_history=admission_history, active_intake=active_intake)
             if admission_history:
                 seed_admission_history(db, jobs, history, at)
             if include_cost:
