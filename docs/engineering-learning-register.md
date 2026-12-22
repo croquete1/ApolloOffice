@@ -1276,3 +1276,17 @@ Windows, Rust 1.100.1 release, A=b979b68, B=ad0f05f, ordem ABBA. Daemon em loopb
 | Chromium 390 px, moderna | 212,1 | 115,4 | 104,3 | 208,1 |
 
 Chromium mede fetch de estado, JSON, AO.apply e layout forçado. Houve receção WebSocket em todas as vistas. Não mede pintura ou tempo de fornecedores. Carga concorrente de testes no host. Primeira leitura isolada da fila após arranque e leitura de estado em ensaio separado: 69,71 → 28,76 ms. Hash da fila normalizada b35b08d72158faa2ca8923f3f0500232e28e8aebc81f4fe6a2f432d7fd9999cf em ambos. Nas quatro rondas, mesmo seed, ledger preservado e métricas de custo equivalentes. Sem ganho consistente em custos. A consulta de coortes de PR foi a mais lenta entre seis consultas de custo ensaiadas em SQLite separadamente (~139 ms numa janela de 90 dias). Revalidar qualquer alteração com duplicados, períodos sobrepostos e recibos incompletos. Sem extrapolação para produção.
+
+#### Comparação final com o índice de custos
+
+Em 58ec040, cost_job_metrics inclui os campos de consumo e mantém id após job para conservar a ordem dos recibos. Com e sem o índice, o teste de recibos ausentes, incertos e inválidos compara o relatório integral. Uma experiência anterior com dois índices adicionais piorou a leitura de tentativas e foi descartada.
+
+Repetição ABBA de b979b68 contra 58ec040 após terminar as suites locais, mesma carga, 31 pedidos por rota e ronda, 62 por versão. Tempos em ms agregados a partir de amostras arredondadas à décima, p95 pelo 59.º valor ordenado. Cada resposta de fila foi normalizada sem idade e verificada pelo hash indicado acima. O diagnóstico de estado coincidiu com os totais e bloqueios da fila. Mesmo seed e métricas de custo nas quatro rondas, sem mutação do ledger.
+
+| Rota | p50 antes | p50 depois | p95 antes | p95 depois |
+|---|---:|---:|---:|---:|
+| /api/queue | 71,9 | 5,5 | 93,5 | 28,8 |
+| /api/state | 132,85 | 65,1 | 153,5 | 84,4 |
+| /api/cost | 305,3 | 259,95 | 330,1 | 282,6 |
+
+Com os dois índices, a base passou de 4761 para 5204 páginas (+9,3%). Não foi medida a carga sustentada de escrita. Com testes concorrentes numa ronda anterior de 11 pedidos, as medianas da fila variaram entre 76,8–128,81 ms antes e 15,21–29,28 ms depois. O ganho de 13× depende da carga e não representa o ciclo de um agente. A comparação Chromium acima antecede o índice de custos.
