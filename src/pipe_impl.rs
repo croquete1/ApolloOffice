@@ -9992,17 +9992,30 @@ pub enum FixQueueScope {
 // Share the local host-policy checks between intake and idle CI recovery.
 // This is still only an estimate: final admission revalidates the host,
 // repository, checkout, capacity and durable reservation under its gate.
-fn intake_host_allowed(a: &Ax, host: &crate::sh::Ho, repo: &str, tier: &str) -> rusqlite::Result<bool> {
-    if !host.on || !a.net(&host.id) || host.skips(repo) || !crate::sh::accepts(host, tier) {
-        return Ok(false);
-    }
+fn intake_host_policy_allowed(
+    a: &Ax,
+    host: &crate::sh::Ho,
+    repo: &str,
+    tier: &str,
+) -> bool {
+    host.on && a.net(&host.id) && !host.skips(repo) && crate::sh::accepts(host, tier)
+}
+
+fn host_setup_pending(a: &Ax, host: &crate::sh::Ho) -> rusqlite::Result<bool> {
     if a.host_setup.lock().unwrap().contains(&host.id) {
-        return Ok(false);
+        return Ok(true);
     }
     Ok(a.db.try_n(
         "select exists(select 1 from kv where k=?)",
         pa![format!("host_setup:{}", host.id)],
-    )? == 0)
+    )? != 0)
+}
+
+fn intake_host_allowed(a: &Ax, host: &crate::sh::Ho, repo: &str, tier: &str) -> rusqlite::Result<bool> {
+    if !intake_host_policy_allowed(a, host, repo, tier) {
+        return Ok(false);
+    }
+    Ok(!host_setup_pending(a, host)?)
 }
 
 fn bl_with_validated_host_snapshot(
@@ -10011,10 +10024,11 @@ fn bl_with_validated_host_snapshot(
     tier: &str,
     hosts: &[crate::sh::Ho],
     effective_capacity: impl Fn(&crate::sh::Ho) -> i64,
+    setup_pending: impl Fn(&crate::sh::Ho) -> rusqlite::Result<bool>,
 ) -> rusqlite::Result<i64> {
     let mut lanes = 0_i64;
     for host in hosts {
-        if !intake_host_allowed(a, host, r, tier)? {
+        if !intake_host_policy_allowed(a, host, r, tier) || setup_pending(host)? {
             continue;
         }
         let suffix = if host.dk {
@@ -10051,14 +10065,20 @@ fn bl_with_capacity_snapshot(
     r: &str,
     hosts: &[crate::sh::Ho],
     capacity_snapshot: &crate::resources::HostCapacitySnapshot,
+    setup_blocked_hosts: &std::collections::HashSet<String>,
 ) -> rusqlite::Result<i64> {
     if ci_storage_pending(a, r) {
         return Ok(0);
     }
     let tier = crate::sh::repo_trust(a, r).map_err(|_| rusqlite::Error::InvalidQuery)?;
-    bl_with_validated_host_snapshot(a, r, &tier, hosts, |host| {
-        capacity_snapshot.effective_lanes(&host.id)
-    })
+    bl_with_validated_host_snapshot(
+        a,
+        r,
+        &tier,
+        hosts,
+        |host| capacity_snapshot.effective_lanes(&host.id),
+        |host| Ok(setup_blocked_hosts.contains(&host.id)),
+    )
 }
 
 pub fn bl(a: &Ax, r: &str) -> rusqlite::Result<i64> {
@@ -10067,9 +10087,14 @@ pub fn bl(a: &Ax, r: &str) -> rusqlite::Result<i64> {
     }
     let tier = crate::sh::repo_trust(a, r).map_err(|_| rusqlite::Error::InvalidQuery)?;
     let hosts = crate::sh::try_hosts(a)?;
-    bl_with_validated_host_snapshot(a, r, &tier, &hosts, |host| {
-        crate::resources::host_capacity(a, &host.id, host.ln).0
-    })
+    bl_with_validated_host_snapshot(
+        a,
+        r,
+        &tier,
+        &hosts,
+        |host| crate::resources::host_capacity(a, &host.id, host.ln).0,
+        |host| host_setup_pending(a, host),
+    )
 }
 
 fn idle_ci_paused(a: &Ax) -> bool {
@@ -10317,11 +10342,12 @@ pub(crate) fn fix_queue_capacity_with_capacity_snapshot(
     slots_per_lane: i64,
     hosts: &[crate::sh::Ho],
     capacity_snapshot: &crate::resources::HostCapacitySnapshot,
+    setup_blocked_hosts: &std::collections::HashSet<String>,
 ) -> rusqlite::Result<i64> {
     if slots_per_lane <= 0 {
         return Err(rusqlite::Error::InvalidQuery);
     }
-    bl_with_capacity_snapshot(a, r, hosts, capacity_snapshot)?
+    bl_with_capacity_snapshot(a, r, hosts, capacity_snapshot, setup_blocked_hosts)?
         .checked_mul(slots_per_lane)
         .ok_or(rusqlite::Error::InvalidQuery)
 }

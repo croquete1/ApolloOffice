@@ -1509,6 +1509,43 @@ fn idle_intake_marker(raw: Option<&str>) -> rusqlite::Result<Option<Value>> {
         .transpose()
 }
 
+fn setup_blocked_hosts_from_rows(
+    host_rows: &[Value],
+    active: &std::collections::HashSet<String>,
+    uncertain: &std::collections::HashSet<String>,
+) -> std::collections::HashSet<String> {
+    host_rows
+        .iter()
+        .filter_map(|row| {
+            let id = row["id"].as_str()?;
+            let database_pending = row["setup_pending"].as_i64().unwrap_or(1) != 0;
+            (database_pending || active.contains(id) || uncertain.contains(id))
+                .then(|| id.to_owned())
+        })
+        .collect()
+}
+
+#[cfg(test)]
+fn capture_setup_blocked_hosts(
+    a: &Ax,
+    hosts: &[crate::sh::Ho],
+) -> rusqlite::Result<std::collections::HashSet<String>> {
+    let rows = a.db.try_all(
+        "select hs.id,
+                exists(select 1 from kv where k='host_setup:' || hs.id) setup_pending
+         from hs",
+        pa![],
+    )?;
+    let active = a.host_setup.lock().unwrap().clone();
+    let uncertain = a.host_setup_uncertain.lock().unwrap().clone();
+    let known: std::collections::HashSet<&str> =
+        hosts.iter().map(|host| host.id.as_str()).collect();
+    Ok(setup_blocked_hosts_from_rows(&rows, &active, &uncertain)
+        .into_iter()
+        .filter(|id| known.contains(id.as_str()))
+        .collect())
+}
+
 // Explain a lack of new intake even when there are no ready jobs. This is
 // an observation, never permission to start a provider or clear a CI hold.
 #[cfg(test)]
@@ -1537,12 +1574,14 @@ fn idle_intake_reason_with_host_snapshot(
         host_inventory,
         &telemetry_snapshot,
     );
+    let setup_blocked_hosts = capture_setup_blocked_hosts(a, host_inventory)?;
     idle_intake_reason_with_capacity_snapshot(
         a,
         scout,
         blocked_hunts,
         host_inventory,
         &capacity_snapshot,
+        &setup_blocked_hosts,
     )
 }
 
@@ -1552,6 +1591,7 @@ fn idle_intake_reason_with_capacity_snapshot(
     blocked_hunts: &std::collections::HashSet<&str>,
     host_inventory: &[crate::sh::Ho],
     capacity_snapshot: &crate::resources::HostCapacitySnapshot,
+    setup_blocked_hosts: &std::collections::HashSet<String>,
 ) -> rusqlite::Result<&'static str> {
     let sql = if scout {
         "select full from rp where on_=1 and iss=1 and trim(ci)<>''"
@@ -1585,6 +1625,7 @@ fn idle_intake_reason_with_capacity_snapshot(
             4,
             host_inventory,
             capacity_snapshot,
+            setup_blocked_hosts,
         )?;
         if capacity == 0 {
             no_capacity += 1;
@@ -1796,9 +1837,9 @@ fn idle_intake_diagnostic_reuses_captured_host_snapshot() {
         &host_inventory,
         &telemetry_snapshot,
     );
-    a.lv.lock().unwrap().hst.get_mut("local").unwrap()["temp"] = json!(96);
-    a.db.run("update hs set on_=0 where id='local'", pa![]);
     let blocked_hunts = std::collections::HashSet::new();
+    let setup_blocked_hosts = std::collections::HashSet::new();
+    a.db.ks("host_setup:local", &json!(true));
 
     assert_eq!(
         idle_intake_reason_with_capacity_snapshot(
@@ -1807,6 +1848,7 @@ fn idle_intake_diagnostic_reuses_captured_host_snapshot() {
             &blocked_hunts,
             &host_inventory,
             &capacity_snapshot,
+            &setup_blocked_hosts,
         )
         .unwrap(),
         "Sem tarefa atribuída; entrada de trabalho disponível para avaliação"
@@ -1814,6 +1856,21 @@ fn idle_intake_diagnostic_reuses_captured_host_snapshot() {
     assert_eq!(
         idle_intake_reason(&a, true, &blocked_hunts).unwrap(),
         "Entrada bloqueada: CI ou capacidade dos hosts"
+    );
+    a.db.kd("host_setup:local");
+    a.db.run("update hs set on_=0 where id='local'", pa![]);
+    a.lv.lock().unwrap().hst.get_mut("local").unwrap()["temp"] = json!(96);
+    assert_eq!(
+        idle_intake_reason_with_capacity_snapshot(
+            &a,
+            true,
+            &blocked_hunts,
+            &host_inventory,
+            &capacity_snapshot,
+            &setup_blocked_hosts,
+        )
+        .unwrap(),
+        "Sem tarefa atribuída; entrada de trabalho disponível para avaliação"
     );
 }
 
@@ -2050,7 +2107,7 @@ fn state(a: &Ax) -> Value {
     // Diagnostics: a host may be ready or still running `ensure`; a repository
     // may have hunting or issue intake switched off. These were previously
     // invisible, leaving the office looking idle for no stated reason.
-    let (host_rows, host_ens, host_ing, hst, o) = {
+    let (host_rows, host_ens, host_ing, host_setup, host_setup_uncertain, hst, o) = {
         let _transition = a.update_transition.lock().unwrap();
         let host_rows = a.db.all(
             "select hs.*,
@@ -2061,14 +2118,26 @@ fn state(a: &Ax) -> Value {
         );
         let host_ens = a.host_ens.lock().unwrap().clone();
         let host_ing = a.host_ing.lock().unwrap().clone();
+        let host_setup = a.host_setup.lock().unwrap().clone();
+        let host_setup_uncertain = a.host_setup_uncertain.lock().unwrap().clone();
         let (hst, o) = {
             let live = a.lv.lock().unwrap();
             (json!(live.hst), json!(live.o))
         };
-        (host_rows, host_ens, host_ing, hst, o)
+        (
+            host_rows,
+            host_ens,
+            host_ing,
+            host_setup,
+            host_setup_uncertain,
+            hst,
+            o,
+        )
     };
     let paused = o["man"] == true || o["pause"].as_str().is_some_and(|reason| !reason.is_empty());
     let host_inventory: Vec<crate::sh::Ho> = host_rows.iter().map(crate::sh::Ho::of).collect();
+    let setup_blocked_hosts =
+        setup_blocked_hosts_from_rows(&host_rows, &host_setup, &host_setup_uncertain);
     let (ens_ids, ing_ids) = crate::pipe::ensure_state(&host_inventory, &host_ens, &host_ing);
     let hs: Vec<Value> = host_rows
         .iter()
@@ -2078,8 +2147,8 @@ fn state(a: &Ax) -> Value {
         .iter()
         .map(|h| {
             let id = h["id"].as_str().unwrap_or("").to_string();
-            let setup_uncertain = a.host_setup_uncertain.lock().unwrap().contains(&id);
-            let setup_active = a.host_setup.lock().unwrap().contains(&id) && !setup_uncertain;
+            let setup_uncertain = host_setup_uncertain.contains(&id);
+            let setup_active = host_setup.contains(&id) && !setup_uncertain;
             let setup_pending =
                 !setup_active && !setup_uncertain && h["setup_pending"].as_i64().unwrap_or(1) != 0;
             let up = h["ready"].as_i64().unwrap_or(0) == 1 || ens_ids.contains(&id);
@@ -2175,6 +2244,7 @@ fn state(a: &Ax) -> Value {
                 &blocked_hunt_repos,
                 &host_inventory,
                 &host_capacity_snapshot,
+                &setup_blocked_hosts,
             )
             .unwrap_or("Diagnóstico da entrada indisponível")
         } else {

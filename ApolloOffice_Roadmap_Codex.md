@@ -6,6 +6,18 @@
 O estado Docker pronto/a preparar passa a ser comparado com o mesmo inventário SQLite capturado pelo endpoint, eliminando consultas individuais por host e uma janela de estado contraditório. Sucesso e remoção de “a preparar” ocorrem na mesma transição; o cleanup do sucesso não apaga uma preparação posterior. Testes cobrem readiness vazio e inventário alterado/removido.
 
 CI [51005351857](https://github.com/croquete1/ApolloOffice/actions/runs/51005351857) passou em Ubuntu/Windows no head `6de485b55db1e7692dd413d348e77fa4797df17a`. A/B autenticado com duas rondas e fingerprints iguais: `/api/state` p50/p95 (ms) controlo 14,04/14,68→14,14/14,81; representativo 76,76/78,67→79,86/92,93; denso 193,00/195,78→189,18/195,87. A fixture não mede readiness Docker runtime; os dados não demonstram ganho global robusto nem latência de produção. P4.3 real de 24 h permanece pendente por decisão do proprietário.
+**P4.13 — reutilizar o estado de setup por host no diagnóstico ocioso de /api/state (PR #682; CI e A/B concluídos)**
+
+CI completo [51037166085](https://github.com/croquete1/ApolloOffice/actions/runs/51037166085) passou em Ubuntu e Windows no HEAD sincronizado `4adc06055495b03ca8d729f1331776cfd8dc5b5b`. A/B incremental autenticado em loopback, duas rondas por lado, contra main `1f2420b2e3dd6bdb5fe237da4b3c2a56a1c95cf7`; checkout candidato `7d6d45cfb7830948142a180fd6742ba1f1b9e8bd`, árvore `72756e9ffd1a3c9802d16c3ebb41ca3525281a8a`. Os fingerprints de seed e ledger coincidiram nos três cenários.
+
+| Cenário | p50 base → candidata | p95 base → candidata |
+| --- | ---: | ---: |
+| Controlo (14 amostras) | 9,44 → 9,36 ms | 9,94 → 10,28 ms |
+| Representativo (14 amostras) | 44,74 → 45,19 ms | 51,09 → 53,13 ms |
+| Fila densa (10 amostras) | 120,78 → 121,86 ms | 133,86 → 126,18 ms |
+
+O p50 melhora ligeiramente só no controlo; o p95 melhora na fila densa e piora nos outros cenários. RSS high-water é misto: controlo 26.532–26.788 → 26.220–26.256 KiB; representativo 30.740–31.416 → 30.076–30.532 KiB; denso 133.288–134.228 → 133.620–134.316 KiB. Os dados sintéticos não demonstram ganho global nem de produção. A alteração remove a leitura repetida de setup por par repo×host e mantém o diagnóstico coerente com o snapshot capturado; admissão continua a revalidar o estado live. A recolha real P4.3 de 24 horas permanece pendente por decisão do proprietário.
+
 **P4.12 — reusar capacidade capturada no diagnóstico ocioso de /api/state (PR #681; CI/A-B incremental validados**
 
 CI e A/B incremental [51019774549](https://github.com/croquete1/ApolloOffice/actions/runs/51019774549) passaram no HEAD exato `206d0731f149ca989c6bd7cd2e7d55e54d3c3175`, em Ubuntu e Windows, com base `2967b8386449e650c1d04fa3c77cd3c0cf61e828`, checkout candidato `986f4dbbf80e3c047cbe84cc3ad24d57ff9fa51d` e fingerprints de seed/ledger iguais por cenário. Em loopback sintético, p50/p95 de `/api/state` (ms): controlo (14 amostras) 14,63/15,13→14,52/15,01; representativo (14) 78,68/92,28→75,64/77,70; denso (10) 196,59/208,17→190,52/194,15. O p50 melhora pouco; o p95 melhora nos cenários mais pesados. RSS não diminuiu de forma uniforme, sobretudo no cenário denso (base 133–203 MiB; candidata 197–198 MiB). Fila/custos ficaram praticamente estáveis ou mistos. Não extrapolar para produção nem atribuir ganho global. A recolha real P4.3 de 24 horas permanece pendente por decisão do proprietário.
