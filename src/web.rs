@@ -5194,7 +5194,11 @@ mod t {
         let body = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
         let state: Value = serde_json::from_slice(&body).unwrap();
         assert!(state["hst"][host].is_null());
-        assert!(!state["hs"].as_array().unwrap().iter().any(|row| row["id"] == host));
+        assert!(!state["hs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["id"] == host));
         assert!(!state["diag"]["hosts"]
             .as_array()
             .unwrap()
@@ -7644,7 +7648,10 @@ mod t {
             json!({"t":now(),"cpu":8,"load":0,"mem":[16000,8000],"temp":60}),
         );
         a.lv.lock().unwrap().o.net.insert(wipe_host.into(), true);
-        a.host_setup_uncertain.lock().unwrap().insert(wipe_host.into());
+        a.host_setup_uncertain
+            .lock()
+            .unwrap()
+            .insert(wipe_host.into());
         let request = || {
             api(
                 &a,
@@ -7690,11 +7697,7 @@ mod t {
         assert_eq!(a.db.kg("man"), json!(true));
         assert!(!a.lv.lock().unwrap().hst.contains_key(wipe_host));
         assert!(!a.lv.lock().unwrap().o.net.contains_key(wipe_host));
-        assert!(!a
-            .host_setup_uncertain
-            .lock()
-            .unwrap()
-            .contains(wipe_host));
+        assert!(!a.host_setup_uncertain.lock().unwrap().contains(wipe_host));
         assert!(state(&a)["hst"][wipe_host].is_null());
         assert_eq!(a.db.try_kg("hold").unwrap(), None);
         assert!(a.lv.lock().unwrap().o.man);

@@ -218,7 +218,10 @@ mod tests {
 
         let hosts = crate::sh::hosts(&a);
         let telemetry_snapshot = json!(a.lv.lock().unwrap().hst);
-        assert_eq!(status(&a), status_with_hosts(&a, &hosts, &telemetry_snapshot));
+        assert_eq!(
+            status(&a),
+            status_with_hosts(&a, &hosts, &telemetry_snapshot)
+        );
     }
 
     #[test]
