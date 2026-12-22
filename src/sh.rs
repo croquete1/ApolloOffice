@@ -663,7 +663,7 @@ impl Ho {
         self.no.iter().any(|x| *x == r || *x == n)
     }
 
-    fn of(v: &Value) -> Ho {
+    pub(crate) fn of(v: &Value) -> Ho {
         Ho {
             id: v["id"].as_str().unwrap_or("").into(),
             ssh: v["ssh"].as_str().unwrap_or("").into(),

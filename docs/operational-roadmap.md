@@ -1,5 +1,9 @@
 # Apollo Office — Roadmap operacional
 
+**P4.8 — reutilizar inventário de hosts no /api/state (PR #677; CI/A/B validados)**
+
+A #676 foi fechada sem merge após dois A/Bs mostrarem regressão no controlo e no workload representativo. A #677 lê `hs` uma vez e reutiliza as mesmas linhas em `diag.hosts`, `resources` e no payload, removendo duas leituras repetidas e mantendo a política e o JSON existentes. O CI completo [50974424805](https://github.com/croquete1/ApolloOffice/actions/runs/50974424805) passou em Ubuntu e Windows no head funcional `4601e4b9`, incluindo testes Rust, sete suites de processo, browser, Docker e SSH. O A/B autenticado de loopback preservou seed e ledger. p50/p95 de `/api/state` (ms): controlo 13,52/13,76→13,24/13,44; representativo 73,91/75,05→72,94/74,78; fila densa 191,04/194,19→184,23/185,62. Os três cenários melhoraram nesta fixture sintética; não representa produção. Sem alteração de schema ou dependências. A recolha P4.3 real de 24 horas permanece pendente por decisão do proprietário.
+
 **P4.7 — limitar estados OAuth Google pendentes (PR #675; CI validado)**
 
 A PR #675 limita a 128 os estados OAuth Google em memória. Cada início remove estados expirados; ao atingir o teto, expulsa o estado válido com expiração mais antiga. O callback rejeita também a expiração exata. Regressões cobrem o teto, a expulsão e a limpeza antes da inserção. O CI [50958837806](https://github.com/croquete1/ApolloOffice/actions/runs/50958837806) passou em Ubuntu e Windows no HEAD `fdbdc41ac785f90395292931d5e81dd1f9e605ba`. Sob carga acima do teto, um fluxo antigo pode ter de recomeçar. A recolha P4.3 real de 24 horas continua pendente por decisão do proprietário.

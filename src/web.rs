@@ -1960,15 +1960,20 @@ fn state(a: &Ax) -> Value {
     // may have hunting or issue intake switched off. These were previously
     // invisible, leaving the office looking idle for no stated reason.
     let (ens_ids, ing_ids) = crate::pipe::ensure_state(a);
-    let hosts_diag: Vec<Value> =
-        a.db.all(
-            "select id, dk, on_,
-                    exists(select 1 from kv where k='host_setup:' || hs.id) setup_pending,
-                    exists(select 1 from kv where k='up:' || hs.id and v='true') ready
-             from hs order by id='local' desc, id",
-            pa![],
-        )
-        .into_iter()
+    let host_rows = a.db.all(
+        "select hs.*,
+                exists(select 1 from kv where k='host_setup:' || hs.id) setup_pending,
+                exists(select 1 from kv where k='up:' || hs.id and v='true') ready
+         from hs order by id='local' desc, id",
+        pa![],
+    );
+    let host_inventory: Vec<crate::sh::Ho> = host_rows.iter().map(crate::sh::Ho::of).collect();
+    let hs: Vec<Value> = host_rows
+        .iter()
+        .map(|host| json!({"id":host["id"],"ln":host["ln"],"dk":host["dk"],"on_":host["on_"]}))
+        .collect();
+    let hosts_diag: Vec<Value> = host_rows
+        .iter()
         .map(|h| {
             let id = h["id"].as_str().unwrap_or("").to_string();
             let setup_uncertain = a.host_setup_uncertain.lock().unwrap().contains(&id);
@@ -2001,7 +2006,7 @@ fn state(a: &Ax) -> Value {
         .filter(|h| h["on"] == true && h["preparing"] == true)
         .filter_map(|h| h["id"].as_str())
         .collect();
-    let resources = crate::resources::status(a);
+    let resources = crate::resources::status_with_hosts(a, &host_inventory);
     let enabled_hosts = hosts_diag.iter().filter(|h| h["on"] == true).count();
     let all_preparing = enabled_hosts > 0 && preparing_hosts.len() == enabled_hosts;
     let all_offline = enabled_hosts > 0
@@ -2131,7 +2136,7 @@ fn state(a: &Ax) -> Value {
         "delivery": delivery_counts(&a.db),
         "ops": {"waiting": waiting, "blocked_hunts": blocked_hunts, "paused": paused, "resources": resources, "queue_diagnostics": queue_summary.as_ref().map(|q| json!({"unassigned_total":q["unassigned_total"],"eligible_total":q["eligible_total"],"blocked_counts":q["blocked_counts"],"job_age_known":q["job_age_known"],"oldest_unassigned_job_age_ms":q["oldest_unassigned_job_age_ms"]})), "watcher_outbox": a.db.watcher_outbox_counts().ok(), "gh_cli": crate::sh::gh_observation()},
         "diag": {"hosts": hosts_diag, "hunt_off": hunt_off, "iss_off": iss_off, "hunt_enabled": hunt_enabled},
-        "hs": a.db.all("select id, ln, dk, on_ from hs order by id='local' desc, id", pa![]),
+        "hs": hs,
         "rp": a.db.all("select full repo,on_ from rp order by full", pa![]),
         "q": q,
         "dn": dn,
