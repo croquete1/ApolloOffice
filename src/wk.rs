@@ -1436,7 +1436,7 @@ const VET_RAW_TEXT_FIELDS_SQL: &str = "
 
 fn vet_scheduler_candidates_sql() -> String {
     format!(
-        "select id,repo,kind,title,url,st,why,{VET_ORIGIN_VALID_SQL} as vet_valid,
+        "select id,{VET_ORIGIN_VALID_SQL} as vet_valid,
            {VET_SNAPSHOT_VALID_SQL} as vet_snapshot_valid,{VET_RAW_TEXT_FIELDS_SQL}
          from jobs where st='vet'
          order by vet_valid desc,
@@ -1445,7 +1445,22 @@ fn vet_scheduler_candidates_sql() -> String {
 }
 
 fn read_vet_scheduler_candidates(db: &crate::db::Db) -> rusqlite::Result<Vec<Value>> {
-    db.try_all(&vet_scheduler_candidates_sql(), pa![])
+    let mut rows = db.try_all(&vet_scheduler_candidates_sql(), pa![])?;
+    for row in &mut rows {
+        for field in ["repo", "kind", "title", "url", "st", "why"] {
+            let hex_key = format!("vet_{field}_hex");
+            let encoded = row
+                .get(hex_key.as_str())
+                .and_then(Value::as_str)
+                .ok_or(rusqlite::Error::InvalidQuery)?;
+            let bytes = hex::decode(encoded).map_err(|_| rusqlite::Error::InvalidQuery)?;
+            let value = String::from_utf8(bytes)
+                .map(Value::String)
+                .unwrap_or(Value::Null);
+            row[field] = value;
+        }
+    }
+    Ok(rows)
 }
 
 struct VetRunState {
