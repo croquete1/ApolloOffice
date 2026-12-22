@@ -335,7 +335,7 @@ def set_agent_hold(port, on):
     assert status == 200, (status, body[:500])
 
 
-def set_agent_hold_during_state_failure(port, on):
+def set_agent_hold_during_state_failure(root, port, on):
     status, body = api_request(
         port,
         "POST",
@@ -345,6 +345,8 @@ def set_agent_hold_during_state_failure(port, on):
     assert status == 503 and json.loads(body) == {
         "error": "state is temporarily unavailable"
     }
+    holds = json.loads(query(root, "select v from kv where k='hold'")[0][0])
+    assert holds["vet"] is on
 
 
 def wait_for_approval(root, process, expected_status, job_id=1):
@@ -511,7 +513,7 @@ def scenario(source_binary):
                 db.execute(
                     "create view jobs as select * from missing_vet_fixture_jobs"
                 )
-            set_agent_hold_during_state_failure(port, False)
+            set_agent_hold_during_state_failure(root, port, False)
             wait_for(
                 root,
                 process,
@@ -527,7 +529,7 @@ def scenario(source_binary):
             assert query(root, "select st from vet_fixture_jobs where id=1") == [("vet",)]
             assert query(root, "select count(*) from cost where job=1") == [(0,)]
             assert query(root, "select count(*) from ev where w='vet' and j=1") == [(0,)]
-            set_agent_hold_during_state_failure(port, True)
+            set_agent_hold_during_state_failure(root, port, True)
             with closing(db_connection(root)) as db, db:
                 db.execute("drop view jobs")
                 db.execute("alter table vet_fixture_jobs rename to jobs")
