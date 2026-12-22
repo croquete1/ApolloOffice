@@ -1,8 +1,12 @@
 # Apollo Office — Roadmap de continuidade e handoff para Codex
 
-**P4.7 — limitar estados OAuth Google pendentes (PR #675; CI validado)**
+**P4.8 — agrupar capacidade no diagnóstico de /api/state (PR #676; A/B pendente)**
 
-A PR #675 limita a 128 os estados OAuth Google pendentes, expurga expiração e expulsa a mais antiga quando o teto está cheio. A expiração no limite é tratada como expirada. Regressões exercitam teto cheio, expulsão ordenada e limpeza sem expulsão de entradas válidas. O CI [50958837806](https://github.com/croquete1/ApolloOffice/actions/runs/50958837806) passou em Ubuntu e Windows no HEAD `fdbdc41ac785f90395292931d5e81dd1f9e605ba`. Um fluxo antigo pode ter de recomeçar sob pressão. A recolha P4.3 real de 24 horas permanece pendente por decisão do proprietário.
+A PR #676 lê confiança dos repositórios por uma consulta parametrizada JSON1 e reutiliza o inventário de hosts no snapshot do diagnóstico ocioso. A admissão permanece em `bl()` e revalida os gates live. A regressão compara as capacidades individuais e em lote com confiança mista, setup pendente, hold CI pendente e trust inválido. CI integral e A/B incremental de `/api/state` aguardam execução; não há alegação de ganho. A recolha P4.3 real de 24 horas permanece pendente por decisão do proprietário.
+
+**P4.7 — limitar estados OAuth Google pendentes (PR #675; validada)**
+
+A PR #675 limita a 128 os estados OAuth Google em memória, limpa estados expirados e expulsa a expiração mais antiga no teto. Regressões cobrem o limite, expulsão e expiração exata. CI final [50960411105](https://github.com/croquete1/ApolloOffice/actions/runs/50960411105) passou em Ubuntu e Windows; a CI pós-merge [50962128491](https://github.com/croquete1/ApolloOffice/actions/runs/50962128491) também passou na main `ceb8c3480c1030b7c822ca1df4110b9da5cbd0cb`. Um fluxo antigo pode ter de recomeçar sob pressão. A recolha P4.3 real de 24 horas continua pendente por decisão do proprietário.
 
 **P4.6 — lote de fila e cooldown do Scout no diagnóstico de /api/state (CI/A/B validados; sem ganho mensurável)**
 
