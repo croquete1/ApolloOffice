@@ -6,9 +6,17 @@
 O estado Docker pronto/a preparar passa a ser comparado com o mesmo inventário SQLite capturado pelo endpoint, eliminando consultas individuais por host e uma janela de estado contraditório. Sucesso e remoção de “a preparar” ocorrem na mesma transição; o cleanup do sucesso não apaga uma preparação posterior. Testes cobrem readiness vazio e inventário alterado/removido.
 
 CI [51005351857](https://github.com/croquete1/ApolloOffice/actions/runs/51005351857) passou em Ubuntu/Windows no head `6de485b55db1e7692dd413d348e77fa4797df17a`. A/B autenticado com duas rondas e fingerprints iguais: `/api/state` p50/p95 (ms) controlo 14,04/14,68→14,14/14,81; representativo 76,76/78,67→79,86/92,93; denso 193,00/195,78→189,18/195,87. A fixture não mede readiness Docker runtime; os dados não demonstram ganho global robusto nem latência de produção. P4.3 real de 24 h permanece pendente por decisão do proprietário.
-**P4.13 — reutilizar o estado de setup por host no diagnóstico ocioso de /api/state (PR #682; CI/A/B incremental pendentes)**
+**P4.13 — reutilizar o estado de setup por host no diagnóstico ocioso de /api/state (PR #682; CI e A/B concluídos)**
 
-O diagnóstico ocioso consultava `host_setup:<id>` por cada par de repositório e host, apesar de /api/state já capturar o inventário e os flags de setup. A candidata captura os gates em memória e SQLite no mesmo snapshot e reutiliza-os apenas no diagnóstico. Admissão e scheduling mantêm a revalidação live; verificações de confiança e recibos/HEAD de CI permanecem por repositório e host. A regressão altera o estado durável depois da captura: o snapshot corrente permanece estável e uma nova leitura vê o bloqueio. CI e A/B incremental pendentes contra main `a8ba5d5bcb689d5cd576f08dc5a1a635e96e4dc8`. P4.3 real de 24 horas permanece pendente por decisão do proprietário.
+CI completo [51032743172](https://github.com/croquete1/ApolloOffice/actions/runs/51032743172) passou em Ubuntu e Windows no HEAD da PR `076d78f06bb85b5be868aa1a18f5d51b0919b7b2`. A/B incremental autenticado em loopback, duas rondas por lado, contra main `a8ba5d5bcb689d5cd576f08dc5a1a635e96e4dc8`; checkout candidato `e2550259653baba9c84a190c0870055b29a553c2`, árvore `45a2dbb2a6621b49f2c1793572a1f1d33b6b7f8f`. Os fingerprints de seed e ledger coincidiram nos três cenários.
+
+| Cenário | p50 base → candidata | p95 base → candidata |
+| --- | ---: | ---: |
+| Controlo (14 amostras) | 9,77 → 9,78 ms | 10,21 → 9,90 ms |
+| Representativo (14 amostras) | 48,43 → 48,02 ms | 49,21 → 49,21 ms |
+| Fila densa (10 amostras) | 125,26 → 125,33 ms | 126,67 → 125,83 ms |
+
+O p50 é misto e as melhorias de p95 são pequenas. RSS high-water também variou sem redução consistente: controlo 26.176–26.636 → 26.800–26.992 KiB; representativo 31.084–31.884 → 31.432–32.168 KiB; denso 134.396–203.464 → 203.708–204.052 KiB. Os dados sintéticos não demonstram ganho global nem de produção. A alteração remove a leitura repetida de setup por par repo×host e mantém o diagnóstico coerente com o snapshot capturado; admissão continua a revalidar o estado live. A recolha real P4.3 de 24 horas permanece pendente por decisão do proprietário.
 
 **P4.12 — reusar capacidade capturada no diagnóstico ocioso de /api/state (PR #681; CI/A-B incremental validados**
 
