@@ -1521,11 +1521,37 @@ fn idle_intake_reason(
     idle_intake_reason_with_host_snapshot(a, scout, blocked_hunts, &host_inventory)
 }
 
+#[cfg(test)]
 fn idle_intake_reason_with_host_snapshot(
     a: &Ax,
     scout: bool,
     blocked_hunts: &std::collections::HashSet<&str>,
     host_inventory: &[crate::sh::Ho],
+) -> rusqlite::Result<&'static str> {
+    let telemetry_snapshot = {
+        let live = a.lv.lock().unwrap();
+        json!(live.hst)
+    };
+    let (_, capacity_snapshot) = crate::resources::status_with_hosts_and_capacity_snapshot(
+        a,
+        host_inventory,
+        &telemetry_snapshot,
+    );
+    idle_intake_reason_with_capacity_snapshot(
+        a,
+        scout,
+        blocked_hunts,
+        host_inventory,
+        &capacity_snapshot,
+    )
+}
+
+fn idle_intake_reason_with_capacity_snapshot(
+    a: &Ax,
+    scout: bool,
+    blocked_hunts: &std::collections::HashSet<&str>,
+    host_inventory: &[crate::sh::Ho],
+    capacity_snapshot: &crate::resources::HostCapacitySnapshot,
 ) -> rusqlite::Result<&'static str> {
     let sql = if scout {
         "select full from rp where on_=1 and iss=1 and trim(ci)<>''"
@@ -1553,8 +1579,13 @@ fn idle_intake_reason_with_host_snapshot(
     let mut cooling = 0;
     let mut breaker = 0;
     for repo in &repo_names {
-        let capacity =
-            crate::pipe::fix_queue_capacity_with_host_snapshot(a, repo, 4, host_inventory)?;
+        let capacity = crate::pipe::fix_queue_capacity_with_capacity_snapshot(
+            a,
+            repo,
+            4,
+            host_inventory,
+            capacity_snapshot,
+        )?;
         if capacity == 0 {
             no_capacity += 1;
             continue;
@@ -1754,11 +1785,30 @@ fn idle_intake_diagnostic_reuses_captured_host_snapshot() {
         "x".into(),
     ));
     let host_inventory = crate::sh::try_hosts(&a).unwrap();
+    a.db.ks("set", &json!({"resource_profile":"performance"}));
+    a.lv.lock().unwrap().hst.insert(
+        "local".into(),
+        json!({"t":now(),"cpu":8,"load":0,"mem":[16000,8000],"temp":60}),
+    );
+    let telemetry_snapshot = json!(a.lv.lock().unwrap().hst);
+    let (_, capacity_snapshot) = crate::resources::status_with_hosts_and_capacity_snapshot(
+        &a,
+        &host_inventory,
+        &telemetry_snapshot,
+    );
+    a.lv.lock().unwrap().hst.get_mut("local").unwrap()["temp"] = json!(96);
     a.db.run("update hs set on_=0 where id='local'", pa![]);
     let blocked_hunts = std::collections::HashSet::new();
 
     assert_eq!(
-        idle_intake_reason_with_host_snapshot(&a, true, &blocked_hunts, &host_inventory,).unwrap(),
+        idle_intake_reason_with_capacity_snapshot(
+            &a,
+            true,
+            &blocked_hunts,
+            &host_inventory,
+            &capacity_snapshot,
+        )
+        .unwrap(),
         "Sem tarefa atribuída; entrada de trabalho disponível para avaliação"
     );
     assert_eq!(
@@ -2058,7 +2108,8 @@ fn state(a: &Ax) -> Value {
         .filter(|h| h["on"] == true && h["preparing"] == true)
         .filter_map(|h| h["id"].as_str())
         .collect();
-    let resources = crate::resources::status_with_hosts(a, &host_inventory, &hst);
+    let (resources, host_capacity_snapshot) =
+        crate::resources::status_with_hosts_and_capacity_snapshot(a, &host_inventory, &hst);
     let enabled_hosts = hosts_diag.iter().filter(|h| h["on"] == true).count();
     let all_preparing = enabled_hosts > 0 && preparing_hosts.len() == enabled_hosts;
     let all_offline = enabled_hosts > 0
@@ -2118,11 +2169,12 @@ fn state(a: &Ax) -> Value {
         {
             idle_queue_reason(queue_summary.as_ref())
         } else if *role == "scout" || *role == "hunter" {
-            idle_intake_reason_with_host_snapshot(
+            idle_intake_reason_with_capacity_snapshot(
                 a,
                 *role == "scout",
                 &blocked_hunt_repos,
                 &host_inventory,
+                &host_capacity_snapshot,
             )
             .unwrap_or("Diagnóstico da entrada indisponível")
         } else {
