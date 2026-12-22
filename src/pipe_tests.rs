@@ -5216,6 +5216,14 @@ open(os.path.join(d, "finished"), "w").write("0")
 
     #[test]
     fn readiness_snapshot_ignores_changed_and_removed_hosts() {
+        let (empty_ens, empty_ing) = ensure_state(
+            &[],
+            &std::collections::HashMap::new(),
+            &std::collections::HashMap::new(),
+        );
+        assert!(empty_ens.is_empty());
+        assert!(empty_ing.is_empty());
+
         let db = crate::db::Db::mem();
         db.run(
             "insert into hs(id,ssh,ln,dk,on_) values('docker','',1,1,1),('worker','old@example',1,1,1)",
