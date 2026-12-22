@@ -1538,3 +1538,5 @@ Matriz de lacunas sobre a main `f4e5fad` (manutenção já integrada em #534–#
 
 
 **Sincronização #558 após integração P3 (14/12/2026):** #557 integrada em `8996f696639f9b65d27ebc089d0ebb63844d8080`, [CI PR 49320875709](https://github.com/croquete1/ApolloOffice/actions/runs/49320875709) integral verde no HEAD `d05c888`; pós-merge ainda não confirmado. #558 CI [49319735300](https://github.com/croquete1/ApolloOffice/actions/runs/49319735300) verde no HEAD anterior `44c2f4b`. Preservado conteúdo integral da main e sufixos documentais P4.2; fontes web/Node sem alterações concorrentes. Novo HEAD exige CI integral; integração #558 apenas após CI pós-merge P3 verde. Sem Rust local ou instalação.
+
+**P4.11 — quotas e painel (22/12/2026, candidato ad0f05f).** A fila passou de 97–127 ms para 6–7,4 ms nas medianas por ronda com 30 mil tarefas históricas. O estado passou de 166–182 ms para 69–78 ms. Sem alteração da checklist ou da pendência P4.3. Ver [medições e limitações](engineering-learning-register.md#perfil-local-das-quotas). Aguardar CI da PR e revalidar após integração.

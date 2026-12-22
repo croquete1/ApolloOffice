@@ -1258,3 +1258,21 @@ Lição: depois de cada merge, confirmar o run de push no SHA exato (`gh run lis
 
 **P4.2 — mudança de estratégia para aceitação A/B real (15/12/2026):** a #594 deixa de ser apenas uma fixture: execução de comparação de releases no runner Linux já existente, opt-in explícito `[perf-acceptance]` em PR do próprio repositório, sem workflow novo nem alteração aos gates existentes. Baseline ancestral fixada em `779ca6a488a33cbfd1de0bea035d23b28d74920d` (antes do lote de scheduler, custos, dashboard e Steward), mesma toolchain 1.100.1, compilação isolada offline e candidata construída pelo CI; prova com SHA dos executáveis e das árvores, duas rondas alternadas, sete amostras por endpoint, controlo e carga 500 jobs/10 mil históricos/20 mil recibos/10 mil issues+10 mil PRs. Limites: prova ainda não executada no daemon nesta sessão, CI opt-in obrigatório; sem inferir redução global ou marcar P4.2. P4.1 contagem HTTP efetiva e P4.3 24h reais permanecem abertos.
 **P4.3 — origem do relógio de cadência (18/12/2026):** calcular intervalos start-to-start a partir da primeira amostra observada e usar a mesma origem no limite da janela; o tempo de preparação do coletor não deve encurtar o intervalo seguinte nem a duração configurada.
+
+### Perfil local das quotas
+
+P4.11, 22/12/2026. A consulta anterior procurava todas as tarefas do repositório antes de testar estado e tipo. A nova permite procurar por (repo,st) e usa prs(repo,t0) para o limite diário, incluindo PRs fechadas. Preservar todas as aprovações, contar apenas fixes reservados em ready e voltar a verificar na transação. O índice adicional ocupa espaço e tem custo de escrita. A migração aditiva é idempotente. Não alterar os limites para medir o ganho.
+
+Windows, Rust 1.100.1 release, A=b979b68, B=ad0f05f, ordem ABBA. Daemon em loopback, sessão sintética, workers em pausa, repositórios desativados. Usaram-se seed e seed_cost_history de quality/benchmark_queue.py com 100 tarefas prontas, 30 000 históricas, 30 000 recibos e 32 repositórios de trabalho. Medianas em ms de 11 pedidos por rota e por ronda.
+
+| Rota | A1 | B1 | B2 | A2 |
+|---|---:|---:|---:|---:|
+| /api/queue | 97,25 | 7,38 | 6,05 | 126,94 |
+| /api/state | 182,21 | 77,82 | 68,66 | 166,15 |
+| /api/cost | 449,04 | 376,35 | 492,96 | 490,91 |
+| Chromium 1440 px, vista predefinida | 186,5 | 87,7 | 101,8 | 249,8 |
+| Chromium 390 px, vista predefinida | 219,5 | 100,8 | 124,9 | 236,2 |
+| Chromium 1440 px, moderna | 236,2 | 77,7 | 103,9 | 235,7 |
+| Chromium 390 px, moderna | 212,1 | 115,4 | 104,3 | 208,1 |
+
+Chromium mede fetch de estado, JSON, AO.apply e layout forçado. Houve receção WebSocket em todas as vistas. Não mede pintura ou tempo de fornecedores. Carga concorrente de testes no host. Primeira leitura isolada da fila após arranque e leitura de estado em ensaio separado: 69,71 → 28,76 ms. Hash da fila normalizada b35b08d72158faa2ca8923f3f0500232e28e8aebc81f4fe6a2f432d7fd9999cf em ambos. Nas quatro rondas, mesmo seed, ledger preservado e métricas de custo equivalentes. Sem ganho consistente em custos. A consulta de coortes de PR foi a mais lenta entre seis consultas de custo ensaiadas em SQLite separadamente (~139 ms numa janela de 90 dias). Revalidar qualquer alteração com duplicados, períodos sobrepostos e recibos incompletos. Sem extrapolação para produção.
