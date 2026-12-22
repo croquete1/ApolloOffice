@@ -606,7 +606,9 @@ def fixture_controls(db, groups, *, active_intake=False, runtime_ready_hosts=0,
         for host_id in ready_ids:
             config = db.execute("select dk,raw from hs where id=?", (host_id,)).fetchone()
             durable = db.execute("select count(*) from kv where k=?", (f"up:{host_id}",)).fetchone()
-            if config != (1, 0) or durable != (0,):
+            if config != (1, 0):
+                raise RuntimeError("runtime readiness fixture host configuration changed")
+            if durable != (0,):
                 raise RuntimeError("runtime readiness fixture did not isolate the process map")
     enabled = [row[0] for row in db.execute("select full from rp where on_=1 order by full")]
     if enabled != sorted([*groups, *expected_state_repositories()]):
