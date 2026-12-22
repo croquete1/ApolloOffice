@@ -1757,13 +1757,7 @@ fn idle_intake_diagnostic_reuses_captured_host_snapshot() {
     let blocked_hunts = std::collections::HashSet::new();
 
     assert_eq!(
-        idle_intake_reason_with_host_snapshot(
-            &a,
-            true,
-            &blocked_hunts,
-            &host_inventory,
-        )
-        .unwrap(),
+        idle_intake_reason_with_host_snapshot(&a, true, &blocked_hunts, &host_inventory,).unwrap(),
         "Sem tarefa atribuída; entrada de trabalho disponível para avaliação"
     );
     assert_eq!(
