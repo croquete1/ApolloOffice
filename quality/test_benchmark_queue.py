@@ -469,21 +469,37 @@ class QueueBenchmarkTests(unittest.TestCase):
             fixture_controls(db, {"enabled": []})
 
     @unittest.skipUnless(os.name == "posix" and Path("/bin/sh").is_file(), "POSIX benchmark harness")
-    def test_fixture_gh_allows_only_read_only_probes_and_records_other_calls(self):
+    def test_fixture_gh_allows_read_only_fixture_scans_and_records_other_calls(self):
         with tempfile.TemporaryDirectory() as directory:
             fake = write_fixture_gh(Path(directory))
-            for args, expected in ((["api", "user"], '{"login":"tester","id":1}'),
-                                   (["api", "rate_limit", "--jq", ".rate.remaining"], "5000")):
+            read_only_calls = (
+                (["api", "user"], '{"login":"tester","id":1}'),
+                (["api", "rate_limit", "--jq", ".rate.remaining"], "5000"),
+                (["api", "--paginate", "-H", "Accept: application/vnd.github+json",
+                  "repos/fixture/state-000/issues?state=open&sort=created&direction=asc&per_page=100"],
+                 "[]"),
+                (["api", "--paginate", "-H", "Accept: application/vnd.github+json",
+                  "repos/fixture/dashboard-0000/issues?state=open&sort=created&direction=asc&per_page=100"],
+                 "[]"),
+            )
+            for args, expected in read_only_calls:
                 result = subprocess.run([str(fake), *args], capture_output=True, text=True, check=True)
                 self.assertEqual(result.stdout.strip(), expected)
             marker = fake.with_suffix(".unexpected")
             self.assertFalse(marker.exists())
-            for args in (["api", "user", "--method", "POST"],
-                         ["api", "rate_limit", "--jq", "unexpected"],
-                         ["pr", "merge", "private"], ["api", "user", "--paginate"]):
+            invalid_calls = (
+                ["api", "user", "--method", "POST"],
+                ["api", "rate_limit", "--jq", "unexpected"],
+                ["pr", "merge", "private"],
+                ["api", "user", "--paginate"],
+                ["api", "--paginate", "-H", "Accept: application/vnd.github+json",
+                 "repos/external/private/issues?state=open&sort=created&direction=asc&per_page=100"],
+                ["api", "--method", "POST", "repos/fixture/state-000/issues"],
+            )
+            for args in invalid_calls:
                 result = subprocess.run([str(fake), *args], capture_output=True, text=True)
                 self.assertEqual(result.returncode, 99)
-            self.assertEqual(marker.read_text().splitlines(), ["unexpected"] * 4)
+            self.assertEqual(marker.read_text().splitlines(), ["unexpected"] * len(invalid_calls))
 
     def test_state_repository_fixture_is_bounded_and_semantically_checked(self):
         names = expected_state_repositories()
