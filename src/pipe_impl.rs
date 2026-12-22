@@ -11107,9 +11107,11 @@ pub async fn lanes(a: Ax) {
                                 docker_retry_failed(&mut retries, &expected, std::time::Instant::now());
                             }
                         }
-                        let mut in_progress = a2.host_ing.lock().unwrap();
-                        if in_progress.get(&id) == Some(&expected) {
-                            in_progress.remove(&id);
+                        if !success {
+                            let mut in_progress = a2.host_ing.lock().unwrap();
+                            if in_progress.get(&id) == Some(&expected) {
+                                in_progress.remove(&id);
+                            }
                         }
                     });
                 }
