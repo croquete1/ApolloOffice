@@ -185,6 +185,31 @@ pub(crate) fn status_with_hosts(a: &App, hosts: &[crate::sh::Ho]) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn status_with_reused_host_inventory_matches_database_read() {
+        let db = crate::db::Db::mem();
+        db.run(
+            "insert into hs(id,ln,ci,dk,on_) values('local',2,1,0,1),('docker',4,2,1,1)",
+            vec![],
+        );
+        let a = std::sync::Arc::new(App::new(
+            db,
+            std::env::temp_dir(),
+            1,
+            "apollo-office".into(),
+        ));
+        a.db
+            .ks("set", &json!({"resource_profile":"economic","hunters":3}));
+        a.lv.lock().unwrap().hst.insert(
+            "local".into(),
+            json!({"t":crate::db::now(),"cpu":8,"load":0,"mem":[16000,8000],"temp":60}),
+        );
+
+        let hosts = crate::sh::hosts(&a);
+        assert_eq!(status(&a), status_with_hosts(&a, &hosts));
+    }
+
     #[test]
     fn night_and_pressure_limit_only_new_admissions() {
         let db = crate::db::Db::mem();
