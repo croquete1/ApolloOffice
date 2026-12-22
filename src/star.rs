@@ -109,12 +109,12 @@ mod tests {
     #[test]
     fn strict_show_propagates_sqlite_read_failures() {
         let db = crate::db::Db::mem();
-        let app = crate::app::App::new(
+        let app = std::sync::Arc::new(crate::app::App::new(
             db.clone(),
             std::env::temp_dir(),
             1,
             "x".into(),
-        );
+        ));
         db.0.lock().unwrap().execute_batch("drop table kv").unwrap();
 
         assert!(try_show(&app).is_err());

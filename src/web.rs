@@ -8986,6 +8986,41 @@ mod t {
         );
         assert_eq!(query_value("state=s%2Bt%3D", "state"), "s+t=");
     }
+    #[test]
+    fn pr_steward_state_propagates_sqlite_read_failures() {
+        let a = std::sync::Arc::new(crate::app::App::new(
+            crate::db::Db::mem(),
+            std::env::temp_dir(),
+            47308,
+            "apollo-office".into(),
+        ));
+        a.db.0.lock().unwrap().execute_batch("drop table rp").unwrap();
+
+        assert!(try_pr_steward_state(&a).is_err());
+    }
+
+    #[tokio::test]
+    async fn state_endpoint_returns_503_when_watcher_counts_are_unavailable() {
+        let a = std::sync::Arc::new(crate::app::App::new(
+            crate::db::Db::mem(),
+            std::env::temp_dir(),
+            47308,
+            "apollo-office".into(),
+        ));
+        a.db.0
+            .lock()
+            .unwrap()
+            .execute_batch("drop table watcher_outbox")
+            .unwrap();
+
+        assert_eq!(
+            api(&a, &Method::GET, "/api/state", "", Value::Null)
+                .await
+                .status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+    }
+
     #[tokio::test]
     async fn state_endpoint_returns_503_when_a_required_sqlite_read_fails() {
         let a = std::sync::Arc::new(crate::app::App::new(
