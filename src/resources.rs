@@ -171,17 +171,6 @@ impl HostCapacitySnapshot {
     }
 }
 
-/// Reports observed capacity, not a promise that a task will pass every gate.
-#[cfg(test)]
-pub fn status(a: &App) -> Value {
-    let hosts = crate::sh::hosts(a);
-    let telemetry_snapshot = {
-        let live = a.lv.lock().unwrap();
-        json!(live.hst)
-    };
-    status_with_hosts(a, &hosts, &telemetry_snapshot)
-}
-
 pub(crate) fn status_with_hosts(
     a: &App,
     hosts: &[crate::sh::Ho],
