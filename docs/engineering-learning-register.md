@@ -2,7 +2,7 @@
 
 **P4.8 — snapshot de capacidade por lote no /api/state (PR #676)**
 
-A capacidade diagnóstica relia inventário de hosts e trust para cada repositório, e consultava setup e holds CI por host. O novo snapshot agrupa trust, setup e as linhas exatas dos marcadores CI, reutilizando a política e prova existentes por scope. A admissão continua no caminho `bl()`. A regressão compara o resultado individual e em lote com hosts de trust misto, setup pendente, hold CI global e repositório ausente. Medir p50/p95 e conferir fingerprints no A/B incremental antes de afirmar melhoria. O CI e a medição autenticada em loopback estão pendentes; P4.3 real continua pendente por decisão do proprietário.
+O snapshot agrupa trust, setup e marcadores CI por scope e reutiliza a política existente; `bl()` continua a autorizar a admissão. A regressão diferencial cobre trust misto, setup em memória/SQLite, hold global, JSON inválido e repositório ausente. O A/B autenticado de loopback no head `15b5d79` preservou seed e ledger, mas não mostrou ganho uniforme: `/api/state` p50/p95 (ms) foi 11,30/12,18→11,85/13,32 no controlo, 57,65/62,24→57,57/62,98 no representativo e 156,18/165,17→151,42/167,73 na fila densa. A redução estrutural de leituras SQLite não equivale a uma melhoria de latência end-to-end; as amostras são sintéticas e duas rondas não representam produção. Manter a semântica de capacidade fail-closed e não alegar ganho global. A captura real P4.3 de 24 h continua pendente por decisão do proprietário.
 
 **P4.7 — limitar estados OAuth Google pendentes (PR #675; validada)**
 

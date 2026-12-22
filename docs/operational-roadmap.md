@@ -1,8 +1,8 @@
 # Apollo Office — Roadmap operacional
 
-**P4.8 — agrupar capacidade no diagnóstico de /api/state (PR #676; A/B pendente)**
+**P4.8 — lote de capacidade no diagnóstico de /api/state (PR #676; A/B misto)**
 
-A PR #676 reutiliza um inventário de hosts e consulta trust, setup pendente e marcadores CI por lote para o diagnóstico ocioso do `/api/state`. Conserva os filtros de rede, trust, skip e a prova exata por host; a admissão continua a usar `bl()` e os seus gates live. Regressões comparam capacidades individuais e em lote em trust misto, setup pendente, holds CI globais e repositório ausente. CI integral e A/B incremental autenticado em loopback ainda estão pendentes; não há ganho alegado. A recolha P4.3 real de 24 horas continua pendente por decisão do proprietário.
+A PR #676 agrupa trust, setup de host e marcadores CI no diagnóstico ocioso do `/api/state`, mantendo filtros e prova por scope; a admissão continua em `bl()`. O CI integral [50967805516](https://github.com/croquete1/ApolloOffice/actions/runs/50967805516) passou em Ubuntu e Windows no head `15b5d791`. O A/B autenticado em loopback preservou fingerprints de seed e ledger. p50/p95 de `/api/state` (ms): controlo 11,30/12,18→11,85/13,32; representativo 57,65/62,24→57,57/62,98; fila densa 156,18/165,17→151,42/167,73. O p50 denso caiu cerca de 3%, mas os p95 subiram nos três cenários; não há ganho uniforme nem alegação de desempenho em produção. A alteração reduz leituras repetidas no diagnóstico SQLite; capacidade e admissão preservam a semântica existente. A recolha P4.3 real de 24 horas continua pendente por decisão do proprietário.
 
 **P4.7 — limitar estados OAuth Google pendentes (PR #675; validada)**
 
