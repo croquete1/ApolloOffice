@@ -879,6 +879,7 @@ fn init(c: &mut Connection) -> anyhow::Result<()> {
     // Additive read-path indexes, after the legacy jobs table rebuild.
     // Keep the existing schema/trust version: older binaries can ignore
     // these indexes, and no data or authorization semantics change.
+    // Keep id after job so covered receipt scans retain the cost_job row order.
     tx.execute_batch(
         "create index if not exists jobs_repo_state on jobs(repo,st);
          create index if not exists jobs_state_time_repo on jobs(st,t1,repo);
@@ -886,6 +887,7 @@ fn init(c: &mut Connection) -> anyhow::Result<()> {
          create index if not exists jobs_fix_pr_time on jobs(repo,pr,t0) where kind='fix' and pr>0;
          create index if not exists hunter_rank_hunts on jobs(repo,t0) where kind='hunt';
          create index if not exists hunter_rank_fixes on jobs(repo,t0,pr) where kind='fix' and num=0;
+         create index if not exists cost_job_metrics on cost(job,id,usd,state,usage_complete,sub,md);
          create index if not exists prs_repo_time on prs(repo,t0);
          create index if not exists hunter_rank_open_prs on prs(repo,t0) where st='open';",
     )?;
@@ -5974,6 +5976,7 @@ mod strict_db_tests {
             ("jobs_fix_pr_time", "repo,pr,t0"),
             ("hunter_rank_hunts", "repo,t0"),
             ("hunter_rank_fixes", "repo,t0,pr"),
+            ("cost_job_metrics", "job,id,usd,state,usage_complete,sub,md"),
             ("prs_repo_time", "repo,t0"),
             ("hunter_rank_open_prs", "repo,t0"),
         ] {
@@ -6000,7 +6003,7 @@ mod strict_db_tests {
             "drop index jobs_repo_state; drop index jobs_state_time_repo;
              drop index jobs_fix_time; drop index jobs_fix_pr_time;
              drop index hunter_rank_hunts; drop index hunter_rank_fixes;
-             drop index prs_repo_time; drop index hunter_rank_open_prs;",
+             drop index cost_job_metrics; drop index prs_repo_time; drop index hunter_rank_open_prs;",
         )
         .unwrap();
         assert_eq!(read(&c), indexed);
