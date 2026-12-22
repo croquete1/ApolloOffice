@@ -128,8 +128,8 @@ class BenchmarkIsolationTests(unittest.TestCase):
                 with self.subTest(raw=raw[-100:]):
                     path.write_text(raw, encoding="utf-8")
                     result = subprocess.run(
-                        [sys.executable, "-c", reader, str(path), "control",
-                         "base", "candidate", "base-tree", "candidate-tree", "control",
+                        [sys.executable, "-c", reader, str(path), "control", "control",
+                         "base", "candidate", "base-tree", "candidate-tree",
                          baseline_hash, candidate_hash, "1.100.1", "incremental", "head"],
                         cwd=ROOT, capture_output=True, timeout=10)
                     if success:
