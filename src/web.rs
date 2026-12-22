@@ -2415,11 +2415,13 @@ fn rst(a: &Ax, r: &str) -> Value {
     json!({"m14": m14, "op": o["op"], "old": o["old"], "is": is, "ik": ik, "q": q, "usd": usd, "hy": crate::pipe::hy(a, r), "iv": crate::wk::ivl(a, r) / 60_000, "red": crate::pipe::ci_storage_pending(a, r) || !a.db.kg(&format!("cired:{r}")).is_null(), "hunt_health": crate::hunt_health::status(a, r)})
 }
 
+const COST_STATS_SQL: &str = "select c.repo, c.w, c.md, count(distinct c.job) jobs, count(distinct case when j.pr is not null then c.job end) prs, count(distinct case when p.st='merged' then c.job end) mg, count(distinct case when p.st='closed' then c.job end) cl, sum(c.usd) usd, max(c.sub) sub from cost c join jobs j on j.id=c.job left join prs p on p.repo=j.repo and p.num=j.pr where c.job is not null and c.t>=? group by 1,2,3 order by 1,2,4 desc";
+
 fn costs(a: &Ax) -> Value {
     let at = now();
     let t30 = at - 30 * 86_400_000;
     let t90 = at - 90 * 86_400_000;
-    let rows = a.db.all("select c.repo, c.w, c.md, count(distinct c.job) jobs, count(distinct case when j.pr is not null then c.job end) prs, count(distinct case when p.st='merged' then c.job end) mg, count(distinct case when p.st='closed' then c.job end) cl, sum(c.usd) usd, max(c.sub) sub from cost c join jobs j on j.id=c.job left join prs p on p.repo=j.repo and p.num=j.pr where c.job is not null and c.t>=? group by 1,2,3 order by 1,2,4 desc", pa![t90]);
+    let rows = a.db.all(COST_STATS_SQL, pa![t90]);
     let hints = hints(&rows);
     let mut st = rows;
     for r in &mut st {
@@ -7190,6 +7192,26 @@ mod t {
         assert_eq!(request(json!(true)).await.status(), StatusCode::OK);
         assert!(a.lv.lock().unwrap().o.man);
         assert_eq!(a.db.kg("man"), json!(true));
+    }
+
+    #[test]
+    fn cost_stats_use_temporal_partial_index() {
+        let db = crate::db::Db::mem();
+        let connection = db.0.lock().unwrap();
+        let mut statement = connection
+            .prepare(&format!("EXPLAIN QUERY PLAN {COST_STATS_SQL}"))
+            .unwrap();
+        let details = statement
+            .query_map(rusqlite::params![now() - 90 * 86_400_000], |row| {
+                row.get::<_, String>(3)
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert!(
+            details.iter().any(|detail| detail.contains("cost_t_job")),
+            "query plan did not use cost_t_job: {details:?}"
+        );
     }
 
     #[test]
