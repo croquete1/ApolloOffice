@@ -1461,10 +1461,14 @@ fn idle_intake_observations(
           left join jobs j on j.repo=input.repo and j.kind='fix'
          group by input.repo
     "#;
-    let rows = a.db.try_all(
-        if scout { scout_sql } else { hunter_sql },
-        pa![encoded, at.saturating_sub(14 * 86_400_000)],
-    )?;
+    let rows = if scout {
+        a.db.try_all(
+            scout_sql,
+            pa![encoded, at.saturating_sub(14 * 86_400_000)],
+        )?
+    } else {
+        a.db.try_all(hunter_sql, pa![encoded])?
+    };
     let mut observations = std::collections::HashMap::with_capacity(repos.len());
     for row in rows {
         let repo = row["repo"]
@@ -1633,6 +1637,10 @@ fn idle_intake_batches_queue_and_scout_history_reads() {
     assert_eq!(batch.last_attempt.as_deref(), Some(last_attempt.as_str()));
     let empty = observations.get("o/empty").unwrap();
     assert_eq!(empty.queued, 0);
+    let hunter_observations = idle_intake_observations(&app, &repos, false, at).unwrap();
+    assert_eq!(hunter_observations["o/batch"].queued, 2);
+    assert!(hunter_observations["o/batch"].last_scan.is_none());
+    assert!(hunter_observations["o/batch"].last_attempt.is_none());
     assert_eq!(
         crate::wk::scout_interval_from_counts(
             batch.recent_fix_jobs,
