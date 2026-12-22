@@ -5,6 +5,14 @@
 
 
 
+
+
+**P4.17 — soak SQLite de cinco minutos com readiness runtime (#686; CI/A/B verde)**
+
+CI [51108580415](https://github.com/croquete1/ApolloOffice/actions/runs/51108580415) passou em Ubuntu e Windows no HEAD `4be4fe73c2abc94b4da42bfd3f2a72677c0cb671`. A fixture representativa usa 16 hosts criados pelo endpoint e sem chaves persistidas `up:`, obrigando `/api/state` a consultar readiness runtime. Duas rondas e 14 amostras deram state p50/p95 46,97/48,35→47,84/54,92 ms e cost 97,76/98,34→98,45/100,84 ms; denso state (10 amostras) 121,35/124,58→123,08/135,21. As diferenças são ruído, pois #686 não altera `src/`.
+
+A soak de 300 s escreveu SQLite isoladamente a cada 10 ms e balanceou state-only com state+cost. p95: state-only 50,05→49,53 ms; state+cost 353,73→351,15 ms; cost 122,25→121,51 ms. Foram 29 008–29 296 commits na base e 29 265–29 285 na candidata. RSS mediano aumentou 37 408→52 772 KiB na base e 38 934→53 226 KiB na candidata; as inclinações foram +3 920 e +2 968 KiB/min. Ambos cresceram cerca de 14–15 MiB; isto não prova redução nem estabilidade prolongada. P4.3 real de 24 h permanece pendente por decisão do proprietário.
+
 **P4.16 — repetição A/B e causalidade de /api/state e /api/cost (#686; 22/12/2026)**
 
 A segunda execução [51096230427](https://github.com/croquete1/ApolloOffice/actions/runs/51096230427), no HEAD documental `00770e70d4ae720c0bf7f6d7f2d73d6198c6b4e2`, passou integralmente. Representativo, 14 amostras: state p50/p95 55,22/56,80→55,74/57,35 ms; cost 114,46/118,12→116,14/118,72 ms. O p95 extremo do primeiro run não se repetiu. Denso state p95 163,03→150,06 ms, enquanto a escala absoluta variou fortemente entre runs.
