@@ -1511,10 +1511,21 @@ fn idle_intake_marker(raw: Option<&str>) -> rusqlite::Result<Option<Value>> {
 
 // Explain a lack of new intake even when there are no ready jobs. This is
 // an observation, never permission to start a provider or clear a CI hold.
+#[cfg(test)]
 fn idle_intake_reason(
     a: &Ax,
     scout: bool,
     blocked_hunts: &std::collections::HashSet<&str>,
+) -> rusqlite::Result<&'static str> {
+    let host_inventory = crate::sh::try_hosts(a)?;
+    idle_intake_reason_with_host_snapshot(a, scout, blocked_hunts, &host_inventory)
+}
+
+fn idle_intake_reason_with_host_snapshot(
+    a: &Ax,
+    scout: bool,
+    blocked_hunts: &std::collections::HashSet<&str>,
+    host_inventory: &[crate::sh::Ho],
 ) -> rusqlite::Result<&'static str> {
     let sql = if scout {
         "select full from rp where on_=1 and iss=1 and trim(ci)<>''"
@@ -1542,7 +1553,8 @@ fn idle_intake_reason(
     let mut cooling = 0;
     let mut breaker = 0;
     for repo in &repo_names {
-        let capacity = crate::pipe::fix_queue_capacity(a, repo, 4)?;
+        let capacity =
+            crate::pipe::fix_queue_capacity_with_host_snapshot(a, repo, 4, host_inventory)?;
         if capacity == 0 {
             no_capacity += 1;
             continue;
@@ -1723,6 +1735,35 @@ fn idle_hunter_intake_reuses_the_state_health_snapshot() {
     assert_eq!(
         idle_intake_reason(&a, false, &no_blocked_hunts).unwrap(),
         "Sem tarefa atribuída; entrada de trabalho disponível para avaliação"
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn idle_intake_diagnostic_reuses_captured_host_snapshot() {
+    let db = crate::db::Db::mem();
+    db.run("insert into hs(id,ln,dk,on_) values('local',1,0,1)", pa![]);
+    db.run(
+        "insert into rp(full,ci,on_,iss) values('o/host-snapshot','true',1,1)",
+        pa![],
+    );
+    let a = std::sync::Arc::new(crate::app::App::new(
+        db,
+        std::env::temp_dir(),
+        1,
+        "x".into(),
+    ));
+    let host_inventory = crate::sh::try_hosts(&a).unwrap();
+    a.db.run("update hs set on_=0 where id='local'", pa![]);
+    let blocked_hunts = std::collections::HashSet::new();
+
+    assert_eq!(
+        idle_intake_reason_with_host_snapshot(&a, true, &blocked_hunts, &host_inventory,).unwrap(),
+        "Sem tarefa atribuída; entrada de trabalho disponível para avaliação"
+    );
+    assert_eq!(
+        idle_intake_reason(&a, true, &blocked_hunts).unwrap(),
+        "Entrada bloqueada: CI ou capacidade dos hosts"
     );
 }
 
@@ -2075,8 +2116,13 @@ fn state(a: &Ax) -> Value {
         {
             idle_queue_reason(queue_summary.as_ref())
         } else if *role == "scout" || *role == "hunter" {
-            idle_intake_reason(a, *role == "scout", &blocked_hunt_repos)
-                .unwrap_or("Diagnóstico da entrada indisponível")
+            idle_intake_reason_with_host_snapshot(
+                a,
+                *role == "scout",
+                &blocked_hunt_repos,
+                &host_inventory,
+            )
+            .unwrap_or("Diagnóstico da entrada indisponível")
         } else {
             "Sem tarefa atribuída"
         };
