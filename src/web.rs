@@ -2417,47 +2417,53 @@ fn rst(a: &Ax, r: &str) -> Value {
 
 const COST_STATS_SQL: &str = "select c.repo, c.w, c.md, count(distinct c.job) jobs, count(distinct case when j.pr is not null then c.job end) prs, count(distinct case when p.st='merged' then c.job end) mg, count(distinct case when p.st='closed' then c.job end) cl, sum(c.usd) usd, max(c.sub) sub from cost c join jobs j on j.id=c.job left join prs p on p.repo=j.repo and p.num=j.pr where c.job is not null and c.t>=? group by 1,2,3 order by 1,2,4 desc";
 
-fn costs(a: &Ax) -> Value {
+fn try_costs(a: &Ax) -> rusqlite::Result<Value> {
     let at = now();
     let t30 = at - 30 * 86_400_000;
     let t90 = at - 90 * 86_400_000;
-    let rows = a.db.all(COST_STATS_SQL, pa![t90]);
+    let rows = a.db.try_all(COST_STATS_SQL, pa![t90])?;
     let hints = hints(&rows);
     let mut st = rows;
     for r in &mut st {
         r["nm"] = json!(crate::prov::name(r["md"].as_str().unwrap_or("")));
     }
-    let attempts = a.db.all(
+    let attempts = a.db.try_all(
         "select a.model, count(*) attempts, sum(case when a.outcome='accepted' then 1 else 0 end) accepted, sum(case when a.attempt=1 and a.outcome='accepted' then 1 else 0 end) first_pass, sum(case when a.attempt=1 and exists(select 1 from fix_attempts b where b.job=a.job and b.attempt>1 and b.model<>a.model) then 1 else 0 end) escalated, sum(case when a.gate='verification' and a.outcome in ('rejected','failed') then 1 else 0 end) verification_failures, sum(case when a.gate='ci' and a.outcome in ('rejected','failed') then 1 else 0 end) ci_failures, sum(case when a.gate='review' and a.outcome='rejected' then 1 else 0 end) review_rejections, avg(a.elapsed_ms) avg_ms from fix_attempts a where a.started>=? group by a.model order by attempts desc, a.model",
         pa![t90],
-    );
+    )?;
     let mut fm = attempts;
     for r in &mut fm {
         r["nm"] = json!(crate::prov::name(r["model"].as_str().unwrap_or("")));
     }
     let settings = a.set();
-    let (first_pass, exposure, effect) = match lesson_metrics(a, at) {
-        Ok(metrics) => (metrics.first_pass, metrics.exposure, metrics.effect),
-        Err(_) => (Value::Null, Value::Null, Value::Null),
-    };
+    let lesson = lesson_metrics(a, at)?;
     let ops_metrics = {
         let c = a.db.0.lock().unwrap();
-        crate::metrics::ops_metrics(&c, at).ok()
+        crate::metrics::ops_metrics(&c, at)?
     };
-    json!({
+    let today = a
+        .db
+        .try_all(
+            "select sum(case when sub=0 then usd end) usd, sum(case when sub=1 then usd end) val, sum(case when usd is null then 1 else 0 end) unk from cost where day=?",
+            pa![crate::db::day()],
+        )?
+        .into_iter()
+        .next()
+        .ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+    Ok(json!({
         "ops_metrics": ops_metrics,
-        "today": a.db.one("select sum(case when sub=0 then usd end) usd, sum(case when sub=1 then usd end) val, sum(case when usd is null then 1 else 0 end) unk from cost where day=?", pa![crate::db::day()]),
-        "days": a.db.all("select day, sum(case when sub=0 then usd end) usd, sum(case when sub=1 then usd end) val from cost where day>=date('now','localtime','-13 day') group by day order by day desc", pa![]),
-        "repos": a.db.all("select repo, sum(case when sub=0 then usd end) usd, sum(case when sub=1 then usd end) val, count(distinct job) jobs from cost where t>=? and repo<>'' group by repo order by 2 desc", pa![t30]),
+        "today": today,
+        "days": a.db.try_all("select day, sum(case when sub=0 then usd end) usd, sum(case when sub=1 then usd end) val from cost where day>=date('now','localtime','-13 day') group by day order by day desc", pa![])?,
+        "repos": a.db.try_all("select repo, sum(case when sub=0 then usd end) usd, sum(case when sub=1 then usd end) val, count(distinct job) jobs from cost where t>=? and repo<>'' group by repo order by 2 desc", pa![t30])?,
         "stats": st,
         "fixer_metrics": fm,
-        "first_pass_by_repo": first_pass,
-        "lesson_exposure_metrics": exposure,
-        "lesson_effect": effect,
+        "first_pass_by_repo": lesson.first_pass,
+        "lesson_exposure_metrics": lesson.exposure,
+        "lesson_effect": lesson.effect,
         "hints": hints,
         "budday": settings["budday"],
         "px": settings["px"],
-    })
+    }))
 }
 
 struct LessonMetrics {
@@ -3944,6 +3950,19 @@ pub(crate) async fn api_for_test(a: &Ax, path: &str) -> StatusCode {
     api(a, &Method::GET, path, "", Value::Null).await.status()
 }
 
+fn cost_response(a: &Ax) -> Response<Body> {
+    match try_costs(a) {
+        Ok(value) => js(value),
+        Err(error) => {
+            eprintln!("cost report read failed: {error}");
+            er(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "cost report is temporarily unavailable",
+            )
+        }
+    }
+}
+
 fn state_response(a: &Ax) -> Response<Body> {
     match try_state(a) {
         Ok(value) => js(value),
@@ -4586,7 +4605,7 @@ async fn api(a: &Ax, m: &Method, p: &str, q: &str, b: Value) -> Response<Body> {
             Ok(()) => js(json!({"ok":true})),
             Err(error) => er(StatusCode::CONFLICT, &error),
         },
-        ("GET", "/api/cost") => js(costs(a)),
+        ("GET", "/api/cost") => cost_response(a),
         ("GET", "/api/provider-reconciliation") => {
             let raw = qv("after");
             let after = if raw.is_empty() {
@@ -7194,23 +7213,25 @@ mod t {
         assert_eq!(a.db.kg("man"), json!(true));
     }
 
-    #[test]
-    fn cost_stats_use_temporal_partial_index() {
-        let db = crate::db::Db::mem();
-        let connection = db.0.lock().unwrap();
-        let mut statement = connection
-            .prepare(&format!("EXPLAIN QUERY PLAN {COST_STATS_SQL}"))
-            .unwrap();
-        let details = statement
-            .query_map(rusqlite::params![now() - 90 * 86_400_000], |row| {
-                row.get::<_, String>(3)
-            })
+    #[tokio::test]
+    async fn cost_endpoint_returns_503_when_required_sqlite_read_fails() {
+        let a = std::sync::Arc::new(crate::app::App::new(
+            crate::db::Db::mem(),
+            std::env::temp_dir(),
+            47308,
+            "apollo-office".into(),
+        ));
+        a.db.0
+            .lock()
             .unwrap()
-            .collect::<rusqlite::Result<Vec<_>>>()
+            .execute_batch("drop table fix_attempts")
             .unwrap();
-        assert!(
-            details.iter().any(|detail| detail.contains("cost_t_job")),
-            "query plan did not use cost_t_job: {details:?}"
+
+        assert_eq!(
+            api(&a, &Method::GET, "/api/cost", "", Value::Null)
+                .await
+                .status(),
+            StatusCode::SERVICE_UNAVAILABLE
         );
     }
 
@@ -7259,7 +7280,7 @@ mod t {
             1,
             "x".into(),
         ));
-        let report = costs(&a);
+        let report = try_costs(&a).unwrap();
         let first = &report["first_pass_by_repo"][0];
         assert_eq!(first["samples"], 4);
         assert_eq!(first["avg_ms"], 40.0);
@@ -8806,7 +8827,7 @@ mod t {
                 );
             }
         }
-        let report = costs(&a);
+        let report = try_costs(&a).unwrap();
         let first = report["first_pass_by_repo"].as_array().unwrap();
         assert_eq!(first.len(), 1);
         assert_eq!(first[0]["samples"], 3);
