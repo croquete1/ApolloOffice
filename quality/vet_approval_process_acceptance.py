@@ -335,6 +335,18 @@ def set_agent_hold(port, on):
     assert status == 200, (status, body[:500])
 
 
+def set_agent_hold_during_state_failure(port, on):
+    status, body = api_request(
+        port,
+        "POST",
+        "/api/act",
+        {"a": "hold", "w": "vet", "on": on},
+    )
+    assert status == 503 and json.loads(body) == {
+        "error": "state is temporarily unavailable"
+    }
+
+
 def wait_for_approval(root, process, expected_status, job_id=1):
     deadline = time.monotonic() + 45
     while time.monotonic() < deadline:
@@ -494,13 +506,12 @@ def scenario(source_binary):
                 lambda: state_unavailable(root, port),
                 "candidate-read-held",
             )
-            holds["vet"] = False
             with closing(db_connection(root)) as db, db:
-                db.execute("update kv set v=? where k='hold'", (json.dumps(holds),))
                 db.execute("alter table jobs rename to vet_fixture_jobs")
                 db.execute(
                     "create view jobs as select * from missing_vet_fixture_jobs"
                 )
+            set_agent_hold_during_state_failure(port, False)
             wait_for(
                 root,
                 process,
@@ -516,9 +527,8 @@ def scenario(source_binary):
             assert query(root, "select st from vet_fixture_jobs where id=1") == [("vet",)]
             assert query(root, "select count(*) from cost where job=1") == [(0,)]
             assert query(root, "select count(*) from ev where w='vet' and j=1") == [(0,)]
-            holds["vet"] = True
+            set_agent_hold_during_state_failure(port, True)
             with closing(db_connection(root)) as db, db:
-                db.execute("update kv set v=? where k='hold'", (json.dumps(holds),))
                 db.execute("drop view jobs")
                 db.execute("alter table vet_fixture_jobs rename to jobs")
             print(
