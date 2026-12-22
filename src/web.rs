@@ -1967,8 +1967,7 @@ fn state(a: &Ax) -> Value {
          from hs order by id='local' desc, id",
         pa![],
     );
-    let host_inventory: Vec<crate::sh::Ho> =
-        host_rows.iter().map(crate::sh::Ho::of).collect();
+    let host_inventory: Vec<crate::sh::Ho> = host_rows.iter().map(crate::sh::Ho::of).collect();
     let hs: Vec<Value> = host_rows
         .iter()
         .map(|host| json!({"id":host["id"],"ln":host["ln"],"dk":host["dk"],"on_":host["on_"]}))

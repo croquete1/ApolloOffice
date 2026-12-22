@@ -167,7 +167,10 @@ pub(crate) fn status_with_hosts(a: &App, hosts: &[crate::sh::Ho]) -> Value {
             let (ci_cap, _) = capacity(p, h.ci.clamp(1, 8), telemetry, at);
             let running = active
                 .iter()
-                .filter(|s| s.split_once(' ').is_some_and(|(_, host)| host == h.id.as_str()))
+                .filter(|s| {
+                    s.split_once(' ')
+                        .is_some_and(|(_, host)| host == h.id.as_str())
+                })
                 .count();
             let fresh = telemetry_fresh(telemetry, at);
             json!({"id":h.id,"enabled":h.on,"configured_lanes":h.ln,
@@ -199,8 +202,7 @@ mod tests {
             1,
             "apollo-office".into(),
         ));
-        a.db
-            .ks("set", &json!({"resource_profile":"economic","hunters":3}));
+        a.db.ks("set", &json!({"resource_profile":"economic","hunters":3}));
         a.lv.lock().unwrap().hst.insert(
             "local".into(),
             json!({"t":crate::db::now(),"cpu":8,"load":0,"mem":[16000,8000],"temp":60}),
