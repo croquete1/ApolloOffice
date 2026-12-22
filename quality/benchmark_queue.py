@@ -651,7 +651,12 @@ def run_fixture(source, *, jobs, history, cost_rows, repos, samples, day, at,
         observations = {path: {"wall_ms": [], "process_cpu_ms": [], "body_bytes": []}
                         for path in paths}
         fingerprints = {}
-        with running(binary, root, env, port=port) as process:
+        server_env = {**env}
+        if active_intake:
+            # The idle diagnostic uses SQLite only. Keep the Scout worker from
+            # mutating its issue-scan ledger while the benchmark samples state.
+            server_env["APOLLO_OFFICE_GH"] = "/bin/false"
+        with running(binary, root, server_env, port=port) as process:
             deadline = time.monotonic() + 45
             while True:
                 if process.poll() is not None or time.monotonic() >= deadline:
@@ -661,9 +666,8 @@ def run_fixture(source, *, jobs, history, cost_rows, repos, samples, day, at,
                     break
                 except OSError:
                     time.sleep(0.1)
-            # Let the real Scout loop finish its startup probe before measuring
-            # the steady idle-intake diagnostic. The fixture GitHub client rejects
-            # all issue operations, so this cannot create jobs or mutate GitHub.
+            # Let Scout settle after the disabled-provider startup probe.
+            # Idle intake diagnostics remain read-only and use the seeded SQLite data.
             if active_intake:
                 deadline = time.monotonic() + 30
                 while True:
