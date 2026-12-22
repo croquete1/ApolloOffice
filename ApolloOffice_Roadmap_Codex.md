@@ -2,7 +2,7 @@
 
 **P4.8 — agrupar capacidade no diagnóstico de /api/state (PR #676; A/B pendente)**
 
-A PR #676 lê confiança dos repositórios por uma consulta parametrizada JSON1 e reutiliza o inventário de hosts no snapshot do diagnóstico ocioso. A admissão permanece em `bl()` e revalida os gates live. A regressão compara as capacidades individuais e em lote com confiança mista, setup pendente e repositório ausente com hold CI pendente. CI integral e A/B incremental de `/api/state` aguardam execução; não há alegação de ganho. A recolha P4.3 real de 24 horas permanece pendente por decisão do proprietário.
+A PR #676 consulta trust e setup de host em lote, reutiliza o inventário de máquinas e agrupa as linhas exatas de holds CI por scope. A verificação de confiança, rede e skip continua igual; a admissão permanece em `bl()` e revalida os gates live. A regressão compara capacidades individuais e em lote com trust misto, setup pendente, hold CI global e repositório ausente. CI integral e A/B incremental autenticado aguardam execução; não há alegação de ganho. A recolha P4.3 real de 24 horas permanece pendente por decisão do proprietário.
 
 **P4.7 — limitar estados OAuth Google pendentes (PR #675; validada)**
 
