@@ -10802,30 +10802,33 @@ async fn lane(a: Ax, h: String, k: i64) {
     a.lanes.lock().unwrap().remove(&key);
 }
 
-/// Diagnostic snapshot of the build-container readiness per host:
-/// returns (ensured, preparing) host ids so the UI can distinguish a host
-/// that is ready from one still running `ensure` (the "preparing the build
-/// container" step) instead of leaving it looking silently idle.
-pub fn ensure_state(a: &Ax) -> (Vec<String>, Vec<String>) {
-    let ens = a.host_ens.lock().unwrap().clone();
-    let ing = a.host_ing.lock().unwrap().clone();
-    let ens = ens
-        .into_iter()
-        .filter_map(|(id, expected)| {
-            crate::sh::ho(a, &id)
-                .filter(|current| current == &expected)
-                .map(|_| id)
-        })
+/// Filter build-container readiness using the host inventory captured by /api/state.
+/// The snapshot keeps this diagnostic off the per-host SQLite lookup path.
+pub fn ensure_state(
+    host_inventory: &[crate::sh::Ho],
+    ens: &std::collections::HashMap<String, crate::sh::Ho>,
+    ing: &std::collections::HashMap<String, crate::sh::Ho>,
+) -> (
+    std::collections::HashSet<String>,
+    std::collections::HashSet<String>,
+) {
+    let current: std::collections::HashMap<&str, &crate::sh::Ho> = host_inventory
+        .iter()
+        .map(|host| (host.id.as_str(), host))
         .collect();
-    let ing = ing
-        .into_iter()
-        .filter_map(|(id, expected)| {
-            crate::sh::ho(a, &id)
-                .filter(|current| current == &expected)
-                .map(|_| id)
-        })
-        .collect();
-    (ens, ing)
+    let matching_ids = |observed: &std::collections::HashMap<String, crate::sh::Ho>| {
+        observed
+            .iter()
+            .filter_map(|(id, expected)| {
+                current
+                    .get(id.as_str())
+                    .copied()
+                    .filter(|actual| *actual == expected)
+                    .map(|_| id.clone())
+            })
+            .collect()
+    };
+    (matching_ids(ens), matching_ids(ing))
 }
 
 fn docker_host_ensured(a: &Ax, expected: &crate::sh::Ho) -> bool {
@@ -10863,6 +10866,10 @@ fn record_docker_host_ensured(a: &Ax, expected: &crate::sh::Ho) -> bool {
         .lock()
         .unwrap()
         .insert(expected.id.clone(), expected.clone());
+    let mut in_progress = a.host_ing.lock().unwrap();
+    if in_progress.get(&expected.id) == Some(expected) {
+        in_progress.remove(&expected.id);
+    }
     true
 }
 
