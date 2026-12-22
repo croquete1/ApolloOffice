@@ -1552,7 +1552,8 @@ fn idle_intake_reason_with_host_snapshot(
     let mut cooling = 0;
     let mut breaker = 0;
     for repo in &repo_names {
-        let capacity = crate::pipe::fix_queue_capacity_with_host_snapshot(a, repo, 4, host_inventory)?;
+        let capacity =
+            crate::pipe::fix_queue_capacity_with_host_snapshot(a, repo, 4, host_inventory)?;
         if capacity == 0 {
             no_capacity += 1;
             continue;
@@ -1756,7 +1757,13 @@ fn idle_intake_diagnostic_reuses_captured_host_snapshot() {
     let blocked_hunts = std::collections::HashSet::new();
 
     assert_eq!(
-        idle_intake_reason_with_host_snapshot(&a, true, &blocked_hunts, &host_inventory).unwrap(),
+        idle_intake_reason_with_host_snapshot(
+            &a,
+            true,
+            &blocked_hunts,
+            &host_inventory,
+        )
+        .unwrap(),
         "Sem tarefa atribuída; entrada de trabalho disponível para avaliação"
     );
     assert_eq!(
@@ -2114,8 +2121,13 @@ fn state(a: &Ax) -> Value {
         {
             idle_queue_reason(queue_summary.as_ref())
         } else if *role == "scout" || *role == "hunter" {
-            idle_intake_reason_with_host_snapshot(a, *role == "scout", &blocked_hunt_repos, &host_inventory)
-                .unwrap_or("Diagnóstico da entrada indisponível")
+            idle_intake_reason_with_host_snapshot(
+                a,
+                *role == "scout",
+                &blocked_hunt_repos,
+                &host_inventory,
+            )
+            .unwrap_or("Diagnóstico da entrada indisponível")
         } else {
             "Sem tarefa atribuída"
         };
