@@ -1,8 +1,12 @@
 # Registo de aprendizagem de engenharia
 
+**P4.9 — libertar telemetria removida e reutilizar snapshot de estado**
+
+Um cache só deve reter observações de hosts existentes e habilitados. Serializar `hst` uma vez ainda não basta se um consumidor clona o mapa inteiro para calcular recursos. Invalidar rede, telemetria, falhas e gerações de sonda após persistir uma edição/remoção; iniciar leases sob a mesma transição que protege a alteração da configuração, revalidando o inventário atual. Num wipe, só limpar estado live depois do commit da transação SQLite e invalidar leases para rejeitar publicação tardia. Reservar `gh` e `an`, que são chaves globais e colidem com IDs de hosts. A candidata P4.9 cobre esses caminhos pelo endpoint e por regressão de sonda; CI e A/B ainda pendentes.
+
 **P4.8 — reutilização do inventário de hosts no /api/state**
 
-#676 demonstrou que agrupar mais consultas pode piorar a latência do endpoint; foi fechada sem merge após regressões repetidas em controlo e carga representativa. #677 reutiliza as linhas completas de `hs` já lidas para diagnóstico, recursos e resposta. O teste compara o wrapper de recursos com inventário fornecido e os testes de estado cobrem o payload. No head `4601e4b9`, A/B autenticado com seed/ledger iguais mostrou p50/p95 13,52/13,76→13,24/13,44 ms no controlo, 73,91/75,05→72,94/74,78 no representativo e 191,04/194,19→184,23/185,62 no denso; CI integral passou em Ubuntu/Windows. Resultado sintético, sem prova de produção. Preservar a saída do snapshot e medir o head final.
+#676 demonstrou que agrupar mais consultas pode piorar a latência do endpoint; foi fechada sem merge após regressões repetidas. #677 reutiliza as linhas completas de `hs` já lidas para diagnóstico, recursos e resposta. No HEAD exato `3ed0ff1c4210262ad9d94c6fa31f2c6748a73b92`, A/B autenticado com três amostras e fingerprints de seed/ledger iguais: p50/p95 13,381/14,306→13,619/13,877 ms no controlo, 66,752/68,277→66,255/67,581 no representativo e 173,293/176,920→171,581/174,091 no denso. O controlo foi misto; os outros dois workloads melhoraram na fixture sintética, sem prova de produção. CI exato [50976601433](https://github.com/croquete1/ApolloOffice/actions/runs/50976601433) e CI pós-merge [50979062333](https://github.com/croquete1/ApolloOffice/actions/runs/50979062333) passaram em Ubuntu/Windows.
 
 **P4.7 — limitar estados OAuth Google pendentes (PR #675; CI validado)**
 

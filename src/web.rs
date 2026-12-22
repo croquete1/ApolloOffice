@@ -760,6 +760,9 @@ fn clear_host_readiness(transaction: &rusqlite::Transaction<'_>, id: &str) -> ru
 fn save_host_config(db: &crate::db::Db, requested: HostRecord) -> rusqlite::Result<HostRecord> {
     use rusqlite::OptionalExtension;
 
+    if crate::net::reserved_host_id(&requested.id) {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
     let mut connection = db.0.lock().unwrap();
     let transaction =
         connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -1865,11 +1868,10 @@ fn state(a: &Ax) -> Value {
     {
         tk[t["w"].as_str().unwrap_or("")] = t["n"].clone();
     }
-    let (w, o, fl, ln, cil, hst) = {
+    let (w, fl, ln, cil) = {
         let l = a.lv.lock().unwrap();
         (
             json!(l.w),
-            json!(l.o),
             json!(l
                 .fl
                 .iter()
@@ -1885,7 +1887,6 @@ fn state(a: &Ax) -> Value {
                 .iter()
                 .map(|(k, v)| (k.to_string(), v.clone()))
                 .collect::<std::collections::HashMap<_, _>>()),
-            json!(l.hst),
         )
     };
     let mut cs = json!({});
@@ -1950,7 +1951,6 @@ fn state(a: &Ax) -> Value {
          and id not in (select value from json_each(?))",
         pa![json!(admitted_ids).to_string()],
     );
-    let paused = o["man"] == true || o["pause"].as_str().is_some_and(|reason| !reason.is_empty());
     let blocked_hunts = crate::hunt_health::blocked_repos(a);
     let blocked_hunt_repos: std::collections::HashSet<&str> = blocked_hunts
         .iter()
@@ -1960,13 +1960,22 @@ fn state(a: &Ax) -> Value {
     // may have hunting or issue intake switched off. These were previously
     // invisible, leaving the office looking idle for no stated reason.
     let (ens_ids, ing_ids) = crate::pipe::ensure_state(a);
-    let host_rows = a.db.all(
-        "select hs.*,
-                exists(select 1 from kv where k='host_setup:' || hs.id) setup_pending,
-                exists(select 1 from kv where k='up:' || hs.id and v='true') ready
-         from hs order by id='local' desc, id",
-        pa![],
-    );
+    let (host_rows, hst, o) = {
+        let _transition = a.update_transition.lock().unwrap();
+        let host_rows = a.db.all(
+            "select hs.*,
+                    exists(select 1 from kv where k='host_setup:' || hs.id) setup_pending,
+                    exists(select 1 from kv where k='up:' || hs.id and v='true') ready
+             from hs order by id='local' desc, id",
+            pa![],
+        );
+        let (hst, o) = {
+            let live = a.lv.lock().unwrap();
+            (json!(live.hst), json!(live.o))
+        };
+        (host_rows, hst, o)
+    };
+    let paused = o["man"] == true || o["pause"].as_str().is_some_and(|reason| !reason.is_empty());
     let host_inventory: Vec<crate::sh::Ho> = host_rows.iter().map(crate::sh::Ho::of).collect();
     let hs: Vec<Value> = host_rows
         .iter()
@@ -2006,7 +2015,7 @@ fn state(a: &Ax) -> Value {
         .filter(|h| h["on"] == true && h["preparing"] == true)
         .filter_map(|h| h["id"].as_str())
         .collect();
-    let resources = crate::resources::status_with_hosts(a, &host_inventory);
+    let resources = crate::resources::status_with_hosts(a, &host_inventory, &hst);
     let enabled_hosts = hosts_diag.iter().filter(|h| h["on"] == true).count();
     let all_preparing = enabled_hosts > 0 && preparing_hosts.len() == enabled_hosts;
     let all_offline = enabled_hosts > 0
@@ -4073,8 +4082,9 @@ async fn api(a: &Ax, m: &Method, p: &str, q: &str, b: Value) -> Response<Body> {
             if !regex::Regex::new(r"^[A-Za-z0-9._-]{1,40}$")
                 .unwrap()
                 .is_match(&id)
+                || crate::net::reserved_host_id(&id)
             {
-                return er(StatusCode::BAD_REQUEST, "name: letters, digits, . _ - only");
+                return er(StatusCode::BAD_REQUEST, "name: letters, digits, . _ - only; gh and an are reserved");
             }
             match op {
                 "add" | "set" => {
@@ -4136,6 +4146,7 @@ async fn api(a: &Ax, m: &Method, p: &str, q: &str, b: Value) -> Response<Body> {
                         };
                         match save_host_config(&a.db, requested) {
                             Ok(host) => {
+                                crate::net::forget_host(a, &id);
                                 a.host_ens.lock().unwrap().remove(&id);
                                 (host, setup_guard)
                             }
@@ -4148,7 +4159,6 @@ async fn api(a: &Ax, m: &Method, p: &str, q: &str, b: Value) -> Response<Body> {
                             }
                         }
                     };
-                    a.lv.lock().unwrap().o.net.remove(&id);
                     match crate::sh::ensure_configured_for_setup(a, &host.worker_config()).await {
                         Ok(()) => {
                             let finalized = {
@@ -4202,8 +4212,8 @@ async fn api(a: &Ax, m: &Method, p: &str, q: &str, b: Value) -> Response<Body> {
                             );
                         }
                         a.host_ens.lock().unwrap().remove(&id);
+                        crate::net::forget_host(a, &id);
                     }
-                    a.lv.lock().unwrap().o.net.remove(&id);
                     js(cfg(a))
                 }
                 _ => er(StatusCode::BAD_REQUEST, "unknown op"),
@@ -4485,8 +4495,10 @@ async fn api(a: &Ax, m: &Method, p: &str, q: &str, b: Value) -> Response<Body> {
                             "data deletion blocked or failed; reconcile pending provider receipts before retrying; office remains paused",
                         );
                     }
+                    crate::net::forget_all_hosts(a);
                     a.host_ens.lock().unwrap().clear();
                     a.host_ing.lock().unwrap().clear();
+                    a.host_setup_uncertain.lock().unwrap().clear();
                     *a.vk.lock().unwrap() = None;
                     for worker in a.lv.lock().unwrap().w.values_mut() {
                         worker.hold = false;
@@ -5123,6 +5135,64 @@ mod t {
 
     async fn post_host(a: &Ax, body: Value) -> Response<Body> {
         api(a, &Method::POST, "/api/host", "", body).await
+    }
+
+    #[tokio::test]
+    async fn host_route_rejects_reserved_health_keys() {
+        let a = std::sync::Arc::new(crate::app::App::new(
+            crate::db::Db::mem(),
+            std::env::temp_dir(),
+            1,
+            "x".into(),
+        ));
+        for id in ["gh", "an"] {
+            assert_eq!(
+                post_host(&a, json!({"op":"add","id":id,"dk":true}))
+                    .await
+                    .status(),
+                StatusCode::BAD_REQUEST
+            );
+        }
+        assert_eq!(a.db.n("select count(*) from hs", pa![]), 0);
+    }
+
+    #[tokio::test]
+    async fn host_removal_clears_live_telemetry_from_state_endpoint() {
+        let db = crate::db::Db::mem();
+        let host = "telemetry-worker";
+        db.run(
+            "insert into hs(id,ssh,dk,ln,ci,gb,raw,on_,t0,no,cpu,trust)
+             values(?, '',0,1,1,50,1,1,1,'',0,'any')",
+            pa![host.to_string()],
+        );
+        let a = std::sync::Arc::new(crate::app::App::new(
+            db,
+            std::env::temp_dir(),
+            1,
+            "x".into(),
+        ));
+        a.lv.lock().unwrap().hst.insert(
+            host.into(),
+            json!({"t":now(),"cpu":8,"load":0,"mem":[16000,8000],"temp":60}),
+        );
+        a.lv.lock().unwrap().o.net.insert(host.into(), true);
+
+        assert_eq!(
+            post_host(&a, json!({"op":"del","id":host})).await.status(),
+            StatusCode::OK
+        );
+        let response = api(&a, &Method::GET, "/api/state", "", json!({})).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+        let state: Value = serde_json::from_slice(&body).unwrap();
+        assert!(state["hst"][host].is_null());
+        assert!(!state["hs"].as_array().unwrap().iter().any(|row| row["id"] == host));
+        assert!(!state["diag"]["hosts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["id"] == host));
+        assert!(!a.lv.lock().unwrap().o.net.contains_key(host));
     }
 
     #[test]
@@ -7549,12 +7619,24 @@ mod t {
         let db = crate::db::Db::mem();
         db.ks("hold", &json!({"fixer":true}));
         db.run("insert into rp(full) values('o/r')", pa![]);
+        db.run(
+            "insert into hs(id,ssh,dk,ln,ci,gb,raw,on_,t0,no,cpu,trust)
+             values('wipe-worker','',0,1,1,50,1,1,1,'',0,'any')",
+            pa![],
+        );
         let a = std::sync::Arc::new(crate::app::App::new(
             db,
             std::env::temp_dir(),
             1,
             "x".into(),
         ));
+        let wipe_host = "wipe-worker";
+        a.lv.lock().unwrap().hst.insert(
+            wipe_host.into(),
+            json!({"t":now(),"cpu":8,"load":0,"mem":[16000,8000],"temp":60}),
+        );
+        a.lv.lock().unwrap().o.net.insert(wipe_host.into(), true);
+        a.host_setup_uncertain.lock().unwrap().insert(wipe_host.into());
         let request = || {
             api(
                 &a,
@@ -7566,6 +7648,7 @@ mod t {
         };
         assert_eq!(request().await.status(), StatusCode::CONFLICT);
         assert!(a.lv.lock().unwrap().w["fixer"].hold);
+        assert!(a.lv.lock().unwrap().hst.contains_key(wipe_host));
         let receipt = a
             .db
             .reserve_provider_usage(None, String::new(), "hunter".into(), "codex:".into(), true)
@@ -7586,6 +7669,7 @@ mod t {
         assert_eq!(request().await.status(), StatusCode::CONFLICT);
         assert_eq!(a.db.try_all("select * from cost", pa![]).unwrap(), before);
         assert_eq!(a.db.n("select count(*) from rp", pa![]), 1);
+        assert!(a.lv.lock().unwrap().hst.contains_key(wipe_host));
         assert!(a
             .db
             .reserve_provider_usage(None, String::new(), "guard".into(), "codex:".into(), true)
@@ -7594,7 +7678,16 @@ mod t {
             .unwrap();
         assert_eq!(request().await.status(), StatusCode::OK);
         assert_eq!(a.db.n("select count(*) from rp", pa![]), 0);
+        assert_eq!(a.db.n("select count(*) from hs", pa![]), 0);
         assert_eq!(a.db.kg("man"), json!(true));
+        assert!(!a.lv.lock().unwrap().hst.contains_key(wipe_host));
+        assert!(!a.lv.lock().unwrap().o.net.contains_key(wipe_host));
+        assert!(!a
+            .host_setup_uncertain
+            .lock()
+            .unwrap()
+            .contains(wipe_host));
+        assert!(state(&a)["hst"][wipe_host].is_null());
         assert_eq!(a.db.try_kg("hold").unwrap(), None);
         assert!(a.lv.lock().unwrap().o.man);
         assert!(!a.lv.lock().unwrap().w.values().any(|worker| worker.hold));

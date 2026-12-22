@@ -1,8 +1,12 @@
 # Apollo Office — Roadmap de continuidade e handoff para Codex
 
+**P4.9 — libertar telemetria de hosts e reduzir cópias em /api/state (candidata; validação pendente)**
+
+Base main `eb3d42b86d8d5cfdffa6745fcc3d9c90769dfd8e`. A candidata limpa telemetria, disponibilidade e caches de sonda ao alterar/remover hosts, serializa uma vez o snapshot de telemetria de `/api/state`, protege as chaves globais `gh`/`an` e limpa estado de hosts após o commit do wipe. O início de sondas é serializado com alterações de configuração para impedir trabalho tardio sobre hosts removidos. Testes de endpoints e sondas foram adicionados; CI e A/B estão pendentes. Não alegar ganho até comparar seed/ledger iguais. A recolha P4.3 real de 24 h continua pendente por decisão do proprietário.
+
 **P4.8 — reutilizar inventário de hosts no /api/state (PR #677; CI/A/B validados)**
 
-A #676 foi fechada sem merge após regressões repetidas de latência. A #677 partilha o snapshot `hs` entre diagnóstico, recursos e resposta; a saída e a política de admissão permanecem iguais. CI [50974424805](https://github.com/croquete1/ApolloOffice/actions/runs/50974424805) passou em Ubuntu e Windows no head `4601e4b9`; os fingerprints de seed e ledger coincidiram. p50/p95 (ms): controlo 13,52/13,76→13,24/13,44; representativo 73,91/75,05→72,94/74,78; denso 191,04/194,19→184,23/185,62. Melhoria observada nos três cenários sintéticos; sem alegação de desempenho de produção. A captura real P4.3 de 24 h continua pendente por decisão do proprietário.
+A #676 foi fechada sem merge após regressões repetidas de latência. A #677 partilha o snapshot `hs` entre diagnóstico, recursos e resposta; a saída e a política de admissão permanecem iguais. CI completo [50976601433](https://github.com/croquete1/ApolloOffice/actions/runs/50976601433) passou em Ubuntu e Windows no head exato `3ed0ff1c4210262ad9d94c6fa31f2c6748a73b92`; CI pós-merge [50979062333](https://github.com/croquete1/ApolloOffice/actions/runs/50979062333) passou na main `eb3d42b86d8d5cfdffa6745fcc3d9c90769dfd8e`. O A/B autenticado de loopback manteve fingerprints de seed e ledger iguais. p50/p95 (ms): controlo 13,381/14,306→13,619/13,877; representativo 66,752/68,277→66,255/67,581; denso 173,293/176,920→171,581/174,091. O controlo foi misto; os outros dois workloads melhoraram em fixture sintética, sem alegação de produção. A captura real P4.3 de 24 h continua pendente por decisão do proprietário.
 
 **P4.7 — limitar estados OAuth Google pendentes (PR #675; CI validado)**
 

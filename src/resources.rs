@@ -150,20 +150,27 @@ fn hunter_cap_for_profile(profile: &str, configured: i64) -> i64 {
 #[cfg(test)]
 pub fn status(a: &App) -> Value {
     let hosts = crate::sh::hosts(a);
-    status_with_hosts(a, &hosts)
+    let telemetry_snapshot = {
+        let live = a.lv.lock().unwrap();
+        json!(live.hst)
+    };
+    status_with_hosts(a, &hosts, &telemetry_snapshot)
 }
 
-pub(crate) fn status_with_hosts(a: &App, hosts: &[crate::sh::Ho]) -> Value {
+pub(crate) fn status_with_hosts(
+    a: &App,
+    hosts: &[crate::sh::Ho],
+    telemetry_snapshot: &Value,
+) -> Value {
     let settings = a.set();
     let p = profile(&settings);
     let active = a.act.lock().unwrap().clone();
     let ci_active = a.sem.lock().unwrap().clone();
-    let telemetry_by_host = a.lv.lock().unwrap().hst.clone();
     let at = crate::db::now();
     let hosts = hosts
         .iter()
         .map(|h| {
-            let telemetry = telemetry_by_host.get(&h.id).unwrap_or(&Value::Null);
+            let telemetry = telemetry_snapshot.get(&h.id).unwrap_or(&Value::Null);
             let (cap, reason) = capacity(p, h.ln, telemetry, at);
             let (ci_cap, _) = capacity(p, h.ci.clamp(1, 8), telemetry, at);
             let running = active
@@ -210,7 +217,8 @@ mod tests {
         );
 
         let hosts = crate::sh::hosts(&a);
-        assert_eq!(status(&a), status_with_hosts(&a, &hosts));
+        let telemetry_snapshot = json!(a.lv.lock().unwrap().hst);
+        assert_eq!(status(&a), status_with_hosts(&a, &hosts, &telemetry_snapshot));
     }
 
     #[test]
