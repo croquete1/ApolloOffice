@@ -2366,7 +2366,8 @@ fn try_cfg(a: &Ax) -> rusqlite::Result<Value> {
             .to_string();
         r["st"] = try_rst(a, &repo)?;
     }
-    let mut hosts = a.db.try_all("select * from hs order by id='local' desc, id", pa![])?;
+    let mut hosts =
+        a.db.try_all("select * from hs order by id='local' desc, id", pa![])?;
     for host in &mut hosts {
         let id = host["id"]
             .as_str()
@@ -2376,12 +2377,10 @@ fn try_cfg(a: &Ax) -> rusqlite::Result<Value> {
         let setup_active = a.host_setup.lock().unwrap().contains(&id) && !setup_uncertain;
         let setup_pending = !setup_active
             && !setup_uncertain
-            && a.db
-                .try_n(
-                    "select exists(select 1 from kv where k=?)",
-                    pa![host_setup_key(&id)],
-                )?
-                != 0;
+            && a.db.try_n(
+                "select exists(select 1 from kv where k=?)",
+                pa![host_setup_key(&id)],
+            )? != 0;
         host["setup_pending"] = json!(setup_pending);
         host["setup_uncertain"] = json!(setup_uncertain);
     }
@@ -2429,9 +2428,8 @@ fn try_rst(a: &Ax, r: &str) -> rusqlite::Result<Value> {
         "select count(*) from jobs where repo=? and st in ('vet','ready')",
         pa![r.to_string()],
     )?;
-    let cost_row = a
-        .db
-        .try_all(
+    let cost_row =
+        a.db.try_all(
             "select sum(usd) u from cost where repo=? and t>?",
             pa![r.to_string(), t],
         )?
@@ -7273,12 +7271,14 @@ mod t {
     #[tokio::test]
     async fn cfg_endpoint_returns_503_when_repository_metrics_read_fails() {
         let db = crate::db::Db::mem();
-        db.0
-            .lock()
+        db.0.lock()
             .unwrap()
             .execute("insert into rp(full) values('o/r')", [])
             .unwrap();
-        db.0.lock().unwrap().execute_batch("drop table prs").unwrap();
+        db.0.lock()
+            .unwrap()
+            .execute_batch("drop table prs")
+            .unwrap();
         let a = std::sync::Arc::new(crate::app::App::new(
             db,
             std::env::temp_dir(),
