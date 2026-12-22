@@ -3,6 +3,16 @@
 
 
 
+
+
+**P4.16 — repetição A/B e causalidade de /api/state e /api/cost (#686; 22/12/2026)**
+
+A segunda execução [51096230427](https://github.com/croquete1/ApolloOffice/actions/runs/51096230427), no HEAD documental `00770e70d4ae720c0bf7f6d7f2d73d6198c6b4e2`, passou integralmente. Representativo, 14 amostras: state p50/p95 55,22/56,80→55,74/57,35 ms; cost 114,46/118,12→116,14/118,72 ms. O p95 extremo do primeiro run não se repetiu. Denso state p95 163,03→150,06 ms, enquanto a escala absoluta variou fortemente entre runs.
+
+A soak de 120 s deu state-only p95 63,37→61,34 ms, state+cost 408,76→410,75 ms e cost p95 145,12→146,72 ms; RSS mediano subiu de 38 696 para 54 614 KiB na base e de 36 136 para 54 766 KiB na candidata. Os dados não demonstram uma redução de memória. A queda anterior de 11,1% da mediana de cost também não foi repetida.
+
+A lista de ficheiros da #686 confirma que não há alterações em `src/`; por isso, o seu A/B base/candidata só mede variabilidade de build/runner e não identifica o efeito das otimizações de produção anteriores. Para concluir causalidade, comparar revisões pre/post da otimização sob condições de runner estáveis e com número maior de amostras. P4.3 real de 24 h continua pendente.
+
 **P4.15 — readiness runtime, custo concorrente e soak de memória (#686; 22/12/2026)**
 
 Uma fixture de readiness só cobre o caminho runtime se criar hosts pelo endpoint de produção, apagar as chaves persistidas de prontidão e exigir `/api/state` com `up/on=true`, `preparing=false` e `setup_pending=false`. A aceitação #686 faz isto com 16 hosts e transporte Docker/SSH isolado.
