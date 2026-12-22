@@ -10216,8 +10216,112 @@ pub fn fix_queue_room(
     Ok(capacity.saturating_sub(qn(a, r, scope)?).max(0))
 }
 
-// Read dashboard capacities against one host inventory. Admission keeps using
-// bl() and rechecks every live policy under its existing reservation gates.
+// Read durable host setup state once for the dashboard snapshot.
+fn batch_setup_hosts(a: &Ax, hosts: &[crate::sh::Ho]) -> rusqlite::Result<HashSet<String>> {
+    let mut setup = a.host_setup.lock().unwrap().clone();
+    if hosts.is_empty() {
+        return Ok(setup);
+    }
+    let host_ids = hosts
+        .iter()
+        .map(|host| host.id.clone())
+        .collect::<Vec<_>>();
+    let encoded = serde_json::to_string(&host_ids).map_err(|_| rusqlite::Error::InvalidQuery)?;
+    let rows = a.db.try_all(
+        "with input(id) as (
+             select value from json_each(?1) where type='text'
+         )
+         select input.id as id
+           from input join kv on kv.k='host_setup:' || input.id",
+        pa![encoded],
+    )?;
+    for row in rows {
+        let id = row["id"]
+            .as_str()
+            .filter(|id| !id.trim().is_empty())
+            .ok_or(rusqlite::Error::InvalidQuery)?;
+        if !host_ids.iter().any(|host_id| host_id == id) {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
+        setup.insert(id.to_owned());
+    }
+    Ok(setup)
+}
+
+// Fetch the exact global/scoped CI marker rows for all eligible repo/host
+// pairs. A global marker is intentionally repeated across distinct scopes.
+fn batch_ci_marker_rows(
+    a: &Ax,
+    pairs: &[(String, String)],
+) -> rusqlite::Result<std::collections::HashMap<(String, String), CiMarkerRows>> {
+    if pairs.is_empty() {
+        return Ok(std::collections::HashMap::new());
+    }
+    let unique_pairs = pairs.iter().collect::<HashSet<_>>();
+    if unique_pairs.len() != pairs.len() {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
+    let encoded = serde_json::to_string(pairs).map_err(|_| rusqlite::Error::InvalidQuery)?;
+    let rows = a.db.try_all(
+        "with input(repo,suffix) as (
+             select json_extract(value,'$[0]'),json_extract(value,'$[1]')
+               from json_each(?1)
+              where json_type(value)='array'
+                and json_type(value,'$[0]')='text'
+                and json_type(value,'$[1]')='text'
+         ),
+         keys(repo,suffix,k) as (
+             select repo,suffix,'cired:' || repo from input
+             union
+             select repo,suffix,'cired:' || repo || suffix from input
+         )
+         select keys.repo as repo,keys.suffix as suffix,kv.k as k,kv.v as v,e.token as token
+           from keys join kv on kv.k=keys.k
+           left join ci_hold_epochs e on e.k=kv.k
+          order by keys.repo,keys.suffix,kv.k",
+        pa![encoded],
+    )?;
+    let expected = pairs.iter().collect::<HashSet<_>>();
+    let mut grouped = std::collections::HashMap::<(String, String), CiMarkerRows>::new();
+    for row in rows {
+        let repo = row["repo"]
+            .as_str()
+            .filter(|repo| !repo.trim().is_empty())
+            .ok_or(rusqlite::Error::InvalidQuery)?;
+        let suffix = row["suffix"]
+            .as_str()
+            .ok_or(rusqlite::Error::InvalidQuery)?;
+        let key = row["k"]
+            .as_str()
+            .filter(|key| !key.is_empty())
+            .ok_or(rusqlite::Error::InvalidQuery)?;
+        let raw = row["v"]
+            .as_str()
+            .ok_or(rusqlite::Error::InvalidQuery)?;
+        let token = row["token"]
+            .as_str()
+            .filter(|token| token.len() == 32 && token.bytes().all(|byte| byte.is_ascii_hexdigit()))
+            .ok_or(rusqlite::Error::InvalidQuery)?;
+        let pair = (repo.to_owned(), suffix.to_owned());
+        if !expected.contains(&pair)
+            || (key != format!("cired:{repo}") && key != format!("cired:{repo}{suffix}"))
+        {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
+        grouped
+            .entry(pair)
+            .or_default()
+            .push((key.to_owned(), raw.to_owned(), token.to_owned()));
+    }
+    for markers in grouped.values_mut() {
+        markers.sort_by(|left, right| left.0.cmp(&right.0));
+    }
+    Ok(grouped)
+}
+
+// Dashboard-only capacity snapshot. It batches repository trust, host setup,
+// and CI markers while reusing the same per-host policy and proof checks.
+// Admission keeps using bl() and rechecks every live policy under its gates.
 pub fn fix_queue_capacities(
     a: &Ax,
     repos: &[String],
@@ -10225,7 +10329,7 @@ pub fn fix_queue_capacities(
 ) -> rusqlite::Result<std::collections::HashMap<String, i64>> {
     if slots_per_lane <= 0
         || repos.iter().any(|repo| repo.trim().is_empty())
-        || repos.iter().collect::<std::collections::HashSet<_>>().len() != repos.len()
+        || repos.iter().collect::<HashSet<_>>().len() != repos.len()
     {
         return Err(rusqlite::Error::InvalidQuery);
     }
@@ -10276,11 +10380,71 @@ pub fn fix_queue_capacities(
     }
 
     let hosts = crate::sh::try_hosts(a)?;
+    let setup_hosts = batch_setup_hosts(a, &hosts)?;
+    let available_hosts = hosts
+        .iter()
+        .filter(|host| host.on && a.net(&host.id) && !setup_hosts.contains(&host.id))
+        .map(|host| {
+            (
+                host,
+                crate::resources::host_capacity(a, &host.id, host.ln).0,
+            )
+        })
+        .collect::<Vec<_>>();
+
+    let mut pairs = Vec::new();
+    for repo in &active_repos {
+        let tier = tiers
+            .get(repo)
+            .ok_or(rusqlite::Error::InvalidQuery)?;
+        for (host, _) in &available_hosts {
+            if host.skips(repo) || !crate::sh::accepts(host, tier) {
+                continue;
+            }
+            let suffix = if host.dk {
+                String::new()
+            } else {
+                format!("@{}", host.id)
+            };
+            let pair = (repo.clone(), suffix);
+            if !pairs.contains(&pair) {
+                pairs.push(pair);
+            }
+        }
+    }
+    let ci_rows = batch_ci_marker_rows(a, &pairs)?;
+
     for repo in active_repos {
         let tier = tiers
             .get(&repo)
             .ok_or(rusqlite::Error::InvalidQuery)?;
-        let lanes = bl_with_hosts(a, &repo, tier, &hosts)?;
+        let mut lanes = 0_i64;
+        for (host, effective) in &available_hosts {
+            if host.skips(&repo) || !crate::sh::accepts(host, tier) {
+                continue;
+            }
+            let suffix = if host.dk {
+                String::new()
+            } else {
+                format!("@{}", host.id)
+            };
+            let markers = ci_rows
+                .get(&(repo.clone(), suffix))
+                .cloned()
+                .unwrap_or_default();
+            if !markers.is_empty()
+                && !crate::gh::with_cached_ci_head(a, &repo, &markers, |_, head| {
+                    parse_ci_markers(&markers)
+                        .is_ok_and(|values| values.iter().all(|marker| ci_marker_superseded(head, marker)))
+                })
+                .unwrap_or(false)
+            {
+                continue;
+            }
+            lanes = lanes
+                .checked_add(*effective)
+                .ok_or(rusqlite::Error::InvalidQuery)?;
+        }
         let capacity = lanes
             .checked_mul(slots_per_lane)
             .ok_or(rusqlite::Error::InvalidQuery)?;
