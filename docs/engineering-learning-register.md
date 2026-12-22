@@ -8,15 +8,15 @@ Capturar SQLite e mapas de memória sob a mesma transição evita filtrar readin
 CI completo [51005351857](https://github.com/croquete1/ApolloOffice/actions/runs/51005351857) passou em Ubuntu/Windows no head de código `6de485b55db1e7692dd413d348e77fa4797df17a`. A/B autenticado com duas rondas e seed/ledger iguais: p50/p95 `/api/state` foi 14,04/14,68→14,14/14,81 ms (controlo), 76,76/78,67→79,86/92,93 (representativo) e 193,00/195,78→189,18/195,87 (denso). A fixture não semeia mapas runtime de readiness, então não mede diretamente a leitura por host removida. A latência global não mostrou ganho robusto; não alegar causalidade ou produção. RSS variável. P4.3 real de 24 h continua pendente por decisão do proprietário.
 **P4.13 — reutilizar o estado de setup por host no diagnóstico ocioso de /api/state (PR #682; CI e A/B concluídos)**
 
-CI completo [51032743172](https://github.com/croquete1/ApolloOffice/actions/runs/51032743172) passou em Ubuntu e Windows no HEAD da PR `076d78f06bb85b5be868aa1a18f5d51b0919b7b2`. A/B incremental autenticado em loopback, duas rondas por lado, contra main `a8ba5d5bcb689d5cd576f08dc5a1a635e96e4dc8`; checkout candidato `e2550259653baba9c84a190c0870055b29a553c2`, árvore `45a2dbb2a6621b49f2c1793572a1f1d33b6b7f8f`. Os fingerprints de seed e ledger coincidiram nos três cenários.
+CI completo [51037166085](https://github.com/croquete1/ApolloOffice/actions/runs/51037166085) passou em Ubuntu e Windows no HEAD sincronizado `4adc06055495b03ca8d729f1331776cfd8dc5b5b`. A/B incremental autenticado em loopback, duas rondas por lado, contra main `1f2420b2e3dd6bdb5fe237da4b3c2a56a1c95cf7`; checkout candidato `7d6d45cfb7830948142a180fd6742ba1f1b9e8bd`, árvore `72756e9ffd1a3c9802d16c3ebb41ca3525281a8a`. Os fingerprints de seed e ledger coincidiram nos três cenários.
 
 | Cenário | p50 base → candidata | p95 base → candidata |
 | --- | ---: | ---: |
-| Controlo (14 amostras) | 9,77 → 9,78 ms | 10,21 → 9,90 ms |
-| Representativo (14 amostras) | 48,43 → 48,02 ms | 49,21 → 49,21 ms |
-| Fila densa (10 amostras) | 125,26 → 125,33 ms | 126,67 → 125,83 ms |
+| Controlo (14 amostras) | 9,44 → 9,36 ms | 9,94 → 10,28 ms |
+| Representativo (14 amostras) | 44,74 → 45,19 ms | 51,09 → 53,13 ms |
+| Fila densa (10 amostras) | 120,78 → 121,86 ms | 133,86 → 126,18 ms |
 
-O p50 é misto e as melhorias de p95 são pequenas. RSS high-water também variou sem redução consistente: controlo 26.176–26.636 → 26.800–26.992 KiB; representativo 31.084–31.884 → 31.432–32.168 KiB; denso 134.396–203.464 → 203.708–204.052 KiB. Os dados sintéticos não demonstram ganho global nem de produção. A alteração remove a leitura repetida de setup por par repo×host e mantém o diagnóstico coerente com o snapshot capturado; admissão continua a revalidar o estado live. A recolha real P4.3 de 24 horas permanece pendente por decisão do proprietário.
+O p50 melhora ligeiramente só no controlo; o p95 melhora na fila densa e piora nos outros cenários. RSS high-water é misto: controlo 26.532–26.788 → 26.220–26.256 KiB; representativo 30.740–31.416 → 30.076–30.532 KiB; denso 133.288–134.228 → 133.620–134.316 KiB. Os dados sintéticos não demonstram ganho global nem de produção. A alteração remove a leitura repetida de setup por par repo×host e mantém o diagnóstico coerente com o snapshot capturado; admissão continua a revalidar o estado live. A recolha real P4.3 de 24 horas permanece pendente por decisão do proprietário.
 
 **P4.12 — snapshot de capacidade no diagnóstico Scout/Hunter do /api/state (PR #681; CI/A-B incremental validados**
 
