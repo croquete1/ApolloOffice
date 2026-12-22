@@ -235,6 +235,7 @@ class QueueBenchmarkTests(unittest.TestCase):
                        {"jobs": 2001}, {"history": 0, "admission_history": True},
                        {"include_cost": True, "admission_history": True},
                        {"runtime_ready_hosts": 65}, {"soak_seconds": 59},
+                       {"soak_seconds": 301, "include_cost": True, "runtime_ready_hosts": 16},
                        {"soak_seconds": 60, "include_cost": True}):
             with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):
                 benchmark(None, **kwargs)
