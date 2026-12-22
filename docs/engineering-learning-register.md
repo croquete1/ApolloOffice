@@ -2,7 +2,7 @@
 
 **P4.8 — reutilização do inventário de hosts no /api/state**
 
-A redução de consultas por lote em #676 passou testes e preservou seed/ledger, mas os dois A/Bs autenticados pioraram o controlo e a carga representativa; fechar sem merge. Menos consultas não garante menos trabalho ou latência end-to-end. A nova candidata elimina leituras duplicadas da tabela `hs` já dentro do snapshot de state, reutilizando os mesmos rows em `diag.hosts`, `resources` e no campo `hs`. Confirmar igualdade da resposta e medir o head exato antes de integrar; P4.3 real continua pendente.
+#676 demonstrou que agrupar mais consultas pode piorar a latência do endpoint; foi fechada sem merge após regressões repetidas em controlo e carga representativa. #677 reutiliza as linhas completas de `hs` já lidas para diagnóstico, recursos e resposta. O teste compara o wrapper de recursos com inventário fornecido e os testes de estado cobrem o payload. No head `4601e4b9`, A/B autenticado com seed/ledger iguais mostrou p50/p95 13,52/13,76→13,24/13,44 ms no controlo, 73,91/75,05→72,94/74,78 no representativo e 191,04/194,19→184,23/185,62 no denso; CI integral passou em Ubuntu/Windows. Resultado sintético, sem prova de produção. Preservar a saída do snapshot e medir o head final.
 
 **P4.7 — limitar estados OAuth Google pendentes (PR #675; CI validado)**
 
