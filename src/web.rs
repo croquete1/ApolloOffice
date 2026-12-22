@@ -6035,7 +6035,7 @@ mod t {
             "x".into(),
         ));
 
-        let (rows, summary) = issue_backlog(&a);
+        let (rows, summary) = try_issue_backlog(&a).unwrap();
         assert_eq!(rows.len(), 80);
         assert_eq!(summary.len(), 3);
         assert_eq!(summary[0]["repo"], "o/a");
