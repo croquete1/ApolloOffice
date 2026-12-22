@@ -5819,7 +5819,9 @@ open(os.path.join(d, "finished"), "w").write("0")
         let db = crate::db::Db::mem();
         db.run(
             "insert into hs(id,ln,dk,on_,trust)
-             values('local',2,0,1,'any'),('isolated',1,1,1,'untrusted')",
+             values('local',2,0,1,'any'),
+                   ('isolated',1,1,1,'untrusted'),
+                   ('shared-docker',1,1,1,'any')",
             pa![],
         );
         db.run(
@@ -5835,6 +5837,7 @@ open(os.path.join(d, "finished"), "w").write("0")
             "apollo-office".into(),
         ));
         a.host_setup.lock().unwrap().insert("isolated".into());
+        a.db.ks("host_setup:shared-docker", &json!({"pending":true}));
         a.pending_ci_holds.lock().unwrap().insert(
             ("o/held".into(), String::new()),
             json!({"sha":"a".repeat(40)}),
@@ -5845,12 +5848,29 @@ open(os.path.join(d, "finished"), "w").write("0")
         for repo in &repos {
             assert_eq!(batch[repo], fix_queue_capacity(&a, repo, 4).unwrap());
         }
-        assert_eq!(batch["o/u"], 0, "untrusted work needs an eligible Docker host");
-        assert_eq!(batch["o/t"], 8, "trusted work keeps its compatible lanes");
+        assert_eq!(batch["o/u"], 0, "setup holds block both untrusted Docker hosts");
+        assert_eq!(batch["o/t"], 8, "trusted work keeps its compatible local lanes");
         assert_eq!(batch["o/held"], 0, "a pending hold fails closed before trust reads");
         assert!(fix_queue_capacities(&a, &repos, 0).is_err());
         assert!(fix_queue_capacities(&a, &["o/t".into(), "o/t".into()], 4).is_err());
 
+        a.host_setup.lock().unwrap().remove("isolated");
+        a.db.kd("host_setup:shared-docker");
+        let recovered = fix_queue_capacities(&a, &repos, 4).unwrap();
+        for repo in &repos[..2] {
+            assert_eq!(recovered[repo], fix_queue_capacity(&a, repo, 4).unwrap());
+        }
+        assert_eq!(recovered["o/u"], 8);
+        assert_eq!(recovered["o/t"], 12);
+
+        a.db.ks("cired:o/t", &json!({"sha":"a".repeat(40)}));
+        assert_eq!(fix_queue_capacities(&a, &repos[..2], 4).unwrap()["o/t"], 0);
+        assert_eq!(fix_queue_capacity(&a, "o/t", 4).unwrap(), 0);
+        a.db.run("update kv set v='{' where k='cired:o/t'", pa![]);
+        assert!(fix_queue_capacities(&a, &repos[..2], 4).is_err());
+        assert!(fix_queue_capacity(&a, "o/t", 4).is_err());
+
+        a.db.kd("cired:o/t");
         a.pending_ci_holds.lock().unwrap().clear();
         assert!(fix_queue_capacities(&a, &repos, 4).is_err());
     }
