@@ -83,7 +83,8 @@ class BenchmarkIsolationTests(unittest.TestCase):
         report = {"fixture": {"jobs": 100, "history": 1000, "cost_rows": 1000,
                               "repos": 10, "samples_per_endpoint": 7, "rounds": 2,
                               "include_cost": True, "dashboard_rows_per_inventory": 80,
-                              "admission_history": False},
+                              "admission_history": False, "runtime_ready_hosts": 0,
+                              "soak_seconds": 0},
                   "scope": "synthetic fixture",
                   "measurements": {
                       name: {"sha256": digest, "runs": 2, "seed_sha256": "d" * 64,
