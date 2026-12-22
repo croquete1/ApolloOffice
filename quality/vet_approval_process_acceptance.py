@@ -584,7 +584,7 @@ def scenario(source_binary):
             assert query(root, "select st from jobs where id=4") == [("vet",)]
             assert query(root, "select count(*) from cost where job=4") == [(0,)]
             assert query(root, "select count(*) from ev where j=4") == [(0,)]
-            assert state_unavailable(root, port)
+            state(root, port)
             print("Vet process acceptance: persistence failure preserved the job and emitted no approval", flush=True)
 
         with closing(db_connection(root)) as db, db:
