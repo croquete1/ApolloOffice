@@ -1198,6 +1198,15 @@ impl Db {
                             Box::new(error),
                         )
                     })?
+                } else if let ValueRef::Text(bytes) = raw {
+                    let text = std::str::from_utf8(bytes).map_err(|error| {
+                        rusqlite::Error::FromSqlConversionFailure(
+                            i,
+                            rusqlite::types::Type::Text,
+                            Box::new(error),
+                        )
+                    })?;
+                    Value::String(text.to_owned())
                 } else {
                     cv(raw)
                 };
@@ -6405,6 +6414,17 @@ mod strict_db_tests {
             vec![],
         );
         assert!(db.try_all("select * from jobs", vec![]).is_err());
+
+        let invalid_text_db = Db::mem();
+        invalid_text_db.run(
+            "insert into jobs(repo,st,d,title) values('o/r','ready','{}','valid')",
+            vec![],
+        );
+        invalid_text_db.run("update jobs set title=cast(x'FF' as text)", vec![]);
+        assert!(invalid_text_db
+            .try_all("select title from jobs", vec![])
+            .is_err());
+
         assert_eq!(db.try_usd(None).unwrap(), 0.0);
         db.run("drop table cost", vec![]);
         assert!(db.try_usd(None).is_err());
