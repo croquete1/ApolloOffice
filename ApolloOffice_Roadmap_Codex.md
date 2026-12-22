@@ -1,5 +1,9 @@
 # Apollo Office — Roadmap de continuidade e handoff para Codex
 
+**P4.10 — inventário de hosts em lote no diagnóstico ocioso de /api/state (candidata; validação pendente)**
+
+A próxima redução de trabalho por repositório reutiliza o snapshot host_inventory já lido na resposta. Apenas o diagnóstico de Scout/Hunter usa essa referência; o scheduling mantém bl() e a leitura de host atual. A fixture ativa continua com 128 repositórios e faz o host local ignorar os primeiros 127 para forçar a travessia completa antes do positivo final. A regressão valida paridade de resultados e o controlo da fixture. Não há CI/A/B ainda, nem alegação de desempenho. Recolha P4.3 real de 24 h pendente por decisão do proprietário.
+
 **P4.9 — libertar telemetria de hosts e reduzir cópias em /api/state (PR #678; CI/A/B validados; sem ganho robusto)**
 
 Base main `eb3d42b86d8d5cfdffa6745fcc3d9c90769dfd8e`. A PR #678 limpa telemetria e caches ao alterar/remover hosts, reutiliza o snapshot em `/api/state`, protege as chaves globais `gh`/`an` e limpa estado live após o commit SQLite do wipe. Sondas revalidam o inventário sob a transição de configuração. O CI completo [50985937325](https://github.com/croquete1/ApolloOffice/actions/runs/50985937325) passou no head de código `5ff0ae908d95aaf8afa13d79e8fa6352e1f4ac04` em Ubuntu e Windows, incluindo A/B autenticado com fingerprints de seed/ledger iguais. p50/p95 de `/api/state` (ms): controlo 10,249/10,460→10,223/10,408; representativo 53,667/54,578→53,105/54,023; denso 144,216/151,644→143,671/157,375. O p50 caiu pouco nos três cenários, mas o p95 denso subiu cerca de 3,8%; RSS variou entre execuções. Resultado misto, sem ganho robusto nem prova de produção. Sem alteração de schema ou dependências. A recolha P4.3 real de 24 h continua pendente por decisão do proprietário.

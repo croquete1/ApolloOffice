@@ -1,5 +1,9 @@
 # Registo de aprendizagem de engenharia
 
+**P4.10 — separar snapshot do diagnóstico da capacidade autoritativa (candidata; CI/A/B pendentes)**
+
+A explicação ociosa de /api/state podia reler todo o inventário de hosts por repositório, apesar de a resposta já ter capturado host_inventory. A candidata reutiliza esse snapshot apenas para explicar capacidade. bl() do caminho de scheduling continua a ler e validar os hosts atuais; não se transporta a observação do endpoint para uma decisão de admissão. A fixture de 128 repositórios ignora os primeiros 127 no host local e conserva o último elegível, provando o percurso completo. CI e A/B ainda pendentes; medir com seed/ledger iguais e não alegar ganho de produção. P4.3 real de 24 horas continua pendente por decisão do proprietário.
+
 **P4.9 — libertar telemetria removida e reutilizar snapshot de estado (PR #678; CI/A/B validados; resultado misto)**
 
 Um cache só deve reter observações de hosts existentes e habilitados. Serializar `hst` uma vez ainda não basta se o cálculo de recursos clona todo o mapa. A PR #678 invalida rede, telemetria, falhas e leases ao alterar/remover hosts; revalida o inventário antes de iniciar sondas; e limpa estado live só após o commit do wipe. Reserva `gh` e `an`, que são chaves globais. O CI completo [50985937325](https://github.com/croquete1/ApolloOffice/actions/runs/50985937325) passou no head de código `5ff0ae908d95aaf8afa13d79e8fa6352e1f4ac04`. No A/B autenticado, com seed/ledger iguais, `/api/state` p50/p95 (ms): controlo 10,249/10,460→10,223/10,408 (14 amostras), representativo 53,667/54,578→53,105/54,023 (14) e denso 144,216/151,644→143,671/157,375 (10). O p50 caiu pouco; o p95 denso subiu cerca de 3,8% e o RSS não mostrou tendência uniforme. Registar como resultado misto, sem ganho robusto nem extrapolação para produção. P4.3 real de 24 horas continua pendente por decisão do proprietário.

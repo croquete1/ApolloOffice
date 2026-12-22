@@ -56,6 +56,11 @@ def expected_state_repositories():
     return [f"fixture/state-{index:03}" for index in range(FIXTURE_STATE_REPO_COUNT)]
 
 
+def expected_intake_skips():
+    # Keep one eligible repo last so active intake must inspect all 128 repos.
+    return expected_state_repositories()[:-1]
+
+
 def seed_state_repositories(db, at):
     names = expected_state_repositories()
     db.executemany(
@@ -209,8 +214,9 @@ def seed(db, jobs, history, cost_rows, repos, day, at, *, admission_history=Fals
     db.execute("update hs set on_=0")
     if active_intake:
         db.execute(
-            "insert into hs(id,ln,on_) values('local',1,1) "
-            "on conflict(id) do update set ln=excluded.ln,on_=excluded.on_"
+            "insert into hs(id,ln,on_,no) values('local',1,1,?) "
+            "on conflict(id) do update set ln=excluded.ln,on_=excluded.on_,no=excluded.no",
+            (",".join(expected_intake_skips()),),
         )
     host_setup = expected_host_setup()
     db.executemany("insert into hs(id,on_) values(?,0)",
@@ -540,8 +546,8 @@ def fixture_controls(db, groups, *, active_intake=False):
             or any(type(holds[role]) is not bool or holds[role] is not expected
                    for role, expected in expected_holds.items())):
         raise RuntimeError("fixture worker holds changed")
-    local_hosts = db.execute("select on_ from hs where id='local'").fetchall()
-    if active_intake and local_hosts != [(1,)]:
+    local_hosts = db.execute("select on_,no from hs where id='local'").fetchall()
+    if active_intake and local_hosts != [(1, ",".join(expected_intake_skips()))]:
         raise RuntimeError("fixture local intake host state changed")
     if not active_intake and any(row[0] is None or row[0] != 0 for row in local_hosts):
         raise RuntimeError("fixture local intake host state changed")

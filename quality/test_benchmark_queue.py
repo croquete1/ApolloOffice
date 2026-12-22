@@ -435,17 +435,20 @@ class QueueBenchmarkTests(unittest.TestCase):
                 check_live_holds(bad, active_intake=True)
         with closing(sqlite3.connect(":memory:")) as db:
             db.executescript("create table kv(k text primary key,v text);"
-                             "create table hs(id text primary key,on_ int);"
+                             "create table hs(id text primary key,on_ int,no text not null default '');"
                              "create table rp(full text,on_ int);"
-                             "insert into hs values('local',1),('fixture/host-000',0);"
+                             "insert into hs values('local',1,''),('fixture/host-000',0,'');"
                              "insert into rp values('disabled',0),('enabled',1);")
             db.executemany("insert into rp values(?,1)",
                            ((repo,) for repo in expected_state_repositories()))
+            db.execute("update hs set no=? where id='local'",
+                       (",".join(expected_state_repositories()[:-1]),))
             db.execute("insert into kv values('hold',?)", (json.dumps(expected_holds),))
             fixture_controls(db, {"enabled": []}, active_intake=True)
             for sql in ("delete from kv",
                         "update kv set v=json_set(v,'$.scout',1) where k='hold'",
                         "update hs set on_=1", "update hs set on_=null",
+                        "update hs set no='' where id='local'",
                         "update rp set on_=1 where full='disabled'",
                         "update rp set on_=0 where full='enabled'"):
                 db.execute("savepoint mutation")

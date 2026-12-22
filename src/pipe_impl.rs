@@ -9919,14 +9919,15 @@ fn intake_host_allowed(a: &Ax, host: &crate::sh::Ho, repo: &str, tier: &str) -> 
     )? == 0)
 }
 
-pub fn bl(a: &Ax, r: &str) -> rusqlite::Result<i64> {
-    if ci_storage_pending(a, r) {
-        return Ok(0);
-    }
-    let tier = crate::sh::repo_trust(a, r).map_err(|_| rusqlite::Error::InvalidQuery)?;
+fn bl_with_validated_host_snapshot(
+    a: &Ax,
+    r: &str,
+    tier: &str,
+    hosts: &[crate::sh::Ho],
+) -> rusqlite::Result<i64> {
     let mut lanes = 0_i64;
-    for host in crate::sh::try_hosts(a)? {
-        if !intake_host_allowed(a, &host, r, &tier)? {
+    for host in hosts {
+        if !intake_host_allowed(a, host, r, tier)? {
             continue;
         }
         let suffix = if host.dk {
@@ -9956,6 +9957,23 @@ pub fn bl(a: &Ax, r: &str) -> rusqlite::Result<i64> {
             .ok_or(rusqlite::Error::InvalidQuery)?;
     }
     Ok(lanes)
+}
+
+fn bl_with_host_snapshot(a: &Ax, r: &str, hosts: &[crate::sh::Ho]) -> rusqlite::Result<i64> {
+    if ci_storage_pending(a, r) {
+        return Ok(0);
+    }
+    let tier = crate::sh::repo_trust(a, r).map_err(|_| rusqlite::Error::InvalidQuery)?;
+    bl_with_validated_host_snapshot(a, r, &tier, hosts)
+}
+
+pub fn bl(a: &Ax, r: &str) -> rusqlite::Result<i64> {
+    if ci_storage_pending(a, r) {
+        return Ok(0);
+    }
+    let tier = crate::sh::repo_trust(a, r).map_err(|_| rusqlite::Error::InvalidQuery)?;
+    let hosts = crate::sh::try_hosts(a)?;
+    bl_with_validated_host_snapshot(a, r, &tier, &hosts)
 }
 
 fn idle_ci_paused(a: &Ax) -> bool {
@@ -10192,6 +10210,22 @@ pub fn fix_queue_capacity(
         return Err(rusqlite::Error::InvalidQuery);
     }
     bl(a, r)?
+        .checked_mul(slots_per_lane)
+        .ok_or(rusqlite::Error::InvalidQuery)
+}
+
+// Read-only state diagnostics can reuse the host inventory captured by /api/state.
+// Final scheduling continues to call fix_queue_capacity and load live hosts.
+pub fn fix_queue_capacity_with_host_snapshot(
+    a: &Ax,
+    r: &str,
+    slots_per_lane: i64,
+    hosts: &[crate::sh::Ho],
+) -> rusqlite::Result<i64> {
+    if slots_per_lane <= 0 {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
+    bl_with_host_snapshot(a, r, hosts)?
         .checked_mul(slots_per_lane)
         .ok_or(rusqlite::Error::InvalidQuery)
 }
