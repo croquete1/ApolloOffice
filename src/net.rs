@@ -278,6 +278,7 @@ fn begin_probes(ks: &[String]) -> Vec<(String, ProbeLease)> {
         .collect()
 }
 
+#[cfg(test)]
 async fn probe_with<F, Fut>(a: &Ax, ks: &[String], check: F)
 where
     F: Fn(String) -> Fut,
