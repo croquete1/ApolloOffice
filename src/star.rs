@@ -61,7 +61,8 @@ pub(crate) fn try_show(a: &Ax) -> rusqlite::Result<bool> {
         None => 0,
         Some(value) => value.as_i64().ok_or(rusqlite::Error::InvalidQuery)?,
     };
-    let merged = a.db.try_n("select count(*) from prs where st='merged'", pa![])? > 0;
+    let merged =
+        a.db.try_n("select count(*) from prs where st='merged'", pa![])? > 0;
 
     Ok(s["pub"].as_bool() == Some(true)
         && s["has"].as_bool() == Some(false)

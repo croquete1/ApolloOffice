@@ -8994,7 +8994,12 @@ mod t {
             47308,
             "apollo-office".into(),
         ));
-        a.db.0.lock().unwrap().execute_batch("drop table rp").unwrap();
+        a.db
+            .0
+            .lock()
+            .unwrap()
+            .execute_batch("drop table rp")
+            .unwrap();
 
         assert!(try_pr_steward_state(&a).is_err());
     }
