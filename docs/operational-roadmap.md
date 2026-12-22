@@ -1538,3 +1538,12 @@ Matriz de lacunas sobre a main `f4e5fad` (manutenção já integrada em #534–#
 
 
 **Sincronização #558 após integração P3 (14/12/2026):** #557 integrada em `8996f696639f9b65d27ebc089d0ebb63844d8080`, [CI PR 49320875709](https://github.com/croquete1/ApolloOffice/actions/runs/49320875709) integral verde no HEAD `d05c888`; pós-merge ainda não confirmado. #558 CI [49319735300](https://github.com/croquete1/ApolloOffice/actions/runs/49319735300) verde no HEAD anterior `44c2f4b`. Preservado conteúdo integral da main e sufixos documentais P4.2; fontes web/Node sem alterações concorrentes. Novo HEAD exige CI integral; integração #558 apenas após CI pós-merge P3 verde. Sem Rust local ou instalação.
+
+
+### P4 — readiness runtime, efeito cruzado e soak SQLite (#686, 22/12/2026; candidata)
+- Base `main=8f25a03d1952624141b2fa9a43cfb0cb0ebcb6ff`; HEAD da PR `3b0c7874d4fd692a45c3e77b697a355c6e1cd424`. CI integral [51090629366](https://github.com/croquete1/ApolloOffice/actions/runs/51090629366) passou em Ubuntu e Windows no HEAD exato. A execução A/B autenticada em loopback usou fingerprints iguais de seed/ledger, duas rondas por lado e 14 amostras por endpoint nos cenários controlo/representativo (10 no denso).
+- A fixture cria 16 hosts pelo endpoint normal, apaga as respetivas chaves duráveis `up:` e exige `/api/state` com readiness vindo do mapa runtime. Isto cobre o caminho que faltava, em ambiente sintético.
+- p50/p95 ms de base→candidata: representativo `/api/state` 44,23/47,42→44,80/69,79; `/api/cost` 89,62/93,61→90,81/128,48. Fila densa `/api/state` 120,34/123,24→119,59/123,77. O p95 representante isolado piorou, mas 14 amostras deixam a cauda sensível a outliers; fila densa variou só +0,43% no p95. Não reproduz a redução de mediana de 11,1% reportada antes e não permite atribuição causal.
+- Soak sintética de 120 s, com commit SQLite isolado a cada 10 ms: base/candidata, p95 `/api/state` só 48,05/48,71 ms e com `/api/cost` concorrente 247,68/244,58 ms; p95 de custo 114,27/112,23 ms. A razão de p95 state com custo caiu de 5,15 para 5,02. Commits por processo: 11 358–11 517 e 11 405–11 521.
+- RSS não demonstra redução: mediana início→fim 36 072→51 930 KiB na base e 36 260→52 968 KiB na candidata; inclinação amostrada +10 181 e +8 582 KiB/min, respetivamente. A janela curta e a variação do allocator impedem inferir leak ou estabilidade prolongada.
+- A checklist oficial mantém-se inalterada. A/B adicional para repetir a cauda de `/api/state` e recolha P4.3 real de 24 h continuam pendentes; não alegar ganho global/produção.
