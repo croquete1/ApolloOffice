@@ -14,6 +14,11 @@ A CI completa [51005351857](https://github.com/croquete1/ApolloOffice/actions/ru
 | Fila densa (10 amostras) | 193,00 → 189,18 | 195,78 → 195,87 |
 
 A fixture sintética não preenche os mapas runtime de readiness; portanto, esta A/B não mede diretamente o caminho de hosts prontos/a preparar. Os resultados de endpoint são mistos e não demonstram ganho robusto. RSS também variou; sem extrapolação para produção. A recolha real P4.3 de 24 horas permanece pendente por decisão do proprietário.
+**P4.12 — reutilizar o snapshot de capacidade no diagnóstico ocioso de /api/state (PR #681; CI de código verde; A/B por repetir)
+
+O estado de recursos já calculava lanes efetivas por host, mas a explicação de entrada Scout/Hunter recalculava essa capacidade para cada repositório × host. Cada repetição lia settings no SQLite e consultava/clonava telemetria. A candidata produz um snapshot tipado uma vez e reutiliza lanes apenas no diagnóstico. Confiança, elegibilidade por repositório/host e marcadores/HEAD de CI continuam revalidados; admissão final continua live.
+
+CI [51013711209](https://github.com/croquete1/ApolloOffice/actions/runs/51013711209) passou em Ubuntu e Windows no HEAD 731eb8892a100ca1acb96e3d3186381f448b3f75: Rustfmt, Clippy, testes Rust, suites de processo, Chromium, Docker e SSH. O passo P4 A/B foi ignorado porque a marca estava no corpo; o workflow exige [perf-acceptance] no título. O título foi corrigido e a integração documental nesta branch vai iniciar nova CI integral com A/B. Sem inferir ganho até essa medição. P4.3 real de 24 horas permanece pendente por decisão do proprietário.
 **P4.10 — reutilizar snapshot de hosts no diagnóstico de capacidade ociosa (PR #679; CI/A/B validados)**
 
 O CI completo [50994543426](https://github.com/croquete1/ApolloOffice/actions/runs/50994543426) passou em Ubuntu e Windows no head exato `51945e65fa4196ea57e1342fbbe39415a606901b`, incluindo Rustfmt, Clippy, testes Rust/Python, sete suites de processo, Chromium, Docker, SSH e P4 A/B. O A/B autenticado de loopback, com intake ativo e 128 repositórios de estado, manteve seed e ledger iguais em cada cenário. p50/p95 de `/api/state` (ms):
