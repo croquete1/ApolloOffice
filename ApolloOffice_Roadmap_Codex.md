@@ -1,5 +1,9 @@
 # Apollo Office — Roadmap de continuidade e handoff para Codex
 
+**P4.8 — reutilizar inventário de hosts no /api/state (PR #677; CI/A/B pendentes)**
+
+A #676 foi fechada sem merge após dois A/Bs mostrarem regressão de latência no controlo e no workload representativo; detalhes e evidência estão no PR fechado. A nova candidata compartilha o inventário de hosts entre diagnóstico, recursos e payload `hs`, preservando a saída do endpoint e a política de admissão. CI/A/B integral ainda não executados no novo head. A captura real P4.3 de 24 h continua pendente por decisão do proprietário.
+
 **P4.7 — limitar estados OAuth Google pendentes (PR #675; CI validado)**
 
 A PR #675 limita a 128 os estados OAuth Google pendentes, expurga expiração e expulsa a mais antiga quando o teto está cheio. A expiração no limite é tratada como expirada. Regressões exercitam teto cheio, expulsão ordenada e limpeza sem expulsão de entradas válidas. O CI [50958837806](https://github.com/croquete1/ApolloOffice/actions/runs/50958837806) passou em Ubuntu e Windows no HEAD `fdbdc41ac785f90395292931d5e81dd1f9e605ba`. Um fluxo antigo pode ter de recomeçar sob pressão. A recolha P4.3 real de 24 horas permanece pendente por decisão do proprietário.

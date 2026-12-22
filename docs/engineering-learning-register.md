@@ -1,5 +1,9 @@
 # Registo de aprendizagem de engenharia
 
+**P4.8 — reutilização do inventário de hosts no /api/state**
+
+A redução de consultas por lote em #676 passou testes e preservou seed/ledger, mas os dois A/Bs autenticados pioraram o controlo e a carga representativa; fechar sem merge. Menos consultas não garante menos trabalho ou latência end-to-end. A nova candidata elimina leituras duplicadas da tabela `hs` já dentro do snapshot de state, reutilizando os mesmos rows em `diag.hosts`, `resources` e no campo `hs`. Confirmar igualdade da resposta e medir o head exato antes de integrar; P4.3 real continua pendente.
+
 **P4.7 — limitar estados OAuth Google pendentes (PR #675; CI validado)**
 
 Um mapa de tentativas OAuth com TTL continua sem limite de memória quando o endpoint pode iniciar tentativas repetidas. Remover expiradas em cada inserção não basta: limitar a 128, limpar primeiro e expulsar a expiração mais antiga mantém o crescimento finito. No callback, comparar com `<= now` rejeita a expiração exata. Regressões exercitam teto cheio, expulsão ordenada e limpeza sem expulsão de entradas válidas. O CI [50958837806](https://github.com/croquete1/ApolloOffice/actions/runs/50958837806) passou em Ubuntu e Windows no HEAD `fdbdc41ac785f90395292931d5e81dd1f9e605ba`. Um fluxo antigo pode ter de recomeçar sob pressão; identidade, sessão e validade dos códigos não mudam.

@@ -148,21 +148,26 @@ fn hunter_cap_for_profile(profile: &str, configured: i64) -> i64 {
 
 /// Reports observed capacity, not a promise that a task will pass every gate.
 pub fn status(a: &App) -> Value {
+    let hosts = crate::sh::hosts(a);
+    status_with_hosts(a, &hosts)
+}
+
+pub(crate) fn status_with_hosts(a: &App, hosts: &[crate::sh::Ho]) -> Value {
     let settings = a.set();
     let p = profile(&settings);
     let active = a.act.lock().unwrap().clone();
     let ci_active = a.sem.lock().unwrap().clone();
     let telemetry_by_host = a.lv.lock().unwrap().hst.clone();
     let at = crate::db::now();
-    let hosts = crate::sh::hosts(a)
-        .into_iter()
+    let hosts = hosts
+        .iter()
         .map(|h| {
             let telemetry = telemetry_by_host.get(&h.id).unwrap_or(&Value::Null);
             let (cap, reason) = capacity(p, h.ln, telemetry, at);
             let (ci_cap, _) = capacity(p, h.ci.clamp(1, 8), telemetry, at);
             let running = active
                 .iter()
-                .filter(|s| s.split_once(' ').is_some_and(|(_, host)| host == h.id))
+                .filter(|s| s.split_once(' ').is_some_and(|(_, host)| host == h.id.as_str()))
                 .count();
             let fresh = telemetry_fresh(telemetry, at);
             json!({"id":h.id,"enabled":h.on,"configured_lanes":h.ln,
