@@ -3808,7 +3808,7 @@ async fn dashboard_frames(a: Ax, sender: std::sync::Arc<DashboardSender>) {
                 Ok(value) => value,
                 Err(error) => {
                     eprintln!("dashboard state snapshot read failed: {error}");
-                    return;
+                    return Err(error);
                 }
             };
             value["t"] = json!(0);
@@ -3819,10 +3819,10 @@ async fn dashboard_frames(a: Ax, sender: std::sync::Arc<DashboardSender>) {
             } else {
                 None
             };
-            (comparison, frame, version)
+            Ok((comparison, frame, version))
         })
         .await;
-        let Ok((comparison, frame, version)) = result else {
+        let Ok(Ok((comparison, frame, version))) = result else {
             // Dropping the producer closes its receivers; reconnect can retry.
             return;
         };
