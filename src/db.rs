@@ -886,6 +886,7 @@ fn init(c: &mut Connection) -> anyhow::Result<()> {
          create index if not exists jobs_fix_pr_time on jobs(repo,pr,t0) where kind='fix' and pr>0;
          create index if not exists hunter_rank_hunts on jobs(repo,t0) where kind='hunt';
          create index if not exists hunter_rank_fixes on jobs(repo,t0,pr) where kind='fix' and num=0;
+         create index if not exists prs_repo_time on prs(repo,t0);
          create index if not exists hunter_rank_open_prs on prs(repo,t0) where st='open';",
     )?;
     tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
@@ -5973,6 +5974,7 @@ mod strict_db_tests {
             ("jobs_fix_pr_time", "repo,pr,t0"),
             ("hunter_rank_hunts", "repo,t0"),
             ("hunter_rank_fixes", "repo,t0,pr"),
+            ("prs_repo_time", "repo,t0"),
             ("hunter_rank_open_prs", "repo,t0"),
         ] {
             let actual: String = c
@@ -5998,7 +6000,7 @@ mod strict_db_tests {
             "drop index jobs_repo_state; drop index jobs_state_time_repo;
              drop index jobs_fix_time; drop index jobs_fix_pr_time;
              drop index hunter_rank_hunts; drop index hunter_rank_fixes;
-             drop index hunter_rank_open_prs;",
+             drop index prs_repo_time; drop index hunter_rank_open_prs;",
         )
         .unwrap();
         assert_eq!(read(&c), indexed);

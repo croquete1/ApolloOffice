@@ -13,7 +13,7 @@ const implementation = source.slice(from, to);
 const now = 1_800_000_000_000;
 class FixedDate extends Date { static now() { return now; } }
 
-function fixture() {
+function fixture(clock = FixedDate) {
   const root = {innerHTML:""};
   const stale = {value:false};
   const api = runInNewContext(`(() => {
@@ -29,7 +29,7 @@ function fixture() {
     })[c]);
     ${implementation}
     return {renderMachines};
-  })()`, {__root:root, __stale:stale, Date:FixedDate});
+  })()`, {__root:root, __stale:stale, Date:clock});
   return {root, render:api.renderMachines, setStale(v){stale.value=v}};
 }
 const base = (age, enabled = 1, available = true) => ({
@@ -93,4 +93,16 @@ test("lost state channel immediately invalidates otherwise recent host measureme
   x.setStale(false);
   x.render(state);
   assert.match(x.root.innerHTML,/Dados recentes/);
+});
+
+test("an unchanged reading expires at 120 seconds within the same minute", () => {
+  let elapsed = 0;
+  const x = fixture(class extends Date { static now() { return now + elapsed; } });
+  const state = base(119999);
+  x.render(state);
+  assert.match(x.root.innerHTML, /Dados recentes/);
+  elapsed = 1;
+  x.render(state);
+  assert.match(x.root.innerHTML, /Por confirmar/);
+  assert.doesNotMatch(x.root.innerHTML, /62 °C/);
 });

@@ -8838,9 +8838,10 @@ fn admission_quota_snapshot(
     let snapshot: (i64,i64,i64,i64) = tx.query_row(
         "select coalesce(maxo,3),coalesce(maxd,5),
          (select count(*) from prs where repo=?1 and st='open') +
-         (select count(*) from jobs where repo=?1 and (st='approve' or
-           (kind='fix' and (st in ('repro','fix','ci','review','gate','submit') or
-             (st='ready' and id in (select value from json_each(?2))))))),
+         (select count(*) from jobs where repo=?1
+           and st in ('approve','repro','fix','ci','review','gate','submit','ready')
+           and (st='approve' or kind='fix')
+           and (st<>'ready' or id in (select value from json_each(?2)))),
          (select count(*) from prs where repo=?1 and t0>=?3)
          from rp where full=?1",
         rusqlite::params![repo, reserved, day_start],

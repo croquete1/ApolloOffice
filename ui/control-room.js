@@ -779,21 +779,27 @@
    * @param {object} s Server state with hosts, telemetry and connectivity.
    */
   const renderMachines = (s) => {
-    const signature = JSON.stringify([s.hs, s.hst, s.o?.net, app.classList.contains("ao-data-stale"), Math.floor(Date.now() / 60000)]);
+    const hosts = safeArray(s.hs).slice(0, 4), live = s.hst || {};
+    const now = Date.now();
+    const isRecent = (info) => {
+      const age = now - Number(info?.t || 0);
+      return age >= 0 && age < 120_000;
+    };
+    const stale = app.classList.contains("ao-data-stale");
+    const signature = JSON.stringify([stale, hosts.map(({id, on_}) =>
+      [id, on_, live[id], s.o?.net?.[id], isRecent(live[id])])]);
     if (signature === lastMachineSignature) return;
     lastMachineSignature = signature;
-    const hosts = safeArray(s.hs), live = s.hst || {};
     const machineList = byId("aoMachines");
     if (!hosts.length) {
       machineList.innerHTML = '<p class="ao-empty">Ainda não existem máquinas configuradas.</p>';
       return;
     }
-    machineList.innerHTML = hosts.slice(0, 4).map((host) => {
+    machineList.innerHTML = hosts.map((host) => {
       const info = live[host.id] || {};
       const enabled = !!host.on_;
       const unavailable = enabled && s.o?.net?.[host.id] === false;
-      const age = Date.now() - Number(info.t || 0);
-      const recent = enabled && !unavailable && !app.classList.contains("ao-data-stale") && age >= 0 && age < 120_000;
+      const recent = enabled && !unavailable && !stale && isRecent(info);
       const status = !enabled ? "Desativada" : unavailable ? "Indisponível" : recent ? "Dados recentes" : "Por confirmar";
       const pieces = [];
       if (Number.isFinite(Number(info.cpu)) && Number(info.cpu) > 0) pieces.push(info.cpu + " núcleos");

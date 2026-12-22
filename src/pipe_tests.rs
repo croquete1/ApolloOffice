@@ -917,6 +917,26 @@ open(os.path.join(d, "finished"), "w").write("0")
     }
 
     #[test]
+    fn quota_counts_only_reserved_ready_fixes_and_all_approvals() {
+        let db = crate::db::Db::mem();
+        let c = db.0.lock().unwrap();
+        c.execute_batch(
+            "insert into rp(full,maxo,maxd) values('o/a',10,20);
+             insert into jobs(id,repo,num,kind,st) values
+             (1,'o/a',1,'fix','ready'),(2,'o/a',2,'review','ready'),
+             (3,'o/a',3,'review','approve'),(4,'o/a',4,'fix','approve'),
+             (5,'o/a',5,'fix','done'),(6,'o/b',6,'fix','ci'),
+             (7,'o/a',7,'review','ci'),(8,'o/a',8,'fix','submit');
+             insert into prs(repo,num,st,t0) values
+             ('o/a',9,'open',99),('o/a',10,'merged',100),('o/b',11,'open',101);",
+        ).unwrap();
+        for reserved in ["[]", "[2,5,6,7]"] {
+            assert_eq!(admission_quota_snapshot(&c, "o/a", reserved, 100).unwrap(), (10,20,4,1));
+        }
+        assert_eq!(admission_quota_snapshot(&c, "o/a", "[1,1,2]", 100).unwrap(), (10,20,5,1));
+    }
+
+    #[test]
     fn queue_quota_observations_are_per_repository_and_refresh_per_view() {
         let db=crate::db::Db::mem();
         db.run("insert into rp(full,ci,on_,maxo,maxd) values('o/a','true',0,1,0),('o/b','true',0,0,0),('o/invalid','true',0,-1,0)",pa![]);
