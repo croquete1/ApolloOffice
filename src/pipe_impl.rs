@@ -10257,7 +10257,7 @@ fn batch_ci_marker_rows(
     if pairs.is_empty() {
         return Ok(std::collections::HashMap::new());
     }
-    let unique_pairs = pairs.iter().collect::<HashSet<_>>();
+    let unique_pairs = pairs.iter().cloned().collect::<HashSet<_>>();
     if unique_pairs.len() != pairs.len() {
         return Err(rusqlite::Error::InvalidQuery);
     }
@@ -10281,7 +10281,7 @@ fn batch_ci_marker_rows(
           order by keys.repo,keys.suffix,kv.k",
         pa![encoded],
     )?;
-    let expected = pairs.iter().collect::<HashSet<_>>();
+    let expected = pairs.iter().cloned().collect::<HashSet<_>>();
     let mut grouped = std::collections::HashMap::<(String, String), CiMarkerRows>::new();
     for row in rows {
         let repo = row["repo"]
@@ -10393,6 +10393,7 @@ pub fn fix_queue_capacities(
         .collect::<Vec<_>>();
 
     let mut pairs = Vec::new();
+    let mut pair_set = HashSet::new();
     for repo in &active_repos {
         let tier = tiers
             .get(repo)
@@ -10407,7 +10408,7 @@ pub fn fix_queue_capacities(
                 format!("@{}", host.id)
             };
             let pair = (repo.clone(), suffix);
-            if !pairs.contains(&pair) {
+            if pair_set.insert(pair.clone()) {
                 pairs.push(pair);
             }
         }
@@ -10432,10 +10433,12 @@ pub fn fix_queue_capacities(
                 .get(&(repo.clone(), suffix))
                 .cloned()
                 .unwrap_or_default();
+            let marker_values = parse_ci_markers(&markers)?;
             if !markers.is_empty()
                 && !crate::gh::with_cached_ci_head(a, &repo, &markers, |_, head| {
-                    parse_ci_markers(&markers)
-                        .is_ok_and(|values| values.iter().all(|marker| ci_marker_superseded(head, marker)))
+                    marker_values
+                        .iter()
+                        .all(|marker| ci_marker_superseded(head, marker))
                 })
                 .unwrap_or(false)
             {
