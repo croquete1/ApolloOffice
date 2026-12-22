@@ -155,7 +155,7 @@ run_historical_p411() {
   [[ "$(git show "$p411_base:quality/rust-version.txt")" == "$version" ]]
   [[ "$(git show "$p411_merge:quality/rust-version.txt")" == "$version" ]]
   local -a p411_sources=()
-  mapfile -t p411_sources < <(git diff --name-only "$p411_base" "$p411_merge" | awk '/^src\\//')
+  mapfile -t p411_sources < <(git diff --name-only "$p411_base" "$p411_merge" | awk 'substr($0, 1, 4) == "src/"')
   [[ "${p411_sources[*]}" == "src/pipe_impl.rs src/pipe_tests.rs src/web.rs" ]] || {
     echo "P4.11 source diff changed; historical comparison needs review" >&2; exit 1;
   }
