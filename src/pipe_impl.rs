@@ -8428,6 +8428,10 @@ pub(crate) fn ci_storage_pending(a: &Ax, repo: &str) -> bool {
     pending || !matches!(std::fs::symlink_metadata(ci_hold_journal(a, repo)), Err(error) if error.kind() == std::io::ErrorKind::NotFound)
 }
 
+fn discard_pending_ci_holds(pending: &mut PendingCiHolds, repo: &str) {
+    pending.retain(|(pending_repo, _), _| pending_repo != repo);
+}
+
 fn record_ci_failure(a: &Ax, repo: &str, suffix: &str, marker: &Value) -> rusqlite::Result<()> {
     let connection = a.db.0.lock().unwrap();
     let mut pending = a.pending_ci_holds.lock().unwrap();
@@ -8436,23 +8440,105 @@ fn record_ci_failure(a: &Ax, repo: &str, suffix: &str, marker: &Value) -> rusqli
     // Write ahead, not only after SQLite fails. If the journal is unavailable,
     // a successful SQLite commit is still durable; if both writes fail, keep
     // the in-memory hold and emit the journal error as well.
-    if let Err(error) = write_ci_hold_journal(a, repo, &pending) {
-        eprintln!("{repo}: CI hold journal unavailable: {error}");
+    let journal_written = match write_ci_hold_journal(a, repo, &pending) {
+        Ok(()) => true,
+        Err(error) => {
+            eprintln!("{repo}: CI hold journal unavailable: {error}");
+            false
+        }
+    };
+    if let Err(error) = persist_pending_ci_holds(&connection, &mut pending, repo) {
+        if journal_written {
+            // The complete receipt set is durable in the journal. Keep it
+            // there for replay, but do not retain a duplicate in process RAM.
+            discard_pending_ci_holds(&mut pending, repo);
+        }
+        return Err(error);
     }
-    persist_pending_ci_holds(&connection, &mut pending, repo)?;
     remove_ci_hold_journal(a, repo)
 }
 
 fn flush_ci_failures(a: &Ax, connection: &rusqlite::Connection, repo: &str) -> rusqlite::Result<()> {
     let mut pending = a.pending_ci_holds.lock().unwrap();
     let had_journal = load_ci_hold_journal(a, repo, &mut pending)?;
-    persist_pending_ci_holds(connection, &mut pending, repo)?;
+    if let Err(error) = persist_pending_ci_holds(connection, &mut pending, repo) {
+        // Persist any receipts left after a partial SQLite write before
+        // releasing them from memory. Failure of both stores remains held.
+        match write_ci_hold_journal(a, repo, &pending) {
+            Ok(()) => discard_pending_ci_holds(&mut pending, repo),
+            Err(journal_error) => {
+                eprintln!("{repo}: CI hold journal unavailable: {journal_error}");
+            }
+        }
+        return Err(error);
+    }
     if had_journal {
         remove_ci_hold_journal(a, repo)?;
     }
     Ok(())
 }
 
+#[cfg(test)]
+mod ci_hold_memory_tests {
+    use super::*;
+    use std::path::PathBuf;
+    use std::sync::Arc;
+
+    fn temporary_app() -> (Arc<crate::app::App>, PathBuf) {
+        let directory = std::env::temp_dir().join(format!(
+            "apollo-ci-hold-{}-{}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        std::fs::create_dir(&directory).unwrap();
+        let app = Arc::new(crate::app::App::new(
+            crate::db::Db::mem(),
+            directory.clone(),
+            1,
+            "x".into(),
+        ));
+        (app, directory)
+    }
+
+    #[test]
+    fn durable_journal_releases_memory_after_sqlite_failure_and_replays() {
+        let (app, directory) = temporary_app();
+        let marker = serde_json::json!({"sha":"a".repeat(40)});
+        let journal = ci_hold_journal(&app, "o/r");
+
+        app.db.0.lock().unwrap().execute_batch("drop table kv").unwrap();
+        assert!(record_ci_failure(&app, "o/r", "", &marker).is_err());
+        assert!(app.pending_ci_holds.lock().unwrap().is_empty());
+        assert!(journal.is_file());
+
+        app.db
+            .0
+            .lock()
+            .unwrap()
+            .execute_batch("create table kv(k text primary key, v text not null)")
+            .unwrap();
+        {
+            let connection = app.db.0.lock().unwrap();
+            flush_ci_failures(&app, &connection, "o/r").unwrap();
+        }
+
+        assert_eq!(app.db.try_kg("cired:o/r").unwrap(), Some(marker));
+        assert!(!journal.exists());
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn failed_database_and_journal_writes_keep_the_process_hold() {
+        let (app, directory) = temporary_app();
+        let marker = serde_json::json!({"sha":"b".repeat(40)});
+        std::fs::create_dir(ci_hold_journal(&app, "o/r")).unwrap();
+        app.db.0.lock().unwrap().execute_batch("drop table kv").unwrap();
+
+        assert!(record_ci_failure(&app, "o/r", "", &marker).is_err());
+        assert_eq!(app.pending_ci_holds.lock().unwrap().len(), 1);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+}
 fn current_ci_marker_rows(a: &Ax, repo: &str, suffix: &str) -> rusqlite::Result<CiMarkerRows> {
     let connection = a.db.0.lock().unwrap();
     flush_ci_failures(a, &connection, repo)?;
