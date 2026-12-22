@@ -1299,3 +1299,10 @@ Lição: depois de cada merge, confirmar o run de push no SHA exato (`gh run lis
 **P4.18 — /api/cost propaga falhas de persistência (#686)**
 
 No HEAD funcional 2e115310705446068829c45efb15c6bfd1d8d8b0, as leituras SQLite necessárias passaram a ser estritas. Falhas geram log do lado do servidor e HTTP 503 com texto genérico, em vez de um relatório parcial com métricas vazias. O teste cost_endpoint_returns_503_when_required_sqlite_read_fails cobre o caminho. CI [51157206423](https://github.com/croquete1/ApolloOffice/actions/runs/51157206423) passou em Ubuntu/Windows. A A/B deste run é descritiva; não afirma ganho causal. Recolha real P4.3 de 24 h segue pendente.
+
+### P4.19 — configuração SQLite e A/B sem soak (#686, 22/12/2026)
+
+- No HEAD `369416a2387571aa952e5a943e3692143c16e0a0`, `/api/cfg` e respostas que incluem a configuração passam por leituras fallíveis; erros SQLite são registados no servidor e devolvem 503 genérico. `cfg_endpoint_returns_503_when_repository_metrics_read_fails` cobre a tabela `prs` indisponível. CI [51174094231](https://github.com/croquete1/ApolloOffice/actions/runs/51174094231) passou integralmente em Ubuntu e Windows.
+- A A/B do mesmo run usou 16 hosts com readiness runtime, mas o relatório registou `soak_seconds=0`. No representativo (14 amostras), state p50/p95 73,75/74,67→73,72/74,28 ms; cost 153,25/154,36→152,96/155,58 ms. No denso (10 amostras), state 189,59/193,27→190,92/204,50 ms. A mediana do custo mudou pouco e o p95 denso subiu; não há ganho global demonstrado nem evidência de memória prolongada.
+- O gate de soak histórica P4.11 só é ativado com `[perf-p411]` no título. O título da PR foi atualizado para habilitar a próxima validação de 300 s por binário. Isto permanece sintético e não substitui P4.3 real de 24 h, pendente por decisão do proprietário.
+- A auditoria das estruturas observáveis confirmou limites de 40 entradas no log em RAM, 256 entradas/16 MiB no cache de API e 256 observações HEAD; estes limites não provam ausência de crescimento de RSS em execução prolongada.
