@@ -567,8 +567,8 @@ def check_live_holds(payload, *, active_intake=False):
 
 def write_fixture_gh(root):
     fake = root / "gh"
-    # Permit the two read-only startup probes with their actual argument
-    # shapes. Record every other invocation without retaining its arguments.
+    # Permit read-only startup probes and empty Scout inventories for fixture
+    # repositories. Record every other invocation without retaining its arguments.
     fake.write_text(
         "#!/bin/sh\n"
         "if [ \"$#\" -eq 2 ] && [ \"$1\" = api ] && [ \"$2\" = user ]; then\n"
@@ -576,6 +576,14 @@ def write_fixture_gh(root):
         "elif [ \"$#\" -eq 4 ] && [ \"$1\" = api ] && [ \"$2\" = rate_limit ] "
         "&& [ \"$3\" = --jq ] && [ \"$4\" = .rate.remaining ]; then\n"
         "  echo 5000\n"
+        "elif [ \"$#\" -eq 5 ] && [ \"$1\" = api ] && [ \"$2\" = --paginate ] "
+        "&& [ \"$3\" = -H ] && [ \"$4\" = 'Accept: application/vnd.github+json' ]; then\n"
+        "  case \"$5\" in\n"
+        "    repos/fixture/state-*/issues\\?state=open\\&sort=created\\&direction=asc\\&per_page=100|"
+        "repos/fixture/dashboard-*/issues\\?state=open\\&sort=created\\&direction=asc\\&per_page=100)\n"
+        "      echo '[]' ;;\n"
+        "    *) printf '%s\\n' unexpected >> \"$0.unexpected\"; exit 99 ;;\n"
+        "  esac\n"
         "else\n"
         "  printf '%s\\n' unexpected >> \"$0.unexpected\"\n"
         "  exit 99\n"
