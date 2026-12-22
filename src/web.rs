@@ -1511,6 +1511,7 @@ fn idle_intake_marker(raw: Option<&str>) -> rusqlite::Result<Option<Value>> {
 
 // Explain a lack of new intake even when there are no ready jobs. This is
 // an observation, never permission to start a provider or clear a CI hold.
+#[cfg(test)]
 fn idle_intake_reason(
     a: &Ax,
     scout: bool,
