@@ -9949,8 +9949,8 @@ fn bl_with_validated_host_snapshot(
         {
             continue;
         }
-        // host_capacity reads settings from SQLite; do not recursively acquire
-        // the connection held for the exact marker/HEAD snapshot.
+        // Release SQLite before consulting either live capacity or a captured
+        // /api/state snapshot; the exact CI marker/HEAD read is now complete.
         std::mem::drop(connection);
         let effective = effective_capacity(host);
         lanes = lanes
@@ -10250,6 +10250,7 @@ pub fn fix_queue_capacity_with_host_snapshot(
         .ok_or(rusqlite::Error::InvalidQuery)
 }
 
+/// Reuses /api/state capacity while rechecking repository trust and CI holds.
 pub(crate) fn fix_queue_capacity_with_capacity_snapshot(
     a: &Ax,
     r: &str,
