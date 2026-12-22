@@ -23,6 +23,7 @@ from operational_sample import validate_response_framing
 
 PATHS = ("/api/queue", "/api/state")
 COST_PATH = "/api/cost"
+SCOUT_INTAKE_AVAILABLE = "Sem tarefa atribuída; entrada de trabalho disponível para avaliação"
 DAY = 86_400_000
 TOKEN = "fixture-performance-owner"
 ROLES = ("scout", "guard", "vet", "watcher", "hunter", "repro",
@@ -99,7 +100,7 @@ def semantic_queue(path, payload, expected, *, active_intake=False):
             workers = payload.get("w")
             scout = workers.get("scout") if isinstance(workers, dict) else None
             reason = scout.get("idle_reason") if isinstance(scout, dict) else None
-            if reason != "Sem tarefa atribuída; entrada de trabalho disponível para avaliação":
+            if reason != SCOUT_INTAKE_AVAILABLE:
                 raise ValueError(f"state did not exercise active Scout intake: {reason!r}")
         queue = ops["queue_diagnostics"]
         hosts = payload.get("diag", {}).get("hosts")
@@ -652,8 +653,30 @@ def run_fixture(source, *, jobs, history, cost_rows, repos, samples, day, at,
                     break
                 except OSError:
                     time.sleep(0.1)
-            # Warm both paths before timing, and establish semantic evidence.
+            # Let the real Scout loop finish its startup probe before measuring
+            # the steady idle-intake diagnostic. The fixture GitHub client rejects
+            # all issue operations, so this cannot create jobs or mutate GitHub.
+            if active_intake:
+                deadline = time.monotonic() + 30
+                while True:
+                    if process.poll() is not None:
+                        raise RuntimeError("benchmark daemon exited during Scout warmup")
+                    payload, _, _ = request(port, "/api/state")
+                    workers = payload.get("w")
+                    scout = workers.get("scout") if isinstance(workers, dict) else None
+                    reason = scout.get("idle_reason") if isinstance(scout, dict) else None
+                    if reason == SCOUT_INTAKE_AVAILABLE:
+                        fingerprints["/api/state"] = semantic("/api/state", payload)
+                        break
+                    if time.monotonic() >= deadline:
+                        raise RuntimeError(
+                            f"active Scout intake did not settle: {reason!r}"
+                        )
+                    time.sleep(0.1)
+            # Warm each remaining path before timing, and establish semantic evidence.
             for path in paths:
+                if active_intake and path == "/api/state":
+                    continue
                 payload, _, _ = request(port, path)
                 fingerprints[path] = semantic(path, payload)
             for i in range(samples):
