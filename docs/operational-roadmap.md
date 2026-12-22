@@ -1,5 +1,19 @@
 # Apollo Office — Roadmap operacional
 
+
+**P4.11 — readiness Docker pelo snapshot de /api/state (PR #680; CI validado; A/B sem ganho robusto)**
+
+`/api/state` já lia o inventário SQLite de hosts, mas depois voltava a consultar cada host para filtrar os mapas de Docker pronto/a preparar. Agora o diagnóstico compara esses mapas com o mesmo inventário capturado sob `update_transition`, sem leituras SQLite por host. O sucesso de `ensure` remove a marca “a preparar” na mesma transição; o cleanup tardio do worker ignora sucessos. Testes cobrem mapas vazios, hosts alterados/removidos e a transição pronta/a preparar.
+
+A CI completa [51005351857](https://github.com/croquete1/ApolloOffice/actions/runs/51005351857) passou em Ubuntu e Windows no head de código `6de485b55db1e7692dd413d348e77fa4797df17a`. A A/B autenticada em loopback usou duas rondas por lado e fingerprints iguais de seed e ledger. p50/p95 de `/api/state` (ms):
+
+| Cenário | p50 base → candidata | p95 base → candidata |
+| --- | ---: | ---: |
+| Controlo (14 amostras) | 14,04 → 14,14 | 14,68 → 14,81 |
+| Representativo (14 amostras) | 76,76 → 79,86 | 78,67 → 92,93 |
+| Fila densa (10 amostras) | 193,00 → 189,18 | 195,78 → 195,87 |
+
+A fixture sintética não preenche os mapas runtime de readiness; portanto, esta A/B não mede diretamente o caminho de hosts prontos/a preparar. Os resultados de endpoint são mistos e não demonstram ganho robusto. RSS também variou; sem extrapolação para produção. A recolha real P4.3 de 24 horas permanece pendente por decisão do proprietário.
 **P4.10 — reutilizar snapshot de hosts no diagnóstico de capacidade ociosa (PR #679; CI/A/B validados)**
 
 O CI completo [50994543426](https://github.com/croquete1/ApolloOffice/actions/runs/50994543426) passou em Ubuntu e Windows no head exato `51945e65fa4196ea57e1342fbbe39415a606901b`, incluindo Rustfmt, Clippy, testes Rust/Python, sete suites de processo, Chromium, Docker, SSH e P4 A/B. O A/B autenticado de loopback, com intake ativo e 128 repositórios de estado, manteve seed e ledger iguais em cada cenário. p50/p95 de `/api/state` (ms):
