@@ -577,8 +577,7 @@ def scenario(source_binary):
             assert query(root, "select st from jobs where id=4") == [("vet",)]
             assert query(root, "select count(*) from cost where job=4") == [(0,)]
             assert query(root, "select count(*) from ev where j=4") == [(0,)]
-            negative_state = state(root, port)
-            assert not any(flow.get("a") == "vet" and flow.get("b") == "repro" for flow in negative_state["fl"])
+            assert state_unavailable(root, port)
             print("Vet process acceptance: persistence failure preserved the job and emitted no approval", flush=True)
 
         with closing(db_connection(root)) as db, db:
