@@ -4082,9 +4082,11 @@ async fn api(a: &Ax, m: &Method, p: &str, q: &str, b: Value) -> Response<Body> {
             if !regex::Regex::new(r"^[A-Za-z0-9._-]{1,40}$")
                 .unwrap()
                 .is_match(&id)
-                || crate::net::reserved_host_id(&id)
             {
-                return er(StatusCode::BAD_REQUEST, "name: letters, digits, . _ - only; gh and an are reserved");
+                return er(StatusCode::BAD_REQUEST, "name: letters, digits, . _ - only");
+            }
+            if crate::net::reserved_host_id(&id) && op != "del" {
+                return er(StatusCode::BAD_REQUEST, "gh and an are reserved host IDs");
             }
             match op {
                 "add" | "set" => {
@@ -5138,9 +5140,11 @@ mod t {
     }
 
     #[tokio::test]
-    async fn host_route_rejects_reserved_health_keys() {
+    async fn host_route_rejects_reserved_health_keys_and_allows_legacy_cleanup() {
+        let db = crate::db::Db::mem();
+        db.run("insert into hs(id,ln,ci,on_) values('gh',1,1,1)", pa![]);
         let a = std::sync::Arc::new(crate::app::App::new(
-            crate::db::Db::mem(),
+            db,
             std::env::temp_dir(),
             1,
             "x".into(),
@@ -5153,6 +5157,10 @@ mod t {
                 StatusCode::BAD_REQUEST
             );
         }
+        assert_eq!(
+            post_host(&a, json!({"op":"del","id":"gh"})).await.status(),
+            StatusCode::OK
+        );
         assert_eq!(a.db.n("select count(*) from hs", pa![]), 0);
     }
 

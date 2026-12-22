@@ -401,7 +401,12 @@ pub fn down(a: &Ax, k: &str) {
 
 fn all_keys(a: &Ax) -> Vec<String> {
     let mut ks: Vec<String> = vec!["gh".into(), "an".into()];
-    ks.extend(hosts(a).into_iter().filter(|h| h.on).map(|h| h.id));
+    ks.extend(
+        hosts(a)
+            .into_iter()
+            .filter(|h| h.on && !reserved_host_id(&h.id))
+            .map(|h| h.id),
+    );
     ks
 }
 
