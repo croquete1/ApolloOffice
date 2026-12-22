@@ -1538,7 +1538,8 @@ fn capture_setup_blocked_hosts(
     )?;
     let active = a.host_setup.lock().unwrap().clone();
     let uncertain = a.host_setup_uncertain.lock().unwrap().clone();
-    let known: std::collections::HashSet<&str> = hosts.iter().map(|host| host.id.as_str()).collect();
+    let known: std::collections::HashSet<&str> =
+        hosts.iter().map(|host| host.id.as_str()).collect();
     Ok(setup_blocked_hosts_from_rows(&rows, &active, &uncertain)
         .into_iter()
         .filter(|id| known.contains(id.as_str()))
