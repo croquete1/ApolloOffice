@@ -24,12 +24,12 @@ test("diagnostic UI scripts parse and expose authenticated error history", () =>
 });
 
 test("state diagnostics batch repository observations", () => {
-  const backlog = web.slice(web.indexOf("fn issue_backlog("), web.indexOf("fn pr_steward_state("));
-  const steward = web.slice(web.indexOf("fn pr_steward_state("), web.indexOf("const WORK_CLASS_SQL"));
-  const blocked = health.slice(health.indexOf("pub fn blocked_repos("), health.indexOf("pub fn fail("));
-  assert.match(web, /fn batch_kv_json\(/);
+  const backlog = web.slice(web.indexOf("fn try_issue_backlog("), web.indexOf("fn try_pr_steward_state("));
+  const steward = web.slice(web.indexOf("fn try_pr_steward_state("), web.indexOf("const WORK_CLASS_SQL"));
+  const blocked = health.slice(health.indexOf("pub(crate) fn try_blocked_repos("), health.indexOf("pub fn fail("));
+  assert.match(web, /fn try_batch_kv_json\(/);
   assert.match(web, /select k,v from kv where k in \(select value from json_each\(\?\)\)/);
-  assert.match(backlog, /batch_kv_json\(&a\.db, &scan_keys\)/);
+  assert.match(backlog, /try_batch_kv_json\(&a\.db, &scan_keys\)/);
   assert.doesNotMatch(backlog, /a\.db\.kg\(/);
   assert.match(steward, /select rp\.full,report\.v,error\.v/);
   assert.match(steward, /query_map\(\[\], \|row\|/);
@@ -39,7 +39,7 @@ test("state diagnostics batch repository observations", () => {
   assert.doesNotMatch(steward, /json_each\(/);
   assert.doesNotMatch(steward, /a\.db\.kg\(/);
   assert.match(blocked, /\.try_all\(/);
-  assert.match(blocked, /snapshot_status\(a, repo, values\.as_ref\(\)\)/);
+  assert.match(blocked, /snapshot_status\(a, repo, Some\(&values\)\)/);
   assert.doesNotMatch(blocked, /status\(a, repo\)/);
 });
 
@@ -86,11 +86,11 @@ test("fix jobs outrank hunts and capacity is reserved for pending fixes", () => 
   assert.ok(pipe.includes("st='ready' and (num<>0 or json_extract(d,'$.ext') is not null)"));
   assert.doesNotMatch(pipe, /hf \+ i64::from\(pending_fixes > 0\)/);
   assert.match(web, /"idle_reason"/);
-  const state = web.slice(web.indexOf("fn state(a: &Ax) -> Value"), web.indexOf("let paused = o[", web.indexOf("fn state(a: &Ax) -> Value")));
+  const state = web.slice(web.indexOf("fn try_state(a: &Ax) -> rusqlite::Result<Value>"), web.indexOf("let paused = o[", web.indexOf("fn try_state(a: &Ax) -> rusqlite::Result<Value>")));
   assert.match(state, /let admitted_ids: Vec<i64> = a\.lk\.lock\(\)\.unwrap\(\)\.iter\(\)\.copied\(\)\.collect\(\)/);
-  assert.match(state, /let active_submits: Vec<i64> =\s*a\.db\.all\(\s*"select id from jobs where st='submit' and id in \(select value from json_each\(\?\)\)",\s*pa!\[json!\(admitted_ids\)\.to_string\(\)\],\s*\)\s*\.into_iter\(\)\s*\.filter_map\(\|job\| job\["id"\]\.as_i64\(\)\)\s*\.collect\(\)/);
+  assert.match(state, /let active_submits: Vec<i64> =\s*a\.db\.try_all\(\s*"select id from jobs where st='submit' and id in \(select value from json_each\(\?\)\)",\s*pa!\[json!\(admitted_ids\)\.to_string\(\)\],\s*\)\?\s*\.into_iter\(\)\s*\.filter_map\(\|job\| job\["id"\]\.as_i64\(\)\)\s*\.collect\(\)/);
   assert.doesNotMatch(state, /a\.db\.jg\(\*id\)/);
-  assert.match(state, /let waiting = a\.db\.n\(\s*"select count\(\*\) from jobs where st in \('ready','submit'\)\s+and id not in \(select value from json_each\(\?\)\)",\s*pa!\[json!\(admitted_ids\)\.to_string\(\)\],\s*\)/);
+  assert.match(state, /let waiting = a\.db\.try_n\(\s*"select count\(\*\) from jobs where st in \('ready','submit'\)\s+and id not in \(select value from json_each\(\?\)\)",\s*pa!\[json!\(admitted_ids\)\.to_string\(\)\],\s*\)\?/);
   assert.doesNotMatch(state, /select id, st from jobs where st in \('ready','submit'\)/);
   assert.match(web, /fn state_counts_only_unadmitted_ready_and_submit_jobs\(/);
   assert.match(health, /DOCKER_AUTH_CONFIG/);

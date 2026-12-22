@@ -1116,31 +1116,35 @@ with issue_state as (
 )
 "#;
 
-fn batch_kv_json(db: &crate::db::Db, keys: &[String]) -> std::collections::HashMap<String, Value> {
+fn try_batch_kv_json(
+    db: &crate::db::Db,
+    keys: &[String],
+) -> rusqlite::Result<std::collections::HashMap<String, Value>> {
     if keys.is_empty() {
-        return std::collections::HashMap::new();
+        return Ok(std::collections::HashMap::new());
     }
-    db.all(
-        "select k,v from kv where k in (select value from json_each(?))",
-        pa![json!(keys).to_string()],
-    )
-    .into_iter()
-    .filter_map(|row| {
-        let key = row["k"].as_str()?.to_owned();
-        let value = row["v"]
-            .as_str()
-            .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
-            .unwrap_or(Value::Null);
-        Some((key, value))
-    })
-    .collect()
+    Ok(db
+        .try_all(
+            "select k,v from kv where k in (select value from json_each(?))",
+            pa![json!(keys).to_string()],
+        )?
+        .into_iter()
+        .filter_map(|row| {
+            let key = row["k"].as_str()?.to_owned();
+            let value = row["v"]
+                .as_str()
+                .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+                .unwrap_or(Value::Null);
+            Some((key, value))
+        })
+        .collect())
 }
 
-fn issue_backlog(a: &Ax) -> (Vec<Value>, Vec<Value>) {
-    let counts = a.db.all(
+fn try_issue_backlog(a: &Ax) -> rusqlite::Result<(Vec<Value>, Vec<Value>)> {
+    let counts = a.db.try_all(
         &format!("{ISSUE_STATE_CTE} select repo,status,count(*) n from issue_state group by repo,status order by repo,status"),
         pa![],
-    );
+    )?;
     // Index the grouped counters once instead of scanning every repository's
     // counters again for each enabled repository.
     let mut counts_by_repo: std::collections::HashMap<&str, Vec<&Value>> =
@@ -1150,16 +1154,16 @@ fn issue_backlog(a: &Ax) -> (Vec<Value>, Vec<Value>) {
             counts_by_repo.entry(repo).or_default().push(count);
         }
     }
-    let repos = a.db.all(
+    let repos = a.db.try_all(
         "select full,ci from rp where on_=1 and iss=1 order by full",
         pa![],
-    );
+    )?;
     let scan_keys: Vec<String> = repos
         .iter()
         .filter_map(|row| row["full"].as_str())
         .map(|repo| format!("iscan:{repo}"))
         .collect();
-    let scans = batch_kv_json(&a.db, &scan_keys);
+    let scans = try_batch_kv_json(&a.db, &scan_keys)?;
     let mut summary = Vec::with_capacity(repos.len());
     for row in repos {
         let repo = row["full"].as_str().unwrap_or("");
@@ -1191,14 +1195,14 @@ fn issue_backlog(a: &Ax) -> (Vec<Value>, Vec<Value>) {
         }
         summary.push(item);
     }
-    let rows = a.db.all(
+    let rows = a.db.try_all(
         &format!("{ISSUE_STATE_CTE} select repo,num,title,url,author,updated,labels,status,reason,job_stage,job_id,pr_url,seen_at from issue_state order by case status when 'waiting' then 0 when 'blocked' then 1 when 'queued' then 2 when 'pr_open' then 3 when 'reviewed' then 4 when 'filtered' then 5 else 6 end, updated asc limit 80"),
         pa![],
-    );
-    (rows, summary)
+    )?;
+    Ok((rows, summary))
 }
 
-fn pr_steward_state(a: &Ax) -> Value {
+fn try_pr_steward_state(a: &Ax) -> rusqlite::Result<Value> {
     const PREVIEW_LIMIT: usize = 40;
     let mut summaries = Vec::new();
     let mut prs: Vec<(i64, String, Value)> = Vec::with_capacity(PREVIEW_LIMIT);
@@ -1230,10 +1234,11 @@ fn pr_steward_state(a: &Ax) -> Value {
 
         for row in rows {
             let (repo, raw_report, raw_error) = row?;
-            let mut report = raw_report
-                .as_deref()
-                .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
-                .unwrap_or(Value::Null);
+            let mut report = match raw_report {
+                Some(raw) => serde_json::from_str::<Value>(&raw)
+                    .map_err(|_| rusqlite::Error::InvalidQuery)?,
+                None => Value::Null,
+            };
             let summary = report.get("summary").cloned().unwrap_or(Value::Null);
             let report_prs = report
                 .get_mut("prs")
@@ -1248,10 +1253,11 @@ fn pr_steward_state(a: &Ax) -> Value {
                 crate::steward::state_counts(&report_prs)
             };
             let at = report.get("at").cloned().unwrap_or(Value::Null);
-            let error = raw_error
-                .as_deref()
-                .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
-                .unwrap_or(Value::Null);
+            let error = match raw_error {
+                Some(raw) => serde_json::from_str::<Value>(&raw)
+                    .map_err(|_| rusqlite::Error::InvalidQuery)?,
+                None => Value::Null,
+            };
 
             total += report_total;
             review_requested += summary["review_requested"].as_i64().unwrap_or(0);
@@ -1297,38 +1303,7 @@ fn pr_steward_state(a: &Ax) -> Value {
         Ok(())
     })();
 
-    if let Err(error) = read_result {
-        eprintln!("steward state unavailable: {error}");
-        summaries.clear();
-        prs.clear();
-        total = 0;
-        review_requested = 0;
-        ci_failed = 0;
-        draft = 0;
-        overlap = 0;
-        blocked = 0;
-        final_check = 0;
-        states = crate::steward::state_counts(&[]);
-        summaries =
-            a.db.all("select full from rp where on_=1 order by full", pa![])
-                .into_iter()
-                .map(|row| {
-                    json!({
-                        "repo": row["full"],
-                        "at": null,
-                        "total": 0,
-                        "review_requested": 0,
-                        "ci_failed": 0,
-                        "draft": 0,
-                        "overlap": 0,
-                        "blocked": 0,
-                        "final_check": 0,
-                        "states": crate::steward::state_counts(&[]),
-                        "error": null,
-                    })
-                })
-                .collect();
-    }
+    read_result?;
 
     let prs: Vec<Value> = prs
         .into_iter()
@@ -1344,7 +1319,7 @@ fn pr_steward_state(a: &Ax) -> Value {
             })
         })
         .collect();
-    json!({
+    Ok(json!({
         "total": total,
         "review_requested": review_requested,
         "ci_failed": ci_failed,
@@ -1355,7 +1330,7 @@ fn pr_steward_state(a: &Ax) -> Value {
         "states": states,
         "repos": summaries,
         "prs": prs,
-    })
+    }))
 }
 const WORK_CLASS_SQL: &str = r#"case
   when kind='hunt' then 'discovered_bug'
@@ -1987,8 +1962,8 @@ fn idle_queue_reason_distinguishes_common_mixed_and_unknown_blocks() {
 // Compute the three delivery counters against one SQLite snapshot. Keep the
 // independent per-counter reads for query errors. Invalid target metadata
 // is excluded per PR, without erasing confirmed merges.
-fn delivery_counts(db: &crate::db::Db) -> Value {
-    let combined = db.try_all(
+fn try_delivery_counts(db: &crate::db::Db) -> rusqlite::Result<Value> {
+    let mut rows = db.try_all(
         "with linked as (select distinct repo,pr from jobs where kind='fix' and st='done')
          select count(case when j.pr>0 then 1 end) published_fixes,
          count(case when p.st='open' then 1 end) open_fixes,
@@ -1997,22 +1972,23 @@ fn delivery_counts(db: &crate::db::Db) -> Value {
            then 1 end end) merged_fixes
          from linked j join prs p on p.repo=j.repo and p.num=j.pr",
         pa![],
-    );
-    if let Some(row) = combined.ok().and_then(|rows| rows.into_iter().next()) {
-        return row;
+    )?;
+    if rows.len() != 1 {
+        return Err(rusqlite::Error::InvalidQuery);
     }
-    json!({
-        "published_fixes": db.n("select count(distinct p.repo || '#' || p.num) from jobs j join prs p on p.repo=j.repo and p.num=j.pr where j.kind='fix' and j.st='done' and j.pr>0", pa![]),
-        "open_fixes": db.n("select count(distinct p.repo || '#' || p.num) from jobs j join prs p on p.repo=j.repo and p.num=j.pr where j.kind='fix' and j.st='done' and p.st='open'", pa![]),
-        "merged_fixes": db.n("select count(distinct p.repo || '#' || p.num) from jobs j join prs p on p.repo=j.repo and p.num=j.pr where j.kind='fix' and j.st='done' and p.st='merged' and case when typeof(p.d)='text' and json_valid(p.d) then json_type(p.d)='object' and json_type(p.d,'$.base')='text' and json_type(p.d,'$.default_branch')='text' and trim(json_extract(p.d,'$.base'))<>'' and trim(json_extract(p.d,'$.default_branch'))<>'' and (select count(*) from json_each(p.d) where key='base')=1 and (select count(*) from json_each(p.d) where key='default_branch')=1 and json_extract(p.d,'$.base')=json_extract(p.d,'$.default_branch') else 0 end", pa![])
-    })
+    Ok(rows.remove(0))
 }
 
-fn state(a: &Ax) -> Value {
+#[cfg(test)]
+fn delivery_counts(db: &crate::db::Db) -> Value {
+    try_delivery_counts(db).expect("delivery fixtures read successfully")
+}
+
+fn try_state(a: &Ax) -> rusqlite::Result<Value> {
     let d = crate::db::day();
     let mut tk = json!({});
     for t in
-        a.db.all("select w, tin+tout n from tok where day=?", pa![d.clone()])
+        a.db.try_all("select w, tin+tout n from tok where day=?", pa![d.clone()])?
     {
         tk[t["w"].as_str().unwrap_or("")] = t["n"].clone();
     }
@@ -2038,7 +2014,7 @@ fn state(a: &Ax) -> Value {
         )
     };
     let mut cs = json!({});
-    for t in a.db.all("select w, sum(case when sub=0 then usd end) a, sum(case when sub=1 then usd end) v from cost where day=? group by w", pa![d.clone()]) {
+    for t in a.db.try_all("select w, sum(case when sub=0 then usd end) a, sum(case when sub=1 then usd end) v from cost where day=? group by w", pa![d.clone()])? {
         cs[t["w"].as_str().unwrap_or("")] = json!([t["a"], t["v"]]);
     }
     let mut wv = w;
@@ -2056,14 +2032,14 @@ fn state(a: &Ax) -> Value {
     // Snapshot IDs before DB reads to avoid reversing the lock order.
     let admitted_ids: Vec<i64> = a.lk.lock().unwrap().iter().copied().collect();
     let active_submits: Vec<i64> =
-        a.db.all(
+        a.db.try_all(
             "select id from jobs where st='submit' and id in (select value from json_each(?))",
             pa![json!(admitted_ids).to_string()],
-        )
+        )?
         .into_iter()
         .filter_map(|job| job["id"].as_i64())
         .collect();
-    for x in a.db.all("select st, count(*) n, max(id) j from jobs where st in ('hunt','repro','fix','ci','review','gate','submit') group by st", pa![]) {
+    for x in a.db.try_all("select st, count(*) n, max(id) j from jobs where st in ('hunt','repro','fix','ci','review','gate','submit') group by st", pa![])? {
         let w = match x["st"].as_str().unwrap_or("") {
             "hunt" => "hunter",
             "fix" => "fixer",
@@ -2094,12 +2070,12 @@ fn state(a: &Ax) -> Value {
     // Count directly in SQLite instead of materializing a JSON object for
     // every queued row. Use the same admission snapshot as active_submits;
     // json_each binds the integer IDs without an unbounded placeholder list.
-    let waiting = a.db.n(
+    let waiting = a.db.try_n(
         "select count(*) from jobs where st in ('ready','submit')
          and id not in (select value from json_each(?))",
         pa![json!(admitted_ids).to_string()],
-    );
-    let blocked_hunts = crate::hunt_health::blocked_repos(a);
+    )?;
+    let blocked_hunts = crate::hunt_health::try_blocked_repos(a)?;
     let blocked_hunt_repos: std::collections::HashSet<&str> = blocked_hunts
         .iter()
         .filter_map(|row| row["repo"].as_str())
@@ -2109,13 +2085,13 @@ fn state(a: &Ax) -> Value {
     // invisible, leaving the office looking idle for no stated reason.
     let (host_rows, host_ens, host_ing, host_setup, host_setup_uncertain, hst, o) = {
         let _transition = a.update_transition.lock().unwrap();
-        let host_rows = a.db.all(
+        let host_rows = a.db.try_all(
             "select hs.*,
                     exists(select 1 from kv where k='host_setup:' || hs.id) setup_pending,
                     exists(select 1 from kv where k='up:' || hs.id and v='true') ready
              from hs order by id='local' desc, id",
             pa![],
-        );
+        )?;
         let host_ens = a.host_ens.lock().unwrap().clone();
         let host_ing = a.host_ing.lock().unwrap().clone();
         let host_setup = a.host_setup.lock().unwrap().clone();
@@ -2163,15 +2139,16 @@ fn state(a: &Ax) -> Value {
             })
         })
         .collect();
-    let hunt_off: Vec<Value> = a.db.all(
+    let hunt_off: Vec<Value> = a.db.try_all(
         "select full from rp where on_=1 and (hunt=0 or ci='')",
         pa![],
-    );
-    let iss_off: Vec<Value> = a.db.all("select full from rp where on_=1 and iss=0", pa![]);
-    let hunt_enabled = a.db.n(
+    )?;
+    let iss_off: Vec<Value> =
+        a.db.try_all("select full from rp where on_=1 and iss=0", pa![])?;
+    let hunt_enabled = a.db.try_n(
         "select count(*) from rp where on_=1 and hunt=1 and ci<>''",
         pa![],
-    );
+    )?;
     let preparing_hosts: Vec<&str> = hosts_diag
         .iter()
         .filter(|h| h["on"] == true && h["preparing"] == true)
@@ -2190,7 +2167,7 @@ fn state(a: &Ax) -> Value {
         .as_array()
         .is_some_and(|hosts| !hosts.is_empty() && hosts.iter().all(|h| h["effective_lanes"] == 0));
     let queue_summary = if waiting > 0 && !paused {
-        crate::pipe::queue_summary(a).ok()
+        Some(crate::pipe::queue_summary(a)?)
     } else {
         None
     };
@@ -2252,13 +2229,15 @@ fn state(a: &Ax) -> Value {
         };
         wv[*role]["idle_reason"] = json!(reason);
     }
-    let lm = a.db.kg("lm");
-    let q = a.db.all(&format!("select id,repo,num,kind,title,url,st,why,pr,t0,t1,{WORK_CLASS_SQL} work_class,json_extract(d,'$.h') h,json_extract(d,'$.staged_red.stage') red_stage,json_extract(d,'$.staged_red.test_commit') red_commit,json_extract(d,'$.staged_green.commit') green_commit from jobs where st not in ('done','drop') order by st in ('hunt','repro','fix','ci','review','gate','submit') desc, st='approve' desc, st='vet', id limit 60"), pa![]);
-    let dn = a.db.all(&format!("select id,repo,num,kind,title,url,st,why,pr,t1,{WORK_CLASS_SQL} work_class from jobs where st in ('done','drop') order by t1 desc limit 25"), pa![]);
-    let (issue_backlog, issue_summary) = issue_backlog(a);
-    let pr_steward = pr_steward_state(a);
+    let lm = a.db.try_kg("lm")?.unwrap_or(Value::Null);
+    let q = a.db.try_all(&format!("select id,repo,num,kind,title,url,st,why,pr,t0,t1,{WORK_CLASS_SQL} work_class,json_extract(d,'$.h') h,json_extract(d,'$.staged_red.stage') red_stage,json_extract(d,'$.staged_red.test_commit') red_commit,json_extract(d,'$.staged_green.commit') green_commit from jobs where st not in ('done','drop') order by st in ('hunt','repro','fix','ci','review','gate','submit') desc, st='approve' desc, st='vet', id limit 60"), pa![])?;
+    let dn = a.db.try_all(&format!("select id,repo,num,kind,title,url,st,why,pr,t1,{WORK_CLASS_SQL} work_class from jobs where st in ('done','drop') order by t1 desc limit 25"), pa![])?;
+    let (issue_backlog, issue_summary) = try_issue_backlog(a)?;
+    let pr_steward = try_pr_steward_state(a)?;
     let mut pr_counts = json!({"open": 0, "merged": 0, "closed": 0});
-    for row in a.db.all("select st,count(*) n from prs group by st", pa![]) {
+    for row in
+        a.db.try_all("select st,count(*) n from prs group by st", pa![])?
+    {
         let status = row["st"].as_str().unwrap_or("");
         if pr_counts.get(status).is_some() {
             pr_counts[status] = row["n"].clone();
@@ -2272,10 +2251,10 @@ fn state(a: &Ax) -> Value {
         .clone();
     let at = now();
     let day_start = at - 86_400_000;
-    let done_by_repo = a.db.all(
+    let done_by_repo = a.db.try_all(
         "select repo,count(*) n from jobs where st='done' and t1 between ? and ? group by repo",
         pa![day_start, at],
-    );
+    )?;
     let done_total: i64 = done_by_repo
         .iter()
         .filter_map(|row| row["n"].as_i64())
@@ -2306,38 +2285,42 @@ fn state(a: &Ax) -> Value {
             Err(_) => json!("durable_slot_unavailable"),
         };
     }
-    json!({
+    Ok(json!({
         "t": at, "v": crate::app::V,
         "codex_usage": codex_usage,
         "providers": a.provider_status(at),
-        "me": a.db.kg("name"),
+        "me": a.db.try_kg("name")?.unwrap_or(Value::Null),
         "o": o, "w": wv, "fl": fl, "ln": ln, "cil": cil, "hst": hst,
-        "delivery": delivery_counts(&a.db),
-        "ops": {"waiting": waiting, "blocked_hunts": blocked_hunts, "paused": paused, "resources": resources, "queue_diagnostics": queue_summary.as_ref().map(|q| json!({"unassigned_total":q["unassigned_total"],"eligible_total":q["eligible_total"],"blocked_counts":q["blocked_counts"],"job_age_known":q["job_age_known"],"oldest_unassigned_job_age_ms":q["oldest_unassigned_job_age_ms"]})), "watcher_outbox": a.db.watcher_outbox_counts().ok(), "gh_cli": crate::sh::gh_observation()},
+        "delivery": try_delivery_counts(&a.db)?,
+        "ops": {"waiting": waiting, "blocked_hunts": blocked_hunts, "paused": paused, "resources": resources, "queue_diagnostics": queue_summary.as_ref().map(|q| json!({"unassigned_total":q["unassigned_total"],"eligible_total":q["eligible_total"],"blocked_counts":q["blocked_counts"],"job_age_known":q["job_age_known"],"oldest_unassigned_job_age_ms":q["oldest_unassigned_job_age_ms"]})), "watcher_outbox": a.db.watcher_outbox_counts()?, "gh_cli": crate::sh::gh_observation()},
         "diag": {"hosts": hosts_diag, "hunt_off": hunt_off, "iss_off": iss_off, "hunt_enabled": hunt_enabled},
         "hs": hs,
-        "rp": a.db.all("select full repo,on_ from rp order by full", pa![]),
+        "rp": a.db.try_all("select full repo,on_ from rp order by full", pa![])?,
         "q": q,
         "dn": dn,
         "issue_backlog": issue_backlog,
         "issue_summary": issue_summary,
-        "pr": a.db.all("select repo,num,st,title,url,upd,merged from prs order by t0 desc limit 40", pa![]),
+        "pr": a.db.try_all("select repo,num,st,title,url,upd,merged from prs order by t0 desc limit 40", pa![])?,
         "pr_counts": pr_counts,
         "pr_steward": pr_steward,
-        "mg": a.db.all("select substr(merged,1,10) d, count(*) n from prs where merged is not null and merged >= date('now','-30 day') group by 1 order by 1", pa![]),
-        "ev": a.db.all("select t,w,m,j from ev order by id desc limit 60", pa![]),
-        "n": Value::Object(a.db.all("select st, count(*) n from jobs group by st", pa![]).into_iter().map(|x| (x["st"].as_str().unwrap_or("").to_string(), x["n"].clone())).collect()),
-        "byRepo": a.db.all("select repo,st,count(*) n from jobs group by repo,st order by repo,st", pa![]),
+        "mg": a.db.try_all("select substr(merged,1,10) d, count(*) n from prs where merged is not null and merged >= date('now','-30 day') group by 1 order by 1", pa![])?,
+        "ev": a.db.try_all("select t,w,m,j from ev order by id desc limit 60", pa![])?,
+        "n": Value::Object(a.db.try_all("select st, count(*) n from jobs group by st", pa![])?.into_iter().map(|x| (x["st"].as_str().unwrap_or("").to_string(), x["n"].clone())).collect()),
+        "byRepo": a.db.try_all("select repo,st,count(*) n from jobs group by repo,st order by repo,st", pa![])?,
         "done24": done_total,
         "done24ByRepo": done_by_repo,
-        "prod24": a.db.all("select cast((?1 - t1)/3600000 as int) g, count(*) n from jobs where st='done' and t1 between ?2 and ?1 group by g", pa![at, day_start]),
+        "prod24": a.db.try_all("select cast((?1 - t1)/3600000 as int) g, count(*) n from jobs where st='done' and t1 between ?2 and ?1 group by g", pa![at, day_start])?,
         "tdd": crate::pipe::staged_ui_config(a),
         "lm": if now() - lm["t"].as_i64().unwrap_or(0) < 180_000 { lm } else { Value::Null },
-        "nr": a.db.n("select count(*) from rp", pa![]),
-        "star": crate::star::show(a),
-    })
+        "nr": a.db.try_n("select count(*) from rp", pa![])?,
+        "star": crate::star::try_show(a)?,
+    }))
 }
 
+#[cfg(test)]
+fn state(a: &Ax) -> Value {
+    try_state(a).expect("state fixtures read successfully")
+}
 async fn checks(a: &Ax) -> Value {
     use crate::sh::{run, tool, Rq};
     let v = |p: &str, x: &[&str]| {
@@ -3799,7 +3782,13 @@ async fn dashboard_frames(a: Ax, sender: std::sync::Arc<DashboardSender>) {
             // Observe before reading state, so an external commit during the
             // snapshot is not silently treated as already represented.
             let version = dashboard_data_version(&office.db, true);
-            let mut value = state(&office);
+            let mut value = match try_state(&office) {
+                Ok(value) => value,
+                Err(error) => {
+                    eprintln!("dashboard state snapshot read failed: {error}");
+                    return Err(error);
+                }
+            };
             value["t"] = json!(0);
             let comparison = value.to_string();
             let frame = if comparison != last {
@@ -3808,10 +3797,10 @@ async fn dashboard_frames(a: Ax, sender: std::sync::Arc<DashboardSender>) {
             } else {
                 None
             };
-            (comparison, frame, version)
+            Ok((comparison, frame, version))
         })
         .await;
-        let Ok((comparison, frame, version)) = result else {
+        let Ok(Ok((comparison, frame, version))) = result else {
             // Dropping the producer closes its receivers; reconnect can retry.
             return;
         };
@@ -3953,6 +3942,19 @@ pub(crate) async fn api_for_test(a: &Ax, path: &str) -> StatusCode {
     api(a, &Method::GET, path, "", Value::Null).await.status()
 }
 
+fn state_response(a: &Ax) -> Response<Body> {
+    match try_state(a) {
+        Ok(value) => js(value),
+        Err(error) => {
+            eprintln!("state snapshot read failed: {error}");
+            er(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "state is temporarily unavailable",
+            )
+        }
+    }
+}
+
 /// Routes authenticated application commands, including safe manual updates.
 async fn api(a: &Ax, m: &Method, p: &str, q: &str, b: Value) -> Response<Body> {
     let qv = |k: &str| {
@@ -3964,7 +3966,7 @@ async fn api(a: &Ax, m: &Method, p: &str, q: &str, b: Value) -> Response<Body> {
     match (m.as_str(), p) {
         ("GET", "/api/state") => {
             let office = a.clone();
-            match tokio::task::spawn_blocking(move || js(state(&office))).await {
+            match tokio::task::spawn_blocking(move || state_response(&office)).await {
                 Ok(response) => response,
                 Err(error) => {
                     eprintln!("state snapshot task failed: {error}");
@@ -4155,7 +4157,7 @@ async fn api(a: &Ax, m: &Method, p: &str, q: &str, b: Value) -> Response<Body> {
                 },
                 _ => return er(StatusCode::BAD_REQUEST, "unknown action"),
             }
-            js(state(a))
+            state_response(a)
         }
         ("POST", "/api/repo") => {
             let op = b["op"].as_str().unwrap_or("");
@@ -4745,12 +4747,12 @@ async fn api(a: &Ax, m: &Method, p: &str, q: &str, b: Value) -> Response<Body> {
         },
         ("POST", "/api/star") => match b["op"].as_str().unwrap_or("") {
             "star" => match crate::star::star(a).await {
-                Ok(()) => js(state(a)),
+                Ok(()) => state_response(a),
                 Err(e) => er(StatusCode::BAD_GATEWAY, &e),
             },
             "later" => {
                 crate::star::later(a);
-                js(state(a))
+                state_response(a)
             }
             _ => er(StatusCode::BAD_REQUEST, "unknown op"),
         },
@@ -5952,7 +5954,7 @@ mod t {
             "x".into(),
         ));
 
-        let state = pr_steward_state(&a);
+        let state = try_pr_steward_state(&a).unwrap();
         assert_eq!(state["total"], 114);
         assert_eq!(state["blocked"], 110);
         assert_eq!(state["states"]["draft"], 5);
@@ -6004,7 +6006,7 @@ mod t {
             "x".into(),
         ));
 
-        let (rows, summary) = issue_backlog(&a);
+        let (rows, summary) = try_issue_backlog(&a).unwrap();
         assert_eq!(rows.len(), 80);
         assert_eq!(summary.len(), 3);
         assert_eq!(summary[0]["repo"], "o/a");
@@ -6080,7 +6082,7 @@ mod t {
             expected.sort_by_key(|pr| pr["priority"].as_i64().unwrap_or(9));
             expected.truncate(40);
 
-            let state = pr_steward_state(&a);
+            let state = try_pr_steward_state(&a).unwrap();
             assert_eq!(state["prs"], json!(expected));
             assert_eq!(state["total"], 2 * n);
             assert_eq!(state["blocked"], 2 * n);
@@ -8983,5 +8985,64 @@ mod t {
             "safe"
         );
         assert_eq!(query_value("state=s%2Bt%3D", "state"), "s+t=");
+    }
+    #[test]
+    fn pr_steward_state_propagates_sqlite_read_failures() {
+        let a = std::sync::Arc::new(crate::app::App::new(
+            crate::db::Db::mem(),
+            std::env::temp_dir(),
+            47308,
+            "apollo-office".into(),
+        ));
+        a.db.0
+            .lock()
+            .unwrap()
+            .execute_batch("drop table rp")
+            .unwrap();
+
+        assert!(try_pr_steward_state(&a).is_err());
+    }
+
+    #[tokio::test]
+    async fn state_endpoint_returns_503_when_watcher_counts_are_unavailable() {
+        let a = std::sync::Arc::new(crate::app::App::new(
+            crate::db::Db::mem(),
+            std::env::temp_dir(),
+            47308,
+            "apollo-office".into(),
+        ));
+        a.db.0
+            .lock()
+            .unwrap()
+            .execute_batch("drop table watcher_outbox")
+            .unwrap();
+
+        assert_eq!(
+            api(&a, &Method::GET, "/api/state", "", Value::Null)
+                .await
+                .status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+    }
+
+    #[tokio::test]
+    async fn state_endpoint_returns_503_when_a_required_sqlite_read_fails() {
+        let a = std::sync::Arc::new(crate::app::App::new(
+            crate::db::Db::mem(),
+            std::env::temp_dir(),
+            47308,
+            "apollo-office".into(),
+        ));
+        a.db.0
+            .lock()
+            .unwrap()
+            .execute_batch("drop table tok")
+            .unwrap();
+        assert_eq!(
+            api(&a, &Method::GET, "/api/state", "", Value::Null)
+                .await
+                .status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
     }
 }
