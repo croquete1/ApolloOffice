@@ -494,12 +494,13 @@ def scenario(source_binary):
                 lambda: state_unavailable(root, port),
                 "candidate-read-held",
             )
+            holds["vet"] = False
             with closing(db_connection(root)) as db, db:
+                db.execute("update kv set v=? where k='hold'", (json.dumps(holds),))
                 db.execute("alter table jobs rename to vet_fixture_jobs")
                 db.execute(
                     "create view jobs as select * from missing_vet_fixture_jobs"
                 )
-            set_agent_hold(port, False)
             wait_for(
                 root,
                 process,
@@ -515,8 +516,9 @@ def scenario(source_binary):
             assert query(root, "select st from vet_fixture_jobs where id=1") == [("vet",)]
             assert query(root, "select count(*) from cost where job=1") == [(0,)]
             assert query(root, "select count(*) from ev where w='vet' and j=1") == [(0,)]
-            set_agent_hold(port, True)
+            holds["vet"] = True
             with closing(db_connection(root)) as db, db:
+                db.execute("update kv set v=? where k='hold'", (json.dumps(holds),))
                 db.execute("drop view jobs")
                 db.execute("alter table vet_fixture_jobs rename to jobs")
             print(
