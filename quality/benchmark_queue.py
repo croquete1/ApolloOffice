@@ -61,7 +61,7 @@ def expected_state_repositories():
 
 
 def expected_runtime_ready_hosts(count=FIXTURE_RUNTIME_READY_HOSTS):
-    return [f"fixture/ready-{index:03}" for index in range(count)]
+    return [f"fixture-ready-{index:03}" for index in range(count)]
 
 
 def expected_intake_skips():
@@ -134,7 +134,7 @@ def semantic_queue(path, payload, expected, *, active_intake=False, runtime_read
         ready_ids = expected_runtime_ready_hosts(runtime_ready_hosts)
         fixture_ready = [host for host in hosts if isinstance(host, dict)
                          and isinstance(host.get("id"), str)
-                         and host["id"].startswith("fixture/ready-")] if isinstance(hosts, list) else []
+                         and host["id"].startswith("fixture-ready-")] if isinstance(hosts, list) else []
         expected_ready = [(host, True, True, False, False) for host in ready_ids]
         observed_ready = [(host.get("id"), host.get("on"), host.get("up"),
                            host.get("preparing"), host.get("setup_pending"))
