@@ -183,38 +183,47 @@ fn snapshot_status(
 }
 
 /// Lista suspensões ativas para o painel autenticado.
-pub fn blocked_repos(a: &Ax) -> Vec<Value> {
-    let repos = a.db.all(
+pub(crate) fn try_blocked_repos(a: &Ax) -> rusqlite::Result<Vec<Value>> {
+    let rows = a.db.try_all(
         "select full from rp where on_=1 and hunt=1 order by full",
         crate::pa![],
-    );
+    )?;
+    let repos = rows
+        .into_iter()
+        .map(|row| {
+            row["full"]
+                .as_str()
+                .map(str::to_owned)
+                .ok_or(rusqlite::Error::InvalidQuery)
+        })
+        .collect::<rusqlite::Result<Vec<_>>>()?;
     let keys: Vec<String> = repos
         .iter()
-        .filter_map(|row| row["full"].as_str())
         .flat_map(|repo| [key(repo), hold_key(repo)])
         .collect();
     let values = if keys.is_empty() {
-        Some(std::collections::HashMap::new())
+        std::collections::HashMap::new()
     } else {
         a.db.try_all(
             "select k,v from kv where k in (select value from json_each(?))",
             crate::pa![json!(keys).to_string()],
-        )
-        .ok()
-        .map(|rows| {
-            rows.into_iter()
-                .filter_map(|row| Some((row["k"].as_str()?.to_owned(), row["v"].clone())))
-                .collect()
-        })
-    };
-    repos
+        )?
         .into_iter()
-        .filter_map(|row| {
-            let repo = row["full"].as_str()?;
-            let health = snapshot_status(a, repo, values.as_ref());
+        .filter_map(|row| Some((row["k"].as_str()?.to_owned(), row["v"].clone())))
+        .collect()
+    };
+    Ok(repos
+        .iter()
+        .filter_map(|repo| {
+            let health = snapshot_status(a, repo, Some(&values));
             (health["blocked"] == true).then(|| json!({"repo": repo, "health": health}))
         })
-        .collect()
+        .collect())
+}
+
+/// Lista suspensões ativas; a falha de leitura mantém o helper compatível.
+pub fn blocked_repos(a: &Ax) -> Vec<Value> {
+    try_blocked_repos(a).unwrap_or_default()
 }
 
 /// Regista uma falha técnica, suspendendo novos Hunts após o limiar.
