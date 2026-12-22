@@ -2457,16 +2457,28 @@ fn try_rst(a: &Ax, r: &str) -> rusqlite::Result<Value> {
     }))
 }
 
+fn cfg_error_response(error: rusqlite::Error) -> Response<Body> {
+    eprintln!("configuration read failed: {error}");
+    er(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "configuration is temporarily unavailable",
+    )
+}
+
+fn cfg_json_response(a: &Ax, mut value: Value) -> Response<Body> {
+    match try_cfg(a) {
+        Ok(configuration) => {
+            value["cfg"] = configuration;
+            js(value)
+        }
+        Err(error) => cfg_error_response(error),
+    }
+}
+
 fn cfg_response(a: &Ax) -> Response<Body> {
     match try_cfg(a) {
         Ok(value) => js(value),
-        Err(error) => {
-            eprintln!("configuration read failed: {error}");
-            er(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "configuration is temporarily unavailable",
-            )
-        }
+        Err(error) => cfg_error_response(error),
     }
 }
 
@@ -4261,7 +4273,7 @@ async fn api(a: &Ax, m: &Method, p: &str, q: &str, b: Value) -> Response<Body> {
                         return er(StatusCode::CONFLICT, "repository was not added");
                     }
                     a.sw.notify_one();
-                    js(json!({"full": r, "ci": c, "setup": s, "cfg": cfg(a)}))
+                    cfg_json_response(a, json!({"full": r, "ci": c, "setup": s}))
                 }
                 "set" => {
                     // Never move a repository between worker containers while
@@ -4305,7 +4317,7 @@ async fn api(a: &Ax, m: &Method, p: &str, q: &str, b: Value) -> Response<Body> {
                     }
                     a.sw.notify_one();
                     a.steward_wake.notify_one();
-                    js(cfg(a))
+                    cfg_response(a)
                 }
                 "detect" => {
                     let (c, s) = crate::gh::detect(&r).await;
@@ -4319,7 +4331,7 @@ async fn api(a: &Ax, m: &Method, p: &str, q: &str, b: Value) -> Response<Body> {
                     if remove_repository(&a.db, &r).is_err() {
                         return er(StatusCode::CONFLICT, "repository was not removed");
                     }
-                    js(cfg(a))
+                    cfg_response(a)
                 }
                 _ => er(StatusCode::BAD_REQUEST, "unknown op"),
             }
@@ -4439,9 +4451,9 @@ async fn api(a: &Ax, m: &Method, p: &str, q: &str, b: Value) -> Response<Body> {
                                 );
                             }
                             a.lv.lock().unwrap().o.net.insert(host.id.clone(), true);
-                            js(json!({"ok": true, "cfg": cfg(a)}))
+                            cfg_json_response(a, json!({"ok": true}))
                         }
-                        Err(m) => js(json!({"ok": false, "m": m, "cfg": cfg(a)})),
+                        Err(m) => cfg_json_response(a, json!({"ok": false, "m": m})),
                     }
                 }
                 "del" => {
@@ -4464,7 +4476,7 @@ async fn api(a: &Ax, m: &Method, p: &str, q: &str, b: Value) -> Response<Body> {
                         a.host_ens.lock().unwrap().remove(&id);
                         crate::net::forget_host(a, &id);
                     }
-                    js(cfg(a))
+                    cfg_response(a)
                 }
                 _ => er(StatusCode::BAD_REQUEST, "unknown op"),
             }
@@ -4479,7 +4491,7 @@ async fn api(a: &Ax, m: &Method, p: &str, q: &str, b: Value) -> Response<Body> {
             if let Some(x) = b["auto"].as_bool() {
                 let _ = crate::sys::autostart(x, &a.me, &a.dd, a.port);
             }
-            js(cfg(a))
+            cfg_response(a)
         }
         ("POST", "/api/prov") => {
             let id = b["id"].as_str().unwrap_or("");
@@ -4494,7 +4506,7 @@ async fn api(a: &Ax, m: &Method, p: &str, q: &str, b: Value) -> Response<Body> {
                     return er(StatusCode::INTERNAL_SERVER_ERROR, &e);
                 }
             }
-            js(cfg(a))
+            cfg_response(a)
         }
         ("GET", "/api/models") => match crate::prov::models(a, &qv("p")).await {
             Ok(v) => js(json!({"ms": v})),
@@ -4682,7 +4694,7 @@ async fn api(a: &Ax, m: &Method, p: &str, q: &str, b: Value) -> Response<Body> {
         ("GET", "/api/health") => js(health(a, qv("f") == "1").await),
         ("GET", "/api/export") => js(export(a)),
         ("POST", "/api/import") => match import(a, &b) {
-            Ok(m) => js(json!({"ok": true, "m": m, "cfg": cfg(a)})),
+            Ok(m) => cfg_json_response(a, json!({"ok": true, "m": m})),
             Err(e) => er(StatusCode::BAD_REQUEST, &e),
         },
         ("POST", "/api/danger") => {
@@ -4817,7 +4829,7 @@ async fn api(a: &Ax, m: &Method, p: &str, q: &str, b: Value) -> Response<Body> {
                 if a.db.run("delete from kv where k='google'", pa![]) < 0 {
                     return er(StatusCode::CONFLICT, "Google account was not unlinked");
                 }
-                js(cfg(a))
+                cfg_response(a)
             }
             _ => er(StatusCode::BAD_REQUEST, "unknown op"),
         },
@@ -4838,8 +4850,8 @@ async fn api(a: &Ax, m: &Method, p: &str, q: &str, b: Value) -> Response<Body> {
                 Err(e) => js(json!({"ok": false, "m": e})),
             },
             "check" => match crate::upd::check(a).await {
-                Ok(v) => js(json!({"ok": true, "r": v, "cfg": cfg(a)})),
-                Err(e) => js(json!({"ok": false, "m": e, "cfg": cfg(a)})),
+                Ok(v) => cfg_json_response(a, json!({"ok": true, "r": v})),
+                Err(e) => cfg_json_response(a, json!({"ok": false, "m": e})),
             },
             "apply" => {
                 if !crate::upd::ready(a) {
@@ -5548,7 +5560,7 @@ mod t {
         guard.retain_after_unconfirmed_recovery();
         drop(guard);
 
-        let status = cfg(&a)["hosts"][0].clone();
+        let status = try_cfg(&a).unwrap()["hosts"][0].clone();
         assert_eq!(status["setup_pending"], false);
         assert_eq!(status["setup_uncertain"], true);
         assert!(!crate::pipe::admit(&a, "o/r", "worker", 1));
@@ -5826,7 +5838,7 @@ mod t {
         assert!(host_setup_pending(&a, "worker"));
         assert!(a.host_setup.lock().unwrap().is_empty());
         assert!(!crate::pipe::admit(&a, "o/r", "worker", job));
-        assert_eq!(cfg(&a)["hosts"][0]["setup_pending"], true);
+        assert_eq!(try_cfg(&a).unwrap()["hosts"][0]["setup_pending"], true);
         drop(a);
 
         std::fs::remove_file(&work).unwrap();
@@ -5838,7 +5850,7 @@ mod t {
             "apollo-office".into(),
         ));
         assert!(host_setup_pending(&b, "worker"));
-        let status = cfg(&b)["hosts"]
+        let status = try_cfg(&b).unwrap()["hosts"]
             .as_array()
             .unwrap()
             .iter()
@@ -5855,7 +5867,7 @@ mod t {
         assert_eq!(retry_value["ok"], true);
         assert!(!host_setup_pending(&b, "worker"));
         assert!(work.is_dir());
-        let ready = cfg(&b)["hosts"]
+        let ready = try_cfg(&b).unwrap()["hosts"]
             .as_array()
             .unwrap()
             .iter()
@@ -8289,13 +8301,13 @@ mod t {
             1,
             "x".into(),
         ));
-        assert_eq!(cfg(&a)["repos"][0]["merge"], 1);
+        assert_eq!(try_cfg(&a).unwrap()["repos"][0]["merge"], 1);
         assert_eq!(export(&a)["repos"][0]["merge"], 1);
         db.run(
             "update rp set merge=0 where full=?",
             pa!["owner/repo".to_string()],
         );
-        assert_eq!(cfg(&a)["repos"][0]["merge"], 0);
+        assert_eq!(try_cfg(&a).unwrap()["repos"][0]["merge"], 0);
         assert_eq!(export(&a)["repos"][0]["merge"], 0);
     }
 
