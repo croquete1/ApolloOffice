@@ -24,6 +24,8 @@ def queue_report(scenario):
         "dashboard_rows_per_inventory": 0 if dense else 80 if control else 10000,
         "rounds": 2, "samples_per_endpoint": 5 if dense else 7,
         "include_cost": not dense, "admission_history": dense,
+        "runtime_ready_hosts": 16 if not dense and not control else 0,
+        "soak_seconds": 120 if not dense and not control else 0,
     }
     paths = ["/api/state", "/api/queue"] + ([] if dense else ["/api/cost"])
     measured = {}
@@ -37,6 +39,18 @@ def queue_report(scenario):
         measured[variant] = {"sha256": digest * 64, "runs": 2, "seed_sha256": "c" * 64,
                              "ledger_sha256": "d" * 64, "memory_kib": memory(),
                              "endpoints": endpoints}
+        if fixture["soak_seconds"]:
+            measured[variant]["soak"] = {
+                "duration_seconds": 120,
+                "state_only_wall_ms": stats(48),
+                "state_with_cost_wall_ms": stats(48),
+                "cost_wall_ms": stats(48),
+                "state_p95_with_cost_ratio": 1.1,
+                "sqlite_commits": {"min": 1200, "max": 1300},
+                "rss": {"samples": 242, "start_median_kib": 1000,
+                        "end_median_kib": 1100, "max_kib": 1200,
+                        "peak_max_kib": 1300, "slope_median_kib_per_minute": 50.0},
+            }
     return {"fixture": fixture, "scope": "synthetic", "measurements": measured}
 
 
