@@ -1534,12 +1534,16 @@ fn idle_intake_reason(
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let at = now();
     let observations = idle_intake_observations(a, &repo_names, scout, at)?;
+    let capacities = crate::pipe::fix_queue_capacities(a, &repo_names, 4)?;
     let mut no_capacity = 0;
     let mut full = 0;
     let mut cooling = 0;
     let mut breaker = 0;
     for repo in &repo_names {
-        let capacity = crate::pipe::fix_queue_capacity(a, repo, 4)?;
+        let capacity = capacities
+            .get(repo)
+            .copied()
+            .ok_or(rusqlite::Error::InvalidQuery)?;
         if capacity == 0 {
             no_capacity += 1;
             continue;
