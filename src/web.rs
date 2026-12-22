@@ -1116,24 +1116,28 @@ with issue_state as (
 )
 "#;
 
-fn try_batch_kv_json(db: &crate::db::Db, keys: &[String]) -> rusqlite::Result<std::collections::HashMap<String, Value>> {
+fn try_batch_kv_json(
+    db: &crate::db::Db,
+    keys: &[String],
+) -> rusqlite::Result<std::collections::HashMap<String, Value>> {
     if keys.is_empty() {
         return Ok(std::collections::HashMap::new());
     }
-    Ok(db.try_all(
-        "select k,v from kv where k in (select value from json_each(?))",
-        pa![json!(keys).to_string()],
-    )?
-    .into_iter()
-    .filter_map(|row| {
-        let key = row["k"].as_str()?.to_owned();
-        let value = row["v"]
-            .as_str()
-            .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
-            .unwrap_or(Value::Null);
-        Some((key, value))
-    })
-    .collect())
+    Ok(db
+        .try_all(
+            "select k,v from kv where k in (select value from json_each(?))",
+            pa![json!(keys).to_string()],
+        )?
+        .into_iter()
+        .filter_map(|row| {
+            let key = row["k"].as_str()?.to_owned();
+            let value = row["v"]
+                .as_str()
+                .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+                .unwrap_or(Value::Null);
+            Some((key, value))
+        })
+        .collect())
 }
 
 fn try_issue_backlog(a: &Ax) -> rusqlite::Result<(Vec<Value>, Vec<Value>)> {
@@ -2168,7 +2172,8 @@ fn try_state(a: &Ax) -> rusqlite::Result<Value> {
         "select full from rp where on_=1 and (hunt=0 or ci='')",
         pa![],
     )?;
-    let iss_off: Vec<Value> = a.db.try_all("select full from rp where on_=1 and iss=0", pa![])?;
+    let iss_off: Vec<Value> =
+        a.db.try_all("select full from rp where on_=1 and iss=0", pa![])?;
     let hunt_enabled = a.db.try_n(
         "select count(*) from rp where on_=1 and hunt=1 and ci<>''",
         pa![],
@@ -2259,7 +2264,9 @@ fn try_state(a: &Ax) -> rusqlite::Result<Value> {
     let (issue_backlog, issue_summary) = try_issue_backlog(a)?;
     let pr_steward = pr_steward_state(a);
     let mut pr_counts = json!({"open": 0, "merged": 0, "closed": 0});
-    for row in a.db.try_all("select st,count(*) n from prs group by st", pa![])? {
+    for row in
+        a.db.try_all("select st,count(*) n from prs group by st", pa![])?
+    {
         let status = row["st"].as_str().unwrap_or("");
         if pr_counts.get(status).is_some() {
             pr_counts[status] = row["n"].clone();
@@ -9016,11 +9023,16 @@ mod t {
             47308,
             "apollo-office".into(),
         ));
-        a.db.0.lock().unwrap().execute_batch("drop table tok").unwrap();
+        a.db.0
+            .lock()
+            .unwrap()
+            .execute_batch("drop table tok")
+            .unwrap();
         assert_eq!(
-            api(&a, &Method::GET, "/api/state", "", Value::Null).await.status(),
+            api(&a, &Method::GET, "/api/state", "", Value::Null)
+                .await
+                .status(),
             StatusCode::SERVICE_UNAVAILABLE
         );
     }
-
 }
