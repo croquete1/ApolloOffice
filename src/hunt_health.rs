@@ -288,18 +288,17 @@ pub fn fail(a: &Ax, repo: &str, stage: &str, code: i32) {
 }
 
 fn blocked_repos_compat(a: &Ax) -> Vec<Value> {
-    a.db
-        .all(
-            "select full from rp where on_=1 and hunt=1 order by full",
-            crate::pa![],
-        )
-        .into_iter()
-        .filter_map(|row| {
-            let repo = row["full"].as_str()?;
-            let health = status(a, repo);
-            (health["blocked"] == true).then(|| json!({"repo": repo, "health": health}))
-        })
-        .collect()
+    a.db.all(
+        "select full from rp where on_=1 and hunt=1 order by full",
+        crate::pa![],
+    )
+    .into_iter()
+    .filter_map(|row| {
+        let repo = row["full"].as_str()?;
+        let health = status(a, repo);
+        (health["blocked"] == true).then(|| json!({"repo": repo, "health": health}))
+    })
+    .collect()
 }
 
 /// Limpa o contador quando uma preparação real termina com sucesso.
