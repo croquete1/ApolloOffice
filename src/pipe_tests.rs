@@ -5815,6 +5815,48 @@ open(os.path.join(d, "finished"), "w").write("0")
     }
 
     #[test]
+    fn batched_dashboard_capacities_match_repository_reads() {
+        let db = crate::db::Db::mem();
+        db.run(
+            "insert into hs(id,ln,dk,on_,trust)
+             values('local',2,0,1,'any'),('isolated',1,1,1,'untrusted')",
+            pa![],
+        );
+        db.run(
+            "insert into rp(full,ci,on_,hunt,trust)
+             values('o/u','true',1,1,'untrusted'),
+                   ('o/t','true',1,1,'trusted'),
+                   ('o/held','true',1,1,'invalid')",
+            pa![],
+        );
+        let a = std::sync::Arc::new(crate::app::App::new(
+            db,
+            std::env::temp_dir(),
+            1,
+            "apollo-office".into(),
+        ));
+        a.host_setup.lock().unwrap().insert("isolated".into());
+        a.pending_ci_holds.lock().unwrap().insert(
+            ("o/held".into(), String::new()),
+            json!({"sha":"a".repeat(40)}),
+        );
+        let repos = vec!["o/u".to_owned(), "o/t".to_owned(), "o/held".to_owned()];
+
+        let batch = fix_queue_capacities(&a, &repos, 4).unwrap();
+        for repo in &repos {
+            assert_eq!(batch[repo], fix_queue_capacity(&a, repo, 4).unwrap());
+        }
+        assert_eq!(batch["o/u"], 0, "untrusted work needs an eligible Docker host");
+        assert_eq!(batch["o/t"], 8, "trusted work keeps its compatible lanes");
+        assert_eq!(batch["o/held"], 0, "a pending hold fails closed before trust reads");
+        assert!(fix_queue_capacities(&a, &repos, 0).is_err());
+        assert!(fix_queue_capacities(&a, &["o/t".into(), "o/t".into()], 4).is_err());
+
+        a.pending_ci_holds.lock().unwrap().clear();
+        assert!(fix_queue_capacities(&a, &repos, 4).is_err());
+    }
+
+    #[test]
     fn intake_capacity_respects_trust_and_host_setup_reservations() {
         let db = crate::db::Db::mem();
         db.ks("set", &json!({"hunters": 2}));
