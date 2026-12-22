@@ -7,6 +7,12 @@
 
 
 
+**P4.18 — comparação causal pre/post #680 com readiness runtime e soak de 300 s**
+
+**Comparação sintética pre/post #680 (#686; CI [51129726893](https://github.com/croquete1/ApolloOffice/actions/runs/51129726893); HEAD `ebfbd133c0ff0143ee3ec50adcdeae8fcbb031bd`).** Foram compilados os commits exatos `c7c35bdb929d36b643a11cb45e5036c2eb634c5e` e `2967b8386449e650c1d04fa3c77cd3c0cf61e828`; o squash foi confirmado contra o pai base, a árvore integral do head original da PR #680 e o diff esperado de três ficheiros `src/`. A fixture cria 16 hosts pelo endpoint normal, apaga as chaves persistidas `up:` e valida readiness runtime. Com carga representativa (14 amostras), `/api/state` p50/p95 foi 42,47/43,67 → 42,06/45,91 ms; `/api/cost` foi 88,85/93,40 → 84,98/88,87 ms.
+
+Na soak de 300 s por binário, state-only p95 foi 46,68 → 48,65 ms; state+cost 230,51 → 237,91 ms; cost 107,72 → 112,33 ms. A razão de p95 state sob custo concorrente ficou 4,94 → 4,89. Commits SQLite: 28 643–28 833 → 28 658–28 731. RSS (602 amostras) iniciou/terminou em 36 820/53 590 → 35 988/52 932 KiB; inclinação +3 450 → +3 866 KiB/min; máximos 53 948 → 53 700 KiB. Os p95 de state pioraram nesta carga, enquanto cost melhorou na amostra representativa mas piorou na soak. Ambos os processos cresceram cerca de 16–17 MiB; não há evidência de redução de memória nem de ganho global robusto. Resultado sintético num runner, sem extrapolação para produção. P4.3 real de 24 h continua pendente por decisão do proprietário.
+
 **P4.17 — soak SQLite de cinco minutos com readiness runtime (#686; CI/A/B verde)**
 
 CI [51108580415](https://github.com/croquete1/ApolloOffice/actions/runs/51108580415) passou em Ubuntu e Windows no HEAD `4be4fe73c2abc94b4da42bfd3f2a72677c0cb671`. A fixture representativa usa 16 hosts criados pelo endpoint e sem chaves persistidas `up:`, obrigando `/api/state` a consultar readiness runtime. Duas rondas e 14 amostras deram state p50/p95 46,97/48,35→47,84/54,92 ms e cost 97,76/98,34→98,45/100,84 ms; denso state (10 amostras) 121,35/124,58→123,08/135,21. As diferenças são ruído, pois #686 não altera `src/`.
