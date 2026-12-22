@@ -404,6 +404,7 @@ fn init(c: &mut Connection) -> anyhow::Result<()> {
     tx.execute_batch(
         "create unique index if not exists cost_attempt_unique on cost(attempt) where attempt is not null;
          create index if not exists cost_day_repo on cost(day,repo);
+         create index if not exists cost_t_job on cost(t,job) where t is not null and job is not null;
          create index if not exists cost_attempt_scope on cost(job,repo,w,md,state);
          create unique index if not exists cost_codex_background_slot on cost(codex_background) where codex_background=1 and state='reserved';",
     )?;
