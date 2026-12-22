@@ -154,6 +154,9 @@ class QueueBenchmarkTests(unittest.TestCase):
             },
         }
         first_state = semantic_queue("/api/state", state, 1, active_intake=True)
+        inactive_state = copy.deepcopy(state)
+        inactive_state["diag"]["hosts"].pop(0)
+        self.assertTrue(semantic_queue("/api/state", inactive_state, 1))
         state["diag"]["hosts"][1]["setup_pending"] = False
         with self.assertRaises(ValueError):
             semantic_queue("/api/state", state, 1, active_intake=True)
