@@ -147,10 +147,14 @@ run_historical_p411() {
   local p411_base=c7c35bdb929d36b643a11cb45e5036c2eb634c5e
   local p411_pr_head=27e004059d398ae6a52d9b41af1fe48b19f02a35
   local p411_merge=2967b8386449e650c1d04fa3c77cd3c0cf61e828
-  [[ "$(git rev-list --parents -n 1 "$p411_merge")" == "$p411_merge $p411_base $p411_pr_head" ]] || {
-    echo "P4.11 historical merge identity mismatch" >&2; exit 1;
+  read -r p411_merge_commit p411_merge_parent p411_extra_parent <<< "$(git rev-list --parents -n 1 "$p411_merge")"
+  [[ "$p411_merge_commit" == "$p411_merge" && "$p411_merge_parent" == "$p411_base" && -z "${p411_extra_parent:-}" ]] || {
+    echo "P4.11 squash merge parent identity mismatch" >&2; exit 1;
   }
   [[ "$(git rev-list --count "$p411_base..$p411_merge")" == 1 ]]
+  git diff --quiet "$p411_merge" "$p411_pr_head" -- || {
+    echo "P4.11 squash tree differs from the exact PR head" >&2; exit 1;
+  }
   git merge-base --is-ancestor "$p411_merge" "$runner_head"
   [[ "$(git show "$p411_base:quality/rust-version.txt")" == "$version" ]]
   [[ "$(git show "$p411_merge:quality/rust-version.txt")" == "$version" ]]
