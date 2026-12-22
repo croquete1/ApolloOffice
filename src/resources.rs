@@ -157,21 +157,44 @@ pub fn status(a: &App) -> Value {
     status_with_hosts(a, &hosts, &telemetry_snapshot)
 }
 
+#[derive(Clone, Debug, Default)]
+pub(crate) struct HostCapacitySnapshot {
+    effective_lanes_by_host: std::collections::HashMap<String, i64>,
+}
+
+impl HostCapacitySnapshot {
+    pub(crate) fn effective_lanes(&self, host: &str) -> i64 {
+        self.effective_lanes_by_host.get(host).copied().unwrap_or(0)
+    }
+}
+
+#[cfg(test)]
 pub(crate) fn status_with_hosts(
     a: &App,
     hosts: &[crate::sh::Ho],
     telemetry_snapshot: &Value,
 ) -> Value {
+    status_with_hosts_and_capacity_snapshot(a, hosts, telemetry_snapshot).0
+}
+
+pub(crate) fn status_with_hosts_and_capacity_snapshot(
+    a: &App,
+    hosts: &[crate::sh::Ho],
+    telemetry_snapshot: &Value,
+) -> (Value, HostCapacitySnapshot) {
     let settings = a.set();
     let p = profile(&settings);
     let active = a.act.lock().unwrap().clone();
     let ci_active = a.sem.lock().unwrap().clone();
     let at = crate::db::now();
-    let hosts = hosts
+    let mut effective_lanes_by_host = std::collections::HashMap::with_capacity(hosts.len());
+    let host_status = hosts
         .iter()
         .map(|h| {
             let telemetry = telemetry_snapshot.get(&h.id).unwrap_or(&Value::Null);
             let (cap, reason) = capacity(p, h.ln, telemetry, at);
+            let effective_lanes = if h.on { cap } else { 0 };
+            effective_lanes_by_host.insert(h.id.clone(), effective_lanes);
             let (ci_cap, _) = capacity(p, h.ci.clamp(1, 8), telemetry, at);
             let running = active
                 .iter()
@@ -182,7 +205,7 @@ pub(crate) fn status_with_hosts(
                 .count();
             let fresh = telemetry_fresh(telemetry, at);
             json!({"id":h.id,"enabled":h.on,"configured_lanes":h.ln,
-            "effective_lanes":if h.on {cap} else {0},"active":running,"reason":reason,
+            "effective_lanes":effective_lanes,"active":running,"reason":reason,
             "configured_ci":h.ci,"effective_ci":if h.on {ci_cap} else {0},
             "completion_ci_floor":if h.on {ci_cap.max(1)} else {0},
             "active_ci":ci_active.get(&h.id).copied().unwrap_or(0),
@@ -190,7 +213,13 @@ pub(crate) fn status_with_hosts(
             "telemetry_fresh":fresh})
         })
         .collect::<Vec<_>>();
-    json!({"profile":p,"hosts":hosts,"hunter_cap":hunter_cap_for_profile(p,settings["hunters"].as_i64().unwrap_or(2).clamp(0,12))})
+    let status = json!({"profile":p,"hosts":host_status,"hunter_cap":hunter_cap_for_profile(p,settings["hunters"].as_i64().unwrap_or(2).clamp(0,12))});
+    (
+        status,
+        HostCapacitySnapshot {
+            effective_lanes_by_host,
+        },
+    )
 }
 
 #[cfg(test)]
@@ -222,6 +251,35 @@ mod tests {
             status(&a),
             status_with_hosts(&a, &hosts, &telemetry_snapshot)
         );
+    }
+
+    #[test]
+    fn host_capacity_snapshot_matches_status_and_survives_live_changes() {
+        let db = crate::db::Db::mem();
+        db.run("insert into hs(id,ln,ci,on_) values('local',4,1,1)", vec![]);
+        let a = std::sync::Arc::new(App::new(
+            db,
+            std::env::temp_dir(),
+            1,
+            "apollo-office".into(),
+        ));
+        a.db.ks("set", &json!({"resource_profile":"performance"}));
+        a.lv.lock().unwrap().hst.insert(
+            "local".into(),
+            json!({"t":crate::db::now(),"cpu":8,"load":0,"mem":[16000,8000],"temp":60}),
+        );
+        let hosts = crate::sh::hosts(&a);
+        let telemetry_snapshot = json!(a.lv.lock().unwrap().hst);
+        let (status, capacity_snapshot) =
+            status_with_hosts_and_capacity_snapshot(&a, &hosts, &telemetry_snapshot);
+
+        assert_eq!(status["hosts"][0]["effective_lanes"], 4);
+        assert_eq!(capacity_snapshot.effective_lanes("local"), 4);
+        assert_eq!(capacity_snapshot.effective_lanes("missing"), 0);
+
+        a.db.ks("set", &json!({"resource_profile":"night"}));
+        assert_eq!(host_capacity(&a, "local", 4).0, 1);
+        assert_eq!(capacity_snapshot.effective_lanes("local"), 4);
     }
 
     #[test]

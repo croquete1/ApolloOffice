@@ -9924,6 +9924,7 @@ fn bl_with_validated_host_snapshot(
     r: &str,
     tier: &str,
     hosts: &[crate::sh::Ho],
+    effective_capacity: impl Fn(&crate::sh::Ho) -> i64,
 ) -> rusqlite::Result<i64> {
     let mut lanes = 0_i64;
     for host in hosts {
@@ -9948,10 +9949,10 @@ fn bl_with_validated_host_snapshot(
         {
             continue;
         }
-        // host_capacity reads settings from SQLite; do not recursively acquire
-        // the connection held for the exact marker/HEAD snapshot.
+        // Release SQLite before consulting either live capacity or a captured
+        // /api/state snapshot; the exact CI marker/HEAD read is now complete.
         std::mem::drop(connection);
-        let effective = crate::resources::host_capacity(a, &host.id, host.ln).0;
+        let effective = effective_capacity(host);
         lanes = lanes
             .checked_add(effective)
             .ok_or(rusqlite::Error::InvalidQuery)?;
@@ -9959,12 +9960,19 @@ fn bl_with_validated_host_snapshot(
     Ok(lanes)
 }
 
-fn bl_with_host_snapshot(a: &Ax, r: &str, hosts: &[crate::sh::Ho]) -> rusqlite::Result<i64> {
+fn bl_with_capacity_snapshot(
+    a: &Ax,
+    r: &str,
+    hosts: &[crate::sh::Ho],
+    capacity_snapshot: &crate::resources::HostCapacitySnapshot,
+) -> rusqlite::Result<i64> {
     if ci_storage_pending(a, r) {
         return Ok(0);
     }
     let tier = crate::sh::repo_trust(a, r).map_err(|_| rusqlite::Error::InvalidQuery)?;
-    bl_with_validated_host_snapshot(a, r, &tier, hosts)
+    bl_with_validated_host_snapshot(a, r, &tier, hosts, |host| {
+        capacity_snapshot.effective_lanes(&host.id)
+    })
 }
 
 pub fn bl(a: &Ax, r: &str) -> rusqlite::Result<i64> {
@@ -9973,7 +9981,9 @@ pub fn bl(a: &Ax, r: &str) -> rusqlite::Result<i64> {
     }
     let tier = crate::sh::repo_trust(a, r).map_err(|_| rusqlite::Error::InvalidQuery)?;
     let hosts = crate::sh::try_hosts(a)?;
-    bl_with_validated_host_snapshot(a, r, &tier, &hosts)
+    bl_with_validated_host_snapshot(a, r, &tier, &hosts, |host| {
+        crate::resources::host_capacity(a, &host.id, host.ln).0
+    })
 }
 
 fn idle_ci_paused(a: &Ax) -> bool {
@@ -10214,18 +10224,18 @@ pub fn fix_queue_capacity(
         .ok_or(rusqlite::Error::InvalidQuery)
 }
 
-// Read-only state diagnostics can reuse the host inventory captured by /api/state.
-// Final scheduling continues to call fix_queue_capacity and load live hosts.
-pub fn fix_queue_capacity_with_host_snapshot(
+/// Reuses /api/state capacity while rechecking repository trust and CI holds.
+pub(crate) fn fix_queue_capacity_with_capacity_snapshot(
     a: &Ax,
     r: &str,
     slots_per_lane: i64,
     hosts: &[crate::sh::Ho],
+    capacity_snapshot: &crate::resources::HostCapacitySnapshot,
 ) -> rusqlite::Result<i64> {
     if slots_per_lane <= 0 {
         return Err(rusqlite::Error::InvalidQuery);
     }
-    bl_with_host_snapshot(a, r, hosts)?
+    bl_with_capacity_snapshot(a, r, hosts, capacity_snapshot)?
         .checked_mul(slots_per_lane)
         .ok_or(rusqlite::Error::InvalidQuery)
 }

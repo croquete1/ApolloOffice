@@ -14,6 +14,10 @@ A CI completa [51005351857](https://github.com/croquete1/ApolloOffice/actions/ru
 | Fila densa (10 amostras) | 193,00 → 189,18 | 195,78 → 195,87 |
 
 A fixture sintética não preenche os mapas runtime de readiness; portanto, esta A/B não mede diretamente o caminho de hosts prontos/a preparar. Os resultados de endpoint são mistos e não demonstram ganho robusto. RSS também variou; sem extrapolação para produção. A recolha real P4.3 de 24 horas permanece pendente por decisão do proprietário.
+**P4.12 — reutilizar o snapshot de capacidade no diagnóstico ocioso de /api/state (PR #681; CI/A-B incremental validados**
+
+CI e A/B incremental [51019774549](https://github.com/croquete1/ApolloOffice/actions/runs/51019774549) passaram no HEAD exato `206d0731f149ca989c6bd7cd2e7d55e54d3c3175`, em Ubuntu e Windows, com base `2967b8386449e650c1d04fa3c77cd3c0cf61e828`, checkout candidato `986f4dbbf80e3c047cbe84cc3ad24d57ff9fa51d` e fingerprints de seed/ledger iguais por cenário. Em loopback sintético, p50/p95 de `/api/state` (ms): controlo (14 amostras) 14,63/15,13→14,52/15,01; representativo (14) 78,68/92,28→75,64/77,70; denso (10) 196,59/208,17→190,52/194,15. O p50 melhora pouco; o p95 melhora nos cenários mais pesados. RSS não diminuiu de forma uniforme, sobretudo no cenário denso (base 133–203 MiB; candidata 197–198 MiB). Fila/custos ficaram praticamente estáveis ou mistos. Não extrapolar para produção nem atribuir ganho global. A recolha real P4.3 de 24 horas permanece pendente por decisão do proprietário.
+
 **P4.10 — reutilizar snapshot de hosts no diagnóstico de capacidade ociosa (PR #679; CI/A/B validados)**
 
 O CI completo [50994543426](https://github.com/croquete1/ApolloOffice/actions/runs/50994543426) passou em Ubuntu e Windows no head exato `51945e65fa4196ea57e1342fbbe39415a606901b`, incluindo Rustfmt, Clippy, testes Rust/Python, sete suites de processo, Chromium, Docker, SSH e P4 A/B. O A/B autenticado de loopback, com intake ativo e 128 repositórios de estado, manteve seed e ledger iguais em cada cenário. p50/p95 de `/api/state` (ms):
