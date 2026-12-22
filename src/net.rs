@@ -1,7 +1,7 @@
 use crate::app::{sl, Ax, R, X};
 use crate::db::now;
 use crate::sh::{gh, ho, hosts, hraw};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 const HW: &str = r#"o=$(uname -s); echo "os $o"
@@ -257,29 +257,55 @@ async fn ck(a: &Ax, k: &str) -> (bool, Option<serde_json::Value>) {
 }
 
 pub async fn probe(a: &Ax, ks: &[String]) {
-    probe_with(a, ks, |key| async move { ck(a, &key).await }).await;
+    // Serialize the host inventory check and lease creation with host edits
+    // and removal. A snapshot taken before deletion cannot start a late probe.
+    let leases = {
+        let _transition = a.update_transition.lock().unwrap();
+        let active: HashSet<String> = all_keys(a).into_iter().collect();
+        let current: Vec<String> = ks
+            .iter()
+            .filter(|key| active.contains(*key))
+            .cloned()
+            .collect();
+        begin_probes(&current)
+    };
+    run_probes(a, leases, |key| async move { ck(a, &key).await }).await;
 }
 
+fn begin_probes(ks: &[String]) -> Vec<(String, ProbeLease)> {
+    ks.iter()
+        .filter_map(|key| try_begin_probe(key).map(|lease| (key.clone(), lease)))
+        .collect()
+}
+
+#[cfg(test)]
 async fn probe_with<F, Fut>(a: &Ax, ks: &[String], check: F)
+where
+    F: Fn(String) -> Fut,
+    Fut: std::future::Future<Output = (bool, Option<serde_json::Value>)>,
+{
+    run_probes(a, begin_probes(ks), check).await;
+}
+
+async fn run_probes<F, Fut>(a: &Ax, leases: Vec<(String, ProbeLease)>, check: F)
 where
     F: Fn(String) -> Fut,
     Fut: std::future::Future<Output = (bool, Option<serde_json::Value>)>,
 {
     // Do not supersede an already running check. Independent keys still
     // proceed, and cancelled leases release only their own generation.
-    futures::future::join_all(ks.iter().filter_map(|key| {
-        let lease = try_begin_probe(key)?;
+    futures::future::join_all(leases.into_iter().map(|(key, lease)| {
         let check = check(key.clone());
-        Some(async move {
+        async move {
             let result = check.await;
             publish_probe_results(
                 a,
-                std::slice::from_ref(key),
+                std::slice::from_ref(&key),
                 vec![lease.ticket],
                 vec![result],
             );
             drop(lease);
-        })
+        }
     }))
     .await;
 }
@@ -335,6 +361,37 @@ fn publish_probe_results(
     recovered
 }
 
+pub(crate) fn reserved_host_id(k: &str) -> bool {
+    matches!(k, "gh" | "an")
+}
+
+pub fn forget_host(a: &Ax, k: &str) {
+    if reserved_host_id(k) {
+        return;
+    }
+    // Match publication's live -> probes -> failures lock order.
+    let mut live = a.lv.lock().unwrap();
+    let mut probes = PROBES.lock().unwrap();
+    let mut failures = FAIL.lock().unwrap();
+    live.hst.remove(k);
+    live.o.net.remove(k);
+    probes.invalidate(k);
+    failures.remove(k);
+}
+
+pub fn forget_all_hosts(a: &Ax) {
+    // Wipe runs under the host transition gate. Clearing pending probe leases
+    // prevents any pre-wipe result from restoring deleted host state.
+    let mut live = a.lv.lock().unwrap();
+    let mut probes = PROBES.lock().unwrap();
+    let mut failures = FAIL.lock().unwrap();
+    live.hst.clear();
+    live.o.net.retain(|key, _| reserved_host_id(key));
+    probes.pending.retain(|key, _| reserved_host_id(key));
+    probes.checked.retain(|key, _| reserved_host_id(key));
+    failures.retain(|key, _| reserved_host_id(key));
+}
+
 pub fn down(a: &Ax, k: &str) {
     let mut l = a.lv.lock().unwrap();
     PROBES.lock().unwrap().invalidate(k);
@@ -345,7 +402,12 @@ pub fn down(a: &Ax, k: &str) {
 
 fn all_keys(a: &Ax) -> Vec<String> {
     let mut ks: Vec<String> = vec!["gh".into(), "an".into()];
-    ks.extend(hosts(a).into_iter().filter(|h| h.on).map(|h| h.id));
+    ks.extend(
+        hosts(a)
+            .into_iter()
+            .filter(|h| h.on && !reserved_host_id(&h.id))
+            .map(|h| h.id),
+    );
     ks
 }
 
@@ -629,6 +691,76 @@ mod gpu_telemetry_tests {
         book.invalidate("a");
         assert!(!book.fresh("a", 22_001));
         assert!(book.fresh("b", 22_001));
+    }
+
+    #[tokio::test]
+    async fn removed_host_state_and_stale_probe_are_forgotten() {
+        let db = crate::db::Db::mem();
+        let host = "fixture-removed-host";
+        db.run(
+            "insert into hs(id,ln,ci,on_) values(?,1,1,1)",
+            crate::pa![host.to_string()],
+        );
+        let a = std::sync::Arc::new(crate::app::App::new(
+            db,
+            std::env::temp_dir(),
+            47300,
+            "apollo-office".into(),
+        ));
+        let sample = hw("cpu 8");
+        {
+            let mut live = a.lv.lock().unwrap();
+            live.hst.insert(host.into(), sample);
+            live.o.net.insert(host.into(), true);
+        }
+        FAIL.lock().unwrap().insert(host.into(), 1);
+        let ticket = begin_probe(host);
+
+        a.db.run("delete from hs where id=?", crate::pa![host.to_string()]);
+        forget_host(&a, host);
+        probe(&a, &[host.to_string()]).await;
+        assert!(!publish_probe_results(
+            &a,
+            &[host.to_string()],
+            vec![ticket],
+            vec![(true, Some(hw("cpu 64")))],
+        ));
+        let live = a.lv.lock().unwrap();
+        assert!(!live.hst.contains_key(host));
+        assert!(!live.o.net.contains_key(host));
+        drop(live);
+        assert!(!PROBES.lock().unwrap().pending.contains_key(host));
+        assert!(!PROBES.lock().unwrap().checked.contains_key(host));
+        assert!(!FAIL.lock().unwrap().contains_key(host));
+    }
+
+    #[test]
+    fn wiping_host_state_clears_caches_and_fences_late_probes() {
+        let a = std::sync::Arc::new(crate::app::App::new(
+            crate::db::Db::mem(),
+            std::env::temp_dir(),
+            47300,
+            "apollo-office".into(),
+        ));
+        let host = "fixture-wiped-host";
+        a.lv.lock().unwrap().hst.insert(host.into(), hw("cpu 8"));
+        a.lv.lock().unwrap().o.net.insert(host.into(), true);
+        let ticket = begin_probe(host);
+        FAIL.lock().unwrap().insert(host.into(), 1);
+
+        forget_all_hosts(&a);
+
+        assert!(!publish_probe_results(
+            &a,
+            &[host.to_string()],
+            vec![ticket],
+            vec![(true, Some(hw("cpu 64")))],
+        ));
+        assert!(!a.lv.lock().unwrap().hst.contains_key(host));
+        assert!(!a.lv.lock().unwrap().o.net.contains_key(host));
+        assert!(!PROBES.lock().unwrap().pending.contains_key(host));
+        assert!(!PROBES.lock().unwrap().checked.contains_key(host));
+        assert!(!FAIL.lock().unwrap().contains_key(host));
     }
 
     #[test]
