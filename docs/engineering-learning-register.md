@@ -1,6 +1,16 @@
 # Registo de aprendizagem de engenharia
 
 
+
+
+**P4.15 — readiness runtime, custo concorrente e soak de memória (#686; 22/12/2026)**
+
+Uma fixture de readiness só cobre o caminho runtime se criar hosts pelo endpoint de produção, apagar as chaves persistidas de prontidão e exigir `/api/state` com `up/on=true`, `preparing=false` e `setup_pending=false`. A aceitação #686 faz isto com 16 hosts e transporte Docker/SSH isolado.
+
+No A/B autenticado do CI [51090629366](https://github.com/croquete1/ApolloOffice/actions/runs/51090629366), base `8f25a03d1952624141b2fa9a43cfb0cb0ebcb6ff`, HEAD `3b0c7874d4fd692a45c3e77b697a355c6e1cd424`, seed e ledger coincidem. Duas rondas por lado: representante `/api/state` p50/p95 44,23/47,42→44,80/69,79 ms; `/api/cost` 89,62/93,61→90,81/128,48 ms. Denso `/api/state` 120,34/123,24→119,59/123,77 ms. Com 14 amostras, um p95 próximo do máximo é sensível a outliers; não declarar regressão sustentada sem repetição. Também não se reproduziu o ganho mediano de custo de 11,1% de uma medição anterior.
+
+A soak sintética de 120 s intercalou state-only e state+cost com escrita SQLite isolada a cada 10 ms: state p95 48,05→48,71 ms em state-only e 247,68→244,58 ms com custo concorrente; cost p95 114,27→112,23 ms. RSS mediano cresceu 36 072→51 930 KiB na base e 36 260→52 968 KiB na candidata. Inclinações positivas (10 181 e 8 582 KiB/min) não provam nem excluem leak; janela curta, startup e allocator dominam. Repetir com carga e janela prolongadas. P4.3 real de 24 h segue pendente por decisão do proprietário.
+
 **P4.11 — readiness de hosts no snapshot do /api/state (PR #680; CI/A/B validados; sem ganho robusto)**
 
 Capturar SQLite e mapas de memória sob a mesma transição evita filtrar readiness contra configurações diferentes e remove uma consulta por host. A publicação de sucesso agora limpa “a preparar” na transição; cleanup tardio não pode apagar um ciclo posterior. O caminho sem hosts em readiness retorna cedo, sem construir índice.
