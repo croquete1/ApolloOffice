@@ -14,9 +14,17 @@ A CI completa [51005351857](https://github.com/croquete1/ApolloOffice/actions/ru
 | Fila densa (10 amostras) | 193,00 → 189,18 | 195,78 → 195,87 |
 
 A fixture sintética não preenche os mapas runtime de readiness; portanto, esta A/B não mede diretamente o caminho de hosts prontos/a preparar. Os resultados de endpoint são mistos e não demonstram ganho robusto. RSS também variou; sem extrapolação para produção. A recolha real P4.3 de 24 horas permanece pendente por decisão do proprietário.
-**P4.13 — reutilizar o estado de setup por host no diagnóstico ocioso de /api/state (PR #682; CI/A/B incremental concluídos)**
+**P4.13 — reutilizar o estado de setup por host no diagnóstico ocioso de /api/state (PR #682; CI e A/B concluídos)**
 
-CI [51028203673](https://github.com/croquete1/ApolloOffice/actions/runs/51028203673) passou em Ubuntu e Windows após repetir os testes Windows de telemetria GPU, que tinham falhado intermitentemente na primeira execução. A/B incremental no head exato `3470db2feb763023f2730acfc6abea0a481d7a7a`, contra main `a8ba5d5bcb689d5cd576f08dc5a1a635e96e4dc8`; checkout candidato `158b9ab2bb089f968ff6736cdb35e4e8b8feab31`, árvore candidata `013bf039fc3aa74f0f04d9f15bf279b0a264021a`. Os fingerprints de seed e ledger coincidiram nos três cenários. p50/p95 de `/api/state` (ms): controlo (14 amostras) 8,68/9,04→8,67/9,31; representativo (14) 39,49/41,50→39,40/42,41; denso (10) 112,83/114,03→109,90/116,11. RSS ficou ligeiramente superior na candidata em cada cenário: controlo 26.164–26.460→26.832–26.912 KiB; representativo 30.808–30.888→31.064–32.024 KiB; denso 133.028–133.748→134.572–134.592 KiB. O p50 melhora pouco; p95 e RSS variam para pior nestas amostras. A A/B não prova ganho global nem de produção. A alteração remove a leitura repetida de setup por par repo×host e mantém o diagnóstico no snapshot capturado; admissão continua a revalidar o estado live. P4.3 real de 24 horas permanece pendente por decisão do proprietário.
+CI completo [51032743172](https://github.com/croquete1/ApolloOffice/actions/runs/51032743172) passou em Ubuntu e Windows no HEAD da PR `076d78f06bb85b5be868aa1a18f5d51b0919b7b2`. A/B incremental autenticado em loopback, duas rondas por lado, contra main `a8ba5d5bcb689d5cd576f08dc5a1a635e96e4dc8`; checkout candidato `e2550259653baba9c84a190c0870055b29a553c2`, árvore `45a2dbb2a6621b49f2c1793572a1f1d33b6b7f8f`. Os fingerprints de seed e ledger coincidiram nos três cenários.
+
+| Cenário | p50 base → candidata | p95 base → candidata |
+| --- | ---: | ---: |
+| Controlo (14 amostras) | 9,77 → 9,78 ms | 10,21 → 9,90 ms |
+| Representativo (14 amostras) | 48,43 → 48,02 ms | 49,21 → 49,21 ms |
+| Fila densa (10 amostras) | 125,26 → 125,33 ms | 126,67 → 125,83 ms |
+
+O p50 é misto e as melhorias de p95 são pequenas. RSS high-water também variou sem redução consistente: controlo 26.176–26.636 → 26.800–26.992 KiB; representativo 31.084–31.884 → 31.432–32.168 KiB; denso 134.396–203.464 → 203.708–204.052 KiB. Os dados sintéticos não demonstram ganho global nem de produção. A alteração remove a leitura repetida de setup por par repo×host e mantém o diagnóstico coerente com o snapshot capturado; admissão continua a revalidar o estado live. A recolha real P4.3 de 24 horas permanece pendente por decisão do proprietário.
 
 **P4.12 — reutilizar o snapshot de capacidade no diagnóstico ocioso de /api/state (PR #681; CI/A-B incremental validados**
 
