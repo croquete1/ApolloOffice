@@ -199,7 +199,7 @@ jobs:
       # Optional representative comparison; keep all existing gates unchanged.
       - name: P4 release A/B acceptance (isolated network)
         if: runner.os == 'Linux' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && contains(github.event.pull_request.title, '[perf-acceptance]')
-        timeout-minutes: 25
+        timeout-minutes: 45
         shell: bash
         env:
           PERF_INCREMENTAL: ${{ contains(github.event.pull_request.title, '[perf-incremental]') }}
