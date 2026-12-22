@@ -90,7 +90,7 @@ test("fix jobs outrank hunts and capacity is reserved for pending fixes", () => 
   assert.match(state, /let admitted_ids: Vec<i64> = a\.lk\.lock\(\)\.unwrap\(\)\.iter\(\)\.copied\(\)\.collect\(\)/);
   assert.match(state, /let active_submits: Vec<i64> =\s*a\.db\.try_all\(\s*"select id from jobs where st='submit' and id in \(select value from json_each\(\?\)\)",\s*pa!\[json!\(admitted_ids\)\.to_string\(\)\],\s*\)\?\s*\.into_iter\(\)\s*\.filter_map\(\|job\| job\["id"\]\.as_i64\(\)\)\s*\.collect\(\)/);
   assert.doesNotMatch(state, /a\.db\.jg\(\*id\)/);
-  assert.match(state, /let waiting = a\.db\.n\(\s*"select count\(\*\) from jobs where st in \('ready','submit'\)\s+and id not in \(select value from json_each\(\?\)\)",\s*pa!\[json!\(admitted_ids\)\.to_string\(\)\],\s*\)/);
+  assert.match(state, /let waiting = a\.db\.try_n\(\s*"select count\(\*\) from jobs where st in \('ready','submit'\)\s+and id not in \(select value from json_each\(\?\)\)",\s*pa!\[json!\(admitted_ids\)\.to_string\(\)\],\s*\)\?/);
   assert.doesNotMatch(state, /select id, st from jobs where st in \('ready','submit'\)/);
   assert.match(web, /fn state_counts_only_unadmitted_ready_and_submit_jobs\(/);
   assert.match(health, /DOCKER_AUTH_CONFIG/);
