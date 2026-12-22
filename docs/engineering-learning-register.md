@@ -1290,3 +1290,37 @@ Repetição ABBA de b979b68 contra 58ec040 após terminar as suites locais, mesm
 | /api/cost | 305,3 | 259,95 | 330,1 | 282,6 |
 
 Com os dois índices, a base passou de 4761 para 5204 páginas (+9,3%). Não foi medida a carga sustentada de escrita. Com testes concorrentes numa ronda anterior de 11 pedidos, as medianas da fila variaram entre 76,8–128,81 ms antes e 15,21–29,28 ms depois. O ganho de 13× depende da carga e não representa o ciclo de um agente. A comparação Chromium acima antecede o índice de custos.
+
+### Ciclo dos agentes e escritas sustentadas
+
+Em 22/12/2026, #687, d818911 → 292efab. Windows, Rust 1.100.1, daemon release em loopback, Git local real e CI da fixture. Variante temporária de tests/e2e.rs com APOLLO_OFFICE_FAST=0, fornecedores e GitHub simulados, aprovação programática, Git sem injeção de falhas e criação do fork local com resposta de sucesso. Medição sequencial desde a preparação até à verificação da PR, do commit e da correção. Uma referência, duas repetições finais. A referência coincidiu parcialmente com o ensaio de escrita. Os números são amostras locais, sem estimativa de produção, tempos de revisão humana, inferência externa ou merge.
+
+| Cenário | Antes (s) | Depois 1 (s) | Depois 2 (s) |
+|---|---:|---:|---:|
+| Privado, ciclo completo | 119,31 | 31,90 | 28,05 |
+| Público com novo fork, ciclo completo | 90,26 | 27,04 | 28,63 |
+| Privado, registo até aprovação | 107,54 | 18,97 | 16,46 |
+| Público, registo até aprovação | 45,69 | 14,89 | 15,86 |
+| Privado, submissão | 10,29 | 11,29 | 10,27 |
+| Público, submissão | 43,17 | 10,75 | 11,32 |
+
+A espera do Scout por uma sonda já em curso era tratada como falha, com esperas de 30 e 60 s observadas. O teste de concorrência falhou antes da correção. Os consumidores podem agora aguardar até 2 s pela geração em curso, voltando a verificar frescura, resultado e autorização. Falha e cancelamento continuam a impedir trabalho. Um POST de fork com sucesso permite uma nova consulta imediata da conta, origem e destino. A autorização depende da leitura e do estado persistido. O cenário público registou um POST de fork e uma criação de PR por execução. Uma resposta perdida continua sujeita a reconciliação sem reenvio.
+
+Nas quatro execuções finais, job_phase_log registou 4,1–5,9 s entre ready e repro, 3,2–3,7 s em fix, 1,5–1,8 s em CI, 0,46–0,53 s em review e 3,2–4,6 s acumulados em gate. Próxima medição: separar espera por capacidade, preparação do checkout e subprocessos Git, preservando as validações de identidade e a revisão independente. A suite habitual com falhas injetadas usa outra cadência e mede recuperação em separado.
+
+**Escritas SQLite.** Python SQLite 3.50.4, ficheiros descartáveis inicializados por status, WAL, synchronous=FULL, autocheckpoint de 1000 páginas, escritor único em saturação. Mesma base de 30 mil tarefas históricas e 30 mil recibos, com 100 tarefas prontas e 32 repositórios. Quatro rondas de 30 s, A sem os dois índices adicionais e B com ambos. Cada transação BEGIN IMMEDIATE insere uma tarefa, passa a fix, reserva e liquida o recibo, passa a done e regista uma PR. Após checkpoint e reabertura, quick_check e contagem da junção de tarefas, recibos e PRs passaram em todas as rondas. Trata-se de carga de armazenamento, sem simular a duração de chamadas externas dentro de transações.
+
+| Ronda | Transações | Transações/s | p50 ms | p95 ms | p99 ms | Máximo ms | p50 commit ms |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| A1 | 6826 | 227,5 | 3,21 | 7,19 | 23,12 | 228,54 | 3,06 |
+| B1 | 7042 | 234,7 | 3,19 | 7,10 | 17,98 | 254,33 | 3,04 |
+| B2 | 6880 | 229,3 | 2,94 | 7,01 | 19,48 | 2103,09 | 2,82 |
+| A2 | 7315 | 243,8 | 3,07 | 7,73 | 20,57 | 157,63 | 2,95 |
+
+A diferença média de −1,5% está dentro da variação observada. O máximo de 2,10 s ocorreu no commit de B2. Não foi isolada a causa desse pico. Medir a correlação com checkpoints e latência do disco antes de decidir alterações. Manter a durabilidade e as fronteiras transacionais de autorização.
+
+**Repetição sem as suites concorrentes.** Em quatro rondas ABBA de 30 s, a leitura do cabeçalho WAL após cada transação permitiu identificar mudanças de geração na escrita seguinte. Mediana do commit anterior à reutilização entre 12,76 e 15,36 ms, contra 2,55–2,86 ms nos restantes. Só 30 dos 80 commits mais lentos (20 por ronda) antecederam uma mudança. É uma correlação, sem atribuição causal dos picos. Foram verificadas 30 378 transações. Médias de 277,35/s em A e 228,9/s em B (−17,5%). O pico de 2,10 s não se repetiu nesta série.
+
+**Índices separados.** Oito rondas de 15 s, na ordem A, PR, custo, B, B, custo, PR, A, sem observação do cabeçalho. Mais 31 820 transações verificadas. Médias por segundo de 263,8 sem índices adicionais, 274,25 só com prs_repo_time, 275,05 só com cost_job_metrics e 247,35 com ambos (−6,2%). B variou de 216,4 a 278,3/s e teve um commit de 1,85 s. Nenhum índice isolado explica consistentemente a perda. Manter a análise de latência de escrita aberta antes de integrar. Os resultados das três séries não medem concorrência entre vários escritores.
+
+**Recuperação.** cargo test --locked em Windows com os faults habituais de tests/e2e.rs passou. Antes e depois, o ciclo público levou 92,8 e 94,5 s e o privado 120,9 e 127,0 s. Uma execução por versão, sem ganho demonstrado neste cenário. As esperas de 30/60 s após perda de respostas continuaram ativas. Em Linux isolado, passaram os testes dirigidos de sonda concorrente e de confirmação de fork (incluindo origem incorreta e disponibilidade tardia).
