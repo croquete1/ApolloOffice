@@ -86,6 +86,8 @@ run_pair() {
   if [[ "$scenario" == websocket ]]; then
     script="$root/quality/benchmark_websocket.py"
     options=(--rounds 2 --updates 3)
+  elif [[ "$scenario" == representative ]]; then
+    options+=(--runtime-ready-hosts 16 --soak-seconds 120)
   elif [[ "$scenario" == dense_queue ]]; then
     options=(--samples 5 --rounds 2 --admission-history --active-intake)
   fi
