@@ -5825,8 +5825,7 @@ open(os.path.join(d, "finished"), "w").write("0")
         db.run(
             "insert into rp(full,ci,on_,hunt,trust)
              values('o/u','true',1,1,'untrusted'),
-                   ('o/t','true',1,1,'trusted'),
-                   ('o/held','true',1,1,'invalid')",
+                   ('o/t','true',1,1,'trusted')",
             pa![],
         );
         let a = std::sync::Arc::new(crate::app::App::new(
