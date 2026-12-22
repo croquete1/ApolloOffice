@@ -2,7 +2,9 @@
 
 **P4.5 — entrada ociosa coerente e workload de aceitação ativo (candidata)**
 
-/api/state passa a reutilizar o snapshot de bloqueios Hunter já produzido na resposta e calcula a capacidade de intake uma vez por repositório, mantendo a contagem da fila e a ordem de elegibilidade. Regressões cobrem o snapshot bloqueado, a entrada disponível e a retenção dos bloqueios de CI. A fixture P4 mantém 128 repositórios e hosts de preparação desligados, mas habilita o host local e liberta o Scout para exigir a passagem real por intake; a verificação semântica exige a razão de entrada disponível. Não há alteração de esquema ou dependências. CI integral e A/B incremental pendentes; a comparação só será reportada com hashes e ledger iguais. Isto não substitui medição de produção. Recolha real P4.3 de 24 horas permanece pendente por decisão do proprietário.
+**P4.5 — entrada ociosa coerente e workload de aceitação ativo (validada)**
+
+/api/state reutiliza o snapshot de bloqueios Hunter já produzido na resposta e calcula capacidade e fila sem repetir a leitura de capacidade, sem alterar a admissão autoritativa. Regressões cobrem snapshot bloqueado, entrada disponível e holds CI. A fixture P4 mantém 128 repositórios e hosts de preparação desligados, mas habilita o host local e liberta Scout para validar a razão exata de entrada. CI 2304 passou em Ubuntu e Windows no HEAD de código `ba994b1aaca086f75d82149511527095089fecef`. O A/B incremental usou a base `a8195c5380fe36065fda8a195a12c24cf2909a5c`, o checkout de merge `e330d6b9c62e5a1a74f48622d07126ae4623726d`, duas execuções por lado e hashes iguais de seed e ledger. Os p50/p95 de /api/state foram 8,62/8,72 → 8,42/8,56 ms no controlo; 42,42/44,41 → 40,98/53,30 ms no representativo; 113,91/140,56 → 111,81/113,27 ms no denso. Os ganhos de p50 são modestos e o p95 é misto. A comparação é sintética em loopback, não representa produção. Não há migração de esquema nem dependências. A recolha real P4.3 de 24 horas permanece pendente por decisão do proprietário.
 
 **P4.4 — reduzir leituras SQLite no /api/state e medir a carga densa**
 

@@ -2,7 +2,9 @@
 
 **P4.5 — snapshot e medição de intake ativo**
 
-Uma explicação de estado pode reutilizar o snapshot de bloqueios que já integra a mesma resposta. Para capacidade, obter lanes uma vez e comparar com a contagem scoped da fila evita repetir o caminho host/CI sem alterar a admissão autoritativa. Um A/B com todos os hosts desligados e Scout em hold não mede esse caminho; habilitar apenas o host local, libertar Scout e validar a razão exata de entrada força o workload relevante sem iniciar fornecedores ou jobs. Manter as verificações de identidade do fixture e comparar hashes/ledger iguais; p50/p95 sintéticos não provam produção.
+**P4.5 — snapshot e medição de intake ativo**
+
+Reutilizar o snapshot de bloqueios Hunter evita reler a mesma saúde na resposta; calcular lanes uma vez e comparar a fila scoped preserva a fórmula de capacidade. A fixture valida Scout ativo, apenas o host local habilitado e 128 repositórios sem iniciar fornecedores. CI 2304 passou em Ubuntu e Windows no HEAD de código `ba994b1aaca086f75d82149511527095089fecef`. O A/B incremental manteve hashes de seed e ledger iguais. No /api/state, p50 melhorou 2,3% no controlo, 3,4% no representativo e 1,8% no denso; p95 melhorou 1,9% no controlo e 19,4% no denso, mas piorou 20,0% no representativo. São resultados sintéticos de loopback, não prova de produção. Manter a leitura mista explícita e não generalizar os ganhos. A recolha real P4.3 de 24 horas continua pendente por decisão do proprietário.
 
 **/api/state — evitar consultas SQLite por host**
 
