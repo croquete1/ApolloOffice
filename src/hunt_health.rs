@@ -221,9 +221,24 @@ pub(crate) fn try_blocked_repos(a: &Ax) -> rusqlite::Result<Vec<Value>> {
         .collect())
 }
 
-/// Lista suspensões ativas; a falha de leitura mantém o helper compatível.
+/// Lista suspensões ativas; a falha de lote mantém o helper compatível.
 pub fn blocked_repos(a: &Ax) -> Vec<Value> {
-    try_blocked_repos(a).unwrap_or_default()
+    match try_blocked_repos(a) {
+        Ok(repositories) => repositories,
+        Err(_) => a
+            .db
+            .all(
+                "select full from rp where on_=1 and hunt=1 order by full",
+                crate::pa![],
+            )
+            .into_iter()
+            .filter_map(|row| {
+                let repo = row["full"].as_str()?;
+                let health = status(a, repo);
+                (health["blocked"] == true).then(|| json!({"repo": repo, "health": health}))
+            })
+            .collect(),
+    }
 }
 
 /// Regista uma falha técnica, suspendendo novos Hunts após o limiar.
