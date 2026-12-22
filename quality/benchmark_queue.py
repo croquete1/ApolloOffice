@@ -106,8 +106,10 @@ def semantic_queue(path, payload, expected, *, active_intake=False):
         hosts = payload.get("diag", {}).get("hosts")
         local_hosts = [host for host in hosts if isinstance(host, dict)
                        and host.get("id") == "local"] if isinstance(hosts, list) else []
-        if (len(local_hosts) != 1
-                or local_hosts[0].get("on") is not active_intake):
+        if active_intake:
+            if len(local_hosts) != 1 or local_hosts[0].get("on") is not True:
+                raise ValueError("state local intake host changed")
+        elif len(local_hosts) > 1 or any(host.get("on") is not False for host in local_hosts):
             raise ValueError("state local intake host changed")
         expected_hosts = expected_host_setup()
         fixture_hosts = [host for host in hosts if isinstance(host, dict)
