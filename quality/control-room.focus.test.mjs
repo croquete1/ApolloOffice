@@ -72,7 +72,7 @@ function scene() {
     eventRowHTML:()=>""};
   const block = "(() => { let selectedRepo='', lastListSignature='', taskFilterText='', snapshot=null;" +
     " const countTotals=(s)=>({active:s.n?.fix||0,done:s.n?.done||0}); " +
-    implementation + " return {renderLists}; })()";
+    implementation + " return {renderLists,filter:value=>{taskFilterText=value}}; })()";
   const api = runInNewContext(block, context);
   const state=(q,pr=[],pr_steward={})=>({q,pr,n:{fix:q.length,done:0},ev:[],pr_steward});
   return {api,state,document,elements};
@@ -120,4 +120,46 @@ test("steward summary reports the full backlog instead of its 40-row preview",()
   h.api.renderLists(h.state([],[],{total:112,blocked:108,prs}));
   assert.equal(h.elements.aoStewardSummary.textContent,"112 abertas · 108 por tratar");
   assert.equal((h.elements.aoIssues.innerHTML.match(/data-pr-url=/g) || []).length,6);
+});
+
+test("linked PR stage survives task filtering and follows live changes",()=>{
+  const h=scene();
+  const pr={repo:"a/r",num:42,title:"PR",st:"open"};
+  const job={id:1,repo:"a/r",kind:"fix",num:7,pr:"42",title:"Bug",st:"review"};
+  h.api.filter("absent");
+  h.api.renderLists(h.state([job],[pr]));
+  assert.equal(h.elements.aoMetricPRSub.hidden,false);
+  assert.match(h.elements.aoPRList.innerHTML,/Em revisão/);
+  job.st="ci";
+  h.api.renderLists(h.state([job],[pr]));
+  assert.equal(h.elements.aoMetricPRSub.hidden,true);
+  assert.match(h.elements.aoPRList.innerHTML,/Testes/);
+});
+
+test("review wins over CI only for the same repository and open PR",()=>{
+  const h=scene();
+  const pr={repo:"a/r",num:42,title:"PR",st:"open"};
+  const job={id:1,repo:"a/r",kind:"rebase",num:42,title:"Bug",st:"ci"};
+  const review={...job,id:2,kind:"review",st:"review"};
+  h.api.renderLists(h.state([job,review],[pr]));
+  assert.match(h.elements.aoPRList.innerHTML,/Em revisão/);
+  h.api.renderLists(h.state([{...review,repo:"b/r"},{...job,kind:"fix",pr:73}],[pr]));
+  assert.match(h.elements.aoPRList.innerHTML,/Aberto/);
+  h.api.renderLists(h.state([review],[{...pr,st:"merged"}]));
+  assert.equal(h.elements.aoMetricPRSub.hidden,true);
+});
+
+test("40 open PRs do not trigger repeated scans of 60 jobs",()=>{
+  const h=scene();
+  let reads=0;
+  const jobs=Array.from({length:60},(_,id)=>({
+    id,repo:"a/r",kind:"review",st:"review",title:"Review",
+    get num(){reads++;return id+101},
+    get pr(){reads++;return id+101}
+  }));
+  const prs=Array.from({length:40},(_,i)=>({repo:"a/r",num:i+1,title:"PR",st:"open"}));
+  h.api.renderLists(h.state(jobs,prs));
+  assert.equal(h.elements.aoMetricPRSub.hidden,true);
+  // Allow indexing, snapshot serialization and task labels, independent of PR count.
+  assert.ok(reads<=6*jobs.length,`Unexpected job number reads: ${reads}`);
 });
