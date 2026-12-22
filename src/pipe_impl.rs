@@ -3678,6 +3678,41 @@ async fn changed_paths(a: &Ax, j: &Job) -> R<Vec<String>> {
     Ok(parse_status_z(&okz(a, j, "git status --porcelain=v1 -z -uall").await?))
 }
 
+// Worker output may retain only the tail, or stop on a transport error.
+// Require both boundaries before interpreting any Git fields.
+fn observation_body<'a>(output: &'a str, marker: &str) -> R<&'a str> {
+    output.strip_prefix(marker)
+        .and_then(|body| body.strip_suffix(marker))
+        .filter(|body| !body.contains(char::REPLACEMENT_CHARACTER))
+        .ok_or_else(|| X::Defer("Incomplete or lossy Git observation; checkout preserved".into()))
+}
+
+async fn git_observation(a: &Ax, j: &Job, script: &str) -> R<String> {
+    let marker = hex::encode(rand::random::<[u8; 16]>());
+    let command = format!("printf '%s' '{marker}' || exit 1\n{script} || exit 1\nprintf '%s' '{marker}'");
+    let output = ok(a, j, &command, 60).await?;
+    Ok(observation_body(&output, &marker)?.to_string())
+}
+
+// Keep the raw NUL-delimited status intact. Each side of the untrusted
+// test command still gets its own fresh observation.
+fn parse_worktree(output: &str) -> R<(String, Vec<String>)> {
+    let Some((head, status)) = output.split_once('\n') else {
+        return drop("Missing checkout identity");
+    };
+    let head = head.trim_end_matches('\r');
+    if !crate::db::valid_git_sha(head) || !(status.is_empty() || status.ends_with('\0')) {
+        return drop("Incomplete checkout observation");
+    }
+    Ok((head.to_string(), parse_status_z(status)))
+}
+
+async fn worktree(a: &Ax, j: &Job) -> R<(String, Vec<String>)> {
+    let command = "git rev-parse --verify HEAD || exit 1
+git status --porcelain=v1 -z -uall";
+    parse_worktree(&git_observation(a, j, command).await?)
+}
+
 /// Run a command in the current working tree (no checkout), returning (exit, output).
 async fn run_wt(a: &Ax, j: &Job, c: &str) -> R<(i32, String)> {
     let nonce = hex::encode(rand::random::<[u8; 16]>());
@@ -3849,10 +3884,10 @@ async fn red_commit(a: &Ax, j: &mut Job, tc: &str, ts: &[String], title: &str) -
     }
     let base = j.s("base");
     // The office owns history: before RED the branch must still be at the base.
-    if ok(a, j, "git rev-parse HEAD", 60).await? != base {
+    let (observed, pre) = worktree(a, j).await?;
+    if observed != base {
         return Ok(Some("The branch history changed during the RED phase. The office creates every commit; do not create, amend or reset commits. Edit test files only and leave them uncommitted.".into()));
     }
-    let pre = changed_paths(a, j).await?;
     if pre.is_empty() {
         return Ok(Some("The RED phase made no changes; write a regression test that fails on the current code.".into()));
     }
@@ -3862,10 +3897,10 @@ async fn red_commit(a: &Ax, j: &mut Job, tc: &str, ts: &[String], title: &str) -
     }
     let (e, o) = run_wt(a, j, tc).await?;
     // TOCTOU / untrusted test_cmd: re-read state AFTER the command ran.
-    if ok(a, j, "git rev-parse HEAD", 60).await? != base {
+    let (observed, post) = worktree(a, j).await?;
+    if observed != base {
         return Ok(Some("The test command changed git history. test_cmd may only run the tests. Output:\n".to_string() + &crate::sh::last(&o, 2000)));
     }
-    let post = changed_paths(a, j).await?;
     let post_nontest: Vec<String> = post.iter().filter(|p| !testish(a, j, p)).cloned().collect();
     if !post_nontest.is_empty() {
         return Ok(Some(format!("The test command modified non-test files: {}. A regression test must not write to production code. Output:\n{}", post_nontest.iter().take(10).cloned().collect::<Vec<_>>().join(", "), crate::sh::last(&o, 2000))));
@@ -3905,7 +3940,8 @@ async fn green_commit(a: &Ax, j: &mut Job, red_files: &[String], test_commit: &s
     if let Err(m) = tests_re(a, j) {
         return Ok(Some(m));
     }
-    if ok(a, j, "git rev-parse HEAD", 60).await? != test_commit {
+    let (observed, pre) = worktree(a, j).await?;
+    if observed != test_commit {
         return Ok(Some("The branch history changed during the GREEN phase. The office creates every commit; do not create, amend or reset commits. Edit production files only and leave them uncommitted.".into()));
     }
     // MANDATORY GREEN allowlist (V3-P0-1). The fix may touch ONLY production paths
@@ -3921,7 +3957,6 @@ async fn green_commit(a: &Ax, j: &mut Job, red_files: &[String], test_commit: &s
     // Defence in depth on top of the allowlist.
     let protected = |p: &str| testish(a, j, p) || runner_cfg(p) || red_files.iter().any(|r| r == p) || tc.contains(p);
     let offending = |paths: &[String]| -> Vec<String> { paths.iter().filter(|p| !allow.is_match(p) || protected(p)).cloned().collect() };
-    let pre = changed_paths(a, j).await?;
     if pre.is_empty() {
         return Ok(Some("The GREEN phase made no changes; implement the fix so the committed test passes.".into()));
     }
@@ -3930,10 +3965,10 @@ async fn green_commit(a: &Ax, j: &mut Job, red_files: &[String], test_commit: &s
         return Ok(Some(format!("The fix may change only the allowlisted production files for this repository; these are not permitted: {}. The regression test, the test runner and any script it invokes must stay exactly as committed in the RED phase.", bad.iter().take(10).cloned().collect::<Vec<_>>().join(", "))));
     }
     let (e, o) = run_wt(a, j, tc).await?;
-    if ok(a, j, "git rev-parse HEAD", 60).await? != test_commit {
+    let (observed, post) = worktree(a, j).await?;
+    if observed != test_commit {
         return Ok(Some("The test command changed git history. test_cmd may only run the tests. Output:\n".to_string() + &crate::sh::last(&o, 2000)));
     }
-    let post = changed_paths(a, j).await?;
     let bad = offending(&post);
     if !bad.is_empty() {
         return Ok(Some(format!("The test command or the fix touched files outside the production allowlist: {}. The RED test and its runner must stay unchanged. Output:\n{}", bad.iter().take(10).cloned().collect::<Vec<_>>().join(", "), crate::sh::last(&o, 2000))));
@@ -6552,6 +6587,51 @@ async fn finish_fix_publication(a: &Ax, j: &mut Job, title: &str, body: &str, pu
     recover_submit_publication(a,j,&checkpoint).await
 }
 
+struct RewriteObservation {
+    head: String,
+    tree: String,
+    parents: String,
+    message: String,
+    clean: bool,
+}
+
+fn parse_rewrite(body: &str, branch: &str) -> R<RewriteObservation> {
+    let invalid = || X::Defer("Incomplete local rewrite observation; checkout preserved".into());
+    let mut fields = body.splitn(6, '\n');
+    let mut line = || fields.next().map(|s| s.trim_end_matches('\r')).ok_or_else(invalid);
+    if branch.is_empty() || line()? != branch {
+        return Err(X::Defer("Local rewrite branch changed; checkout preserved".into()));
+    }
+    let clean = match line()? {
+        "clean" => true,
+        "dirty" => false,
+        _ => return Err(invalid()),
+    };
+    let head = line()?;
+    let tree = line()?;
+    let parents = line()?;
+    let message = line()?.trim();
+    if !crate::db::valid_git_sha(head) || !crate::db::valid_git_sha(tree)
+        || !parents.split_whitespace().all(crate::db::valid_git_sha)
+    {
+        return Err(invalid());
+    }
+    Ok(RewriteObservation {
+        head: head.into(), tree: tree.into(), parents: parents.into(), message: message.into(), clean,
+    })
+}
+
+// One supervised read per checkpoint. Keep the untrusted message last and
+// require a fresh trailer so truncated worker output cannot confirm a rewrite.
+async fn observe_rewrite(a: &Ax, j: &Job) -> R<RewriteObservation> {
+    let script = format!(r#"{CI_OBJECT_GUARD};
+git symbolic-ref --short HEAD || exit 1
+changes=$(git status --porcelain) || exit 1
+if [ -z "$changes" ]; then echo clean; else echo dirty; fi
+git --no-replace-objects log -1 --no-show-signature --format='%H%n%T%n%P%n%B' HEAD"#);
+    parse_rewrite(&git_observation(a, j, &script).await?, &j.s("br"))
+}
+
 // Keep the original git commit hooks, but journal the exact local rewrite
 // before touching HEAD or the index. A resumed worker must identify the
 // tested tree and expected parent/message, not merely trust a successful exit.
@@ -6560,10 +6640,8 @@ async fn start_local_rewrite(a:&Ax,j:&mut Job,ti:&str,tr:&[String])->R<()> {
     if j.d.get("local_rewrite_intent").is_some() || j.d["sq"] == true {
         return Err(X::Defer("Local publication rewrite already recorded".into()));
     }
-    let (source,tree)=ci_snapshot(a,j).await?;
-    if !ci_tree_verified(&j.d,&tree)
-        || ok(a,j,"git symbolic-ref --short HEAD",60).await? != j.s("br")
-        || !ok(a,j,"git status --porcelain",60).await?.is_empty()
+    let RewriteObservation { head: source, tree, clean, parents, .. } = observe_rewrite(a, j).await?;
+    if !ci_tree_verified(&j.d,&tree) || !clean
     {
         return Err(X::Defer("Local rewrite requires the clean tested checkout".into()));
     }
@@ -6576,7 +6654,6 @@ async fn start_local_rewrite(a:&Ax,j:&mut Job,ti:&str,tr:&[String])->R<()> {
         let subject=if j.opt() {optimization_commit_subject(ti)?} else {commit_subject(ti,j.feat())?};
         (base,format!("{subject}\n\n{rf}\n\n{}",tr.join("\n")).trim().to_string())
     } else if matches!(j.kind.as_str(),"review"|"rebase") && !tr.is_empty() {
-        let parents=ok(a,j,"git show -s --format=%P HEAD",60).await?;
         let args=tr.iter().map(|t|format!("--trailer {}",q(t))).collect::<Vec<_>>().join(" ");
         let message=ok(a,j,&format!("git log -1 --format=%B | git interpret-trailers {args}"),60).await?;
         (parents,message)
@@ -6606,21 +6683,20 @@ async fn reconcile_local_rewrite(a:&Ax,j:&mut Job)->R<()> {
         || intent["base"]!=j.s("base") || j.d["sq"]==true
         || !matches!(j.kind.as_str(),"fix"|"review"|"rebase")
         || (j.kind=="fix" && (parents!=j.s("base") || parents==source))
-        || ok(a,j,"git symbolic-ref --short HEAD",60).await?!=j.s("br")
     {
         return Err(X::Defer("Local rewrite identity changed; checkout preserved".into()));
     }
-    let (head,head_tree)=ci_snapshot(a,j).await?;
-    let complete=head_tree==tree
-        && ok(a,j,"git status --porcelain",60).await?.is_empty()
-        && ok(a,j,"git show -s --format=%P HEAD",60).await?==parents
-        && ok(a,j,"git log -1 --format=%B",60).await?==message;
+    let observed = observe_rewrite(a, j).await?;
+    let matches_intent = |o: &RewriteObservation| {
+        o.tree == tree && o.clean && o.parents == parents && o.message == message
+    };
+    let complete = matches_intent(&observed);
     if !complete {
         // A soft reset can leave HEAD at the intended parent with the tested
         // tree in the index. Resume only that exact state, with no unstaged
         // or untracked changes. Never reset an unrelated HEAD.
-        let partial=j.kind=="fix" && head==parents;
-        if !(partial || head==source && head_tree==tree)
+        let partial=j.kind=="fix" && observed.head==parents;
+        if !(partial || observed.head==source && observed.tree==tree)
             || ok(a,j,"git write-tree",60).await?!=tree
             || !ok(a,j,"git ls-files --others --exclude-standard",60).await?.is_empty()
             || x(a,j,"git diff --quiet --",60).await.c!=0
@@ -6638,12 +6714,7 @@ async fn reconcile_local_rewrite(a:&Ax,j:&mut Job)->R<()> {
         let amend=if j.kind=="fix" {""} else {" --amend"};
         ok(a,j,&format!("printf '%s\\n' {} | git commit -q{amend} -F -",q(message)),120).await?;
     }
-    let (_,actual_tree)=ci_snapshot(a,j).await?;
-    if actual_tree!=tree || ok(a,j,"git symbolic-ref --short HEAD",60).await?!=j.s("br")
-        || !ok(a,j,"git status --porcelain",60).await?.is_empty()
-        || ok(a,j,"git show -s --format=%P HEAD",60).await?!=parents
-        || ok(a,j,"git log -1 --format=%B",60).await?!=message
-    {
+    if !matches_intent(&observe_rewrite(a, j).await?) {
         return Err(X::Defer("Local rewrite result unconfirmed; checkout preserved".into()));
     }
     let mut next=j.d.clone();
@@ -8857,7 +8928,8 @@ fn admission_quota_snapshot(
            and st in ('approve','repro','fix','ci','review','gate','submit','ready')
            and (st='approve' or kind='fix')
            and (st<>'ready' or id in (select value from json_each(?2)))),
-         (select count(*) from prs where repo=?1 and t0>=?3)
+         (select count(*) from prs where repo=?1 and st='open' and t0>=?3) +
+         (select count(*) from prs where repo=?1 and st is not 'open' and t0>=?3)
          from rp where full=?1",
         rusqlite::params![repo, reserved, day_start],
         |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?)),

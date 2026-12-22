@@ -934,6 +934,11 @@ open(os.path.join(d, "finished"), "w").write("0")
             assert_eq!(admission_quota_snapshot(&c, "o/a", reserved, 100).unwrap(), (10,20,4,1));
         }
         assert_eq!(admission_quota_snapshot(&c, "o/a", "[1,1,2]", 100).unwrap(), (10,20,5,1));
+        c.execute_batch("insert into prs(repo,num,st,t0) values
+            ('o/a',12,null,100),('o/a',13,'open',100),('o/a',14,'closed',99);").unwrap();
+        assert_eq!(admission_quota_snapshot(&c, "o/a", "[]", 100).unwrap(), (10,20,5,3));
+        c.execute_batch("update prs set st='closed' where num=13").unwrap();
+        assert_eq!(admission_quota_snapshot(&c, "o/a", "[]", 100).unwrap(), (10,20,4,3));
     }
 
     #[test]
@@ -3106,6 +3111,28 @@ open(os.path.join(d, "finished"), "w").write("0")
         let output = String::from_utf8(valid.stdout).unwrap();
         assert!(output.contains("CI_STARTED"));
         assert_eq!(ci_run_result(0, output, "fixture").0, 0);
+    }
+
+    #[test]
+    fn worker_observations_require_complete_identity_and_framing() {
+        let id = "a".repeat(40);
+        let status = format!("{id}\nR  new file\0old file\0");
+        assert_eq!(parse_worktree(&status).unwrap().1, ["new file", "old file"]);
+        assert!(parse_worktree(status.trim_end_matches('\0')).is_err());
+        assert!(parse_worktree("bad\n").is_err());
+        let reply = format!("endtopic\nclean\n{id}\n{id}\n{id} {id}\nsubject\n\nbody\nend");
+        let read = |s: &str| parse_rewrite(observation_body(s, "end")?, "topic");
+        assert!(read(&reply[3..]).is_err());
+        assert!(read(reply.trim_end_matches("end")).is_err());
+        assert!(read(&reply.replace("body","\u{fffd}")).is_err());
+        let o = read(&reply).unwrap();
+        assert!(o.clean);
+        assert_eq!(o.message, "subject\n\nbody");
+        assert_eq!(o.parents, format!("{id} {id}"));
+        assert!(!read(&reply.replace("clean","dirty")).unwrap().clean);
+        for bad in [reply.replace("topic","other"), reply.replace("clean",""), reply.replace(&id,"bad"), reply.replace("end","")] {
+            assert!(read(&bad).is_err());
+        }
     }
 
     #[test]

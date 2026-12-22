@@ -629,7 +629,7 @@ mod t {
             total["cost"]["subscription_value_usd_per_validated_fix"],
             3.0
         );
-        c.execute_batch("drop index cost_job_metrics;").unwrap();
+        c.execute_batch("drop index cost_job;").unwrap();
         assert_eq!(ops_metrics(&c, at).unwrap(), m);
     }
 

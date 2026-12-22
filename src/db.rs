@@ -876,10 +876,9 @@ fn init(c: &mut Connection) -> anyhow::Result<()> {
              on conflict(repo,number,job) do update set charged=max(charged,excluded.charged);",
         )?;
     }
-    // Additive read-path indexes, after the legacy jobs table rebuild.
+    // Read-path indexes, after the legacy jobs table rebuild.
     // Keep the existing schema/trust version: older binaries can ignore
     // these indexes, and no data or authorization semantics change.
-    // Keep id after job so covered receipt scans retain the cost_job row order.
     tx.execute_batch(
         "create index if not exists jobs_repo_state on jobs(repo,st);
          create index if not exists jobs_state_time_repo on jobs(st,t1,repo);
@@ -887,10 +886,28 @@ fn init(c: &mut Connection) -> anyhow::Result<()> {
          create index if not exists jobs_fix_pr_time on jobs(repo,pr,t0) where kind='fix' and pr>0;
          create index if not exists hunter_rank_hunts on jobs(repo,t0) where kind='hunt';
          create index if not exists hunter_rank_fixes on jobs(repo,t0,pr) where kind='fix' and num=0;
-         create index if not exists cost_job_metrics on cost(job,id,usd,state,usage_complete,sub,md);
-         create index if not exists prs_repo_time on prs(repo,t0);
+         create index if not exists prs_other_repo_time on prs(repo,t0) where st is not 'open';
          create index if not exists hunter_rank_open_prs on prs(repo,t0) where st='open';",
     )?;
+    // Retire only our exact redundant indexes. Preserve custom/unique definitions.
+    for (definition, ddl) in [
+        (
+            "CREATE INDEX cost_job_metrics on cost(job,id,usd,state,usage_complete,sub,md)",
+            "drop index main.cost_job_metrics",
+        ),
+        (
+            "CREATE INDEX prs_repo_time on prs(repo,t0)",
+            "drop index main.prs_repo_time",
+        ),
+    ] {
+        if tx.query_row(
+            "select exists(select 1 from main.sqlite_master where type='index' and sql=?)",
+            [definition],
+            |row| row.get::<_, bool>(0),
+        )? {
+            tx.execute_batch(ddl)?;
+        }
+    }
     tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     sync_trust_schema_version(&tx)?;
     tx.commit()?;
@@ -1166,6 +1183,11 @@ impl Db {
     pub fn open(f: &Path) -> anyhow::Result<Db> {
         let mut c = Connection::open(f)?;
         init(&mut c)?;
+        // The daemon shares one connection. Keep hot history pages across
+        // metrics windows without indexing every settlement field on writes.
+        // Negative cache_size is a per-connection KiB target, allocated on demand.
+        const HISTORY_CACHE_KIB: i64 = 16 * 1024;
+        c.pragma_update(None, "cache_size", -HISTORY_CACHE_KIB)?;
         Ok(Db(Arc::new(Mutex::new(c))))
     }
 
@@ -5922,6 +5944,32 @@ mod strict_db_tests {
     }
 
     #[test]
+    fn history_upgrade_retires_only_known_redundant_indexes() {
+        let mut c = Connection::open_in_memory().unwrap();
+        init(&mut c).unwrap();
+        c.execute_batch(
+            "create index cost_job_metrics on cost(job,id,usd,state,usage_complete,sub,md);
+                         create index prs_repo_time on prs(repo,t0);",
+        )
+        .unwrap();
+        init(&mut c).unwrap();
+        let count = |db: &Connection| {
+            db.query_row(
+            "select count(*) from sqlite_master where type='index' and name in ('cost_job_metrics','prs_repo_time')",
+            [], |row| row.get::<_, i64>(0),
+        ).unwrap()
+        };
+        assert_eq!(count(&c), 0);
+        c.execute_batch(
+            "create unique index cost_job_metrics on cost(job);
+                         create index prs_repo_time on prs(t0,repo);",
+        )
+        .unwrap();
+        init(&mut c).unwrap();
+        assert_eq!(count(&c), 2);
+    }
+
+    #[test]
     fn history_read_indexes_preserve_legacy_rows_and_query_results() {
         let mut c = Connection::open_in_memory().unwrap();
         // Exercise the real v4 rebuild (no AUTOINCREMENT), not only a
@@ -5976,8 +6024,8 @@ mod strict_db_tests {
             ("jobs_fix_pr_time", "repo,pr,t0"),
             ("hunter_rank_hunts", "repo,t0"),
             ("hunter_rank_fixes", "repo,t0,pr"),
-            ("cost_job_metrics", "job,id,usd,state,usage_complete,sub,md"),
-            ("prs_repo_time", "repo,t0"),
+            ("cost_job", "job"),
+            ("prs_other_repo_time", "repo,t0"),
             ("hunter_rank_open_prs", "repo,t0"),
         ] {
             let actual: String = c
@@ -6003,7 +6051,7 @@ mod strict_db_tests {
             "drop index jobs_repo_state; drop index jobs_state_time_repo;
              drop index jobs_fix_time; drop index jobs_fix_pr_time;
              drop index hunter_rank_hunts; drop index hunter_rank_fixes;
-             drop index cost_job_metrics; drop index prs_repo_time; drop index hunter_rank_open_prs;",
+             drop index cost_job; drop index prs_other_repo_time; drop index hunter_rank_open_prs;",
         )
         .unwrap();
         assert_eq!(read(&c), indexed);
