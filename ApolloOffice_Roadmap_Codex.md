@@ -1,8 +1,8 @@
 # Apollo Office — Roadmap de continuidade e handoff para Codex
 
-**P4.10 — inventário de hosts em lote no diagnóstico ocioso de /api/state (candidata; validação pendente)**
+**P4.10 — inventário de hosts em lote no diagnóstico ocioso de /api/state (PR #679; validada)**
 
-A próxima redução de trabalho por repositório reutiliza o snapshot host_inventory já lido na resposta. Apenas o diagnóstico de Scout/Hunter usa essa referência; o scheduling mantém bl() e a leitura de host atual. A fixture ativa continua com 128 repositórios e faz o host local ignorar os primeiros 127 para forçar a travessia completa antes do positivo final. A regressão valida paridade de resultados e o controlo da fixture. Não há CI/A/B ainda, nem alegação de desempenho. Recolha P4.3 real de 24 h pendente por decisão do proprietário.
+A PR #679 reutiliza o snapshot de hosts da resposta apenas para Scout/Hunter ociosos; scheduling mantém a leitura atual. CI completo [50994543426](https://github.com/croquete1/ApolloOffice/actions/runs/50994543426) passou no head exato `51945e65fa4196ea57e1342fbbe39415a606901b`. A/B autenticado com intake ativo e 128 repositórios, duas rondas, fingerprints de seed/ledger iguais. p50/p95 de `/api/state` (ms): controlo 43,91/47,03 → 11,41/11,88; representativo 86,05/87,39 → 54,89/56,49; denso 179,82/184,50 → 148,63/151,01. RSS não teve redução uniforme. Resultado sintético de loopback, não prova de produção. A recolha P4.3 real de 24 h continua pendente por decisão do proprietário.
 
 **P4.9 — libertar telemetria de hosts e reduzir cópias em /api/state (PR #678; CI/A/B validados; sem ganho robusto)**
 

@@ -1,8 +1,10 @@
 # Registo de aprendizagem de engenharia
 
-**P4.10 — separar snapshot do diagnóstico da capacidade autoritativa (candidata; CI/A/B pendentes)**
+**P4.10 — separar snapshot do diagnóstico da capacidade autoritativa (PR #679; CI/A/B validados)**
 
-A explicação ociosa de /api/state podia reler todo o inventário de hosts por repositório, apesar de a resposta já ter capturado host_inventory. A candidata reutiliza esse snapshot apenas para explicar capacidade. bl() do caminho de scheduling continua a ler e validar os hosts atuais; não se transporta a observação do endpoint para uma decisão de admissão. A fixture de 128 repositórios ignora os primeiros 127 no host local e conserva o último elegível, provando o percurso completo. CI e A/B ainda pendentes; medir com seed/ledger iguais e não alegar ganho de produção. P4.3 real de 24 horas continua pendente por decisão do proprietário.
+O CI [50994543426](https://github.com/croquete1/ApolloOffice/actions/runs/50994543426) passou em Ubuntu e Windows no head exato `51945e65fa4196ea57e1342fbbe39415a606901b`. O A/B autenticado em loopback foi repetido duas vezes por lado; os fingerprints de seed e ledger coincidiram por cenário. A fixture manteve intake ativo e 128 repositórios de estado, ignorando os primeiros 127 no host local para obrigar a varredura completa. p50/p95 de `/api/state` (ms): controlo 43,91/47,03 → 11,41/11,88 (14 amostras); representativo 86,05/87,39 → 54,89/56,49 (14); denso 179,82/184,50 → 148,63/151,01 (10).
+
+A alteração remove consultas e descodificações repetidas do inventário SQLite por repositório, apenas no diagnóstico. `bl()` do scheduling mantém a leitura atual de hosts e a verificação de elegibilidade. RSS não diminuiu de forma uniforme: no cenário denso o máximo foi 133 940 KiB na base e 134 788 KiB na candidata. São medidas sintéticas de loopback, sem extrapolação para produção. P4.3 real de 24 horas continua pendente por decisão do proprietário.
 
 **P4.9 — libertar telemetria removida e reutilizar snapshot de estado (PR #678; CI/A/B validados; resultado misto)**
 

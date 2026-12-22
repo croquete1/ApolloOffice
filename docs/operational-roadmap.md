@@ -1,8 +1,16 @@
 # Apollo Office — Roadmap operacional
 
-**P4.10 — reutilizar snapshot de hosts no diagnóstico de capacidade ociosa (candidata; CI/A/B pendentes)**
+**P4.10 — reutilizar snapshot de hosts no diagnóstico de capacidade ociosa (PR #679; CI/A/B validados)**
 
-O diagnóstico ocioso de Scout/Hunter em /api/state percorre repositórios e relê o inventário SQLite de hosts para cada um. A candidata passa ao diagnóstico somente o inventário já capturado pela resposta e mantém intacta a verificação de hosts em bl() usada pelo agendador. A fixture P4 mantém 128 repositórios; no cenário de intake ativo, o host local ignora os primeiros 127 e o último fica elegível, obrigando a medição a percorrer os 128. A regressão compara o diagnóstico com snapshot e a leitura normal, e valida a fixture. Ainda sem resultado de CI/A/B; não alegar ganho até os gates no HEAD exato. A recolha P4.3 real de 24 horas permanece pendente por decisão do proprietário.
+O CI completo [50994543426](https://github.com/croquete1/ApolloOffice/actions/runs/50994543426) passou em Ubuntu e Windows no head exato `51945e65fa4196ea57e1342fbbe39415a606901b`, incluindo Rustfmt, Clippy, testes Rust/Python, sete suites de processo, Chromium, Docker, SSH e P4 A/B. O A/B autenticado de loopback, com intake ativo e 128 repositórios de estado, manteve seed e ledger iguais em cada cenário. p50/p95 de `/api/state` (ms):
+
+| Cenário | p50 base → candidata | p95 base → candidata |
+| --- | ---: | ---: |
+| Controlo (14 amostras) | 43,91 → 11,41 | 47,03 → 11,88 |
+| Representativo (14 amostras) | 86,05 → 54,89 | 87,39 → 56,49 |
+| Fila densa (10 amostras) | 179,82 → 148,63 | 184,50 → 151,01 |
+
+O snapshot reduz a repetição da leitura e descodificação do inventário de hosts no diagnóstico ocioso, sem alterar a elegibilidade: o scheduling continua a ler hosts atuais. RSS variou entre execuções; a carga densa observou máximo de 133 940 KiB na base e 134 788 KiB na candidata, sem evidência de redução de memória. Medição sintética, não prova latência de produção. A recolha P4.3 real de 24 horas permanece pendente por decisão do proprietário.
 
 **P4.9 — libertar telemetria de hosts e reduzir cópias em /api/state (PR #678; CI/A/B validados; sem ganho robusto)**
 
