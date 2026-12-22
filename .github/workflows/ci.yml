@@ -204,6 +204,7 @@ jobs:
         env:
           PERF_INCREMENTAL: ${{ contains(github.event.pull_request.title, '[perf-incremental]') }}
           PERF_WEBSOCKET: ${{ contains(github.event.pull_request.title, '[perf-websocket]') }}
+          PERF_P411_READINESS: ${{ contains(github.event.pull_request.title, '[perf-p411]') }}
           PERF_BASE_SHA: ${{ github.event.pull_request.base.sha }}
           PERF_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
