@@ -2357,62 +2357,119 @@ async fn checks(a: &Ax) -> Value {
     })
 }
 
-fn cfg(a: &Ax) -> Value {
-    let rs: Vec<Value> =
-        a.db.all("select * from rp order by full", pa![])
-            .into_iter()
-            .map(|mut r| {
-                let f = r["full"].as_str().unwrap_or("").to_string();
-                r["st"] = rst(a, &f);
-                r
-            })
-            .collect();
-    let hosts: Vec<Value> =
-        a.db.all("select * from hs order by id='local' desc, id", pa![])
-            .into_iter()
-            .map(|mut host| {
-                let id = host["id"].as_str().unwrap_or("").to_string();
-                let setup_uncertain = a.host_setup_uncertain.lock().unwrap().contains(&id);
-                let setup_active = a.host_setup.lock().unwrap().contains(&id) && !setup_uncertain;
-                host["setup_pending"] = json!(
-                    !setup_active
-                        && !setup_uncertain
-                        && !matches!(
-                            a.db.try_n(
-                                "select exists(select 1 from kv where k=?)",
-                                pa![host_setup_key(&id)],
-                            ),
-                            Ok(0)
-                        )
-                );
-                host["setup_uncertain"] = json!(setup_uncertain);
-                host
-            })
-            .collect();
-    json!({"repos": rs, "hosts": hosts, "set": a.set(), "data": a.dd.display().to_string(), "auto": crate::sys::autostart_on(&a.dd), "prov": crate::prov::status(a), "google": crate::goog::linked(a)["email"], "upd": crate::upd::info(a), "asset": crate::upd::asset(), "api": {"on": a.db.kg("api")["h"].is_string(), "t0": a.db.kg("api")["t0"], "last": a.db.kg("api")["last"], "port": a.port}, "hook": {"on": a.db.kg("hook")["h"].is_string(), "t0": a.db.kg("hook")["t0"]}})
+fn try_cfg(a: &Ax) -> rusqlite::Result<Value> {
+    let mut rs = a.db.try_all("select * from rp order by full", pa![])?;
+    for r in &mut rs {
+        let repo = r["full"]
+            .as_str()
+            .ok_or(rusqlite::Error::InvalidQuery)?
+            .to_string();
+        r["st"] = try_rst(a, &repo)?;
+    }
+    let mut hosts = a.db.try_all("select * from hs order by id='local' desc, id", pa![])?;
+    for host in &mut hosts {
+        let id = host["id"]
+            .as_str()
+            .ok_or(rusqlite::Error::InvalidQuery)?
+            .to_string();
+        let setup_uncertain = a.host_setup_uncertain.lock().unwrap().contains(&id);
+        let setup_active = a.host_setup.lock().unwrap().contains(&id) && !setup_uncertain;
+        let setup_pending = !setup_active
+            && !setup_uncertain
+            && a.db
+                .try_n(
+                    "select exists(select 1 from kv where k=?)",
+                    pa![host_setup_key(&id)],
+                )?
+                != 0;
+        host["setup_pending"] = json!(setup_pending);
+        host["setup_uncertain"] = json!(setup_uncertain);
+    }
+    let api = a.db.try_kg_strict("api")?.unwrap_or(Value::Null);
+    let hook = a.db.try_kg_strict("hook")?.unwrap_or(Value::Null);
+    Ok(json!({
+        "repos": rs,
+        "hosts": hosts,
+        "set": a.set(),
+        "data": a.dd.display().to_string(),
+        "auto": crate::sys::autostart_on(&a.dd),
+        "prov": crate::prov::status(a),
+        "google": crate::goog::linked(a)["email"],
+        "upd": crate::upd::info(a),
+        "asset": crate::upd::asset(),
+        "api": {"on": api["h"].is_string(), "t0": api["t0"], "last": api["last"], "port": a.port},
+        "hook": {"on": hook["h"].is_string(), "t0": hook["t0"]}
+    }))
 }
 
-fn rst(a: &Ax, r: &str) -> Value {
+fn try_rst(a: &Ax, r: &str) -> rusqlite::Result<Value> {
     let t = now() - 14 * 86_400_000;
-    let o = a.db.one("select sum(p.st='merged') mg, sum(p.st='open') op, sum(p.st='open' and p.t0<?) old from prs p where p.repo=? and p.t0>?", pa![now() - 7 * 86_400_000, r.to_string(), now() - 90 * 86_400_000]).unwrap_or(json!({}));
-    let m14 = a.db.n("select count(*) from prs where repo=? and st='merged' and merged>strftime('%Y-%m-%dT%H:%M:%SZ','now','-14 days')", pa![r.to_string()]);
-    let is = a.db.n(
+    let summary = a
+        .db
+        .try_all(
+            "select sum(p.st='merged') mg, sum(p.st='open') op, sum(p.st='open' and p.t0<?) old from prs p where p.repo=? and p.t0>?",
+            pa![now() - 7 * 86_400_000, r.to_string(), now() - 90 * 86_400_000],
+        )?
+        .into_iter()
+        .next()
+        .ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+    let m14 = a.db.try_n(
+        "select count(*) from prs where repo=? and st='merged' and merged>strftime('%Y-%m-%dT%H:%M:%SZ','now','-14 days')",
+        pa![r.to_string()],
+    )?;
+    let is = a.db.try_n(
         "select count(*) from jobs where repo=? and num>0 and kind='fix' and t0>?",
         pa![r.to_string(), t],
-    );
-    let ik = a.db.n("select count(*) from jobs j join prs p on p.repo=j.repo and p.num=j.pr where j.repo=? and j.num>0 and j.kind='fix' and j.t0>?", pa![r.to_string(), t]);
-    let q = a.db.n(
+    )?;
+    let ik = a.db.try_n(
+        "select count(*) from jobs j join prs p on p.repo=j.repo and p.num=j.pr where j.repo=? and j.num>0 and j.kind='fix' and j.t0>?",
+        pa![r.to_string(), t],
+    )?;
+    let q = a.db.try_n(
         "select count(*) from jobs where repo=? and st in ('vet','ready')",
         pa![r.to_string()],
-    );
-    let usd =
-        a.db.one(
+    )?;
+    let cost_row = a
+        .db
+        .try_all(
             "select sum(usd) u from cost where repo=? and t>?",
             pa![r.to_string(), t],
-        )
-        .map(|x| x["u"].as_f64().unwrap_or(0.0))
-        .unwrap_or(0.0);
-    json!({"m14": m14, "op": o["op"], "old": o["old"], "is": is, "ik": ik, "q": q, "usd": usd, "hy": crate::pipe::hy(a, r), "iv": crate::wk::ivl(a, r) / 60_000, "red": crate::pipe::ci_storage_pending(a, r) || !a.db.kg(&format!("cired:{r}")).is_null(), "hunt_health": crate::hunt_health::status(a, r)})
+        )?
+        .into_iter()
+        .next()
+        .ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+    let usd = match cost_row["u"].as_f64() {
+        Some(value) => value,
+        None if cost_row["u"].is_null() => 0.0,
+        None => return Err(rusqlite::Error::InvalidQuery),
+    };
+    let ci_storage = a.db.try_kg_strict(&format!("cired:{r}"))?.is_some();
+    Ok(json!({
+        "m14":m14,
+        "op":summary["op"],
+        "old":summary["old"],
+        "is":is,
+        "ik":ik,
+        "q":q,
+        "usd":usd,
+        "hy":crate::pipe::hy(a,r),
+        "iv":crate::wk::ivl(a,r)/60_000,
+        "red":crate::pipe::ci_storage_pending(a,r)||ci_storage,
+        "hunt_health":crate::hunt_health::status(a,r)
+    }))
+}
+
+fn cfg_response(a: &Ax) -> Response<Body> {
+    match try_cfg(a) {
+        Ok(value) => js(value),
+        Err(error) => {
+            eprintln!("configuration read failed: {error}");
+            er(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "configuration is temporarily unavailable",
+            )
+        }
+    }
 }
 
 const COST_STATS_SQL: &str = "select c.repo, c.w, c.md, count(distinct c.job) jobs, count(distinct case when j.pr is not null then c.job end) prs, count(distinct case when p.st='merged' then c.job end) mg, count(distinct case when p.st='closed' then c.job end) cl, sum(c.usd) usd, max(c.sub) sub from cost c join jobs j on j.id=c.job left join prs p on p.repo=j.repo and p.num=j.pr where c.job is not null and c.t>=? group by 1,2,3 order by 1,2,4 desc";
@@ -3998,7 +4055,7 @@ async fn api(a: &Ax, m: &Method, p: &str, q: &str, b: Value) -> Response<Body> {
                 }
             }
         }
-        ("GET", "/api/cfg") => js(cfg(a)),
+        ("GET", "/api/cfg") => cfg_response(a),
         ("GET", "/api/check") => js(checks(a).await),
         ("GET", "/api/queue") => match crate::pipe::queue_explain(a, 50) {
             Ok(value) => js(value),
@@ -7211,6 +7268,30 @@ mod t {
         assert_eq!(request(json!(true)).await.status(), StatusCode::OK);
         assert!(a.lv.lock().unwrap().o.man);
         assert_eq!(a.db.kg("man"), json!(true));
+    }
+
+    #[tokio::test]
+    async fn cfg_endpoint_returns_503_when_repository_metrics_read_fails() {
+        let db = crate::db::Db::mem();
+        db.0
+            .lock()
+            .unwrap()
+            .execute("insert into rp(full) values('o/r')", [])
+            .unwrap();
+        db.0.lock().unwrap().execute_batch("drop table prs").unwrap();
+        let a = std::sync::Arc::new(crate::app::App::new(
+            db,
+            std::env::temp_dir(),
+            47308,
+            "apollo-office".into(),
+        ));
+
+        assert_eq!(
+            api(&a, &Method::GET, "/api/cfg", "", Value::Null)
+                .await
+                .status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
     }
 
     #[tokio::test]
