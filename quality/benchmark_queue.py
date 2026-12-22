@@ -194,9 +194,15 @@ def request_json(port, path, payload, timeout=30):
                 validate_response_framing(response)
                 raw = response.read(MAX_BODY + 1)
                 check()
-                if response.status != 200 or len(raw) > MAX_BODY:
-                    raise RuntimeError(f"{path}: fixture setup request failed ({response.status})")
-        return loads(raw)
+                if len(raw) > MAX_BODY:
+                    raise RuntimeError(f"{path}: fixture setup response exceeded its bound")
+                result = loads(raw)
+                if response.status != 200:
+                    detail = result.get("error", "") if isinstance(result, dict) else ""
+                    raise RuntimeError(
+                        f"{path}: fixture setup request failed ({response.status}): {detail}"
+                    )
+        return result
     finally:
         connection.close()
 
@@ -668,7 +674,10 @@ def configure_runtime_ready_hosts(port, count):
             "ln": 1, "ci": 1, "gb": 5, "on": True, "cpu": 0, "trust": "any",
         })
         if response.get("ok") is not True:
-            raise RuntimeError("fixture host setup did not confirm runtime readiness")
+            detail = response.get("m")
+            raise RuntimeError(
+                f"fixture host setup did not confirm runtime readiness: {detail}"
+            )
 
 
 def clear_fixture_durable_readiness(root, count):
