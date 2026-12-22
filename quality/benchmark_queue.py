@@ -206,10 +206,12 @@ def seed(db, jobs, history, cost_rows, repos, day, at, *, admission_history=Fals
     db.execute("insert into ses(id,exp) values(?,?)", (TOKEN, at + 3_600_000))
     db.execute("insert into kv(k,v) values('hold',?) on conflict(k) do update set v=excluded.v",
                (json.dumps(expected_worker_holds(active_intake=active_intake)),))
-    db.execute(
-        "update hs set on_=case when id='local' then ? else 0 end",
-        (int(active_intake),),
-    )
+    db.execute("update hs set on_=0")
+    if active_intake:
+        db.execute(
+            "insert into hs(id,on_) values('local',1) "
+            "on conflict(id) do update set on_=excluded.on_"
+        )
     host_setup = expected_host_setup()
     db.executemany("insert into hs(id,on_) values(?,0)",
                    ((host,) for host, _ in host_setup))
