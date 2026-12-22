@@ -24,8 +24,8 @@ test("diagnostic UI scripts parse and expose authenticated error history", () =>
 });
 
 test("state diagnostics batch repository observations", () => {
-  const backlog = web.slice(web.indexOf("fn try_issue_backlog("), web.indexOf("fn pr_steward_state("));
-  const steward = web.slice(web.indexOf("fn pr_steward_state("), web.indexOf("const WORK_CLASS_SQL"));
+  const backlog = web.slice(web.indexOf("fn try_issue_backlog("), web.indexOf("fn try_pr_steward_state("));
+  const steward = web.slice(web.indexOf("fn try_pr_steward_state("), web.indexOf("const WORK_CLASS_SQL"));
   const blocked = health.slice(health.indexOf("pub(crate) fn try_blocked_repos("), health.indexOf("pub fn fail("));
   assert.match(web, /fn try_batch_kv_json\(/);
   assert.match(web, /select k,v from kv where k in \(select value from json_each\(\?\)\)/);

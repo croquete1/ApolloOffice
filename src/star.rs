@@ -55,15 +55,25 @@ pub async fn check(a: &Ax) {
     a.db.ks("star", &state);
 }
 
-pub fn show(a: &Ax) -> bool {
-    let s = a.db.kg("star");
-    s["pub"].as_bool() == Some(true)
+pub(crate) fn try_show(a: &Ax) -> rusqlite::Result<bool> {
+    let s = a.db.try_kg("star")?.unwrap_or(Value::Null);
+    let later = match a.db.try_kg("star_later")? {
+        None => 0,
+        Some(value) => value.as_i64().ok_or(rusqlite::Error::InvalidQuery)?,
+    };
+    let merged = a.db.try_n("select count(*) from prs where st='merged'", pa![])? > 0;
+
+    Ok(s["pub"].as_bool() == Some(true)
         && s["has"].as_bool() == Some(false)
         && s["repo"]
             .as_str()
             .is_some_and(|name| name.eq_ignore_ascii_case(&repo()))
-        && a.db.kg("star_later").as_i64().unwrap_or(0) < now()
-        && a.db.n("select count(*) from prs where st='merged'", pa![]) > 0
+        && later < now()
+        && merged)
+}
+
+pub fn show(a: &Ax) -> bool {
+    try_show(a).unwrap_or(false)
 }
 
 pub async fn star(a: &Ax) -> Result<(), String> {
@@ -95,6 +105,20 @@ pub fn spawn(a: Ax) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn strict_show_propagates_sqlite_read_failures() {
+        let db = crate::db::Db::mem();
+        let app = crate::app::App::new(
+            db.clone(),
+            std::env::temp_dir(),
+            1,
+            "x".into(),
+        );
+        db.0.lock().unwrap().execute_batch("drop table kv").unwrap();
+
+        assert!(try_show(&app).is_err());
+    }
 
     #[test]
     fn only_a_complete_matching_observation_can_prompt() {

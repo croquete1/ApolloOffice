@@ -1202,7 +1202,7 @@ fn try_issue_backlog(a: &Ax) -> rusqlite::Result<(Vec<Value>, Vec<Value>)> {
     Ok((rows, summary))
 }
 
-fn pr_steward_state(a: &Ax) -> Value {
+fn try_pr_steward_state(a: &Ax) -> rusqlite::Result<Value> {
     const PREVIEW_LIMIT: usize = 40;
     let mut summaries = Vec::new();
     let mut prs: Vec<(i64, String, Value)> = Vec::with_capacity(PREVIEW_LIMIT);
@@ -1234,10 +1234,11 @@ fn pr_steward_state(a: &Ax) -> Value {
 
         for row in rows {
             let (repo, raw_report, raw_error) = row?;
-            let mut report = raw_report
-                .as_deref()
-                .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
-                .unwrap_or(Value::Null);
+            let mut report = match raw_report {
+                Some(raw) => serde_json::from_str::<Value>(&raw)
+                    .map_err(|_| rusqlite::Error::InvalidQuery)?,
+                None => Value::Null,
+            };
             let summary = report.get("summary").cloned().unwrap_or(Value::Null);
             let report_prs = report
                 .get_mut("prs")
@@ -1252,10 +1253,11 @@ fn pr_steward_state(a: &Ax) -> Value {
                 crate::steward::state_counts(&report_prs)
             };
             let at = report.get("at").cloned().unwrap_or(Value::Null);
-            let error = raw_error
-                .as_deref()
-                .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
-                .unwrap_or(Value::Null);
+            let error = match raw_error {
+                Some(raw) => serde_json::from_str::<Value>(&raw)
+                    .map_err(|_| rusqlite::Error::InvalidQuery)?,
+                None => Value::Null,
+            };
 
             total += report_total;
             review_requested += summary["review_requested"].as_i64().unwrap_or(0);
@@ -1301,38 +1303,7 @@ fn pr_steward_state(a: &Ax) -> Value {
         Ok(())
     })();
 
-    if let Err(error) = read_result {
-        eprintln!("steward state unavailable: {error}");
-        summaries.clear();
-        prs.clear();
-        total = 0;
-        review_requested = 0;
-        ci_failed = 0;
-        draft = 0;
-        overlap = 0;
-        blocked = 0;
-        final_check = 0;
-        states = crate::steward::state_counts(&[]);
-        summaries =
-            a.db.all("select full from rp where on_=1 order by full", pa![])
-                .into_iter()
-                .map(|row| {
-                    json!({
-                        "repo": row["full"],
-                        "at": null,
-                        "total": 0,
-                        "review_requested": 0,
-                        "ci_failed": 0,
-                        "draft": 0,
-                        "overlap": 0,
-                        "blocked": 0,
-                        "final_check": 0,
-                        "states": crate::steward::state_counts(&[]),
-                        "error": null,
-                    })
-                })
-                .collect();
-    }
+    read_result?;
 
     let prs: Vec<Value> = prs
         .into_iter()
@@ -1348,7 +1319,7 @@ fn pr_steward_state(a: &Ax) -> Value {
             })
         })
         .collect();
-    json!({
+    Ok(json!({
         "total": total,
         "review_requested": review_requested,
         "ci_failed": ci_failed,
@@ -1359,7 +1330,7 @@ fn pr_steward_state(a: &Ax) -> Value {
         "states": states,
         "repos": summaries,
         "prs": prs,
-    })
+    }))
 }
 const WORK_CLASS_SQL: &str = r#"case
   when kind='hunt' then 'discovered_bug'
@@ -2196,7 +2167,7 @@ fn try_state(a: &Ax) -> rusqlite::Result<Value> {
         .as_array()
         .is_some_and(|hosts| !hosts.is_empty() && hosts.iter().all(|h| h["effective_lanes"] == 0));
     let queue_summary = if waiting > 0 && !paused {
-        crate::pipe::queue_summary(a).ok()
+        Some(crate::pipe::queue_summary(a)?)
     } else {
         None
     };
@@ -2262,7 +2233,7 @@ fn try_state(a: &Ax) -> rusqlite::Result<Value> {
     let q = a.db.try_all(&format!("select id,repo,num,kind,title,url,st,why,pr,t0,t1,{WORK_CLASS_SQL} work_class,json_extract(d,'$.h') h,json_extract(d,'$.staged_red.stage') red_stage,json_extract(d,'$.staged_red.test_commit') red_commit,json_extract(d,'$.staged_green.commit') green_commit from jobs where st not in ('done','drop') order by st in ('hunt','repro','fix','ci','review','gate','submit') desc, st='approve' desc, st='vet', id limit 60"), pa![])?;
     let dn = a.db.try_all(&format!("select id,repo,num,kind,title,url,st,why,pr,t1,{WORK_CLASS_SQL} work_class from jobs where st in ('done','drop') order by t1 desc limit 25"), pa![])?;
     let (issue_backlog, issue_summary) = try_issue_backlog(a)?;
-    let pr_steward = pr_steward_state(a);
+    let pr_steward = try_pr_steward_state(a)?;
     let mut pr_counts = json!({"open": 0, "merged": 0, "closed": 0});
     for row in
         a.db.try_all("select st,count(*) n from prs group by st", pa![])?
@@ -2321,7 +2292,7 @@ fn try_state(a: &Ax) -> rusqlite::Result<Value> {
         "me": a.db.try_kg("name")?.unwrap_or(Value::Null),
         "o": o, "w": wv, "fl": fl, "ln": ln, "cil": cil, "hst": hst,
         "delivery": try_delivery_counts(&a.db)?,
-        "ops": {"waiting": waiting, "blocked_hunts": blocked_hunts, "paused": paused, "resources": resources, "queue_diagnostics": queue_summary.as_ref().map(|q| json!({"unassigned_total":q["unassigned_total"],"eligible_total":q["eligible_total"],"blocked_counts":q["blocked_counts"],"job_age_known":q["job_age_known"],"oldest_unassigned_job_age_ms":q["oldest_unassigned_job_age_ms"]})), "watcher_outbox": a.db.watcher_outbox_counts().ok(), "gh_cli": crate::sh::gh_observation()},
+        "ops": {"waiting": waiting, "blocked_hunts": blocked_hunts, "paused": paused, "resources": resources, "queue_diagnostics": queue_summary.as_ref().map(|q| json!({"unassigned_total":q["unassigned_total"],"eligible_total":q["eligible_total"],"blocked_counts":q["blocked_counts"],"job_age_known":q["job_age_known"],"oldest_unassigned_job_age_ms":q["oldest_unassigned_job_age_ms"]})), "watcher_outbox": a.db.watcher_outbox_counts()?, "gh_cli": crate::sh::gh_observation()},
         "diag": {"hosts": hosts_diag, "hunt_off": hunt_off, "iss_off": iss_off, "hunt_enabled": hunt_enabled},
         "hs": hs,
         "rp": a.db.try_all("select full repo,on_ from rp order by full", pa![])?,
@@ -2342,7 +2313,7 @@ fn try_state(a: &Ax) -> rusqlite::Result<Value> {
         "tdd": crate::pipe::staged_ui_config(a),
         "lm": if now() - lm["t"].as_i64().unwrap_or(0) < 180_000 { lm } else { Value::Null },
         "nr": a.db.try_n("select count(*) from rp", pa![])?,
-        "star": crate::star::show(a),
+        "star": crate::star::try_show(a)?,
     }))
 }
 
@@ -5983,7 +5954,7 @@ mod t {
             "x".into(),
         ));
 
-        let state = pr_steward_state(&a);
+        let state = try_pr_steward_state(&a).unwrap();
         assert_eq!(state["total"], 114);
         assert_eq!(state["blocked"], 110);
         assert_eq!(state["states"]["draft"], 5);
@@ -6111,7 +6082,7 @@ mod t {
             expected.sort_by_key(|pr| pr["priority"].as_i64().unwrap_or(9));
             expected.truncate(40);
 
-            let state = pr_steward_state(&a);
+            let state = try_pr_steward_state(&a).unwrap();
             assert_eq!(state["prs"], json!(expected));
             assert_eq!(state["total"], 2 * n);
             assert_eq!(state["blocked"], 2 * n);
