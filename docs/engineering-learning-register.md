@@ -1,8 +1,12 @@
 # Registo de aprendizagem de engenharia
 
-**P4.7 — limitar estados OAuth Google pendentes (PR #675; CI validado)**
+**P4.8 — snapshot de capacidade por lote no /api/state (PR #676)**
 
-Um mapa de tentativas OAuth com TTL continua sem limite de memória quando o endpoint pode iniciar tentativas repetidas. Remover expiradas em cada inserção não basta: limitar a 128, limpar primeiro e expulsar a expiração mais antiga mantém o crescimento finito. No callback, comparar com `<= now` rejeita a expiração exata. Regressões exercitam teto cheio, expulsão ordenada e limpeza sem expulsão de entradas válidas. O CI [50958837806](https://github.com/croquete1/ApolloOffice/actions/runs/50958837806) passou em Ubuntu e Windows no HEAD `fdbdc41ac785f90395292931d5e81dd1f9e605ba`. Um fluxo antigo pode ter de recomeçar sob pressão; identidade, sessão e validade dos códigos não mudam.
+A capacidade diagnóstica estava a reler a lista completa de hosts e a confiança para cada repositório. Reutilizar o inventário de hosts e obter os níveis de confiança numa consulta JSON1 remove trabalho repetido do snapshot. O helper mantém os mesmos gates por host e repositório; a admissão continua no caminho `bl()`. A regressão compara os dois caminhos com trust misto, setup pendente e hold CI. Medir a latência p50/p95 e conferir os fingerprints no A/B incremental antes de afirmar melhoria. O CI e a medição autenticada em loopback estão pendentes; P4.3 real continua pendente por decisão do proprietário.
+
+**P4.7 — limitar estados OAuth Google pendentes (PR #675; validada)**
+
+A PR #675 limita a 128 os estados OAuth Google em memória, limpa estados expirados e expulsa a expiração mais antiga no teto. Regressões cobrem o limite, expulsão e expiração exata. CI final [50960411105](https://github.com/croquete1/ApolloOffice/actions/runs/50960411105) passou em Ubuntu e Windows; a CI pós-merge [50962128491](https://github.com/croquete1/ApolloOffice/actions/runs/50962128491) também passou na main `ceb8c3480c1030b7c822ca1df4110b9da5cbd0cb`. Um fluxo antigo pode ter de recomeçar sob pressão. A recolha P4.3 real de 24 horas continua pendente por decisão do proprietário.
 
 **P4.6 — lote SQLite e cooldown de tentativa no diagnóstico de /api/state**
 
