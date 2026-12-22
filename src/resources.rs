@@ -164,10 +164,7 @@ pub(crate) struct HostCapacitySnapshot {
 
 impl HostCapacitySnapshot {
     pub(crate) fn effective_lanes(&self, host: &str) -> i64 {
-        self.effective_lanes_by_host
-            .get(host)
-            .copied()
-            .unwrap_or(0)
+        self.effective_lanes_by_host.get(host).copied().unwrap_or(0)
     }
 }
 
@@ -189,8 +186,7 @@ pub(crate) fn status_with_hosts_and_capacity_snapshot(
     let active = a.act.lock().unwrap().clone();
     let ci_active = a.sem.lock().unwrap().clone();
     let at = crate::db::now();
-    let mut effective_lanes_by_host =
-        std::collections::HashMap::with_capacity(hosts.len());
+    let mut effective_lanes_by_host = std::collections::HashMap::with_capacity(hosts.len());
     let host_status = hosts
         .iter()
         .map(|h| {
