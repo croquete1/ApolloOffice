@@ -8522,7 +8522,7 @@ mod ci_hold_memory_tests {
             flush_ci_failures(&app, &connection, "o/r").unwrap();
         }
 
-        assert_eq!(ci_markers(&app, "o/r", "").unwrap(), vec![marker]);
+        assert_eq!(app.db.try_kg("cired:o/r").unwrap(), Some(marker));
         assert!(!journal.exists());
         std::fs::remove_dir_all(directory).unwrap();
     }
