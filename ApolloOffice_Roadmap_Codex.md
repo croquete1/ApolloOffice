@@ -1,5 +1,11 @@
 # Apollo Office — Roadmap de continuidade e handoff para Codex
 
+
+**P4.11 — snapshot SQLite para readiness Docker em /api/state (PR #680; CI/A/B validados)**
+
+O estado Docker pronto/a preparar passa a ser comparado com o mesmo inventário SQLite capturado pelo endpoint, eliminando consultas individuais por host e uma janela de estado contraditório. Sucesso e remoção de “a preparar” ocorrem na mesma transição; o cleanup do sucesso não apaga uma preparação posterior. Testes cobrem readiness vazio e inventário alterado/removido.
+
+CI [51005351857](https://github.com/croquete1/ApolloOffice/actions/runs/51005351857) passou em Ubuntu/Windows no head `6de485b55db1e7692dd413d348e77fa4797df17a`. A/B autenticado com duas rondas e fingerprints iguais: `/api/state` p50/p95 (ms) controlo 14,04/14,68→14,14/14,81; representativo 76,76/78,67→79,86/92,93; denso 193,00/195,78→189,18/195,87. A fixture não mede readiness Docker runtime; os dados não demonstram ganho global robusto nem latência de produção. P4.3 real de 24 h permanece pendente por decisão do proprietário.
 **P4.10 — inventário de hosts em lote no diagnóstico ocioso de /api/state (PR #679; validada)**
 
 A PR #679 reutiliza o snapshot de hosts da resposta apenas para Scout/Hunter ociosos; scheduling mantém a leitura atual. CI completo [50994543426](https://github.com/croquete1/ApolloOffice/actions/runs/50994543426) passou no head exato `51945e65fa4196ea57e1342fbbe39415a606901b`. A/B autenticado com intake ativo e 128 repositórios, duas rondas, fingerprints de seed/ledger iguais. p50/p95 de `/api/state` (ms): controlo 43,91/47,03 → 11,41/11,88; representativo 86,05/87,39 → 54,89/56,49; denso 179,82/184,50 → 148,63/151,01. RSS não teve redução uniforme. Resultado sintético de loopback, não prova de produção. A recolha P4.3 real de 24 h continua pendente por decisão do proprietário.

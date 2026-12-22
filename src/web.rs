@@ -2000,8 +2000,7 @@ fn state(a: &Ax) -> Value {
     // Diagnostics: a host may be ready or still running `ensure`; a repository
     // may have hunting or issue intake switched off. These were previously
     // invisible, leaving the office looking idle for no stated reason.
-    let (ens_ids, ing_ids) = crate::pipe::ensure_state(a);
-    let (host_rows, hst, o) = {
+    let (host_rows, host_ens, host_ing, hst, o) = {
         let _transition = a.update_transition.lock().unwrap();
         let host_rows = a.db.all(
             "select hs.*,
@@ -2010,14 +2009,17 @@ fn state(a: &Ax) -> Value {
              from hs order by id='local' desc, id",
             pa![],
         );
+        let host_ens = a.host_ens.lock().unwrap().clone();
+        let host_ing = a.host_ing.lock().unwrap().clone();
         let (hst, o) = {
             let live = a.lv.lock().unwrap();
             (json!(live.hst), json!(live.o))
         };
-        (host_rows, hst, o)
+        (host_rows, host_ens, host_ing, hst, o)
     };
     let paused = o["man"] == true || o["pause"].as_str().is_some_and(|reason| !reason.is_empty());
     let host_inventory: Vec<crate::sh::Ho> = host_rows.iter().map(crate::sh::Ho::of).collect();
+    let (ens_ids, ing_ids) = crate::pipe::ensure_state(&host_inventory, &host_ens, &host_ing);
     let hs: Vec<Value> = host_rows
         .iter()
         .map(|host| json!({"id":host["id"],"ln":host["ln"],"dk":host["dk"],"on_":host["on_"]}))

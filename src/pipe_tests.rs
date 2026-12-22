@@ -5185,6 +5185,10 @@ open(os.path.join(d, "finished"), "w").write("0")
             "apollo-office".into(),
         ));
         let expected = crate::sh::ho(&a, "docker").unwrap();
+        a.host_ing
+            .lock()
+            .unwrap()
+            .insert(expected.id.clone(), expected.clone());
 
         a.db.0.lock().unwrap().execute_batch(
             "create trigger ignore_docker_readiness before insert on kv when new.k='up:docker'
@@ -5206,7 +5210,57 @@ open(os.path.join(d, "finished"), "w").write("0")
 
         assert!(record_docker_host_ensured(&a, &expected));
         assert!(docker_host_ensured(&a, &expected));
+        assert!(!a.host_ing.lock().unwrap().contains_key(&expected.id));
         assert_eq!(a.db.try_kg("up:docker").unwrap(), Some(json!(true)));
+    }
+
+    #[test]
+    fn readiness_snapshot_ignores_changed_and_removed_hosts() {
+        let (empty_ens, empty_ing) = ensure_state(
+            &[],
+            &std::collections::HashMap::new(),
+            &std::collections::HashMap::new(),
+        );
+        assert!(empty_ens.is_empty());
+        assert!(empty_ing.is_empty());
+
+        let db = crate::db::Db::mem();
+        db.run(
+            "insert into hs(id,ssh,ln,dk,on_) values('docker','',1,1,1),('worker','old@example',1,1,1)",
+            pa![],
+        );
+        let a = std::sync::Arc::new(crate::app::App::new(
+            db,
+            std::env::temp_dir(),
+            1,
+            "apollo-office".into(),
+        ));
+        let docker = crate::sh::ho(&a, "docker").unwrap();
+        let old_worker = crate::sh::ho(&a, "worker").unwrap();
+        let mut removed = docker.clone();
+        removed.id = "removed".into();
+        a.host_ens.lock().unwrap().extend([
+            (docker.id.clone(), docker.clone()),
+            (old_worker.id.clone(), old_worker.clone()),
+            (removed.id.clone(), removed.clone()),
+        ]);
+        a.host_ing.lock().unwrap().extend([
+            (docker.id.clone(), docker.clone()),
+            (old_worker.id.clone(), old_worker),
+            (removed.id.clone(), removed),
+        ]);
+        a.db.run(
+            "update hs set ssh='new@example' where id='worker'",
+            pa![],
+        );
+
+        let host_inventory = crate::sh::try_hosts(&a).unwrap();
+        let ens = a.host_ens.lock().unwrap().clone();
+        let ing = a.host_ing.lock().unwrap().clone();
+        let (ens_ids, ing_ids) = ensure_state(&host_inventory, &ens, &ing);
+        let expected = std::collections::HashSet::from(["docker".to_string()]);
+        assert_eq!(ens_ids, expected);
+        assert_eq!(ing_ids, expected);
     }
 
     #[test]

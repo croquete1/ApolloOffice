@@ -1,5 +1,11 @@
 # Registo de aprendizagem de engenharia
 
+
+**P4.11 — readiness de hosts no snapshot do /api/state (PR #680; CI/A/B validados; sem ganho robusto)**
+
+Capturar SQLite e mapas de memória sob a mesma transição evita filtrar readiness contra configurações diferentes e remove uma consulta por host. A publicação de sucesso agora limpa “a preparar” na transição; cleanup tardio não pode apagar um ciclo posterior. O caminho sem hosts em readiness retorna cedo, sem construir índice.
+
+CI completo [51005351857](https://github.com/croquete1/ApolloOffice/actions/runs/51005351857) passou em Ubuntu/Windows no head de código `6de485b55db1e7692dd413d348e77fa4797df17a`. A/B autenticado com duas rondas e seed/ledger iguais: p50/p95 `/api/state` foi 14,04/14,68→14,14/14,81 ms (controlo), 76,76/78,67→79,86/92,93 (representativo) e 193,00/195,78→189,18/195,87 (denso). A fixture não semeia mapas runtime de readiness, então não mede diretamente a leitura por host removida. A latência global não mostrou ganho robusto; não alegar causalidade ou produção. RSS variável. P4.3 real de 24 h continua pendente por decisão do proprietário.
 **P4.10 — separar snapshot do diagnóstico da capacidade autoritativa (PR #679; CI/A/B validados)**
 
 O CI [50994543426](https://github.com/croquete1/ApolloOffice/actions/runs/50994543426) passou em Ubuntu e Windows no head exato `51945e65fa4196ea57e1342fbbe39415a606901b`. O A/B autenticado em loopback foi repetido duas vezes por lado; os fingerprints de seed e ledger coincidiram por cenário. A fixture manteve intake ativo e 128 repositórios de estado, ignorando os primeiros 127 no host local para obrigar a varredura completa. p50/p95 de `/api/state` (ms): controlo 43,91/47,03 → 11,41/11,88 (14 amostras); representativo 86,05/87,39 → 54,89/56,49 (14); denso 179,82/184,50 → 148,63/151,01 (10).
