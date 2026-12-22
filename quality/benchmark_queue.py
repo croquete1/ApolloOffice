@@ -98,10 +98,9 @@ def semantic_queue(path, payload, expected, *, active_intake=False):
         if active_intake:
             workers = payload.get("w")
             scout = workers.get("scout") if isinstance(workers, dict) else None
-            if (not isinstance(scout, dict)
-                    or scout.get("idle_reason")
-                    != "Sem tarefa atribuída; entrada de trabalho disponível para avaliação"):
-                raise ValueError("state did not exercise active Scout intake")
+            reason = scout.get("idle_reason") if isinstance(scout, dict) else None
+            if reason != "Sem tarefa atribuída; entrada de trabalho disponível para avaliação":
+                raise ValueError(f"state did not exercise active Scout intake: {reason!r}")
         queue = ops["queue_diagnostics"]
         hosts = payload.get("diag", {}).get("hosts")
         local_hosts = [host for host in hosts if isinstance(host, dict)
@@ -209,8 +208,8 @@ def seed(db, jobs, history, cost_rows, repos, day, at, *, admission_history=Fals
     db.execute("update hs set on_=0")
     if active_intake:
         db.execute(
-            "insert into hs(id,on_) values('local',1) "
-            "on conflict(id) do update set on_=excluded.on_"
+            "insert into hs(id,ln,on_) values('local',1,1) "
+            "on conflict(id) do update set ln=excluded.ln,on_=excluded.on_"
         )
     host_setup = expected_host_setup()
     db.executemany("insert into hs(id,on_) values(?,0)",
