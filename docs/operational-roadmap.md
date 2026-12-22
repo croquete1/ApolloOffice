@@ -1547,3 +1547,10 @@ Matriz de lacunas sobre a main `f4e5fad` (manutenção já integrada em #534–#
 - Soak sintética de 120 s, com commit SQLite isolado a cada 10 ms: base/candidata, p95 `/api/state` só 48,05/48,71 ms e com `/api/cost` concorrente 247,68/244,58 ms; p95 de custo 114,27/112,23 ms. A razão de p95 state com custo caiu de 5,15 para 5,02. Commits por processo: 11 358–11 517 e 11 405–11 521.
 - RSS não demonstra redução: mediana início→fim 36 072→51 930 KiB na base e 36 260→52 968 KiB na candidata; inclinação amostrada +10 181 e +8 582 KiB/min, respetivamente. A janela curta e a variação do allocator impedem inferir leak ou estabilidade prolongada.
 - A checklist oficial mantém-se inalterada. A/B adicional para repetir a cauda de `/api/state` e recolha P4.3 real de 24 h continuam pendentes; não alegar ganho global/produção.
+
+
+### Repetição da A/B #686 (22/12/2026; run 51096230427)
+- No HEAD documental `00770e70d4ae720c0bf7f6d7f2d73d6198c6b4e2`, CI integral e A/B passaram. A comparação #686 só altera workflow, ferramentas/fixtures de benchmark e documentação; não altera `src/`. Logo, diferenças base/candidata nesta PR medem ruído de build/runner, não o efeito causal de uma mudança de produção.
+- Na repetição (14 amostras), representativo `/api/state` p50/p95 55,22/56,80→55,74/57,35 ms e `/api/cost` 114,46/118,12→116,14/118,72 ms. A regressão de p95 extremo do primeiro run não se repetiu. No denso, `/api/state` p95 163,03→150,06 ms. A escala absoluta mudou fortemente entre runs, indicando pressão variável do runner.
+- Soak de 120 s: state-only p95 63,37→61,34 ms; state+cost p95 408,76→410,75 ms; cost p95 145,12→146,72 ms. A razão state concorrente subiu 6,45→6,70. RSS mediano 38 696→54 614 KiB na base e 36 136→54 766 KiB na candidata; ambas crescem, e a candidata não mostra redução.
+- A redução mediana anterior de `/api/cost` de 11,1% não se reproduziu. Para atribuir ganhos ou trade-offs, falta comparar source code antes/depois da otimização relevante em runner com amostragem/condições estáveis. P4.3 real de 24 h continua pendente; sem alegação global ou de produção.
