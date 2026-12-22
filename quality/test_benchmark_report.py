@@ -47,7 +47,7 @@ def queue_report(scenario):
                 "cost_wall_ms": stats(48),
                 "state_p95_with_cost_ratio": 1.1,
                 "sqlite_commits": {"min": 3000, "max": 3100},
-                "rss": {"samples": 242, "start_median_kib": 1000,
+                "rss": {"samples": 300, "start_median_kib": 1000,
                         "end_median_kib": 1100, "max_kib": 1200,
                         "peak_max_kib": 1300, "slope_median_kib_per_minute": 50.0},
             }
