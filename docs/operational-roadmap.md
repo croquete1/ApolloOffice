@@ -1,8 +1,12 @@
 # Apollo Office — Roadmap operacional
 
-**P4.7 — limitar estados OAuth Google pendentes (PR #675; CI validado)**
+**P4.8 — agrupar capacidade no diagnóstico de /api/state (PR #676; A/B pendente)**
 
-A PR #675 limita a 128 os estados OAuth Google em memória. Cada início remove estados expirados; ao atingir o teto, expulsa o estado válido com expiração mais antiga. O callback rejeita também a expiração exata. Regressões cobrem o teto, a expulsão e a limpeza antes da inserção. O CI [50958837806](https://github.com/croquete1/ApolloOffice/actions/runs/50958837806) passou em Ubuntu e Windows no HEAD `fdbdc41ac785f90395292931d5e81dd1f9e605ba`. Sob carga acima do teto, um fluxo antigo pode ter de recomeçar. A recolha P4.3 real de 24 horas continua pendente por decisão do proprietário.
+A PR #676 reutiliza um inventário de hosts e agrupa a leitura dos níveis de confiança por repositório para o diagnóstico ocioso do `/api/state`. A política continua a verificar confiança, rede, setup e holds CI por repositório; a admissão continua a usar `bl()` e os seus gates live. A regressão compara capacidade individual e em lote com combinações confiáveis/não confiáveis, setup pendente, hold CI pendente e trust inválido. CI e A/B incremental autenticado em loopback ainda estão pendentes; não há ganho alegado. A recolha P4.3 real de 24 horas continua pendente por decisão do proprietário.
+
+**P4.7 — limitar estados OAuth Google pendentes (PR #675; validada)**
+
+A PR #675 limita a 128 os estados OAuth Google em memória, limpa estados expirados e expulsa a expiração mais antiga no teto. Regressões cobrem o limite, expulsão e expiração exata. CI final [50960411105](https://github.com/croquete1/ApolloOffice/actions/runs/50960411105) passou em Ubuntu e Windows; a CI pós-merge [50962128491](https://github.com/croquete1/ApolloOffice/actions/runs/50962128491) também passou na main `ceb8c3480c1030b7c822ca1df4110b9da5cbd0cb`. Um fluxo antigo pode ter de recomeçar sob pressão. A recolha P4.3 real de 24 horas continua pendente por decisão do proprietário.
 
 **P4.6 — diagnósticos de fila e Scout em lote (validada; sem ganho de latência)**
 
