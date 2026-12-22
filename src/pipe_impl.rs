@@ -9919,14 +9919,15 @@ fn intake_host_allowed(a: &Ax, host: &crate::sh::Ho, repo: &str, tier: &str) -> 
     )? == 0)
 }
 
-pub fn bl(a: &Ax, r: &str) -> rusqlite::Result<i64> {
-    if ci_storage_pending(a, r) {
-        return Ok(0);
-    }
-    let tier = crate::sh::repo_trust(a, r).map_err(|_| rusqlite::Error::InvalidQuery)?;
+fn bl_with_hosts(
+    a: &Ax,
+    repo: &str,
+    tier: &str,
+    hosts: &[crate::sh::Ho],
+) -> rusqlite::Result<i64> {
     let mut lanes = 0_i64;
-    for host in crate::sh::try_hosts(a)? {
-        if !intake_host_allowed(a, &host, r, &tier)? {
+    for host in hosts {
+        if !intake_host_allowed(a, host, repo, tier)? {
             continue;
         }
         let suffix = if host.dk {
@@ -9937,10 +9938,10 @@ pub fn bl(a: &Ax, r: &str) -> rusqlite::Result<i64> {
         // Use the same exact, epoch-bound proof as final admission. Do not
         // clear a hold here: only the prepared checkout can authorize that.
         let connection = a.db.0.lock().unwrap();
-        let rows = ci_marker_rows(&connection, r, &suffix)?;
+        let rows = ci_marker_rows(&connection, repo, &suffix)?;
         let markers = parse_ci_markers(&rows)?;
         if !markers.is_empty()
-            && !crate::gh::with_cached_ci_head(a, r, &rows, |_, head| {
+            && !crate::gh::with_cached_ci_head(a, repo, &rows, |_, head| {
                 markers.iter().all(|marker| ci_marker_superseded(head, marker))
             })
             .unwrap_or(false)
@@ -9956,6 +9957,15 @@ pub fn bl(a: &Ax, r: &str) -> rusqlite::Result<i64> {
             .ok_or(rusqlite::Error::InvalidQuery)?;
     }
     Ok(lanes)
+}
+
+pub fn bl(a: &Ax, r: &str) -> rusqlite::Result<i64> {
+    if ci_storage_pending(a, r) {
+        return Ok(0);
+    }
+    let tier = crate::sh::repo_trust(a, r).map_err(|_| rusqlite::Error::InvalidQuery)?;
+    let hosts = crate::sh::try_hosts(a)?;
+    bl_with_hosts(a, r, &tier, &hosts)
 }
 
 fn idle_ci_paused(a: &Ax) -> bool {
@@ -10204,6 +10214,79 @@ pub fn fix_queue_room(
 ) -> rusqlite::Result<i64> {
     let capacity = fix_queue_capacity(a, r, slots_per_lane)?;
     Ok(capacity.saturating_sub(qn(a, r, scope)?).max(0))
+}
+
+// Read dashboard capacities against one host inventory. Admission keeps using
+// bl() and rechecks every live policy under its existing reservation gates.
+pub fn fix_queue_capacities(
+    a: &Ax,
+    repos: &[String],
+    slots_per_lane: i64,
+) -> rusqlite::Result<std::collections::HashMap<String, i64>> {
+    if slots_per_lane <= 0
+        || repos.iter().any(|repo| repo.trim().is_empty())
+        || repos.iter().collect::<std::collections::HashSet<_>>().len() != repos.len()
+    {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
+
+    let mut capacities = std::collections::HashMap::with_capacity(repos.len());
+    let mut active_repos = Vec::with_capacity(repos.len());
+    for repo in repos {
+        if ci_storage_pending(a, repo) {
+            capacities.insert(repo.clone(), 0);
+        } else {
+            active_repos.push(repo.clone());
+        }
+    }
+    if active_repos.is_empty() {
+        return Ok(capacities);
+    }
+
+    let encoded = serde_json::to_string(&active_repos)
+        .map_err(|_| rusqlite::Error::InvalidQuery)?;
+    let rows = a.db.try_all(
+        "with input(repo,ordinal) as (
+             select value,cast(key as integer) from json_each(?1) where type='text'
+         )
+         select input.repo as repo,rp.trust as trust
+           from input left join rp on rp.full=input.repo
+          order by input.ordinal",
+        pa![encoded],
+    )?;
+    if rows.len() != active_repos.len() {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
+    let mut tiers = std::collections::HashMap::with_capacity(rows.len());
+    for row in rows {
+        let repo = row["repo"]
+            .as_str()
+            .filter(|repo| !repo.trim().is_empty())
+            .ok_or(rusqlite::Error::InvalidQuery)?;
+        let tier = row["trust"]
+            .as_str()
+            .filter(|tier| matches!(*tier, "trusted" | "untrusted"))
+            .ok_or(rusqlite::Error::InvalidQuery)?;
+        if tiers.insert(repo.to_owned(), tier.to_owned()).is_some() {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
+    }
+    if tiers.len() != active_repos.len() {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
+
+    let hosts = crate::sh::try_hosts(a)?;
+    for repo in active_repos {
+        let tier = tiers
+            .get(&repo)
+            .ok_or(rusqlite::Error::InvalidQuery)?;
+        let lanes = bl_with_hosts(a, &repo, tier, &hosts)?;
+        let capacity = lanes
+            .checked_mul(slots_per_lane)
+            .ok_or(rusqlite::Error::InvalidQuery)?;
+        capacities.insert(repo, capacity);
+    }
+    Ok(capacities)
 }
 
 fn hunter_fix_identity(row: &Value) -> rusqlite::Result<(i64, &str)> {
