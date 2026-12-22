@@ -46,15 +46,45 @@ pub fn linked(a: &Ax) -> Value {
     a.db.kg("google")
 }
 
+const GOOGLE_OAUTH_STATE_TTL_MS: i64 = 10 * 60 * 1_000;
+const MAX_PENDING_GOOGLE_OAUTH_STATES: usize = 128;
+
+fn store_pending_state(
+    pending: &mut std::collections::HashMap<String, (String, String, i64)>,
+    state: String,
+    verifier: String,
+    mode: &str,
+    at: i64,
+) {
+    pending.retain(|_, (_, _, expires_at)| *expires_at > at);
+    if pending.len() >= MAX_PENDING_GOOGLE_OAUTH_STATES {
+        let oldest = pending
+            .iter()
+            .min_by_key(|(_, value)| value.2)
+            .map(|(state, _)| state.clone());
+        if let Some(oldest) = oldest {
+            pending.remove(&oldest);
+        }
+    }
+    pending.insert(
+        state,
+        (
+            verifier,
+            mode.to_string(),
+            at.saturating_add(GOOGLE_OAUTH_STATE_TTL_MS),
+        ),
+    );
+}
+
 pub fn start(a: &Ax, mode: &str) -> String {
     let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD;
     let st = hex::encode(rand::random::<[u8; 16]>());
     let ve = b64.encode(rand::random::<[u8; 32]>());
     let ch = b64.encode(Sha256::digest(ve.as_bytes()));
     {
-        let mut m = a.oa.lock().unwrap();
-        m.retain(|_, v| v.2 > now());
-        m.insert(st.clone(), (ve, mode.to_string(), now() + 600_000));
+        let at = now();
+        let mut pending = a.oa.lock().unwrap();
+        store_pending_state(&mut pending, st.clone(), ve, mode, at);
     }
     let (id, _) = cfg();
     let mut u = format!("https://accounts.google.com/o/oauth2/v2/auth?client_id={}&redirect_uri={}&response_type=code&scope={}&state={st}&code_challenge={ch}&code_challenge_method=S256&prompt=select_account", ue(&id), ue(&redir(a)), ue("openid email"));
@@ -74,7 +104,7 @@ pub async fn back(a: &Ax, code: &str, st: &str) -> Result<(String, String, Strin
     let Some((ve, mode, exp)) = a.oa.lock().unwrap().remove(st) else {
         return Err("this sign-in attempt is unknown or was already used".into());
     };
-    if exp < now() {
+    if exp <= now() {
         return Err("this sign-in attempt expired, start again".into());
     }
     let body = format!("code={}&client_id={}&client_secret={}&redirect_uri={}&grant_type=authorization_code&code_verifier={}", ue(code), ue(&id), ue(&sec), ue(&redir(a)), ue(&ve));
@@ -154,6 +184,67 @@ pub fn ok(a: &Ax, sub: &str) -> bool {
 
 #[cfg(test)]
 mod t {
+    #[test]
+    fn pending_google_oauth_states_are_bounded_and_evict_the_oldest() {
+        use std::collections::HashMap;
+
+        let mut pending = HashMap::new();
+        for index in 0..super::MAX_PENDING_GOOGLE_OAUTH_STATES {
+            let state = format!("state-{index}");
+            super::store_pending_state(
+                &mut pending,
+                state,
+                "verifier".into(),
+                "login",
+                index as i64,
+            );
+        }
+        assert_eq!(pending.len(), super::MAX_PENDING_GOOGLE_OAUTH_STATES);
+
+        super::store_pending_state(
+            &mut pending,
+            "new-state".into(),
+            "new-verifier".into(),
+            "link",
+            1_000,
+        );
+
+        assert_eq!(pending.len(), super::MAX_PENDING_GOOGLE_OAUTH_STATES);
+        assert!(!pending.contains_key("state-0"));
+        assert!(pending.contains_key("state-1"));
+        assert!(pending.contains_key("new-state"));
+    }
+
+    #[test]
+    fn pending_google_oauth_states_remove_expired_entries_before_eviction() {
+        use std::collections::HashMap;
+
+        let mut pending = HashMap::new();
+        for index in 0..(super::MAX_PENDING_GOOGLE_OAUTH_STATES - 1) {
+            pending.insert(
+                format!("live-{index}"),
+                ("verifier".into(), "login".into(), 1_001 + index as i64),
+            );
+        }
+        pending.insert(
+            "expired-at-boundary".into(),
+            ("verifier".into(), "login".into(), 1_000),
+        );
+
+        super::store_pending_state(
+            &mut pending,
+            "new-state".into(),
+            "new-verifier".into(),
+            "link",
+            1_000,
+        );
+
+        assert_eq!(pending.len(), super::MAX_PENDING_GOOGLE_OAUTH_STATES);
+        assert!(!pending.contains_key("expired-at-boundary"));
+        assert!(pending.contains_key("live-0"));
+        assert!(pending.contains_key("new-state"));
+    }
+
     #[test]
     fn google_session_rechecks_identity_and_rolls_back_on_storage_failure() {
         let db = crate::db::Db::mem();

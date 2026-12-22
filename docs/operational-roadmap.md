@@ -1,5 +1,9 @@
 # Apollo Office — Roadmap operacional
 
+**P4.7 — limitar estados OAuth Google pendentes (PR #675; CI validado)**
+
+A PR #675 limita a 128 os estados OAuth Google em memória. Cada início remove estados expirados; ao atingir o teto, expulsa o estado válido com expiração mais antiga. O callback rejeita também a expiração exata. Regressões cobrem o teto, a expulsão e a limpeza antes da inserção. O CI [50958837806](https://github.com/croquete1/ApolloOffice/actions/runs/50958837806) passou em Ubuntu e Windows no HEAD `fdbdc41ac785f90395292931d5e81dd1f9e605ba`. Sob carga acima do teto, um fluxo antigo pode ter de recomeçar. A recolha P4.3 real de 24 horas continua pendente por decisão do proprietário.
+
 **P4.6 — diagnósticos de fila e Scout em lote (validada; sem ganho de latência)**
 
 A #674 no HEAD 846d4f438ffe45baa59457cdf7c080f9a126ea7d passou o CI completo [2309](https://github.com/croquete1/ApolloOffice/actions/runs/50950647603) em Ubuntu e Windows. A leitura de fila, histórico de cadência e marcadores de cooldown do Scout foi agrupada por worker; o diagnóstico agora reconhece sc_attempt: e falha fechado em marcador JSON inválido. A capacidade continua a ser verificada por repositório para manter a decisão autoritativa.
