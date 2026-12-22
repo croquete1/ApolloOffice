@@ -14,7 +14,8 @@ from contextlib import closing
 from benchmark_queue import (
     DAY, PATHS, ROLES, benchmark, check_live_holds, compare, cpu_ticks, dashboard_fixture,
     COST_BREAKDOWN_KEYS, dashboard_ledger, expected_cost_breakdown, expected_cost_history,
-    expected_dashboard, expected_host_setup, expected_state_repositories, expected_worker_holds,
+    expected_dashboard, expected_host_setup, expected_runtime_ready_hosts,
+    expected_state_repositories, expected_worker_holds,
     fixture_controls, ledger_fingerprint, request, seed_admission_history, seed_cost_history,
     seed_dashboard, semantic_cost,
     semantic_dashboard, semantic_queue, summarize, validate_cost_breakdown, write_fixture_gh,
@@ -154,6 +155,19 @@ class QueueBenchmarkTests(unittest.TestCase):
             },
         }
         first_state = semantic_queue("/api/state", state, 1, active_intake=True)
+        ready_state = copy.deepcopy(state)
+        ready_id = expected_runtime_ready_hosts(1)[0]
+        ready_state["diag"]["hosts"].append({
+            "id": ready_id, "on": True, "up": True,
+            "preparing": False, "setup_pending": False,
+        })
+        ready_signature = semantic_queue("/api/state", ready_state, 1,
+                                         active_intake=True, runtime_ready_hosts=1)
+        self.assertNotEqual(first_state, ready_signature)
+        ready_state["diag"]["hosts"][-1]["up"] = False
+        with self.assertRaisesRegex(ValueError, "runtime Docker readiness"):
+            semantic_queue("/api/state", ready_state, 1,
+                           active_intake=True, runtime_ready_hosts=1)
         inactive_state = copy.deepcopy(state)
         inactive_state["diag"]["hosts"].pop(0)
         self.assertTrue(semantic_queue("/api/state", inactive_state, 1))
@@ -219,7 +233,9 @@ class QueueBenchmarkTests(unittest.TestCase):
                 self.assertNotEqual(ledger_fingerprint(db, admission_history=True), before)
         for kwargs in ({"jobs": 20001, "admission_history": True},
                        {"jobs": 2001}, {"history": 0, "admission_history": True},
-                       {"include_cost": True, "admission_history": True}):
+                       {"include_cost": True, "admission_history": True},
+                       {"runtime_ready_hosts": 65}, {"soak_seconds": 59},
+                       {"soak_seconds": 60, "include_cost": True}):
             with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):
                 benchmark(None, **kwargs)
 
@@ -470,6 +486,30 @@ class QueueBenchmarkTests(unittest.TestCase):
             fixture_controls(db, {"enabled": []})
             db.execute("delete from hs where id='local'")
             fixture_controls(db, {"enabled": []})
+
+    def test_runtime_readiness_fixture_requires_map_only_confirmation(self):
+        with closing(sqlite3.connect(":memory:")) as db:
+            db.executescript(
+                "create table kv(k text primary key,v text);"
+                "create table hs(id text primary key,on_ int,dk int,raw int,no text not null default '');"
+                "create table rp(full text,on_ int);"
+                "insert into hs values('local',0,0,0,'');"
+            )
+            db.executemany("insert into hs(id,on_,dk,raw) values(?,1,1,0)",
+                           ((host,) for host in expected_runtime_ready_hosts(2)))
+            db.executemany("insert into rp values(?,1)",
+                           ((repo,) for repo in expected_state_repositories()))
+            db.execute("insert into kv values('hold',?)",
+                       (json.dumps(expected_worker_holds()),))
+            fixture_controls(db, {}, runtime_ready_hosts=2, ready_hosts=True)
+            host = expected_runtime_ready_hosts(2)[0]
+            db.execute("insert into kv values(?, 'true')", (f"up:{host}",))
+            with self.assertRaisesRegex(RuntimeError, "process map"):
+                fixture_controls(db, {}, runtime_ready_hosts=2, ready_hosts=True)
+            db.execute("delete from kv where k=?", (f"up:{host}",))
+            db.execute("update hs set raw=1 where id=?", (host,))
+            with self.assertRaisesRegex(RuntimeError, "configuration changed"):
+                fixture_controls(db, {}, runtime_ready_hosts=2, ready_hosts=True)
 
     @unittest.skipUnless(os.name == "posix" and Path("/bin/sh").is_file(), "POSIX benchmark harness")
     def test_fixture_gh_allows_read_only_fixture_scans_and_records_other_calls(self):
