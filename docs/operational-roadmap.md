@@ -1556,13 +1556,18 @@ Matriz de lacunas sobre a main `f4e5fad` (manutenção já integrada em #534–#
 
 
 ### Repetição da A/B #686 (22/12/2026; run 51096230427)
-- No HEAD documental `00770e70d4ae720c0bf7f6d7f2d73d6198c6b4e2`, CI integral e A/B passaram. A comparação #686 só altera workflow, ferramentas/fixtures de benchmark e documentação; não altera `src/`. Logo, diferenças base/candidata nesta PR medem ruído de build/runner, não o efeito causal de uma mudança de produção.
+- No HEAD documental `00770e70d4ae720c0bf7f6d7f2d73d6198c6b4e2`, CI integral e A/B passaram. Naquele HEAD, #686 ainda só alterava workflow, fixtures e documentação, pelo que a comparação media ruído de build/runner. O HEAD final acrescenta tratamento fail-closed de leituras SQLite em `src/web.rs`; aquelas medições não avaliam esse comportamento.
 - Na repetição (14 amostras), representativo `/api/state` p50/p95 55,22/56,80→55,74/57,35 ms e `/api/cost` 114,46/118,12→116,14/118,72 ms. A regressão de p95 extremo do primeiro run não se repetiu. No denso, `/api/state` p95 163,03→150,06 ms. A escala absoluta mudou fortemente entre runs, indicando pressão variável do runner.
 - Soak de 120 s: state-only p95 63,37→61,34 ms; state+cost p95 408,76→410,75 ms; cost p95 145,12→146,72 ms. A razão state concorrente subiu 6,45→6,70. RSS mediano 38 696→54 614 KiB na base e 36 136→54 766 KiB na candidata; ambas crescem, e a candidata não mostra redução.
 - A redução mediana anterior de `/api/cost` de 11,1% não se reproduziu. Para atribuir ganhos ou trade-offs, falta comparar source code antes/depois da otimização relevante em runner com amostragem/condições estáveis. P4.3 real de 24 h continua pendente; sem alegação global ou de produção.
 
 
 ### Soak SQLite de 300 s (#686; CI 51108580415)
-- CI integral verde em Ubuntu/Windows no HEAD `4be4fe73c2abc94b4da42bfd3f2a72677c0cb671`. Workload representativo (500 jobs, 10 mil históricos, 20 mil linhas de custo, 16 hosts runtime); duas rondas, 14 amostras de endpoints. p50/p95 ms: state 46,97/48,35→47,84/54,92; cost 97,76/98,34→98,45/100,84. Denso state (10 amostras) 121,35/124,58→123,08/135,21. Sem prova de ganho: esta PR não altera `src/`, pelo que a diferença é variabilidade do runner.
+- CI integral verde em Ubuntu/Windows no HEAD `4be4fe73c2abc94b4da42bfd3f2a72677c0cb671`. Workload representativo (500 jobs, 10 mil históricos, 20 mil linhas de custo, 16 hosts runtime); duas rondas, 14 amostras de endpoints. p50/p95 ms: state 46,97/48,35→47,84/54,92; cost 97,76/98,34→98,45/100,84. Denso state (10 amostras) 121,35/124,58→123,08/135,21. Sem prova de ganho: naquele HEAD a PR ainda não alterava `src/`; a diferença era variabilidade do runner. O HEAD final acrescenta apenas o tratamento fail-closed de leituras SQLite em `src/web.rs`.
 - Soak 300 s por binário, com state-only e state+cost e escrita SQLite isolada a cada 10 ms: state-only p95 50,05→49,53 ms; state+cost p95 353,73→351,15 ms; cost p95 122,25→121,51 ms; razão state concorrente 7,067→7,090. Commits SQLite 29 008–29 296 na base e 29 265–29 285 na candidata.
 - RSS (602 amostras): mediana início→fim 37 408→52 772 KiB na base e 38 934→53 226 KiB na candidata; inclinação +3 920 e +2 968 KiB/min. Ambos crescem ~14–15 MiB em cinco minutos. O máximo foi 53 348/53 316 KiB. A janela não demonstra redução ou estabilidade de memória; candidato e baseline contêm o mesmo código de produção. Recolha P4.3 real de 24 h segue pendente.
+
+
+### P4.18 — /api/cost falha fechada perante erros SQLite (#686)
+
+No HEAD funcional 2e115310705446068829c45efb15c6bfd1d8d8b0, leituras necessárias de estatísticas, tentativas, lições, métricas operacionais, dias e repositórios propagam erros. A rota regista detalhe apenas no servidor e responde HTTP 503 genérico. cost_endpoint_returns_503_when_required_sqlite_read_fails cobre a falha. CI [51157206423](https://github.com/croquete1/ApolloOffice/actions/runs/51157206423) passou em Ubuntu/Windows; A/B normal do mesmo run não prova ganho de latência. P4.3 real de 24 h continua pendente por decisão do proprietário.
