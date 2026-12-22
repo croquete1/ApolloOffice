@@ -10812,6 +10812,12 @@ pub fn ensure_state(
     std::collections::HashSet<String>,
     std::collections::HashSet<String>,
 ) {
+    if ens.is_empty() && ing.is_empty() {
+        return (
+            std::collections::HashSet::new(),
+            std::collections::HashSet::new(),
+        );
+    }
     let current: std::collections::HashMap<&str, &crate::sh::Ho> = host_inventory
         .iter()
         .map(|host| (host.id.as_str(), host))
