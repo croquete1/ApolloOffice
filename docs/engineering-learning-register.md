@@ -17,7 +17,7 @@ Na soak de 300 s por binário, state-only p95 foi 46,68 → 48,65 ms; state+cost
 
 **P4.17 — soak SQLite de cinco minutos com readiness runtime (#686; CI/A/B verde)**
 
-CI [51108580415](https://github.com/croquete1/ApolloOffice/actions/runs/51108580415) passou em Ubuntu e Windows no HEAD `4be4fe73c2abc94b4da42bfd3f2a72677c0cb671`. A fixture representativa usa 16 hosts criados pelo endpoint e sem chaves persistidas `up:`, obrigando `/api/state` a consultar readiness runtime. Duas rondas e 14 amostras deram state p50/p95 46,97/48,35→47,84/54,92 ms e cost 97,76/98,34→98,45/100,84 ms; denso state (10 amostras) 121,35/124,58→123,08/135,21. As diferenças são ruído, pois #686 não altera `src/`.
+CI [51108580415](https://github.com/croquete1/ApolloOffice/actions/runs/51108580415) passou em Ubuntu e Windows no HEAD `4be4fe73c2abc94b4da42bfd3f2a72677c0cb671`. A fixture representativa usa 16 hosts criados pelo endpoint e sem chaves persistidas `up:`, obrigando `/api/state` a consultar readiness runtime. Duas rondas e 14 amostras deram state p50/p95 46,97/48,35→47,84/54,92 ms e cost 97,76/98,34→98,45/100,84 ms; denso state (10 amostras) 121,35/124,58→123,08/135,21. Naquele HEAD, #686 ainda não alterava `src/`; as diferenças mediam variabilidade do runner. O HEAD final acrescenta tratamento fail-closed de leituras SQLite em `src/web.rs`, sem alegação de ganho de desempenho.
 
 A soak de 300 s escreveu SQLite isoladamente a cada 10 ms e balanceou state-only com state+cost. p95: state-only 50,05→49,53 ms; state+cost 353,73→351,15 ms; cost 122,25→121,51 ms. Foram 29 008–29 296 commits na base e 29 265–29 285 na candidata. RSS mediano aumentou 37 408→52 772 KiB na base e 38 934→53 226 KiB na candidata; as inclinações foram +3 920 e +2 968 KiB/min. Ambos cresceram cerca de 14–15 MiB; isto não prova redução nem estabilidade prolongada. P4.3 real de 24 h permanece pendente por decisão do proprietário.
 
@@ -27,7 +27,7 @@ A segunda execução [51096230427](https://github.com/croquete1/ApolloOffice/act
 
 A soak de 120 s deu state-only p95 63,37→61,34 ms, state+cost 408,76→410,75 ms e cost p95 145,12→146,72 ms; RSS mediano subiu de 38 696 para 54 614 KiB na base e de 36 136 para 54 766 KiB na candidata. Os dados não demonstram uma redução de memória. A queda anterior de 11,1% da mediana de cost também não foi repetida.
 
-A lista de ficheiros da #686 confirma que não há alterações em `src/`; por isso, o seu A/B base/candidata só mede variabilidade de build/runner e não identifica o efeito das otimizações de produção anteriores. Para concluir causalidade, comparar revisões pre/post da otimização sob condições de runner estáveis e com número maior de amostras. P4.3 real de 24 h continua pendente.
+Naquele HEAD, a lista de ficheiros da #686 ainda não incluía `src/`; o A/B media variabilidade de build/runner. O HEAD final acrescenta tratamento fail-closed de leituras SQLite em `src/web.rs` e não estabelece ganho de desempenho. Para concluir causalidade, comparar revisões pre/post da otimização sob condições de runner estáveis e com número maior de amostras. P4.3 real de 24 h continua pendente.
 
 **P4.15 — readiness runtime, custo concorrente e soak de memória (#686; 22/12/2026)**
 
@@ -1294,3 +1294,8 @@ Lição: depois de cada merge, confirmar o run de push no SHA exato (`gh run lis
 
 **P4.2 — mudança de estratégia para aceitação A/B real (15/12/2026):** a #594 deixa de ser apenas uma fixture: execução de comparação de releases no runner Linux já existente, opt-in explícito `[perf-acceptance]` em PR do próprio repositório, sem workflow novo nem alteração aos gates existentes. Baseline ancestral fixada em `779ca6a488a33cbfd1de0bea035d23b28d74920d` (antes do lote de scheduler, custos, dashboard e Steward), mesma toolchain 1.100.1, compilação isolada offline e candidata construída pelo CI; prova com SHA dos executáveis e das árvores, duas rondas alternadas, sete amostras por endpoint, controlo e carga 500 jobs/10 mil históricos/20 mil recibos/10 mil issues+10 mil PRs. Limites: prova ainda não executada no daemon nesta sessão, CI opt-in obrigatório; sem inferir redução global ou marcar P4.2. P4.1 contagem HTTP efetiva e P4.3 24h reais permanecem abertos.
 **P4.3 — origem do relógio de cadência (18/12/2026):** calcular intervalos start-to-start a partir da primeira amostra observada e usar a mesma origem no limite da janela; o tempo de preparação do coletor não deve encurtar o intervalo seguinte nem a duração configurada.
+
+
+**P4.18 — /api/cost propaga falhas de persistência (#686)**
+
+No HEAD funcional 2e115310705446068829c45efb15c6bfd1d8d8b0, as leituras SQLite necessárias passaram a ser estritas. Falhas geram log do lado do servidor e HTTP 503 com texto genérico, em vez de um relatório parcial com métricas vazias. O teste cost_endpoint_returns_503_when_required_sqlite_read_fails cobre o caminho. CI [51157206423](https://github.com/croquete1/ApolloOffice/actions/runs/51157206423) passou em Ubuntu/Windows. A A/B deste run é descritiva; não afirma ganho causal. Recolha real P4.3 de 24 h segue pendente.
