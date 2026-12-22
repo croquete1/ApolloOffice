@@ -73,10 +73,6 @@ pub(crate) fn try_show(a: &Ax) -> rusqlite::Result<bool> {
         && merged)
 }
 
-pub fn show(a: &Ax) -> bool {
-    try_show(a).unwrap_or(false)
-}
-
 pub async fn star(a: &Ax) -> Result<(), String> {
     crate::sh::gh(
         &["api", "-X", "PUT", &format!("user/starred/{}", repo())],
