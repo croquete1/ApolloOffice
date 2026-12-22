@@ -1,7 +1,5 @@
 # Apollo Office — Roadmap de continuidade e handoff para Codex
 
-**P4.5 — estabilização da entrada ociosa**
-
 **P4.5 — estabilização da entrada ociosa (CI e A/B sintético validados)**
 
 Na PR #673, o código do HEAD `ba994b1aaca086f75d82149511527095089fecef` foi comparado com a base `a8195c5380fe36065fda8a195a12c24cf2909a5c`; o CI 2304 passou em Ubuntu e Windows. Com Scout ativo, host local habilitado e 128 repositórios, os hashes de seed e ledger coincidiram entre baseline e candidato em cada cenário. Em `/api/state`, p50/p95 passou de 8,62/8,72 para 8,42/8,56 ms no controlo; 42,42/44,41 para 40,98/53,30 ms no representativo; e 113,91/140,56 para 111,81/113,27 ms na fila densa. O p50 melhorou pouco; o p95 teve resultado misto, com regressão no representativo e melhoria no denso. A medição é HTTP autenticado em loopback com dados sintéticos e não demonstra ganho em produção. A recolha real P4.3 de 24 horas continua pendente por decisão do proprietário.
