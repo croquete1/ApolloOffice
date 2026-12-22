@@ -131,17 +131,22 @@ const FRESH_MS: i64 = 20_000;
 static NEXT_PROBE: AtomicU64 = AtomicU64::new(1);
 #[derive(Default)]
 struct ProbeBook {
-    pending: HashMap<String, u64>,
+    pending: HashMap<String, tokio::sync::watch::Sender<u64>>,
     checked: HashMap<String, i64>,
 }
 
 impl ProbeBook {
     fn begin(&mut self, key: &str, ticket: u64) {
-        self.pending.insert(key.to_string(), ticket);
+        self.pending
+            .insert(key.to_string(), tokio::sync::watch::Sender::new(ticket));
+    }
+
+    fn ticket(&self, key: &str) -> Option<u64> {
+        self.pending.get(key).map(|owner| *owner.borrow())
     }
 
     fn publish(&mut self, key: &str, ticket: u64, at: i64) -> bool {
-        if self.pending.get(key) != Some(&ticket) {
+        if self.ticket(key) != Some(ticket) {
             return false;
         }
         self.pending.remove(key);
@@ -177,7 +182,7 @@ struct ProbeLease {
 impl Drop for ProbeLease {
     fn drop(&mut self) {
         let mut probes = PROBES.lock().unwrap();
-        if probes.pending.get(&self.key) == Some(&self.ticket) {
+        if probes.ticket(&self.key) == Some(self.ticket) {
             probes.invalidate(&self.key);
         }
     }
@@ -254,6 +259,27 @@ async fn ck(a: &Ax, k: &str) -> (bool, Option<serde_json::Value>) {
             None => (false, None),
         },
     }
+}
+
+// Wait only for checks already running on the requested keys. Dropping a
+// sender on publication, revocation or cancellation wakes that generation's
+// waiters. Only the subsequent freshness and availability checks grant access.
+async fn worker_probe(a: &Ax, keys: &[String]) {
+    probe(a, keys).await;
+    let pending = {
+        let probes = PROBES.lock().unwrap();
+        keys.iter()
+            .filter_map(|key| probes.pending.get(key).map(|owner| owner.subscribe()))
+            .collect::<Vec<_>>()
+    };
+    if pending.is_empty() {
+        return;
+    }
+    const JOIN_LIMIT: std::time::Duration = std::time::Duration::from_secs(2);
+    let joined = futures::future::join_all(pending.into_iter().map(|mut owner| async move {
+        let _ = owner.changed().await;
+    }));
+    let _ = tokio::time::timeout(JOIN_LIMIT, joined).await;
 }
 
 pub async fn probe(a: &Ax, ks: &[String]) {
@@ -467,7 +493,7 @@ where
 /// Single availability check for an explicitly restartable phase boundary.
 /// Unlike need(), this never occupies a lane through exponential sleep.
 pub async fn need_once(a: &Ax, ks: &[&str]) -> R<()> {
-    need_once_with(a, ks, |keys| async move { probe(a, &keys).await }).await
+    need_once_with(a, ks, |keys| async move { worker_probe(a, &keys).await }).await
 }
 
 // A restartable job still needs authorization after an in-flight probe.
@@ -528,7 +554,14 @@ where
 }
 
 pub async fn need(a: &Ax, w: &str, ks: &[&str]) -> R<()> {
-    need_with(a, w, ks, |keys| async move { probe(a, &keys).await }, sl).await
+    need_with(
+        a,
+        w,
+        ks,
+        |keys| async move { worker_probe(a, &keys).await },
+        sl,
+    )
+    .await
 }
 
 async fn need_with<F, Fut, W, Wait>(a: &Ax, w: &str, ks: &[&str], probe_keys: F, wait: W) -> R<()>
@@ -656,7 +689,7 @@ mod gpu_telemetry_tests {
         let old = begin_probe(host);
         let latest = begin_probe(host);
         assert_ne!(old, latest);
-        assert_eq!(PROBES.lock().unwrap().pending.get(host), Some(&latest));
+        assert_eq!(PROBES.lock().unwrap().ticket(host), Some(latest));
         down(&a, host);
         assert!(!PROBES.lock().unwrap().pending.contains_key(host));
         assert!(!fresh(host));
@@ -883,7 +916,7 @@ mod gpu_telemetry_tests {
         PROBES.lock().unwrap().invalidate(key);
         let new = try_begin_probe(key).unwrap();
         drop(old);
-        assert_eq!(PROBES.lock().unwrap().pending.get(key), Some(&new.ticket));
+        assert_eq!(PROBES.lock().unwrap().ticket(key), Some(new.ticket));
         drop(new);
         assert!(!PROBES.lock().unwrap().pending.contains_key(key));
     }
@@ -1072,6 +1105,66 @@ mod gpu_telemetry_tests {
         .await;
         assert!(matches!(result, Err(X::Drop(_))));
         assert_eq!(checks.get(), 1);
+    }
+
+    #[tokio::test]
+    async fn worker_joins_existing_probe_and_rechecks_its_result() {
+        let a = std::sync::Arc::new(crate::app::App::new(
+            crate::db::Db::mem(),
+            std::env::temp_dir(),
+            47300,
+            "apollo-office".into(),
+        ));
+        let host = "fixture-worker-join";
+        a.db.run(
+            "insert into hs(id,on_) values(?,1)",
+            crate::pa![host.to_string()],
+        );
+        let keys = [host];
+        for outcome in [Some(true), Some(false), None] {
+            let lease = try_begin_probe(host).unwrap();
+            let work = need_once(&a, &keys);
+            tokio::pin!(work);
+            assert!(futures::poll!(work.as_mut()).is_pending());
+            assert_eq!(PROBES.lock().unwrap().ticket(host), Some(lease.ticket));
+            if let Some(ok) = outcome {
+                publish_probe_results(
+                    &a,
+                    &[host.to_string()],
+                    vec![lease.ticket],
+                    vec![(ok, None)],
+                );
+            }
+            drop(lease);
+            let result = tokio::time::timeout(std::time::Duration::from_secs(1), work)
+                .await
+                .expect("worker must wake when the owner finishes");
+            if outcome == Some(true) {
+                assert!(result.is_ok());
+            } else {
+                assert!(matches!(result, Err(X::Defer(_))));
+            }
+        }
+        let lease = try_begin_probe(host).unwrap();
+        let revoked = std::cell::Cell::new(false);
+        let work = need_once_checked(&a, &keys, || {
+            if revoked.get() {
+                Err(X::Defer("revoked while waiting".into()))
+            } else {
+                Ok(())
+            }
+        });
+        tokio::pin!(work);
+        assert!(futures::poll!(work.as_mut()).is_pending());
+        revoked.set(true);
+        publish_probe_results(
+            &a,
+            &[host.to_string()],
+            vec![lease.ticket],
+            vec![(true, None)],
+        );
+        assert!(matches!(work.await, Err(X::Defer(reason)) if reason == "revoked while waiting"));
+        forget_host(&a, host);
     }
 
     #[tokio::test]
@@ -1300,7 +1393,7 @@ mod gpu_telemetry_tests {
         })
         .await;
         assert!(matches!(result, Err(X::Defer(_))));
-        assert_eq!(PROBES.lock().unwrap().pending.get(host), Some(&newer.get()));
+        assert_eq!(PROBES.lock().unwrap().ticket(host), Some(newer.get()));
         assert!(!fresh(host));
         let keys = [host.to_string()];
         publish_probe_results(

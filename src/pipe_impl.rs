@@ -6342,6 +6342,19 @@ fn submission_intent_current(a: &Ax, j: &Job) -> R<()> {
 }
 
 async fn fix_publication_destination(a: &Ax, j: &mut Job, allow_create: bool) -> R<String> {
+    if let Some(target) = resolve_publication_destination(a,j,allow_create).await? {
+        return Ok(target);
+    }
+    // A successful POST is only a hint to repeat the read-only checks once.
+    // Revalidate the actor, source, permissions and durable intent before push.
+    let target = resolve_publication_destination(a,j,false).await?
+        .ok_or_else(|| X::Defer("Fork still awaiting confirmation; no resend".into()))?;
+    submission_intent_current(a,j)?;
+    Ok(target)
+}
+
+// None indicates a newly acknowledged fork, never an authorized destination.
+async fn resolve_publication_destination(a: &Ax, j: &mut Job, allow_create: bool) -> R<Option<String>> {
     submission_intent_current(a,j)?;
     let actor = ghj(&["api","user"],60).await.map_err(X::Defer)?;
     let login = actor["login"].as_str().unwrap_or("");
@@ -6374,7 +6387,7 @@ async fn fix_publication_destination(a: &Ax, j: &mut Job, allow_create: bool) ->
     }
     let prior = j.d.get("fork_intent").cloned();
     if direct && prior.is_none() {
-        return Ok(j.repo.clone());
+        return Ok(Some(j.repo.clone()));
     }
     if !allow_create && prior.is_none() {
         return Err(X::Defer("Publication destination permission changed; no new fork during reconciliation".into()));
@@ -6398,7 +6411,7 @@ async fn fix_publication_destination(a: &Ax, j: &mut Job, allow_create: bool) ->
                 next["fork_intent"] = intent;
                 persist_recovery_metadata(a,j,next,None)?;
             }
-            Ok(target)
+            Ok(Some(target))
         }
         Err(error) => {
             // A transport failure is never proof of absence. Only the exact
@@ -6421,8 +6434,10 @@ async fn fix_publication_destination(a: &Ax, j: &mut Job, allow_create: bool) ->
                 persist_recovery_metadata(a,j,next,None)?;
                 return Err(X::Defer(format!("Fork command did not start: {error}")));
             }
-            // GitHub provisions forks asynchronously. The next scheduler
-            // admission observes it read-only instead of sleeping here.
+            if result.is_ok() {
+                return Ok(None);
+            }
+            // Lost responses retain the durable intent and normal backoff.
             Err(X::Defer("Fork creation awaiting read-only confirmation; no resend".into()))
         }
     }

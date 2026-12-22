@@ -6495,13 +6495,17 @@ if args == ["api","user"]:
 elif args == ["api","repos/o/r"]:
     print(json.dumps({"full_name":"o/r","id":12,"permissions":{"push":False}}))
 elif args == ["api","repos/worker/r"]:
-    if stage == "absent":
+    if stage in ("absent","create","create_wrong","delayed"):
         print("gh: Not Found (HTTP 404)",file=sys.stderr)
         sys.exit(1)
     print(json.dumps({"full_name":"worker/r","fork":True,"owner":{"id":9},
           "parent":{"id":12 if stage=="healthy" else 99,"full_name":"o/r"},
           "permissions":{"push":True},"archived":False,"disabled":False}))
 elif args[:4] == ["api","-X","POST","repos/o/r/forks"]:
+    if stage in ("create","create_wrong","delayed"):
+        Path(os.environ["APOLLO_FORK_STAGE"]).write_text({"create":"healthy","create_wrong":"wrong","delayed":"absent"}[stage])
+        print(json.dumps({"full_name":"worker/r"}))
+        sys.exit(0)
     print("connection lost",file=sys.stderr)
     sys.exit(1)
 else:
@@ -6531,6 +6535,26 @@ else:
         let calls = std::fs::read_to_string(&marker).unwrap();
         assert_eq!(calls.lines().filter(|line| line.starts_with("api -X POST")).count(),1);
         assert_eq!(job.d["ap"],true);
+        for (number, stage) in [(2,"create"),(3,"create_wrong"),(4,"delayed")] {
+            std::fs::write(&stage_file,stage).unwrap();
+            std::fs::write(&marker,"").unwrap();
+            let id = a.db.jnew("o/r",number,"fix","fixture","","submit","",json!({"ap":true}),None,0.0);
+            let mut job = a.db.jg(id).unwrap();
+            let result = fix_publication_destination(&a,&mut job,true).await;
+            if stage == "create" {
+                assert_eq!(result.unwrap(),"worker/r");
+            } else {
+                assert!(matches!(result,Err(X::Defer(_))));
+                assert_eq!(a.db.jg(id).unwrap().d["fork_intent"]["target"],"worker/r");
+                std::fs::write(&stage_file,"healthy").unwrap();
+                assert_eq!(fix_publication_destination(&a,&mut job,true).await.unwrap(),"worker/r");
+            }
+            let calls = std::fs::read_to_string(&marker).unwrap();
+            assert_eq!(calls.lines().filter(|line| line.starts_with("api -X POST")).count(),1);
+            let post = calls.lines().position(|line| line.starts_with("api -X POST")).unwrap();
+            assert_eq!(calls.lines().skip(post+1).take(3).collect::<Vec<_>>(),
+                ["api user","api repos/o/r","api repos/worker/r"]);
+        }
         std::fs::remove_dir_all(directory).unwrap();
     }
 
