@@ -39,11 +39,14 @@ if [[ "${PERF_WEBSOCKET:-false}" == true ]]; then
     comparison=websocket_pre_merge
   fi
 fi
+overall_comparison="$comparison"
 [[ "$baseline" =~ ^[0-9a-f]{40}$ && "$candidate" != "$baseline" ]]
 [[ "$(git cat-file -t "$baseline")" == commit ]]
 git merge-base --is-ancestor "$baseline" "$candidate"
 git diff --exit-code HEAD --
 candidate_tree="$(git rev-parse HEAD^{tree})"
+runner_head="$candidate"
+runner_tree="$candidate_tree"
 baseline_tree="$(git rev-parse "$baseline^{tree}")"
 version="$(cat quality/rust-version.txt)"
 [[ "$(git show "$baseline:quality/rust-version.txt")" == "$version" ]]
@@ -73,21 +76,25 @@ baseline_hash="$(sha256sum "$baseline_bin" | cut -d' ' -f1)"
 verify_binaries() {
   [[ "$(sha256sum "$candidate_bin" | cut -d' ' -f1)" == "$candidate_hash" ]]
   [[ "$(sha256sum "$baseline_bin" | cut -d' ' -f1)" == "$baseline_hash" ]]
-  [[ "$(git rev-parse HEAD)" == "$candidate" ]]
-  [[ "$(git rev-parse HEAD^{tree})" == "$candidate_tree" ]]
+  [[ "$(git rev-parse HEAD)" == "$runner_head" ]]
+  [[ "$(git rev-parse HEAD^{tree})" == "$runner_tree" ]]
   git diff --exit-code HEAD --
 }
 reports=()
 run_pair() {
   local scenario="$1"
   shift
+  local fixture_scenario="$scenario"
   local script="$root/quality/benchmark_queue.py"
   local options=(--samples 7 --rounds 2 --include-cost --active-intake)
   if [[ "$scenario" == websocket ]]; then
     script="$root/quality/benchmark_websocket.py"
     options=(--rounds 2 --updates 3)
   elif [[ "$scenario" == representative ]]; then
+    options+=(--runtime-ready-hosts 16)
+  elif [[ "$scenario" == p411_runtime ]]; then
     options+=(--runtime-ready-hosts 16 --soak-seconds 300)
+    fixture_scenario=representative
   elif [[ "$scenario" == dense_queue ]]; then
     options=(--samples 5 --rounds 2 --admission-history --active-intake)
   fi
@@ -97,15 +104,15 @@ run_pair() {
       bash "$root/quality/run_isolated_benchmark.sh" "$script" "$candidate_bin" \
       --baseline "$baseline_bin" "${options[@]}" "$@"
   verify_binaries
-  python3 - "$work/$scenario.json" "$scenario" "$baseline" "$candidate" "$baseline_tree" "$candidate_tree" "$baseline_hash" "$candidate_hash" "$version" "$comparison" "${pr_head:-}" > "$work/$scenario.validated.json" <<'PY'
+  python3 - "$work/$scenario.json" "$scenario" "$fixture_scenario" "$baseline" "$candidate" "$baseline_tree" "$candidate_tree" "$baseline_hash" "$candidate_hash" "$version" "$comparison" "${pr_head:-}" > "$work/$scenario.validated.json" <<'PY'
 import json
 import platform
 import sys
 from pathlib import Path
 from quality.ci_metrics import decode_json
 
-(path, scenario, base, candidate, base_tree, candidate_tree, base_hash,
- candidate_hash, rust, comparison, pr_head) = sys.argv[1:]
+(path, scenario, fixture_scenario, base, candidate, base_tree, candidate_tree,
+ base_hash, candidate_hash, rust, comparison, pr_head) = sys.argv[1:]
 with Path(path).open("rb") as stream:
     raw = stream.read(4 * 1024 * 1024 + 1)
 if len(raw) > 4 * 1024 * 1024:
@@ -121,7 +128,7 @@ if (set(measured) != {"baseline", "candidate"}
 # Bind the declared workload and aggregate sample inventory to the selected
 # scenario, not merely the identities of the two executables.
 from quality.benchmark_report import validate_report
-validate_report(report, scenario)
+validate_report(report, fixture_scenario)
 report["provenance"] = {
     "scenario": scenario, "comparison": comparison,
     "baseline_commit": base, "candidate_checkout_commit": candidate,
@@ -136,6 +143,52 @@ print(encoded)
 PY
   reports+=("$work/$scenario.validated.json")
 }
+run_historical_p411() {
+  local p411_base=c7c35bdb929d36b643a11cb45e5036c2eb634c5e
+  local p411_pr_head=27e004059d398ae6a52d9b41af1fe48b19f02a35
+  local p411_merge=2967b8386449e650c1d04fa3c77cd3c0cf61e828
+  [[ "$(git rev-list --parents -n 1 "$p411_merge")" == "$p411_merge $p411_base $p411_pr_head" ]] || {
+    echo "P4.11 historical merge identity mismatch" >&2; exit 1;
+  }
+  [[ "$(git rev-list --count "$p411_base..$p411_merge")" == 1 ]]
+  git merge-base --is-ancestor "$p411_merge" "$runner_head"
+  [[ "$(git show "$p411_base:quality/rust-version.txt")" == "$version" ]]
+  [[ "$(git show "$p411_merge:quality/rust-version.txt")" == "$version" ]]
+  local -a p411_sources=()
+  mapfile -t p411_sources < <(git diff --name-only "$p411_base" "$p411_merge" | awk '/^src\\//')
+  [[ "${p411_sources[*]}" == "src/pipe_impl.rs src/pipe_tests.rs src/web.rs" ]] || {
+    echo "P4.11 source diff changed; historical comparison needs review" >&2; exit 1;
+  }
+  local p411_base_tree="$(git rev-parse "$p411_base^{tree}")"
+  local p411_merge_tree="$(git rev-parse "$p411_merge^{tree}")"
+  local p411_base_source="$work/p411-base-source"
+  local p411_merge_source="$work/p411-merge-source"
+  mkdir "$p411_base_source" "$p411_merge_source"
+  git archive "$p411_base" | tar -xf - -C "$p411_base_source"
+  git archive "$p411_merge" | tar -xf - -C "$p411_merge_source"
+  (
+    cd "$p411_base_source"
+    CARGO_TARGET_DIR="$work/p411-base-target" cargo build --release --locked --offline
+  )
+  (
+    cd "$p411_merge_source"
+    CARGO_TARGET_DIR="$work/p411-merge-target" cargo build --release --locked --offline
+  )
+  baseline_bin="$work/p411-base-target/release/apollo-office"
+  candidate_bin="$work/p411-merge-target/release/apollo-office"
+  [[ -f "$baseline_bin" && -x "$baseline_bin" ]]
+  [[ -f "$candidate_bin" && -x "$candidate_bin" ]]
+  baseline_hash="$(sha256sum "$baseline_bin" | cut -d' ' -f1)"
+  candidate_hash="$(sha256sum "$candidate_bin" | cut -d' ' -f1)"
+  baseline="$p411_base"
+  candidate="$p411_merge"
+  baseline_tree="$p411_base_tree"
+  candidate_tree="$p411_merge_tree"
+  comparison=p411_source_diff
+  run_pair p411_runtime --jobs 500 --history 10000 --cost-rows 20000 --repos 20 --dashboard-rows 10000
+  comparison="$overall_comparison"
+}
+
 # Small control and populated dashboard + linked historical costs, measured
 # using the same runner, alternating order and identical fixtures.
 run_pair control --jobs 100 --history 1000 --cost-rows 1000 --repos 10 --dashboard-rows 80
@@ -147,6 +200,9 @@ if [[ "$comparison" == incremental ]]; then
 fi
 if [[ "$comparison" == websocket_pre_merge || "$comparison" == websocket_incremental ]]; then
   run_pair websocket
+fi
+if [[ "$comparison" == incremental && "${PERF_P411_READINESS:-false}" == true ]]; then
+  run_historical_p411
 fi
 verify_binaries
 # Do not publish a partial batch if a later scenario, the final identity
