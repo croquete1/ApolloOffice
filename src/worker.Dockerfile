@@ -538,6 +538,27 @@ WORKDIR /work
 FROM worker AS xmlbuild
 RUN set -e; apt-get -o APT::Update::Error-Mode=any update && apt-get install -y --no-install-recommends debhelper liblzma-dev rename zlib1g-dev
 WORKDIR /tmp/xml-build
+RUN --network=none <<'XMLFIX'
+cat > /tmp/xml-build/CVE-2026-6653.patch <<'PATCH'
+Description: Preserve parser input ownership after a fatal DTD error
+ Backport the two upstream parser fixes needed for CVE-2026-6653. The
+ narrow change keeps the CVE-2021-3541 entity limits and does not change
+ public libxml2 structures or the package ABI.
+Author: Apollo Office
+Origin: upstream, commits f19a9510 and e129c1d1 (selective backport)
+Forwarded: not-needed
+--- a/parser.c
++++ b/parser.c
+@@ -2223,1 +2223,1 @@ xmlSkipBlankChars(xmlParserCtxtPtr ctxt) {
+-	while (1) {
++	while (ctxt->instate != XML_PARSER_EOF) {
+@@ -2315,4 +2315,2 @@ xmlPushInput(xmlParserCtxtPtr ctxt, xmlParserInputPtr input) {
+     ret = inputPush(ctxt, input);
+-    if (ctxt->instate == XML_PARSER_EOF)
+-        return(-1);
+     GROW;
+PATCH
+XMLFIX
 RUN set -e -u; \
     base=https://deb.debian.org/debian/pool/main/libx/libxml2/libxml2_2.12.7+dfsg+really2.9.14; \
     curl -fsS "$base.orig.tar.xz" -o upstream.tar.xz; \
@@ -548,23 +569,88 @@ RUN set -e -u; \
     echo "d2d821830eb60edbcfcbe30e2827420e9e439e98c85c812352969cdda764d60b  noble.tar.xz" | sha256sum -c -; \
     curl --proto '=https' --proto-redir '=https' -fsSL https://download.gnome.org/sources/libxml2/2.9/libxml2-2.9.14.tar.xz -o fixtures.tar.xz; \
     echo "60d74a257d1ccec0475e749cba2f21559e48139efba6ff28224357c7c798dfee  fixtures.tar.xz" | sha256sum -c -; \
+    curl --proto '=https' --proto-redir '=https' -fsSL https://api.launchpad.net/1.0/bugs/2141260/+attachment/5944402/data -o cve-2026-6653.xml; \
+    echo "748d3eb30c5ea70f33ca161cbc5787e3de08968bfd7317bedd607887c35e9d13  cve-2026-6653.xml" | sha256sum -c -; \
     mkdir src; chown nobody:nogroup . src
 USER nobody
 RUN --network=none set -eu; cd src; \
     tar -xf ../upstream.tar.xz --strip-components=1; tar -xf ../debian.tar.xz; \
     tar -xf ../fixtures.tar.xz --strip-components=1 libxml2-2.9.14/test libxml2-2.9.14/result; \
-    for id in 6653 86140 74860 86138 86142 86143 86144; do \
+    for id in 86140 74860 86138 86142 86143 86144; do \
         file="CVE-2026-$id.patch"; \
         tar -xf ../noble.tar.xz "debian/patches/$file"; \
         echo "$file" >> debian/patches/series; \
     done; \
+    cp ../CVE-2026-6653.patch debian/patches/CVE-2026-6653.patch; \
+    echo CVE-2026-6653.patch >> debian/patches/series; \
     version=2.12.7+dfsg+really2.9.14-2.1+deb13u3; \
     test "$(dpkg-parsechangelog -S Version)" = "$version"; \
-    { printf 'libxml2 (%s+apollo1) trixie; urgency=high\n\n  * Backport Noble security patches to Debian sources.\n\n -- Apollo Office <build@example.invalid>  Wed, 23 Dec 2026 00:00:00 +0000\n\n' "$version"; cat debian/changelog; } > changelog.new; \
+    { printf 'libxml2 (%s+apollo1) trixie; urgency=high\n\n  * Backport Noble security patches and the ABI-preserving CVE-2026-6653 fix.\n\n -- Apollo Office <build@example.invalid>  Wed, 23 Dec 2026 00:00:00 +0000\n\n' "$version"; cat debian/changelog; } > changelog.new; \
     mv changelog.new debian/changelog; \
     printf '\nexecute_after_dh_auto_test-arch:\n\t$(MAKE) -C builddir/main check\n\ttouch ../checked\n' >> debian/rules; \
     dpkg-buildpackage -B -Pnopython -j4 --no-sign; \
     test -f ../checked
+RUN --network=none <<'XMLCVE'
+set -eu
+check_dir=/tmp/xml-build/cve-check
+mkdir -p "$check_dir"
+package="/tmp/xml-build/libxml2_2.12.7+dfsg+really2.9.14-2.1+deb13u3+apollo1_$(dpkg --print-architecture).deb"
+dev_package="/tmp/xml-build/libxml2-dev_2.12.7+dfsg+really2.9.14-2.1+deb13u3+apollo1_$(dpkg --print-architecture).deb"
+dpkg-deb -x "$package" "$check_dir/package"
+dpkg-deb -x "$dev_package" "$check_dir/dev"
+cat > "$check_dir/repro.c" <<'C'
+#include <libxml/parser.h>
+#include <limits.h>
+#include <stdio.h>
+#include <stdlib.h>
+
+int main(int argc, char **argv) {
+    FILE *file;
+    long length;
+    char *data;
+    xmlDocPtr document;
+
+    if (argc != 2 || (file = fopen(argv[1], "rb")) == NULL)
+        return 2;
+    if (fseek(file, 0, SEEK_END) != 0 || (length = ftell(file)) < 0 ||
+        length > INT_MAX ||
+        fseek(file, 0, SEEK_SET) != 0)
+        return 2;
+    data = malloc((size_t)length);
+    if (data == NULL || fread(data, 1, (size_t)length, file) != (size_t)length)
+        return 2;
+    fclose(file);
+
+    document = xmlReadMemory(data, (int)length, NULL, NULL,
+                             XML_PARSE_RECOVER | XML_PARSE_NOENT |
+                             XML_PARSE_DTDLOAD | XML_PARSE_NONET);
+    free(data);
+    if (document == NULL)
+        return 1;
+    xmlFreeDoc(document);
+    return 0;
+}
+C
+library_dir="$check_dir/package/usr/lib/$(dpkg-architecture -qDEB_HOST_MULTIARCH)"
+cc -I"$check_dir/dev/usr/include/libxml2" "$check_dir/repro.c" "$library_dir/libxml2.so.2" -Wl,-rpath,"$library_dir" -o "$check_dir/repro"
+ldd "$check_dir/repro" | grep -F "$library_dir/libxml2.so.2"
+ulimit -c 0
+if timeout --signal=KILL 5s "$check_dir/repro" /tmp/xml-build/cve-2026-6653.xml >"$check_dir/output" 2>&1; then
+    status=0
+else
+    status=$?
+fi
+case "$status" in
+    0|1) ;;
+    *)
+        cat "$check_dir/output"
+        echo "CVE-2026-6653 regression failed with exit $status" >&2
+        exit 1
+        ;;
+esac
+rm -rf "$check_dir"
+rm -f /tmp/xml-build/cve-2026-6653.xml
+XMLCVE
 FROM worker AS sqlbuild
 RUN set -e; apt-get -o APT::Update::Error-Mode=any update && apt-get install -y --no-install-recommends debhelper autoconf libtool automake pkgconf chrpath lynx libreadline-dev tcl8.6-dev libicu-dev
 WORKDIR /tmp/sql-build
