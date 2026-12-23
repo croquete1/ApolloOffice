@@ -277,13 +277,151 @@ patch --batch --forward --fuzz=0 -p1 <<'DIFF'
                  strip: 1,
 DIFF
 MIGRATE
-# Guard dynamic parameter names until promzard ships a fix. Require exact upstream source.
-RUN --network=none set -eu; \
-    cd /usr/local/lib/node_modules/npm/node_modules/promzard; \
-    echo "4d15120547acffc5d1d453e1630167677b9c2d732de4bacc33d902b5242710a0  lib/index.js" | sha256sum -c -; \
-    sed -i '/^    const body = /i\    if (Object.keys(this.#ctx).some(key => !/^[a-zA-Z_$][a-zA-Z0-9_$]*$/.test(key))) throw new TypeError("Invalid prompt context key")' lib/index.js; \
-    echo "36190dab1cadd5c82af78d1127550c37ae56341783faf87177846f965c93d02b  lib/index.js" | sha256sum -c -; \
-    node -e 'const p=require("."); const assert=require("node:assert/strict"); (async()=>{assert.equal((await p.fromBuffer("module.exports={ok:value}",{value:42})).ok,42); await assert.rejects(p.fromBuffer("module.exports={}",{"invalid-key":1}),/Invalid prompt context key/)})().catch(e=>{console.error(e);process.exitCode=1})'
+# init-package-json is the only consumer. Keep the npm init template contract.
+RUN --network=none --mount=type=tmpfs,target=/tmp/init <<'INIT'
+set -eu
+cd /usr/local/lib/node_modules/npm/node_modules
+sha256sum -c - <<'SOURCES'
+816d2f8927475a11f6f4bf3408b2ff0c28970f6cb63e3c1892c36da69e7d7013  init-package-json/package.json
+ea5586c7eee2ff5fd32cf722af7cac91b709bd4a9672f63443c5d3317f47212f  init-package-json/lib/init-package-json.js
+992e703c854191d48f46cf124fd8d42c830a6c1533b97949db0d65ff8f698871  promzard/package.json
+SOURCES
+mv promzard /tmp/init/removed
+cd init-package-json
+sed -i '/"promzard":/d' package.json
+sed -i "s|require('promzard')|require('./init-template.js')|;s/promzard/loadTemplate/g" lib/init-package-json.js
+test ! -e lib/init-template.js
+cat > lib/init-template.js <<'ENGINE'
+const { readFile } = require('node:fs/promises')
+const { createRequire, Module } = require('node:module')
+const path = require('node:path')
+const { compileFunction } = require('node:vm')
+const { randomUUID } = require('node:crypto')
+const { promisify } = require('node:util')
+const { read } = require('read')
+
+// npm init modules are trusted user scripts. Only the script supplies code.
+const inputs = ['yes', 'config', 'filename', 'dirname', 'basename', 'package']
+const bindings = ['prompt', '__filename', '__dirname', '__basename', 'module', 'require', 'exports']
+
+function register (questions, args) {
+  const options = {}
+  for (const arg of args) {
+    if (typeof arg === 'string') {
+      options[options.prompt ? 'default' : 'prompt'] = arg
+    } else if (typeof arg === 'function') {
+      options.transform = arg
+    } else if (arg && typeof arg === 'object') {
+      for (const key of ['prompt', 'default', 'transform']) {
+        if (arg[key] !== undefined) options[key] = arg[key]
+      }
+    }
+  }
+  const id = randomUUID()
+  questions.set(id, options)
+  return id
+}
+
+async function ask ({ prompt, default: fallback, transform }) {
+  for (;;) {
+    const answer = await read({ prompt: prompt + ':', default: fallback })
+    try {
+      const result = transform ? await transform(answer) : answer
+      if (result instanceof Error && result.notValid) throw result
+      return result
+    } catch (error) {
+      if (!error?.notValid) throw error
+      console.log(error.message)
+    }
+  }
+}
+
+async function resolveFields (fields, context, questions) {
+  for (const key of Object.keys(fields)) {
+    while (typeof fields[key] === 'function') {
+      const field = fields[key]
+      fields[key] = await (field.length ? promisify(field) : field).call(context)
+    }
+    const value = fields[key]
+    if (questions.has(value)) {
+      fields[key] = await ask({ prompt: key, default: context[key], ...questions.get(value) })
+    } else if (value && typeof value === 'object') {
+      await resolveFields(value, context, questions)
+    }
+  }
+}
+
+module.exports = async function loadTemplate (file, values, { backupFile } = {}) {
+  if (Object.keys(values).some(key => !inputs.includes(key))) {
+    throw new TypeError('Invalid prompt context key')
+  }
+  let source
+  try {
+    source = await readFile(file, 'utf8')
+  } catch (error) {
+    if (!backupFile) throw error
+    file = backupFile
+    source = await readFile(file, 'utf8')
+  }
+  const questions = new Map()
+  const local = new Module(file, module)
+  local.filename = file
+  local.loaded = true
+  const load = createRequire(file)
+  local.require = load
+  local.paths = load.resolve.paths('init-package-json')
+  const context = {
+    ...values,
+    prompt: (...args) => register(questions, args),
+    __filename: file,
+    __dirname: path.dirname(file),
+    __basename: path.basename(file),
+    module: local,
+    require: load,
+    exports: local.exports,
+  }
+  const names = [...inputs, ...bindings]
+  compileFunction(source, names, { filename: file }).apply(context, names.map(key => context[key]))
+  context.res = local.exports
+  await resolveFields(local.exports, context, questions)
+  return local.exports
+}
+ENGINE
+node <<'VERIFY'
+const assert = require('node:assert/strict')
+const fs = require('node:fs')
+const load = require('./lib/init-template.js')
+const file = '/tmp/init/user.js'
+fs.writeFileSync('/tmp/init/value.js', 'module.exports = 42')
+fs.writeFileSync(file, `
+  exports.n = require('./value')
+  exports.name = package.name
+  exports.nested = { value: async () => this.res.n }
+  exports.path = cb => cb(null, require.resolve('./value'))
+`)
+async function verify () {
+  assert.throws(() => require.resolve('promzard'), { code: 'MODULE_NOT_FOUND' })
+  await assert.rejects(load('/tmp/init/absent', { 'invalid-key': true }), /Invalid prompt context key/)
+  await assert.rejects(load(file, { require: null }), /Invalid prompt context key/)
+  const values = { package: { name: 'local' } }
+  assert.deepEqual(await load('/tmp/init/absent', values, { backupFile: file }),
+    { n: 42, name: 'local', nested: { value: 42 }, path: '/tmp/init/value.js' })
+  fs.writeFileSync(file, 'module.exports = { ok: yes }')
+  assert.deepEqual(await load(file, { yes: true }), { ok: true })
+}
+verify().catch(error => { console.error(error); process.exitCode = 1 })
+VERIFY
+cd /tmp/init
+export npm_config_cache=/tmp/init/cache npm_config_offline=true
+mkdir standard custom
+cd standard
+npm init -y
+node -e 'require("node:assert/strict").equal(require("./package.json").name,"standard")'
+cd ../custom
+printf '%s\n' 'exports.name = "custom-name"; exports.version = "1.2.3"; exports.description = prompt("label", "default", s => s.toUpperCase())' > ../custom.js
+printf 'hello\n' | npm init -y --init-module=/tmp/init/custom.js
+node -e 'const p=require("./package.json");const a=require("node:assert/strict");a.equal(p.name,"custom-name");a.equal(p.version,"1.2.3");a.equal(p.description,"HELLO")'
+INIT
 RUN --network=none --mount=type=tmpfs,target=/tmp/check <<'TEST'
 set -eu
 export npm_config_cache=/tmp/check/cache npm_config_offline=true
@@ -465,7 +603,152 @@ RUN --network=none set -eu; \
     check_suite ext/fts5/test/fts5prefix2.test fts5prefix2-4-full-2 fts5prefix2-4-col-2 fts5prefix2-4-none-2; \
     check_suite ext/fts5/test/fts5corruptB.test fts5corruptB-4.1; \
     check_suite ext/session/sessioncorrupt.test sessioncorrupt-1.2
+FROM worker AS xbuild
+RUN set -e; apt-get -o APT::Update::Error-Mode=any update && apt-get install -y --no-install-recommends debhelper quilt libx11-doc xutils-dev xfonts-utils xmlto asciidoc xorg-sgml-doctools xsltproc w3m pkg-config zlib1g-dev
+WORKDIR /tmp/x-build
+RUN <<'XSOURCES'
+set -eu
+fetch() {
+    curl --proto '=https' -fsS "$1" -o "$2"
+    echo "$3  $2" | sha256sum -c -
+}
+fetch https://deb.debian.org/debian/pool/main/libx/libx11/libx11_1.8.12-1.diff.gz libx11.diff.gz 2231b0ec8ce2eb380256b67eb30c05d90b0e92d75dd583c24e0bf640b3078977
+fetch https://deb.debian.org/debian/pool/main/libx/libx11/libx11_1.8.12.orig.tar.gz libx11.orig.tar.gz 220fbcf54b6e4d8dc40076ff4ab87954358019982490b33c7802190b62d89ce1
+fetch https://gitlab.freedesktop.org/xorg/lib/libx11/-/commit/6d4432b13c0b3b6a644c13de9c793a14db48d545.patch CVE-2026-88806.patch dd9ecf20d2ca40c7ec3d8cdf3727c729f9fae3b6cc010e9436f152ae7cd6da31
+fetch https://deb.debian.org/debian/pool/main/libx/libxi/libxi_1.8.2-1.diff.gz libxi.diff.gz f7a6b01f918159bc19570470ee315ea32284ae88a9cde269954e5086537716f8
+fetch https://deb.debian.org/debian/pool/main/libx/libxi/libxi_1.8.2.orig.tar.gz libxi.orig.tar.gz 5542daec66febfeb6f51d57abfa915826efe2e3af57534f4105b82240ea3188d
+fetch https://gitlab.freedesktop.org/xorg/lib/libxi/-/commit/f7836d0a0f45e9e6c2c147c5dea4b6bc08231f2e.patch CVE-2026-109089.patch 8a3f3c375d0aee698399da35515f091b97d4a199cbced551fe6414e2aaf63015
+fetch https://gitlab.freedesktop.org/xorg/lib/libxi/-/commit/4eb9f70b67034ace1abdf785fd8dcba7b6dc739d.patch CVE-2026-109090.patch ad4c8928d059c5f31d10771aed640534ef85c051e44ade08112318794c9dcf65
+fetch https://deb.debian.org/debian/pool/main/libx/libxtst/libxtst_1.2.5-1.diff.gz libxtst.diff.gz e184a1eaf71546957de912fa69f73e35c8524689d8a84e328fef72e9273aac19
+fetch https://deb.debian.org/debian/pool/main/libx/libxtst/libxtst_1.2.5.orig.tar.gz libxtst.orig.tar.gz 244ba6e1c5ffa44f1ba251affdfa984d55d99c94bb925a342657e5e7aaf6d39c
+fetch https://gitlab.freedesktop.org/xorg/lib/libxtst/-/commit/b84737d8400db7f06293822838d0e1c374cf71c4.patch CVE-2026-94286.patch 351f3b043c4e0604fdb11c2d944e93c7b130301d9562ec2d27ad2e2a0fe8b27c
+fetch https://deb.debian.org/debian/pool/main/libx/libxrender/libxrender_0.9.12-1.diff.gz libxrender.diff.gz c0d3e91a3aa474772c242dcbb997504dff4c28e177d9b7fbb70c50ce7bf56fc5
+fetch https://deb.debian.org/debian/pool/main/libx/libxrender/libxrender_0.9.12.orig.tar.gz libxrender.orig.tar.gz 0fff64125819c02d1102b6236f3d7d861a07b5216d8eea336c3811d31494ecf7
+fetch https://gitlab.freedesktop.org/xorg/lib/libxrender/-/commit/0564bce5446550c1b1681f3d8a933c20ea1455f7.patch CVE-2026-88807.patch 565e816e88ca223cebc6f833cfcfa63d20aaa22c8293d878bdd059910c4a66fc
+fetch https://deb.debian.org/debian/pool/main/libf/libfontenc/libfontenc_1.1.8-1.diff.gz libfontenc.diff.gz 3061495a0800059dbca1295be18aaf22e342d2c11e2c2317ee0a8ea02ecae209
+fetch https://deb.debian.org/debian/pool/main/libf/libfontenc/libfontenc_1.1.8.orig.tar.gz libfontenc.orig.tar.gz b55039f70959a1b2f02f4ec8db071e5170528d2c9180b30575dccf7510d7fb9f
+fetch https://gitlab.freedesktop.org/xorg/lib/libfontenc/-/commit/5920c6ee144fffff84b62f5b479171f734f15316.patch CVE-2026-109908.patch 6439b171374dc4994a9d7fe1f019e93d226b10e7c1c9258bfe61a28da9da13e8
+chown nobody:nogroup .
+XSOURCES
+USER nobody
+RUN --network=none <<'XBUILD'
+set -eu
+export HOME=/tmp
+build_lib() (
+    name=$1
+    version=$2
+    shift 2
+    mkdir "$name"
+    cd "$name"
+    tar -xf "../$name.orig.tar.gz" --strip-components=1
+    gzip -dc "../$name.diff.gz" > ../packaging.diff
+    patch --batch --forward --fuzz=0 -p1 < ../packaging.diff
+    chmod +x debian/rules
+    test "$(dpkg-parsechangelog -S Version)" = "$version"
+    if [ "$name" = libfontenc ]; then
+        test "$(dpkg-query -W -f='${source:Version}' libfontenc1)" = "$version"
+        version=$(dpkg-query -W -f='${Version}' libfontenc1)
+    fi
+    for id; do
+        patch --batch --forward --fuzz=0 -p1 < "../CVE-2026-$id.patch"
+    done
+    for id; do
+        file=$(awk '/^\+\+\+ b\// {print substr($2,3)}' "../CVE-2026-$id.patch")
+        test -f "$file"
+        sha256sum "$file" >> patched.sha256
+    done
+    printf '%s (%s+apollo1) trixie; urgency=high\n\n  * X.Org security backports: %s.\n\n -- Apollo Office <build@example.invalid>  Wed, 23 Dec 2026 00:00:00 +0000\n\n' "$name" "$version" "$*" > changelog.new
+    cat debian/changelog >> changelog.new
+    mv changelog.new debian/changelog
+    # Trixie's libXi can export the original GNU ld section boundaries.
+    # Current linker scripts PROVIDE them only when referenced.
+    if [ "$name" = libxi ]; then
+        nm -D --defined-only --format=posix "/usr/lib/$(dpkg-architecture -qDEB_HOST_MULTIARCH)/libXi.so.6" > ../xi.exports
+        for symbol in __bss_start _edata _end; do
+            if grep -q "^$symbol " ../xi.exports; then
+                export DEB_LDFLAGS_MAINT_APPEND="${DEB_LDFLAGS_MAINT_APPEND:-} -Wl,--undefined=$symbol"
+            fi
+        done
+    fi
+    dpkg-buildpackage -B -j4 --no-sign
+    sha256sum --quiet -c patched.sha256
+)
+build_lib libx11 2:1.8.12-1 88806
+build_lib libxi 2:1.8.2-1 109089 109090
+build_lib libxtst 2:1.2.5-1 94286
+build_lib libxrender 1:0.9.12-1 88807
+build_lib libfontenc 1:1.1.8-1 109908
+XBUILD
 FROM worker
+RUN --network=none --mount=type=tmpfs,target=/tmp/graphics --mount=type=bind,from=xbuild,source=/tmp/x-build,target=/tmp/xlibs <<'XLIBS'
+set -eu
+cd /tmp/graphics
+arch=$(dpkg --print-architecture)
+libdir=/usr/lib/$(dpkg-architecture -qDEB_HOST_MULTIARCH)
+symbols() {
+    for lib in libX11.so.6 libX11-xcb.so.1 libXi.so.6 libXtst.so.6 libXrender.so.1 libfontenc.so.1; do
+        nm -D --defined-only "$libdir/$lib" > exports
+        test -s exports
+        awk -v lib="$lib" '{print lib,$2,$3}' exports >> "$1"
+    done
+    LC_ALL=C sort "$1" > "$1.sorted"
+}
+symbols before
+set --
+for pkg in libx11-6 libx11-xcb1 libx11-dev libxi6 libxi-dev libxtst6 libxtst-dev libxrender1 libxrender-dev libfontenc1; do
+    version=$(dpkg-query -W -f='${Version}' "$pkg")
+    file="/tmp/xlibs/${pkg}_${version#*:}+apollo1_$arch.deb"
+    test "$(dpkg-deb -f "$file" Package)" = "$pkg"
+    test "$(dpkg-deb -f "$file" Version)" = "$version+apollo1"
+    echo "$pkg $version+apollo1" >> expected
+    set -- "$@" "$file"
+done
+dpkg -i "$@"
+apt-get check
+while read -r pkg version; do
+    test "$(dpkg-query -W -f='${Version}' "$pkg")" = "$version"
+done < expected
+symbols after
+diff -u before.sorted after.sorted
+XLIBS
+RUN --network=none --mount=type=tmpfs,target=/tmp <<'XSMOKE'
+set -eu
+cd /tmp
+install -d -m 1777 /tmp/.X11-unix
+cat > probe.c <<'C'
+#include <X11/XKBlib.h>
+#include <X11/extensions/XInput2.h>
+#include <X11/extensions/Xrender.h>
+#include <X11/extensions/XTest.h>
+#include <X11/extensions/record.h>
+int main(void) {
+    Display *d = XOpenDisplay(NULL);
+    int major = 2, minor = 0, event, error;
+    if (!d || XIQueryVersion(d, &major, &minor) != Success) return 1;
+    if (!XRenderQueryFormats(d) || !XTestQueryExtension(d, &event, &error, &major, &minor)) return 2;
+    if (!XRecordQueryVersion(d, &major, &minor)) return 3;
+    XkbDescPtr map = XkbGetMap(d, XkbAllMapComponentsMask, XkbUseCoreKbd);
+    if (!map) return 4;
+    XkbFreeKeyboard(map, XkbAllComponentsMask, True);
+    XCloseDisplay(d);
+    return 0;
+}
+C
+runuser -u nobody -- cc -Wall -Werror probe.c -o probe -lXi -lXrender -lXtst -lX11
+runuser -u nobody -- python3 - <<'PY'
+import os
+import subprocess
+
+with subprocess.Popen(["Xvfb", "-displayfd", "1", "-nolisten", "tcp"], stdout=subprocess.PIPE) as server:
+    try:
+        display = server.stdout.readline().strip()
+        if not display.isdigit():
+            raise RuntimeError("Xvfb did not start")
+        subprocess.run(["./probe"], env={**os.environ, "DISPLAY": ":" + display.decode()}, check=True, timeout=15)
+    finally:
+        server.terminate()
+PY
+XSMOKE
 RUN --network=none --mount=type=tmpfs,target=/tmp/abi --mount=type=bind,from=xmlbuild,source=/tmp/xml-build,target=/tmp/xml --mount=type=bind,from=sqlbuild,source=/tmp/sql-build,target=/tmp/sql set -eu; \
     cd /tmp/abi; \
     install_checked() { \

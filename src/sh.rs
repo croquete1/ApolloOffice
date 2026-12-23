@@ -2156,6 +2156,10 @@ mod t {
         assert!(DF.contains("npm_config_offline=true"));
         assert!(DF.contains("npm ci --no-audit --ignore-scripts"));
         assert!(DF.contains("Invalid prompt context key"));
+        assert!(DF.contains("compileFunction(source, names, { filename: file })"));
+        assert!(DF.contains("const names = [...inputs, ...bindings]"));
+        assert!(DF.contains("assert.throws(() => require.resolve('promzard')"));
+        assert!(DF.contains("npm init -y --init-module=/tmp/init/custom.js"));
     }
 
     #[test]
@@ -2166,6 +2170,23 @@ mod t {
         assert!(build.contains("6653 86140 74860 86138 86142 86143 86144"));
         assert!(build.contains("$(MAKE) -C builddir/main check"));
         assert!(build.contains("test -f ../checked"));
+        let xbuild = build.split_once("FROM worker AS xbuild").unwrap().1;
+        for id in ["88806", "88807", "94286", "109089", "109090", "109908"] {
+            let suffix = format!(" CVE-2026-{id}.patch ");
+            let hash = xbuild
+                .lines()
+                .find_map(|line| line.split_once(&suffix))
+                .unwrap()
+                .1;
+            assert_eq!(hash.len(), 64);
+            assert!(hash.bytes().all(|b| b.is_ascii_hexdigit()));
+        }
+        assert!(xbuild.contains("USER nobody\nRUN --network=none"));
+        assert!(xbuild.contains("sha256sum --quiet -c patched.sha256"));
+        assert!(install.contains("symbols before"));
+        assert!(install.contains("symbols after"));
+        assert!(install.contains("XkbGetMap"));
+        assert!(install.contains("XRecordQueryVersion"));
         assert!(build.contains("FROM worker AS sqlbuild"));
         assert!(build.contains("119373 119374 119379"));
         for case in [

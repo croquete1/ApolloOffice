@@ -133,6 +133,16 @@ empacotamento, instalação, comparação, integridade e transferências em loop
 Ao atualizar o npm, prefira uma versão oficial que suporte tar 8 e conserve
 os testes de compatibilidade. A alteração não atualiza instalações do host.
 
+O worker substitui a dependência promzard do init-package-json por um leitor
+local com parâmetros fixos. Os modelos personalizados de npm init continuam a
+ser código JavaScript executável com os privilégios do utilizador. Utilize apenas
+modelos de confiança. A mudança é exclusiva do npm incorporado na imagem.
+
+O worker também recompila libX11, libXi, libXtst, libXrender e libfontenc com
+correções do X.Org. O build exige os arquivos de origem Debian, os hashes dos
+patches, os símbolos exportados e a ligação ao Xvfb sem acesso à rede externa.
+As correções são locais. Não substituem a avaliação dos alertas pelo fornecedor.
+
 O worker recompila libxml2 e libsqlite3-0 a partir das fontes Debian com correções
 de segurança do Ubuntu Noble. O BuildKit verifica os hashes e executa os testes
 sem rede. Se a versão Debian mudar, a instalação para antes de substituir o
