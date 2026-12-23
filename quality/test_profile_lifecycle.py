@@ -32,6 +32,9 @@ class LifecycleProfileTests(unittest.TestCase):
         result = profile(self.path)
         self.assertEqual(result["queue_wait"], 15)
         self.assertEqual(result["pickup_to_repro"], 85)
+        self.assertEqual(result["approval_wait"], 5)
+        self.assertEqual(result["pickup_to_gate"], 95)
+        self.assertEqual(result["submit_dispatch"], 100)
         self.assertEqual(result["publication_attempts"], [100, 100])
         self.assertEqual(result["publication_gates"], [100, 100])
         self.assertEqual(result["vet_to_done"], 1300)
@@ -40,6 +43,8 @@ class LifecycleProfileTests(unittest.TestCase):
     def test_reject_incomplete_or_ambiguous_evidence(self):
         for fault in (
             "delete from ev where t=215",
+            "delete from ev where t=905",
+            "insert into ev values(1,'repro','[local] takes o/r#1',906)",
             "insert into ev values(1,'repro','[local] takes o/r#1',216)",
             "update job_phase_log set t=50 where id=5",
             "update job_phase_log set t=1e40 where id=14",

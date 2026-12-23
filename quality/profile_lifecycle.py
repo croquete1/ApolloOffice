@@ -1,7 +1,7 @@
 """Read timings from a completed, disposable tests/e2e.rs office.db.
 
 Pass one or more fixture paths explicitly. No server, credentials or Git calls.
-The worker pickup event splits queue wait from dispatch through preparation.
+Worker pickup events split queue and approval waits from checkout preparation.
 The final submit interval ends at durable completion, not at PR creation.
 """
 import argparse
@@ -58,11 +58,20 @@ def profile(path):
         ).fetchall()
         if len(rows) < len(PREFIX):
             raise ValueError("missing fixture history")
-        pickup = db.execute(
-            "select t from ev where j=? and w='repro' and m='[local] takes o/r#1' "
-            "and t>=? and t<? limit 2", (job, rows[1][1], rows[2][1])
-        ).fetchall()
-        return intervals(rows, [t for (t,) in pickup])
+        def pickups(start, end):
+            return [row[0] for row in db.execute(
+                "select t from ev where j=? and w='repro' and m='[local] takes o/r#1' "
+                "and t>=? and t<? limit 2", (job, start, end)
+            )]
+
+        result = intervals(rows, pickups(rows[1][1], rows[2][1]))
+        start, end = rows[len(PREFIX) - 1][1], rows[len(PREFIX)][1]
+        submitted = pickups(start, end)
+        if len(submitted) != 1 or type(submitted[0]) is not int:
+            raise ValueError("missing or ambiguous pickup after approval")
+        result["approval_wait"] = submitted[0] - start
+        result["pickup_to_gate"] = end - submitted[0]
+        return result
 
 
 if __name__ == "__main__":
