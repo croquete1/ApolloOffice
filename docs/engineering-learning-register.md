@@ -1376,3 +1376,74 @@ Em 90 s por esquema, 21 601 → 23 362 transações verificadas, cerca de 240 �
 | /api/cost | 264,97 | 241,75 | 319,82 | 287,93 |
 
 Em Chromium headless, nova versão primeiro, mediana de 11 leituras de estado com aplicação e layout forçado. A 1440 px, clássico 73,7 → 64,2 ms, moderno 72,9 → 66,5. A 390 px, clássico 72,6 → 60,7 ms, moderno 73,0 → 61,3. Receção WebSocket confirmada em todas as vistas. Não mede pintura nem todo o tempo de interação. O ganho de 13,1× da fila registado anteriormente tem outra referência e não se soma aos resultados deste ensaio.
+
+### Preparação, correção e publicação por fase
+
+P4.11, #687, b8b4c5a → 591dbed, base 8f25a03. [CI de b8b4c5a](https://github.com/croquete1/ApolloOffice/actions/runs/51204000059) concluído com sucesso. Sem efeito em produção, alteração de esquema ou critério encerrado.
+
+**Método.** No Windows, comparação de binários release sem instrumentação, na ordem anterior / novo / novo / anterior. Em cada ronda correu primeiro o repositório privado e depois o público. A mesma variante local do teste de integração usou relógio normal, diretórios limpos, Git local real, CI da fixture, respostas simuladas do fornecedor e GitHub, criação do fork local e aprovação programática. Validou o conteúdo da branch e a PR criada em cada ciclo. Sem custos, quotas, inferência externa, latência de GitHub real, tempo humano ou merge. A comparação começou após os testes e compilações. Duas observações por versão e tipo de repositório não permitem estimar a cauda de produção.
+
+**Leitura dos resultados.** Executar `py -3 quality/profile_lifecycle.py CAMINHO/office.db` sobre a base temporária concluída do cenário o/r#1 de tests/e2e.rs. A análise é só de leitura, valida histórico, tempos e evento de reserva, distingue tentativas de recuperação e devolve intervalos em ms. A preparação vai da reserva até repro, incluindo os controlos de despacho. A fase fix inclui o fornecedor simulado e os dois ensaios de regressão. A publicação final começa depois do último gate e termina na transição persistida para done. A submissão inclui despacho, gate e recuperação. O ciclo completo inclui ainda arranque, registo e verificação externa ao log de fases. Não somar métricas que se sobrepõem.
+
+**Diagnóstico de subprocessos.** Numa execução separada por versão e cenário, instrumentação temporária na fronteira de lançamento registou operações por categoria e duração, sem argumentos, prompts ou credenciais. A contagem por intervalo inclui processos de fundo que terminaram durante esse intervalo. Não é tempo exclusivo de CPU. A versão intermédia instrumentada ainda usava um subshell em vez do grupo final. O ciclo instrumentado não melhorou (privado 28,25 → 28,94 s, público 25,09 → 25,66 s), com carga concorrente. As medições finais abaixo usam os binários sem sondas.
+
+- Preparação privada e pública. O encerramento de processos antigos e o inventário passaram a usar uma única sessão. Sem setup, a leitura do HEAD sucede ao preflight com sucesso na mesma sessão. Com setup, mantém-se a leitura posterior. No ensaio de shell com o caminho ausente e uma função Git com marcador, o comando antigo de pós-setup ainda executou rev-parse e saiu com 0. O novo saiu com 1 sem invocar Git. A observação genérica já rejeitava esta falha e ganhou um teste com controlo positivo.
+- Correção. Contagem, leitura dos dois commits e estado passaram de três sessões para uma. O histórico fica vinculado ao OID que foi lido, com nova observação após reconciliação de ficheiros. No perfil privado o grupo passou de 517 para 370 ms e no público de 514 para 360 ms. Os ensaios de regressão separados continuaram a custar cerca de 0,8–0,9 s cada.
+- Publicação. As quatro verificações antes da reescrita passaram de 688 para 454 ms no privado e de 655 para 413 ms no público. O recibo inclui árvore, HEAD e branch. A mensagem para validação de divulgação vem do mesmo commit que a árvore. Quando o espelho já tem o commit base, evita-se o fetch auxiliar do bundle. A existência do objeto não autoriza publicação. Permanecem a validação do bundle, CAS, lease, nova leitura remota, aprovação e reconciliação de resultado incerto.
+
+**Falhas injetadas no teste habitual.** Uma execução antes e depois. Privado 122,46 → 122,39 s e público 95,08 → 90,88 s. A última tentativa privada incluiu 99,05 s e as duas tentativas públicas 33,31 e 36,05 s. O tempo de recuperação continua dominado pelos prazos de segurança.
+
+**Gates locais.** Rust 1.100.1, rustfmt preflight, fmt, Clippy com warnings como erros e build release locked. Em Windows passaram 880 testes unitários e 7 de integração, com a fixture de crash invocada pelo pai. Linux isolado, 52 testes Rust dirigidos e Python 439 + 71. Node 164. O audit estrito continua bloqueado por chrono 0.4.45, RUSTSEC-2026-0543, sem correção disponível. Passou com a exceção já presente no CI. Sem mudança a dependências ou workflows.
+
+**Primeira comparação sem sondas.** Médias de duas amostras por célula, em segundos. Nesta série o escalonador ainda era o de b8b4c5a. O tempo de espera após o evento de trabalho foi isolado posteriormente.
+
+| Fase | Privado anterior | Privado 591dbed | Público anterior | Público 591dbed |
+|---|---:|---:|---:|---:|
+| Fila até reserva | 1,033 | 1,036 | 1,028 | 1,031 |
+| Reserva até reprodução | 4,453 | 4,075 | 3,081 | 2,690 |
+| Correção e teste | 3,281 | 3,018 | 3,236 | 3,140 |
+| Publicação após gate | 6,321 | 5,447 | 6,985 | 6,627 |
+| Submissão completa | 8,744 | 7,729 | 8,745 | 8,755 |
+| Ciclo completo | 26,937 | 25,214 | 25,041 | 24,812 |
+
+**Controlo de escrita.** O esquema e o benchmark de escritas não mudaram neste lote. Em `quality/benchmark_writes.py` com janelas de 12 s em ABBA, 310,57 / 247,73 / 233,10 / 221,87 jobs/s. As janelas externas da versão anterior produziram 6 391 jobs e as internas 5 771 (−9,7%), com quick_check e leitura após reabrir. Nos dois esquemas o ensaio de 1 500 jobs gerou exatamente 31 987 páginas WAL. O escritor é Python e os daemons terminam antes das escritas. O resultado demonstra que a variação local do débito, mesmo sem mudança de SQL, é superior ao ganho agregado de 8,2% da comparação histórica de índices. Não considerar aquele ganho garantido. O escalonador não participa neste ensaio.
+
+**Espera pelo primeiro trabalho.** O primeiro ensaio de escalonamento, f32bc46, descontou o tempo estacionado depois de uma seleção vazia. O teste confirmou a reação imediata após um segundo parado, mas na comparação de arranque a frio a reserva continuou a demorar 1,026–1,047 s. Não atribuir a esse ajuste a melhoria das fases Git. No arranque sem máquinas registadas ainda é o gestor que recebe a primeira notificação. No ensaio seguinte a mesma regra cobre o gestor apenas após um inventário vazio. Em ambos os pontos mantém-se pelo menos um segundo entre o início da espera e uma nova tentativa por evento, com relógio monotónico em modo normal. Atrasos duráveis, fallback periódico, rede indisponível e limite de capacidade não foram reduzidos. O sinal continua a ser apenas um pedido de reavaliação. O agente repete os controlos de admissão e a reserva transacional.
+
+**Versão final.** Código 6a3bed7. Repetição na ordem novo / anterior / anterior / novo com os mesmos passos de validação, depois de concluídas as compilações e suites. Windows 882 unitários e 7 de integração passaram, com a mesma fixture de crash invocada pelo pai. Linux 66 testes Rust dirigidos e 510 Python passaram. Rustfmt, Clippy e build release locked passaram. Nos cenários habituais com falhas injetadas, 119,40 s privado e 89,27 s público. As tentativas públicas de 33,21 s e 36,32 s mantiveram a recuperação sem reenvio indevido.
+
+Binários locais SHA-256, anterior `a75f0904be0319d8d20b7fb375c168cb8d5a03303e2b074a70dd49af2df521f5` e final `9e61d337b730cc58fa5da146e26146ffb5f095d912414e509973077d77c68156`. São identificadores de medição, não artefactos de distribuição.
+
+Médias finais em ms. Duas medições por coluna. Os três totais finais sobrepõem-se às fases anteriores.
+
+| Fase | Privado b8b4c5a | Privado 6a3bed7 | Público b8b4c5a | Público 6a3bed7 |
+|---|---:|---:|---:|---:|
+| Triagem | 1705,5 | 1879,5 | 1995,5 | 1919,5 |
+| Fila até reserva | 1033,0 | 22,0 | 1035,5 | 16,5 |
+| Reserva até reprodução | 4418,0 | 4141,0 | 3020,5 | 2714,5 |
+| Reprodução | 947,5 | 959,0 | 1089,0 | 1001,5 |
+| Correção e ensaios | 3307,5 | 3141,5 | 3341,0 | 3347,5 |
+| CI | 1529,0 | 1534,0 | 1609,5 | 1536,5 |
+| Revisão | 476,0 | 476,0 | 463,0 | 453,5 |
+| Primeiro gate | 2163,5 | 2137,5 | 1787,0 | 1782,0 |
+| Aprovação simulada | 89,0 | 115,5 | 359,0 | 205,0 |
+| Despacho | 478,5 | 432,5 | 722,5 | 339,0 |
+| Último gate | 1542,5 | 1511,5 | 1155,0 | 1131,0 |
+| Publicação final | 6220,0 | 5676,0 | 7050,5 | 6565,5 |
+| Registo até aprovação | 16409,5 | 15161,5 | 15360,5 | 13618,0 |
+| Submissão completa | 8481,0 | 7713,0 | 8989,5 | 8253,5 |
+| Ciclo completo | 26441,5 | 24419,0 | 25812,5 | 23331,0 |
+
+A recolha caiu de 1 033 / 1 033 para 19 / 25 ms no privado e de 1 034 / 1 037 para 15 / 18 ms no público. O ciclo privado passou de 26,019 / 26,864 s para 24,358 / 24,480 s. O público passou de 25,577 / 26,048 s para 23,490 / 23,172 s. A fase fix pública variou de 3,177 a 3,518 s na nova versão e não mostrou ganho médio. A aprovação é automática na fixture e depende do intervalo do cliente. Esta série não mede tempos de revisão humana.
+
+Face à primeira referência histórica de uma execução (119,31 / 90,26 s), a ordem de grandeza é de 4,9× / 3,9×. Não equivale a uma comparação controlada entre as revisões extremas. O ganho de 47× / 63× aplica-se apenas à espera inicial nesta fixture. A publicação final continua a ocupar 5,7–6,6 s. Separar custos de transporte e arranque das ferramentas de fixture antes de considerar alterações de arquitetura. Não encurtar a recuperação de efeitos incertos.
+
+**HTTP e Chromium finais.** Dois daemons locais sem trabalhos externos, mesma fixture com 30 mil jobs históricos, 100 em espera, 32 pedidos por versão e rota alternados em pares AB/BA. P50 e p95 de HTTP em ms.
+
+| Rota | P50 anterior | P50 final | P95 anterior | P95 final |
+|---|---:|---:|---:|---:|
+| /api/queue | 5,39 | 5,67 | 25,42 | 30,54 |
+| /api/state | 53,93 | 53,55 | 77,65 | 79,33 |
+| /api/cost | 228,98 | 231,21 | 252,87 | 250,34 |
+
+O p95 da fila aumentou 5,12 ms. Na série de 591dbed o p95 foi 29,84 → 30,05 ms e em f32bc46 foi 29,64 → 24,24 ms. Sem tendência estável ou alteração do SQL neste lote. Os hashes da fila e custos corresponderam aos esperados, o estado refletiu os totais e bloqueios e o ledger ficou intacto. Chromium, mediana de 11 leituras de estado com aplicação e layout forçado. A 1440 px, clássico 61,0 → 61,1 ms, moderno 58,8 → 58,9 ms. A 390 px, clássico 59,7 → 59,7 ms, moderno 59,0 → 58,8 ms. Receção WebSocket em todas as vistas. Sem ganho consistente no painel.
