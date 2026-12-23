@@ -2171,7 +2171,10 @@ mod t {
         assert!(build.contains("$(MAKE) -C builddir/main check"));
         assert!(build.contains("test -f ../checked"));
         let xbuild = build.split_once("FROM worker AS xbuild").unwrap().1;
-        for id in ["88806", "88807", "94286", "109089", "109090", "109908"] {
+        for id in [
+            "88806", "88807", "94286", "109089", "109090", "109908", "88812", "93516", "93521",
+            "93523", "109092", "109094", "109095", "109096",
+        ] {
             let suffix = format!(" CVE-2026-{id}.patch ");
             let hash = xbuild
                 .lines()
@@ -2183,6 +2186,14 @@ mod t {
         }
         assert!(xbuild.contains("USER nobody\nRUN --network=none"));
         assert!(xbuild.contains("sha256sum --quiet -c patched.sha256"));
+        let server = build.split_once("FROM worker AS xvfbbuild").unwrap().1;
+        assert!(server.contains("cmp ../upstream.changes ../local.changes"));
+        assert!(server.contains("QUILT_PATCH_OPTS=--fuzz=0"));
+        assert!(server.contains("debian/build/main/test && ./tests"));
+        assert!(build.contains("expat (2.11.0-2~apollo1)"));
+        assert!(build.contains("build/tests/runtests --verbose"));
+        assert!(install.contains("XML_Parse64"));
+        assert!(install.contains("xserver-common xvfb"));
         assert!(install.contains("symbols before"));
         assert!(install.contains("symbols after"));
         assert!(install.contains("XkbGetMap"));

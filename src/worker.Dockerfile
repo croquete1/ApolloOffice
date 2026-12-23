@@ -679,11 +679,123 @@ build_lib libxtst 2:1.2.5-1 94286
 build_lib libxrender 1:0.9.12-1 88807
 build_lib libfontenc 1:1.1.8-1 109908
 XBUILD
+FROM worker AS xvfbbuild
+WORKDIR /tmp/xserver
+RUN <<'SERVER_SOURCES'
+set -eu
+fetch() {
+    curl --proto '=https' -fsS "$1" -o "$2"
+    echo "$3  $2" | sha256sum -c -
+}
+fetch https://deb.debian.org/debian/pool/main/x/xorg-server/xorg-server_21.1.16-1.3+deb13u4.diff.gz xorg-server_21.1.16-1.3+deb13u4.diff.gz ad8b35823a0b82323ecdb3b3a6896d652106ed89ec927e49016c9eaefa35bf6b
+fetch https://deb.debian.org/debian/pool/main/x/xorg-server/xorg-server_21.1.16.orig.tar.gz xorg-server_21.1.16.orig.tar.gz 59fa52b63f6f8747ee2c4716decb29ced249c4c574e2a18c96b7d3b1420f7fd9
+fetch https://gitlab.freedesktop.org/xorg/xserver/-/commit/c724006ee76fb002add50fcb4d97e8c96c279f09.patch CVE-2026-88812.patch 408b9e79be79c8eb345db437ffa02a52a66ea230c5de0e9be0becac0d81f28aa
+fetch https://gitlab.freedesktop.org/xorg/xserver/-/commit/9442a53c137bb9eb61336c6fd39627912d50cc8d.patch CVE-2026-93516.patch 1d110d82b0451356cd18b1c2cae71d8685b8b3ce892d78c32605dabd868461c4
+fetch https://gitlab.freedesktop.org/xorg/xserver/-/commit/00ce692c7f6ea1900888a2a24aecf6cba5544ae1.patch CVE-2026-93521.patch fc1f3ef5cee9e981910754629d139bd1d338817a6adc78fc3391abd7971484ab
+fetch https://gitlab.freedesktop.org/xorg/xserver/-/commit/aa56160fa213d8767e7da0c076b5c8242703313b.patch CVE-2026-93523.patch 6bc56c5b09a3467da69b8d9a368740abac22fd8b926c01a88e6cafa6be0ebf33
+fetch https://gitlab.freedesktop.org/xorg/xserver/-/commit/a4d7800f0f56469a082e3755bfa6b148c707075c.patch CVE-2026-109092.patch 0b6b7cb2e80b038dd0ee35da33ba79ac3b4d7654d9c6d0e3461da5c2cbba63c4
+fetch https://gitlab.freedesktop.org/xorg/xserver/-/commit/a59678e491a762e504829cac069cf37f4ccafe0d.patch CVE-2026-109094.patch 958133882a9604a670c1faad59e84c11e37dae3c2cb3ec018ce691d9cc3b625b
+fetch https://gitlab.freedesktop.org/xorg/xserver/-/commit/99e647e914d947a791e92253a071955a9703647a.patch CVE-2026-109095.patch ab54181256d3581555422aeb8dd66c7c96a45a93c675fcf6aa3edb8d9ad4363f
+fetch https://gitlab.freedesktop.org/xorg/xserver/-/commit/1376ac1f0edad6bd44dc6db3b4e49370a60d8e2f.patch CVE-2026-109096.patch e6d987df2299e209b9613d4322e0ba42956192eb859581cadbee2f32037b75d2
+mkdir src
+chown nobody:nogroup . src
+SERVER_SOURCES
+USER nobody
+RUN --network=none <<'SERVER_PATCHES'
+set -eu
+cd src
+tar -xf ../xorg-server_21.1.16.orig.tar.gz --strip-components=1
+gzip -dc ../xorg-server_21.1.16-1.3+deb13u4.diff.gz > ../packaging.diff
+patch -s --batch --forward --fuzz=0 -p1 < ../packaging.diff
+chmod +x debian/rules
+version=2:21.1.16-1.3+deb13u4
+test "$(dpkg-parsechangelog -S Version)" = "$version"
+# Trixie's NV12 branch assigns both offsets and ends the switch.
+# Adapt context lines only. Preserve every upstream addition and deletion.
+sed -e '/^@@ -361,/,/^@@ -395,/s/offsets\[1\] = size;/offsets[1] = offsets[2] = size;/' \
+    -e '/^@@ -395,/,$s/size \*= \*h;/size += tmp;/' ../CVE-2026-109095.patch > ../trixie.patch
+grep '^[+-]' ../CVE-2026-109095.patch > ../upstream.changes
+grep '^[+-]' ../trixie.patch > ../local.changes
+cmp ../upstream.changes ../local.changes
+for id in 88812 93516 93521 93523 109092 109094 109095 109096; do
+    file="../CVE-2026-$id.patch"
+    if [ "$id" = 109095 ]; then file=../trixie.patch; fi
+    cp "$file" "debian/patches/CVE-2026-$id.patch"
+    echo "CVE-2026-$id.patch" >> debian/patches/series
+done
+printf 'xorg-server (%s+apollo1) trixie; urgency=high\n\n  * Backport X.Org security fixes.\n\n -- Apollo Office <build@example.invalid>  Wed, 23 Dec 2026 00:00:00 +0000\n\n' "$version" > changelog.new
+cat debian/changelog >> changelog.new
+mv changelog.new debian/changelog
+SERVER_PATCHES
+USER root
+RUN set -e; apt-get -o APT::Update::Error-Mode=any update && apt-get install -y --no-install-recommends fakeroot && apt-get build-dep -y --no-install-recommends ./src && install -d -m 1777 /tmp/.X11-unix
+USER nobody
+RUN --network=none <<'SERVER_BUILD'
+set -eu
+export HOME=/tmp
+cd src
+# Reproduce the full Debian series before comparing the actual build tree.
+export QUILT_PATCHES=debian/patches QUILT_PATCH_OPTS=--fuzz=0
+quilt push -a
+test "$(grep -c 'if (size > INT_MAX)' glamor/glamor_xv.c)" -ge 4
+sha256sum xkb/xkb.c dix/devices.c randr/rrproviderproperty.c Xi/xipassivegrab.c Xext/xvdisp.c Xext/xres.c glamor/glamor_xv.c > ../patched.sha256
+quilt pop -a
+dpkg-buildpackage -b -j4 --no-sign
+sha256sum --quiet -c ../patched.sha256
+(cd debian/build/main/test && ./tests)
+SERVER_BUILD
+FROM worker AS expatbuild
+RUN set -e; apt-get -o APT::Update::Error-Mode=any update && apt-get install -y --no-install-recommends debhelper docbook-to-man docbook2x fakeroot
+WORKDIR /tmp/expat
+RUN <<'EXPAT_SOURCES'
+set -eu
+fetch() {
+    curl --proto '=https' --proto-redir '=https' -fsSL "$1" -o "$2"
+    echo "$3  $2" | sha256sum -c -
+}
+fetch https://deb.debian.org/debian/pool/main/e/expat/expat_2.11.0.orig.tar.gz expat.orig.tar.gz 4b85df712560046e50a272887c0d558ad0c58528dd49fd40cae3630993d4e813
+fetch https://deb.debian.org/debian/pool/main/e/expat/expat_2.11.0-2.debian.tar.xz expat.deb.tar.xz 977704c1bc582ad0aba847aa2c78afa50bb30e3f62172de3065798996ace6f67
+fetch https://github.com/libexpat/libexpat/commit/ae1ada35c87169f48202ac37b007c27c92cc5a61.patch 1537.patch 55350bc82eeb09b0626bda68f590ebdeafc271b064b947e7cbd40e4924df2351
+fetch https://github.com/libexpat/libexpat/commit/d6febd894fd9e1df62af203d16bd478f7e7e50b4.patch 1535.patch 35b59e599d77edd4954183c6a30d913f832e87f9bcfb93ce4ea0be5316dd3666
+fetch https://github.com/libexpat/libexpat/commit/3d0b684cc3b4870d3c28ad5f61bc0b67b1f2e181.patch 1538.patch fd1ae28d5fc415fce1f77c1f96c8b0ec9aab3fff8a75261b7f64f3a6c03b195f
+fetch https://github.com/libexpat/libexpat/commit/506dc1424afcfea4837f3b402aa9de0ce44e08b4.patch 1542.patch 10a92e36195823d64fa8b85967706063a30b1dcf48b85399ebe81722cde01129
+fetch https://github.com/libexpat/libexpat/commit/c878885fe8fbee8b63ab2d7068be70c83cd7f1b4.patch 1545.patch 8bb91dbb2648a0d5ea22794d69b299f459041c525dfe9da042d4c10a9cd0f8e4
+chown nobody:nogroup .
+EXPAT_SOURCES
+USER nobody
+RUN --network=none <<'EXPAT_BUILD'
+set -eu
+export HOME=/tmp
+mkdir /tmp/expat/src
+cd /tmp/expat/src
+tar -xf ../expat.orig.tar.gz --strip-components=1
+tar -xf ../expat.deb.tar.xz
+test "$(dpkg-parsechangelog -S Version)" = 2.11.0-2
+dpkg-source --before-build .
+for id in 1537 1535 1538 1542 1545; do
+    patch --fuzz=0 --batch --forward -p1 < "../$id.patch"
+done
+printf 'expat (2.11.0-2~apollo1) trixie; urgency=high\n\n  * Rebuild for Trixie with upstream parser fixes.\n\n -- Apollo Office <build@example.invalid>  Wed, 23 Dec 2026 00:00:00 +0000\n\n' > changelog.new
+cat debian/changelog >> changelog.new
+mv changelog.new debian/changelog
+dpkg-buildpackage -B -j4 --no-sign
+for dir in src srcw; do
+    echo "84196e94ba93cc9506fefe9bc5788c8075e23738f0de306b8f9c55935e3f8336  $dir/lib/xmlparse.c" | sha256sum -c -
+done
+EXPAT_BUILD
+RUN --network=none <<'EXPAT_CHECK'
+set -eu
+export HOME=/tmp
+cd /tmp/expat/src
+# Upstream's C harness requires wchar_t for wide strings. Test both installed ABIs below.
+make -C build -j4 check
+build/tests/runtests --verbose > ../results
+grep -E '^100%: Checks: [1-9][0-9]+, Failed: 0$' ../results
+EXPAT_CHECK
 FROM worker
-RUN --network=none --mount=type=tmpfs,target=/tmp/graphics --mount=type=bind,from=xbuild,source=/tmp/x-build,target=/tmp/xlibs <<'XLIBS'
+RUN --network=none --mount=type=tmpfs,target=/tmp/graphics --mount=type=bind,from=xbuild,source=/tmp/x-build,target=/tmp/xlibs --mount=type=bind,from=xvfbbuild,source=/tmp/xserver,target=/tmp/xserver <<'XLIBS'
 set -eu
 cd /tmp/graphics
-arch=$(dpkg --print-architecture)
 libdir=/usr/lib/$(dpkg-architecture -qDEB_HOST_MULTIARCH)
 symbols() {
     for lib in libX11.so.6 libX11-xcb.so.1 libXi.so.6 libXtst.so.6 libXrender.so.1 libfontenc.so.1; do
@@ -691,13 +803,22 @@ symbols() {
         test -s exports
         awk -v lib="$lib" '{print lib,$2,$3}' exports >> "$1"
     done
+    nm -D --defined-only /usr/bin/Xvfb > exports
+    test -s exports
+    awk '{print "Xvfb",$2,$3}' exports >> "$1"
     LC_ALL=C sort "$1" > "$1.sorted"
 }
 symbols before
 set --
-for pkg in libx11-6 libx11-xcb1 libx11-dev libxi6 libxi-dev libxtst6 libxtst-dev libxrender1 libxrender-dev libfontenc1; do
+for pkg in libx11-6 libx11-xcb1 libx11-dev libxi6 libxi-dev libxtst6 libxtst-dev libxrender1 libxrender-dev libfontenc1 xserver-common xvfb; do
     version=$(dpkg-query -W -f='${Version}' "$pkg")
-    file="/tmp/xlibs/${pkg}_${version#*:}+apollo1_$arch.deb"
+    case "$pkg" in
+        xserver-common|xvfb) dir=/tmp/xserver ;;
+        *) dir=/tmp/xlibs ;;
+    esac
+    package_arch=$(dpkg-query -W -f='${Architecture}' "$pkg")
+    file="$dir/${pkg}_${version#*:}+apollo1_$package_arch.deb"
+    test "$(dpkg-deb -f "$file" Architecture)" = "$package_arch"
     test "$(dpkg-deb -f "$file" Package)" = "$pkg"
     test "$(dpkg-deb -f "$file" Version)" = "$version+apollo1"
     echo "$pkg $version+apollo1" >> expected
@@ -711,6 +832,83 @@ done < expected
 symbols after
 diff -u before.sorted after.sorted
 XLIBS
+RUN --network=none --mount=type=tmpfs,target=/tmp/expat-check --mount=type=bind,from=expatbuild,source=/tmp/expat,target=/tmp/expat <<'EXPAT_INSTALL'
+set -eu
+cd /tmp/expat-check
+libdir=/usr/lib/$(dpkg-architecture -qDEB_HOST_MULTIARCH)
+exports() {
+    for lib in libexpat libexpatw; do
+        nm -D --defined-only "$libdir/$lib.so.1" > symbols
+        test -s symbols
+        awk -v lib="$lib" '{print lib,$2,$3}' symbols >> "$1"
+    done
+    LC_ALL=C sort "$1" > "$1.sorted"
+}
+old=2.9.0-1~deb13u1
+new=2.11.0-2~apollo1
+set --
+for pkg in libexpat1 libexpat1-dev; do
+    test "$(dpkg-query -W -f='${Version}' "$pkg")" = "$old"
+    file="/tmp/expat/${pkg}_${new}_$(dpkg --print-architecture).deb"
+    test "$(dpkg-deb -f "$file" Package)" = "$pkg"
+    test "$(dpkg-deb -f "$file" Version)" = "$new"
+    set -- "$@" "$file"
+done
+exports expected
+# Debian 2.11 adds exactly these three entry points to each ABI.
+for lib in libexpat libexpatw; do
+    for func in XML_GetBuffer64 XML_Parse64 XML_ParseBuffer64; do
+        echo "$lib T $func" >> expected
+    done
+done
+LC_ALL=C sort expected > expected.sorted
+dpkg -i "$@"
+apt-get check
+for pkg in libexpat1 libexpat1-dev; do
+    test "$(dpkg-query -W -f='${Version}' "$pkg")" = "$new"
+done
+exports actual
+diff -u expected.sorted actual.sorted
+cat > probe.c <<'C'
+#include <expat.h>
+#include <string.h>
+#include <stdlib.h>
+
+static void XMLCALL text(void *ctx, const XML_Char *data, int count) {
+    if (count != 1 || data[0] != 'x') abort();
+    (*(int *)ctx)++;
+}
+
+int main(void) {
+    XML_Parser p = XML_ParserCreate(NULL);
+    if (!p || strcmp(XML_ExpatVersion(), "expat_2.11.0")) return 1;
+    const char doc[] = "<r>x</r>";
+    int seen = 0;
+    XML_SetUserData(p, &seen);
+    XML_SetCharacterDataHandler(p, text);
+    if (XML_Parse(p, doc, sizeof(doc)-1, 1) != XML_STATUS_OK || seen != 1) return 2;
+    if (!XML_ParserReset(p, NULL)) return 3;
+    if (XML_Parse64(p, "<r>", 3, XML_TRUE) != XML_STATUS_ERROR) return 4;
+    if (!XML_ParserReset(p, NULL)) return 5;
+    void *buf = XML_GetBuffer64(p, sizeof(doc)-1);
+    if (!buf) return 6;
+    memcpy(buf, doc, sizeof(doc)-1);
+    if (XML_ParseBuffer64(p, sizeof(doc)-1, XML_TRUE) != XML_STATUS_OK || seen != 1) return 7;
+    XML_ParserFree(p);
+    return 0;
+}
+C
+cc -Wall -Werror probe.c -lexpat -o narrow
+cc -Wall -Werror -DXML_UNICODE probe.c -lexpatw -o wide
+./narrow
+./wide
+python3 - <<'PY'
+import pyexpat
+import xml.etree.ElementTree as ET
+if pyexpat.version_info != (2, 11, 0) or ET.fromstring("<root>ok</root>").text != "ok":
+    raise RuntimeError("Python Expat integration failed")
+PY
+EXPAT_INSTALL
 RUN --network=none --mount=type=tmpfs,target=/tmp <<'XSMOKE'
 set -eu
 cd /tmp

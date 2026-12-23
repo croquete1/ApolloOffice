@@ -149,6 +149,15 @@ sem rede. Se a versão Debian mudar, a instalação para antes de substituir o
 pacote. Reveja os patches e remova os que o Debian já integrou antes de atualizar
 as versões e os hashes. A biblioteca SQLite do daemon é independente.
 
+O worker também recompila bibliotecas X.Org, Xvfb e Expat em Debian 13.
+O Expat usa o código fonte Debian 2.11.0-2 com correções adicionais. Não são
+instalados binários de outra distribuição. Ao rever uma atualização, compare
+os símbolos exportados e execute os testes do Xvfb, das duas variantes do
+Expat e do Python. A versão local do Expat pode ter prioridade sobre futuras
+atualizações de segurança da série 2.9. Verifique os avisos Debian em cada
+reconstrução e substitua a versão local assim que houver cobertura equivalente.
+O Trivy continua a avaliar os pacotes locais sem exceções.
+
 **Antes de instalar a versão corrigida**, selecione **Pause office** na aplicação
 antiga e confirme que todos os jobs ativos terminaram (`apollo-office status`
 deve indicar `0 running`). Desative temporariamente novos hunts do FixFlow.
