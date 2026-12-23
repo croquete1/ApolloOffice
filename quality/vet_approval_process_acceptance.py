@@ -26,10 +26,9 @@ def fake_gh():
     stage = (root / "stage").read_text()
     (root / f"{stage}-gh-invoked-{uuid.uuid4().hex}").touch()
     args = sys.argv[2:]
+    rate_limit_probe = args[:2] == ["api", "rate_limit"]
     operation = "unsupported"
-    if args[:2] == ["api", "rate_limit"]:
-        operation = "rate-limit"
-    elif args[:2] == ["api", "user"]:
+    if args[:2] == ["api", "user"]:
         operation = "user"
     elif args[:2] == ["issue", "view"]:
         operation = "issue-view"
@@ -40,12 +39,13 @@ def fake_gh():
         "repos/o/r/pulls?state=open&sort=created&direction=asc&per_page=100"
     ]:
         operation = "open-pulls"
-    (root / f"{stage}-gh-call-{operation}-{uuid.uuid4().hex}").touch()
+    # One marker per invocation avoids races between separate call/probe files.
+    call_kind = "rate-limit-probe" if rate_limit_probe else operation
+    (root / f"{stage}-gh-call-{call_kind}-{uuid.uuid4().hex}").touch()
     if any(arg in ("--method", "-X") for arg in args) or args[:2] == ["pr", "comment"]:
         (root / f"{stage}-github-mutation-{uuid.uuid4().hex}").touch()
         return 98
     if args[:2] == ["api", "rate_limit"]:
-        (root / f"{stage}-gh-probe-{uuid.uuid4().hex}").touch()
         if stage == "negative-restart" or stage.endswith("-blocked"):
             print("fixture: isolated GitHub health probe is unavailable", file=sys.stderr)
             return 1
@@ -392,25 +392,24 @@ def api_state(root):
 
 
 def assert_no_repository_gh_calls(root, stage, allow_rate_limit_probe=False):
-    calls = sorted(root.glob(f"{stage}-gh-call-*"))
-    rate_limit_calls = [path for path in calls if "-gh-call-rate-limit-" in path.name]
+    markers = sorted(path.name for path in root.iterdir())
+    calls = [name for name in markers if name.startswith(f"{stage}-gh-call-")]
+    rate_limit_probes = [
+        name for name in calls if "-gh-call-rate-limit-probe-" in name
+    ]
     unexpected_calls = [
-        path.name
-        for path in calls
-        if not allow_rate_limit_probe or path not in rate_limit_calls
+        name
+        for name in calls
+        if not allow_rate_limit_probe or name not in rate_limit_probes
     ]
     assert not unexpected_calls, (
         f"{stage} Vet flow must not query repository data: "
         f"{unexpected_calls}"
     )
-    mutations = sorted(root.glob(f"{stage}-github-mutation-*"))
+    mutations = [
+        name for name in markers if name.startswith(f"{stage}-github-mutation-")
+    ]
     assert not mutations, f"{stage} Vet flow must not mutate GitHub: {mutations}"
-    if allow_rate_limit_probe:
-        probes = sorted(root.glob(f"{stage}-gh-probe-*"))
-        assert len(probes) == len(rate_limit_calls), (
-            f"{stage} rate-limit calls must be classified as health probes: "
-            f"calls={len(rate_limit_calls)}, probes={len(probes)}"
-        )
 
 
 def scenario(source_binary):
@@ -523,9 +522,6 @@ def scenario(source_binary):
                 diagnostics=lambda: diagnostic_snapshot(root, port),
             )
             assert not list(root.glob("candidate-read-error-provider-invoked-*"))
-            assert_no_repository_gh_calls(
-                root, "candidate-read-error", allow_rate_limit_probe=True
-            )
             assert query(root, "select st from vet_fixture_jobs where id=1") == [("vet",)]
             assert query(root, "select count(*) from cost where job=1") == [(0,)]
             assert query(root, "select count(*) from ev where w='vet' and j=1") == [(0,)]
@@ -544,6 +540,9 @@ def scenario(source_binary):
                 "Vet process acceptance: failed candidate read was explicit and had no provider or job effects",
                 flush=True,
             )
+        assert_no_repository_gh_calls(
+            root, "candidate-read-error", allow_rate_limit_probe=True
+        )
 
         holds["vet"] = False
         with closing(db_connection(root)) as db, db:
@@ -597,11 +596,11 @@ def scenario(source_binary):
             assert query(root, "select count(*) from vet_ready_intents where job=1") == [(0,)]
             assert query(root, "select count(*) from cost where job=1") == [(2,)]
             assert not list(root.glob("negative-restart-provider-invoked-*"))
-            assert_no_repository_gh_calls(
-                root, "negative-restart", allow_rate_limit_probe=True
-            )
             assert len(query(root, "select m from ev where w='vet' and j=1 and m like '%approved%'")) == 1
             print("Vet process acceptance: restart completed the durable intent offline", flush=True)
+        assert_no_repository_gh_calls(
+            root, "negative-restart", allow_rate_limit_probe=True
+        )
 
         with closing(db_connection(root)) as db, db:
             malformed_at = int(time.time() * 1000)
@@ -640,13 +639,13 @@ def scenario(source_binary):
             assert query(root, "select data from vet_ready_intents where job=3") == [("[]",)]
             assert query(root, "select count(*) from vet_ready_intent_quarantine where job=3") == [(0,)]
             assert query(root, "select count(*) from cost where job=3") == [(0,)]
-            assert_no_repository_gh_calls(
-                root, "malformed-blocked", allow_rate_limit_probe=True
-            )
             assert not list(root.glob("malformed-blocked-provider-invoked-*"))
             assert query(root, "select st from jobs where id=4") == [("vet",)]
             assert query(root, "select count(*) from cost where job=4") == [(0,)]
             assert query(root, "select count(*) from ev where j=4") == [(0,)]
+        assert_no_repository_gh_calls(
+            root, "malformed-blocked", allow_rate_limit_probe=True
+        )
 
         with closing(db_connection(root)) as db, db:
             db.execute("drop trigger fixture_ignore_vet_quarantine")
