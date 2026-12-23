@@ -6681,19 +6681,20 @@ git --no-replace-objects log -1 --no-show-signature --format='%H%n%T%n%P%n%B' HE
 // Keep the original git commit hooks, but journal the exact local rewrite
 // before touching HEAD or the index. A resumed worker must identify the
 // tested tree and expected parent/message, not merely trust a successful exit.
-async fn start_local_rewrite(a:&Ax,j:&mut Job,ti:&str,tr:&[String])->R<()> {
+async fn start_local_rewrite(a:&Ax,j:&mut Job,ti:&str,tr:&[String])->R<RewriteObservation> {
     submission_intent_current(a,j)?;
     if j.d.get("local_rewrite_intent").is_some() || j.d["sq"] == true {
         return Err(X::Defer("Local publication rewrite already recorded".into()));
     }
-    let RewriteObservation { head: source, tree, clean, parents, .. } = observe_rewrite(a, j).await?;
-    if !ci_tree_verified(&j.d,&tree) || !clean
+    let initial = observe_rewrite(a, j).await?;
+    let RewriteObservation { head: source, tree, clean, parents, .. } = &initial;
+    if !ci_tree_verified(&j.d,tree) || !clean
     {
         return Err(X::Defer("Local rewrite requires the clean tested checkout".into()));
     }
     let (parents,message) = if j.kind == "fix" {
         let base=j.s("base");
-        if !crate::db::valid_git_sha(&base) || base==source {
+        if !crate::db::valid_git_sha(&base) || base==*source {
             return Err(X::Defer("Local rewrite base invalid".into()));
         }
         let rf = if j.ext() { "Reported to us directly".to_string() } else if j.hunt() || j.num == 0 { format!("Found while testing {}", j.wh()) } else if j.opt() { format!("Closes #{}", j.num) } else { format!("Fixes #{}", j.num) };
@@ -6702,7 +6703,7 @@ async fn start_local_rewrite(a:&Ax,j:&mut Job,ti:&str,tr:&[String])->R<()> {
     } else if matches!(j.kind.as_str(),"review"|"rebase") && !tr.is_empty() {
         let args=tr.iter().map(|t|format!("--trailer {}",q(t))).collect::<Vec<_>>().join(" ");
         let message=ok(a,j,&format!("git log -1 --format=%B | git interpret-trailers {args}"),60).await?;
-        (parents,message)
+        (parents.clone(),message)
     } else {
         return Err(X::Defer("Local rewrite kind invalid".into()));
     };
@@ -6712,7 +6713,8 @@ async fn start_local_rewrite(a:&Ax,j:&mut Job,ti:&str,tr:&[String])->R<()> {
     let mut next=j.d.clone();
     next["local_rewrite_intent"]=json!({"identity":publication_job_identity(j),"branch":j.s("br"),
         "base":j.s("base"),"source":source,"tree":tree,"parents":parents,"message":message});
-    persist_worker_checkpoint(a,j,next,None)
+    persist_worker_checkpoint(a,j,next,None)?;
+    Ok(initial)
 }
 
 fn rewrite_preconditions(partial: bool) -> String {
@@ -6721,7 +6723,8 @@ fn rewrite_preconditions(partial: bool) -> String {
     let clean = if partial { "" } else {
         r#"status=$(git status --porcelain) && [ -z "$status" ] || exit 1"#
     };
-    format!(r#"git write-tree || exit 1
+    format!(r#"{CI_OBJECT_GUARD}
+git write-tree || exit 1
 other=$(git ls-files --others --exclude-standard) && [ -z "$other" ] || exit 1
 git diff --quiet -- || exit 1
 {clean}
@@ -6729,7 +6732,7 @@ git rev-parse --verify HEAD || exit 1
 git symbolic-ref --short HEAD"#)
 }
 
-async fn reconcile_local_rewrite(a:&Ax,j:&mut Job)->R<()> {
+async fn reconcile_local_rewrite(a:&Ax,j:&mut Job,initial:Option<RewriteObservation>)->R<RewriteObservation> {
     submission_intent_current(a,j)?;
     let intent=j.d["local_rewrite_intent"].clone();
     let source=intent["source"].as_str().filter(|s|crate::db::valid_git_sha(s));
@@ -6746,7 +6749,12 @@ async fn reconcile_local_rewrite(a:&Ax,j:&mut Job)->R<()> {
     {
         return Err(X::Defer("Local rewrite identity changed; checkout preserved".into()));
     }
-    let observed = observe_rewrite(a, j).await?;
+    // A fresh intent already identified its source. Recheck the index, branch,
+    // immutable HEAD and replacement refs before mutation. Recovery always rereads.
+    let observed = match initial {
+        Some(snapshot) => snapshot,
+        None => observe_rewrite(a, j).await?,
+    };
     let matches_intent = |o: &RewriteObservation| {
         o.tree == tree && o.clean && o.parents == parents && o.message == message
     };
@@ -6774,14 +6782,16 @@ async fn reconcile_local_rewrite(a:&Ax,j:&mut Job)->R<()> {
         let amend=if j.kind=="fix" {""} else {" --amend"};
         ok(a,j,&format!("printf '%s\\n' {} | git commit -q{amend} -F -",q(message)),120).await?;
     }
-    if !matches_intent(&observe_rewrite(a, j).await?) {
+    let confirmed = observe_rewrite(a, j).await?;
+    if !matches_intent(&confirmed) {
         return Err(X::Defer("Local rewrite result unconfirmed; checkout preserved".into()));
     }
     let mut next=j.d.clone();
     next["sq"]=json!(true);
     next["publish_tree"]=json!(tree);
     next.as_object_mut().unwrap().remove("local_rewrite_intent");
-    persist_worker_checkpoint(a,j,next,None)
+    persist_worker_checkpoint(a,j,next,None)?;
+    Ok(confirmed)
 }
 
 fn publication_snapshot_script() -> String {
@@ -6856,18 +6866,24 @@ async fn submit(a: &Ax, j: &mut Job) -> R<(String, i64)> {
     let ti = pr_title(j.d["pt"].as_str(), &f, &j.title)?;
     let rewrite=(j.kind=="fix" || (j.kind=="review" || j.kind=="rebase" && !j.s("fx").is_empty()) && !tr.is_empty())
         && j.d["sq"]!=true;
-    if rewrite && j.d.get("local_rewrite_intent").is_none() {
-        start_local_rewrite(a,j,&ti,&tr).await?;
-    }
-    if j.d.get("local_rewrite_intent").is_some() {
-        reconcile_local_rewrite(a,j).await?;
-    }
-    let script = publication_snapshot_script();
-    let snapshot = git_observation(a, j, &script).await?;
-    let (sha, publish_tree, msg) = publication_snapshot(&snapshot)?;
-    let mut next=j.d.clone();
-    next["publish_tree"]=json!(publish_tree);
-    persist_worker_checkpoint(a,j,next,None)?;
+    let initial = if rewrite && j.d.get("local_rewrite_intent").is_none() {
+        Some(start_local_rewrite(a,j,&ti,&tr).await?)
+    } else {
+        None
+    };
+    let (sha, msg) = if j.d.get("local_rewrite_intent").is_some() {
+        // Use the exact clean commit checked against the intent and committed
+        // with publish_tree. The bundle export must still match this SHA.
+        let confirmed = reconcile_local_rewrite(a,j,initial).await?;
+        (confirmed.head, confirmed.message)
+    } else {
+        let snapshot = git_observation(a, j, &publication_snapshot_script()).await?;
+        let candidate = publication_snapshot(&snapshot)?;
+        let mut next=j.d.clone();
+        next["publish_tree"]=json!(candidate.1);
+        persist_worker_checkpoint(a,j,next,None)?;
+        (candidate.0, candidate.2)
+    };
     let pb = j.d["pb"].as_str().map(String::from).unwrap_or_else(|| {
         body_lang(
             j,
@@ -7968,7 +7984,7 @@ async fn go(a: &Ax, id: i64, h: &str) {
             }
         } else if j.st == "submit" {
             if j.d.get("local_rewrite_intent").is_some() {
-                reconcile_local_rewrite(a,&mut j).await?;
+                reconcile_local_rewrite(a,&mut j,None).await?;
             }
             ok(a, &j, &format!("git checkout -q {}", q(&j.s("br"))), 120).await?;
             stage(a, &j, "submit", || {

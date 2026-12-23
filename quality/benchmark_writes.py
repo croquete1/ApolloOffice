@@ -5,7 +5,7 @@ Each timed transaction represents a synthetic job, receipt and open PR, not
 the daemon's dispatch protocol. --frames counts WAL pages instead of timing.
 """
 import argparse
-from contextlib import closing
+from contextlib import ExitStack, closing
 from datetime import datetime, timezone
 import json
 import math
@@ -53,7 +53,9 @@ def write_job(db, number, stamp, day):
                "where id=last_insert_rowid()")
     db.execute("update jobs set st='done',pr=? where id=?", (job, job))
     db.execute("insert into prs(repo,num,st,t0) values(?,?,'open',?)", (repo, job, stamp))
+    commit_start = time.perf_counter_ns()
     db.commit()
+    return time.perf_counter_ns() - commit_start
 
 
 def verify(path, count):
@@ -70,14 +72,51 @@ def verify(path, count):
             raise RuntimeError("incomplete or duplicated fixture after reopen")
 
 
+def prepare_writer(db, frames):
+    if db.execute("pragma journal_mode").fetchone() != ("wal",):
+        raise RuntimeError("expected WAL")
+    db.execute("pragma synchronous=FULL")
+    db.execute("pragma wal_autocheckpoint=0" if frames else "pragma wal_autocheckpoint=1000")
+    if db.execute("pragma wal_checkpoint(truncate)").fetchone()[0]:
+        raise RuntimeError("initial checkpoint busy")
+    if db.execute("pragma synchronous").fetchone() != (2,):
+        raise RuntimeError("expected FULL durability")
+
+
+def paired(sources, at, day, count):
+    """Alternate the first writer each pair. Include checkpoint stalls in commit time."""
+    labels = tuple(sources)
+    times = {key: [] for key in labels}
+    commits = {key: [] for key in labels}
+    with ExitStack() as stack:
+        writers = {}
+        for key, path in sources.items():
+            db = stack.enter_context(closing(sqlite3.connect(path, isolation_level=None)))
+            prepare_writer(db, False)
+            writers[key] = db
+        for number in range(1, count + 1):
+            for key in labels if number % 2 else labels[::-1]:
+                start = time.perf_counter_ns()
+                commit = write_job(writers[key], number, at + number, day)
+                times[key].append(time.perf_counter_ns() - start)
+                commits[key].append(commit)
+        for db in writers.values():
+            if db.execute("pragma wal_checkpoint(truncate)").fetchone()[0]:
+                raise RuntimeError("final checkpoint busy")
+    for path in sources.values():
+        verify(path, count)
+    for key in labels:
+        elapsed = sum(times[key])
+        yield {"schema": key, "sqlite": sqlite3.sqlite_version, "jobs": count,
+               "active_jobs_per_s": round(count * 1e9 / elapsed, 2),
+               "commit_pct": round(100 * sum(commits[key]) / elapsed, 2),
+               "commit_p95_ms": round(sorted(commits[key])[math.ceil(count * .95) - 1] / 1e6, 3),
+               "precommit_mean_ms": round((elapsed - sum(commits[key])) / count / 1e6, 3)}
+
+
 def sample(path, at, day, seconds, frames):
     with closing(sqlite3.connect(path, isolation_level=None)) as db:
-        if db.execute("pragma journal_mode").fetchone() != ("wal",):
-            raise RuntimeError("expected WAL")
-        db.execute("pragma synchronous=FULL")
-        db.execute("pragma wal_autocheckpoint=0" if frames else "pragma wal_autocheckpoint=1000")
-        if db.execute("pragma wal_checkpoint(truncate)").fetchone()[0]:
-            raise RuntimeError("initial checkpoint busy")
+        prepare_writer(db, frames)
         latencies = []
         start = time.perf_counter()
         while len(latencies) < frames if frames else time.perf_counter() - start < seconds:
@@ -112,7 +151,10 @@ def main():
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--seconds", type=int, default=20)
     mode.add_argument("--frames", type=int, help="fixed jobs for WAL accounting only")
+    mode.add_argument("--pairs", type=int, help="alternate writers for N pairs of durable jobs")
     args = parser.parse_args()
+    if args.pairs is not None and not 1 <= args.pairs <= 10000:
+        parser.error("use 1–10000 pairs")
     if not 1 <= args.seconds <= 600 or (args.frames is not None and not 1 <= args.frames <= 5000):
         parser.error("use 1–600 seconds or 1–5000 jobs")
     now = datetime.now(timezone.utc)
@@ -121,6 +163,10 @@ def main():
         root = Path(tmp)
         sources = {label: fixture(binary.resolve(strict=True), root / label, at, day)
                    for label, binary in (("before", args.before), ("after", args.after))}
+        if args.pairs:
+            for result in paired(sources, at, day, args.pairs):
+                print(json.dumps(result), flush=True)
+            return
         order = ["before", "after"]
         for label in order if args.frames else order + order[::-1]:
             path = root / "sample.db"

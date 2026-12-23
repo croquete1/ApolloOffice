@@ -76,6 +76,8 @@ pub struct App {
     pub port: u16,
     pub me: PathBuf,
     pub lv: Mutex<Lv>,
+    pub(crate) probes: Arc<Mutex<crate::net::ProbeBook>>,
+    pub(crate) probe_failures: Mutex<std::collections::HashMap<String, u32>>,
     pub(crate) dashboard_stream: crate::web::DashboardStream,
     pub hc: reqwest::Client,
     pub act: Mutex<HashSet<String>>,
@@ -354,6 +356,8 @@ impl App {
             port,
             me,
             lv: Mutex::new(lv),
+            probes: Default::default(),
+            probe_failures: Default::default(),
             dashboard_stream: crate::web::DashboardStream::default(),
             hc: reqwest::Client::builder()
                 .user_agent(concat!("ApolloOffice/", env!("CARGO_PKG_VERSION")))

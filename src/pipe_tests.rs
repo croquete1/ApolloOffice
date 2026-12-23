@@ -8403,17 +8403,20 @@ print(json.dumps({"type":"turn.completed","usage":{"input_tokens":10,"output_tok
         assert_eq!(git(&["rev-parse","HEAD"]),source);
         assert!(job.d.get("local_rewrite_intent").is_none());
         a.db.0.lock().unwrap().execute_batch("drop trigger fault").unwrap();
-        start_local_rewrite(&a,&mut job,"Fix addition",&[]).await.unwrap();
+        let initial=start_local_rewrite(&a,&mut job,"Fix addition",&[]).await.unwrap();
         git(&["reset","--soft",&base]);
+        // The freshly captured source cannot authorize a checkout changed after the intent.
+        assert!(matches!(reconcile_local_rewrite(&a,&mut job,Some(initial)).await,Err(X::Defer(_))));
+        assert_eq!(git(&["rev-parse","HEAD"]),base);
         recover(&a).unwrap();
         let mut job=a.db.jg(id).unwrap();
         assert_eq!(job.st,"submit");
         std::fs::write(repo.join("untracked"),"do not erase").unwrap();
-        assert!(matches!(reconcile_local_rewrite(&a,&mut job).await,Err(X::Defer(_))));
+        assert!(matches!(reconcile_local_rewrite(&a,&mut job,None).await,Err(X::Defer(_))));
         assert_eq!(git(&["rev-parse","HEAD"]),base);
         std::fs::remove_file(repo.join("untracked")).unwrap();
         a.db.0.lock().unwrap().execute_batch("create trigger fault before update on jobs when json_extract(new.d,'$.sq')=1 begin select raise(ignore); end").unwrap();
-        assert!(matches!(reconcile_local_rewrite(&a,&mut job).await,Err(X::Defer(_))));
+        assert!(matches!(reconcile_local_rewrite(&a,&mut job,None).await,Err(X::Defer(_))));
         let candidate=git(&["rev-parse","HEAD"]);
         assert_ne!(candidate,base);
         assert_eq!(git(&["rev-parse","HEAD^{tree}"]),tree);
@@ -8422,7 +8425,9 @@ print(json.dumps({"type":"turn.completed","usage":{"input_tokens":10,"output_tok
         a.db.0.lock().unwrap().execute_batch("drop trigger fault").unwrap();
         recover(&a).unwrap();
         let mut job=a.db.jg(id).unwrap();
-        reconcile_local_rewrite(&a,&mut job).await.unwrap();
+        let confirmed = reconcile_local_rewrite(&a,&mut job,None).await.unwrap();
+        assert_eq!(confirmed.head,candidate);
+        assert_eq!(confirmed.tree,tree);
         assert_eq!(git(&["rev-parse","HEAD"]),candidate);
         assert_eq!(job.d["sq"],true);
         assert_eq!(job.d["publish_tree"],tree);

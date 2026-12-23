@@ -404,7 +404,7 @@ fn init(c: &mut Connection) -> anyhow::Result<()> {
     tx.execute_batch(
         "create unique index if not exists cost_attempt_unique on cost(attempt) where attempt is not null;
          create index if not exists cost_day_repo on cost(day,repo);
-         create index if not exists cost_attempt_scope on cost(job,repo,w,md,state);
+         create index if not exists cost_unbound_scope on cost(repo,w,md) where job is null;
          create unique index if not exists cost_codex_background_slot on cost(codex_background) where codex_background=1 and state='reserved';",
     )?;
     validate_provider_indexes(&tx)?;
@@ -891,6 +891,10 @@ fn init(c: &mut Connection) -> anyhow::Result<()> {
     )?;
     // Retire only our exact redundant indexes. Preserve custom/unique definitions.
     for (definition, ddl) in [
+        (
+            "CREATE INDEX cost_attempt_scope on cost(job,repo,w,md,state)",
+            "drop index main.cost_attempt_scope",
+        ),
         (
             "CREATE INDEX cost_job_metrics on cost(job,id,usd,state,usage_complete,sub,md)",
             "drop index main.cost_job_metrics",
@@ -1392,8 +1396,15 @@ impl Db {
         } else {
             receipt.model.clone()
         };
+        // cost_job already selects the attempts of a single job. Only the
+        // unbound pool needs a separate scope index. Expose its predicate to SQLite.
+        let unbound = if receipt.job.is_none() {
+            "job is null and "
+        } else {
+            ""
+        };
         let unresolved_sql = format!(
-            "select exists(select 1 from cost where job is ? and repo=? and w=? and md in (?,?) and (state in ('reserved','uncertain') or {INVALID_DAILY_COST_SQL}))"
+            "select exists(select 1 from cost where {unbound}job is ? and repo=? and w=? and md in (?,?) and (state in ('reserved','uncertain') or {INVALID_DAILY_COST_SQL}))"
         );
         let unresolved: bool = tx.query_row(
             &unresolved_sql,
@@ -5948,25 +5959,27 @@ mod strict_db_tests {
         let mut c = Connection::open_in_memory().unwrap();
         init(&mut c).unwrap();
         c.execute_batch(
-            "create index cost_job_metrics on cost(job,id,usd,state,usage_complete,sub,md);
+            "create index cost_attempt_scope on cost(job,repo,w,md,state);
+             create index cost_job_metrics on cost(job,id,usd,state,usage_complete,sub,md);
                          create index prs_repo_time on prs(repo,t0);",
         )
         .unwrap();
         init(&mut c).unwrap();
         let count = |db: &Connection| {
             db.query_row(
-            "select count(*) from sqlite_master where type='index' and name in ('cost_job_metrics','prs_repo_time')",
+            "select count(*) from sqlite_master where type='index' and name in ('cost_job_metrics','prs_repo_time','cost_attempt_scope')",
             [], |row| row.get::<_, i64>(0),
         ).unwrap()
         };
         assert_eq!(count(&c), 0);
         c.execute_batch(
-            "create unique index cost_job_metrics on cost(job);
+            "create unique index cost_attempt_scope on cost(job,repo,w,md,state);
+             create unique index cost_job_metrics on cost(job);
                          create index prs_repo_time on prs(t0,repo);",
         )
         .unwrap();
         init(&mut c).unwrap();
-        assert_eq!(count(&c), 2);
+        assert_eq!(count(&c), 3);
     }
 
     #[test]

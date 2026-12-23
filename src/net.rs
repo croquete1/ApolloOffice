@@ -123,14 +123,11 @@ fn gpu_sample(line: &str) -> Option<serde_json::Value> {
     )
 }
 
-static FAIL: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, u32>>> =
-    std::sync::LazyLock::new(Default::default);
-
 const FRESH_MS: i64 = 20_000;
 
 static NEXT_PROBE: AtomicU64 = AtomicU64::new(1);
 #[derive(Default)]
-struct ProbeBook {
+pub(crate) struct ProbeBook {
     pending: HashMap<String, tokio::sync::watch::Sender<u64>>,
     checked: HashMap<String, i64>,
 }
@@ -169,49 +166,48 @@ impl ProbeBook {
     }
 }
 
-static PROBES: std::sync::LazyLock<std::sync::Mutex<ProbeBook>> =
-    std::sync::LazyLock::new(Default::default);
-
 // An in-flight check owns its key until publication, cancellation or down.
 // Dropping a cancelled future must not leave the key permanently pending.
 struct ProbeLease {
+    book: std::sync::Arc<std::sync::Mutex<ProbeBook>>,
     key: String,
     ticket: u64,
 }
 
 impl Drop for ProbeLease {
     fn drop(&mut self) {
-        let mut probes = PROBES.lock().unwrap();
+        let mut probes = self.book.lock().unwrap();
         if probes.ticket(&self.key) == Some(self.ticket) {
             probes.invalidate(&self.key);
         }
     }
 }
 
-fn try_begin_probe(key: &str) -> Option<ProbeLease> {
-    let mut probes = PROBES.lock().unwrap();
+fn try_begin_probe(a: &Ax, key: &str) -> Option<ProbeLease> {
+    let mut probes = a.probes.lock().unwrap();
     if probes.pending.contains_key(key) {
         return None;
     }
     let ticket = NEXT_PROBE.fetch_add(1, Ordering::Relaxed);
     probes.begin(key, ticket);
     Some(ProbeLease {
+        book: a.probes.clone(),
         key: key.to_string(),
         ticket,
     })
 }
 
 #[cfg(test)]
-fn begin_probe(key: &str) -> u64 {
-    let mut probes = PROBES.lock().unwrap();
+fn begin_probe(a: &Ax, key: &str) -> u64 {
+    let mut probes = a.probes.lock().unwrap();
     let ticket = NEXT_PROBE.fetch_add(1, Ordering::Relaxed);
     probes.begin(key, ticket);
     ticket
 }
 
 #[cfg(test)]
-fn fresh(key: &str) -> bool {
-    PROBES.lock().unwrap().fresh(key, now())
+fn fresh(a: &Ax, key: &str) -> bool {
+    a.probes.lock().unwrap().fresh(key, now())
 }
 
 fn valid_github_rate_response(output: &str) -> bool {
@@ -267,7 +263,7 @@ async fn ck(a: &Ax, k: &str) -> (bool, Option<serde_json::Value>) {
 async fn worker_probe(a: &Ax, keys: &[String]) {
     probe(a, keys).await;
     let pending = {
-        let probes = PROBES.lock().unwrap();
+        let probes = a.probes.lock().unwrap();
         keys.iter()
             .filter_map(|key| probes.pending.get(key).map(|owner| owner.subscribe()))
             .collect::<Vec<_>>()
@@ -293,14 +289,14 @@ pub async fn probe(a: &Ax, ks: &[String]) {
             .filter(|key| active.contains(*key))
             .cloned()
             .collect();
-        begin_probes(&current)
+        begin_probes(a, &current)
     };
     run_probes(a, leases, |key| async move { ck(a, &key).await }).await;
 }
 
-fn begin_probes(ks: &[String]) -> Vec<(String, ProbeLease)> {
+fn begin_probes(a: &Ax, ks: &[String]) -> Vec<(String, ProbeLease)> {
     ks.iter()
-        .filter_map(|key| try_begin_probe(key).map(|lease| (key.clone(), lease)))
+        .filter_map(|key| try_begin_probe(a, key).map(|lease| (key.clone(), lease)))
         .collect()
 }
 
@@ -310,7 +306,7 @@ where
     F: Fn(String) -> Fut,
     Fut: std::future::Future<Output = (bool, Option<serde_json::Value>)>,
 {
-    run_probes(a, begin_probes(ks), check).await;
+    run_probes(a, begin_probes(a, ks), check).await;
 }
 
 async fn run_probes<F, Fut>(a: &Ax, leases: Vec<(String, ProbeLease)>, check: F)
@@ -344,8 +340,8 @@ fn publish_probe_results(
 ) -> bool {
     let mut recovered = false;
     let mut l = a.lv.lock().unwrap();
-    let mut probes = PROBES.lock().unwrap();
-    let mut f = FAIL.lock().unwrap();
+    let mut probes = a.probes.lock().unwrap();
+    let mut f = a.probe_failures.lock().unwrap();
     for ((k, ticket), (ok, sample)) in ks.iter().zip(tickets).zip(v) {
         if !probes.publish(k, ticket, now()) {
             continue;
@@ -397,8 +393,8 @@ pub fn forget_host(a: &Ax, k: &str) {
     }
     // Match publication's live -> probes -> failures lock order.
     let mut live = a.lv.lock().unwrap();
-    let mut probes = PROBES.lock().unwrap();
-    let mut failures = FAIL.lock().unwrap();
+    let mut probes = a.probes.lock().unwrap();
+    let mut failures = a.probe_failures.lock().unwrap();
     live.hst.remove(k);
     live.o.net.remove(k);
     probes.invalidate(k);
@@ -409,8 +405,8 @@ pub fn forget_all_hosts(a: &Ax) {
     // Wipe runs under the host transition gate. Clearing pending probe leases
     // prevents any pre-wipe result from restoring deleted host state.
     let mut live = a.lv.lock().unwrap();
-    let mut probes = PROBES.lock().unwrap();
-    let mut failures = FAIL.lock().unwrap();
+    let mut probes = a.probes.lock().unwrap();
+    let mut failures = a.probe_failures.lock().unwrap();
     live.hst.clear();
     live.o.net.retain(|key, _| reserved_host_id(key));
     probes.pending.retain(|key, _| reserved_host_id(key));
@@ -420,8 +416,8 @@ pub fn forget_all_hosts(a: &Ax) {
 
 pub fn down(a: &Ax, k: &str) {
     let mut l = a.lv.lock().unwrap();
-    PROBES.lock().unwrap().invalidate(k);
-    FAIL.lock().unwrap().insert(k.to_string(), 2);
+    a.probes.lock().unwrap().invalidate(k);
+    a.probe_failures.lock().unwrap().insert(k.to_string(), 2);
     l.hst.remove(k);
     l.o.net.insert(k.to_string(), false);
 }
@@ -441,7 +437,7 @@ fn missing_snapshot(a: &Ax, keys: &[String]) -> (Vec<String>, bool) {
     // Match the publication/down lock order. Read availability and its
     // freshness together, rather than combining two different generations.
     let live = a.lv.lock().unwrap();
-    let probes = PROBES.lock().unwrap();
+    let probes = a.probes.lock().unwrap();
     let at = now();
     let missing: Vec<String> = keys
         .iter()
@@ -686,19 +682,19 @@ mod gpu_telemetry_tests {
             live.hst.insert(host.into(), hw("cpu 8"));
             live.hst.insert(other.into(), hw("cpu 4"));
         }
-        let old = begin_probe(host);
-        let latest = begin_probe(host);
+        let old = begin_probe(&a, host);
+        let latest = begin_probe(&a, host);
         assert_ne!(old, latest);
-        assert_eq!(PROBES.lock().unwrap().ticket(host), Some(latest));
+        assert_eq!(a.probes.lock().unwrap().ticket(host), Some(latest));
         down(&a, host);
-        assert!(!PROBES.lock().unwrap().pending.contains_key(host));
-        assert!(!fresh(host));
+        assert!(!a.probes.lock().unwrap().pending.contains_key(host));
+        assert!(!fresh(&a, host));
         let live = a.lv.lock().unwrap();
         assert!(!live.hst.contains_key(host));
         assert!(live.hst.contains_key(other));
         assert_eq!(live.o.net.get(host), Some(&false));
         drop(live);
-        FAIL.lock().unwrap().remove(host);
+        a.probe_failures.lock().unwrap().remove(host);
     }
 
     #[test]
@@ -746,8 +742,8 @@ mod gpu_telemetry_tests {
             live.hst.insert(host.into(), sample);
             live.o.net.insert(host.into(), true);
         }
-        FAIL.lock().unwrap().insert(host.into(), 1);
-        let ticket = begin_probe(host);
+        a.probe_failures.lock().unwrap().insert(host.into(), 1);
+        let ticket = begin_probe(&a, host);
 
         a.db.run("delete from hs where id=?", crate::pa![host.to_string()]);
         forget_host(&a, host);
@@ -762,9 +758,9 @@ mod gpu_telemetry_tests {
         assert!(!live.hst.contains_key(host));
         assert!(!live.o.net.contains_key(host));
         drop(live);
-        assert!(!PROBES.lock().unwrap().pending.contains_key(host));
-        assert!(!PROBES.lock().unwrap().checked.contains_key(host));
-        assert!(!FAIL.lock().unwrap().contains_key(host));
+        assert!(!a.probes.lock().unwrap().pending.contains_key(host));
+        assert!(!a.probes.lock().unwrap().checked.contains_key(host));
+        assert!(!a.probe_failures.lock().unwrap().contains_key(host));
     }
 
     #[test]
@@ -778,10 +774,18 @@ mod gpu_telemetry_tests {
         let host = "fixture-wiped-host";
         a.lv.lock().unwrap().hst.insert(host.into(), hw("cpu 8"));
         a.lv.lock().unwrap().o.net.insert(host.into(), true);
-        let ticket = begin_probe(host);
-        FAIL.lock().unwrap().insert(host.into(), 1);
+        let ticket = begin_probe(&a, host);
+        a.probe_failures.lock().unwrap().insert(host.into(), 1);
 
+        let other = std::sync::Arc::new(crate::app::App::new(
+            crate::db::Db::mem(),
+            std::env::temp_dir(),
+            47301,
+            "apollo-office".into(),
+        ));
+        let independent = begin_probe(&other, host);
         forget_all_hosts(&a);
+        assert_eq!(other.probes.lock().unwrap().ticket(host), Some(independent));
 
         assert!(!publish_probe_results(
             &a,
@@ -791,9 +795,9 @@ mod gpu_telemetry_tests {
         ));
         assert!(!a.lv.lock().unwrap().hst.contains_key(host));
         assert!(!a.lv.lock().unwrap().o.net.contains_key(host));
-        assert!(!PROBES.lock().unwrap().pending.contains_key(host));
-        assert!(!PROBES.lock().unwrap().checked.contains_key(host));
-        assert!(!FAIL.lock().unwrap().contains_key(host));
+        assert!(!a.probes.lock().unwrap().pending.contains_key(host));
+        assert!(!a.probes.lock().unwrap().checked.contains_key(host));
+        assert!(!a.probe_failures.lock().unwrap().contains_key(host));
     }
 
     #[test]
@@ -806,8 +810,8 @@ mod gpu_telemetry_tests {
         ));
         let host = "fixture-probe-publication";
         let keys = [host.to_string()];
-        let older = begin_probe(host);
-        let newer = begin_probe(host);
+        let older = begin_probe(&a, host);
+        let newer = begin_probe(&a, host);
         let sample = hw("cpu 8");
         publish_probe_results(&a, &keys, vec![newer], vec![(true, Some(sample.clone()))]);
         publish_probe_results(&a, &keys, vec![older], vec![(false, None)]);
@@ -815,20 +819,20 @@ mod gpu_telemetry_tests {
             let live = a.lv.lock().unwrap();
             assert_eq!(live.hst.get(host), Some(&sample));
             assert_eq!(live.o.net.get(host), Some(&true));
-            assert_eq!(FAIL.lock().unwrap().get(host), Some(&0));
+            assert_eq!(a.probe_failures.lock().unwrap().get(host), Some(&0));
         }
-        let late = begin_probe(host);
+        let late = begin_probe(&a, host);
         down(&a, host);
         publish_probe_results(&a, &keys, vec![late], vec![(true, Some(hw("cpu 64")))]);
         {
             let live = a.lv.lock().unwrap();
             assert!(!live.hst.contains_key(host));
             assert_eq!(live.o.net.get(host), Some(&false));
-            assert_eq!(FAIL.lock().unwrap().get(host), Some(&2));
+            assert_eq!(a.probe_failures.lock().unwrap().get(host), Some(&2));
         }
-        assert!(!fresh(host));
-        PROBES.lock().unwrap().invalidate(host);
-        FAIL.lock().unwrap().remove(host);
+        assert!(!fresh(&a, host));
+        a.probes.lock().unwrap().invalidate(host);
+        a.probe_failures.lock().unwrap().remove(host);
     }
 
     #[tokio::test]
@@ -860,8 +864,8 @@ mod gpu_telemetry_tests {
             crate::pa![id, deadline],
         );
         down(&a, host);
-        let stale = begin_probe(host);
-        let current = begin_probe(host);
+        let stale = begin_probe(&a, host);
+        let current = begin_probe(&a, host);
         assert!(!publish_probe_results(
             &a,
             &keys,
@@ -882,7 +886,7 @@ mod gpu_telemetry_tests {
             .await
             .unwrap();
         assert!(a.net(host));
-        let refresh = begin_probe(host);
+        let refresh = begin_probe(&a, host);
         assert!(!publish_probe_results(
             &a,
             &keys,
@@ -898,27 +902,33 @@ mod gpu_telemetry_tests {
             deadline
         );
         assert!(!a.db.schedule_eligible(id, "o/r", now()).unwrap());
-        PROBES.lock().unwrap().invalidate(host);
-        FAIL.lock().unwrap().remove(host);
+        a.probes.lock().unwrap().invalidate(host);
+        a.probe_failures.lock().unwrap().remove(host);
     }
 
     #[test]
     fn overlapping_leases_do_not_supersede_or_leak_pending_keys() {
+        let a = std::sync::Arc::new(crate::app::App::new(
+            crate::db::Db::mem(),
+            std::env::temp_dir(),
+            47300,
+            "apollo-office".into(),
+        ));
         let key = "fixture-probe-lease";
-        let first = try_begin_probe(key).unwrap();
-        assert!(try_begin_probe(key).is_none());
-        assert!(!fresh(key));
+        let first = try_begin_probe(&a, key).unwrap();
+        assert!(try_begin_probe(&a, key).is_none());
+        assert!(!fresh(&a, key));
         drop(first);
-        assert!(!PROBES.lock().unwrap().pending.contains_key(key));
-        assert!(!fresh(key));
+        assert!(!a.probes.lock().unwrap().pending.contains_key(key));
+        assert!(!fresh(&a, key));
 
-        let old = try_begin_probe(key).unwrap();
-        PROBES.lock().unwrap().invalidate(key);
-        let new = try_begin_probe(key).unwrap();
+        let old = try_begin_probe(&a, key).unwrap();
+        a.probes.lock().unwrap().invalidate(key);
+        let new = try_begin_probe(&a, key).unwrap();
         drop(old);
-        assert_eq!(PROBES.lock().unwrap().ticket(key), Some(new.ticket));
+        assert_eq!(a.probes.lock().unwrap().ticket(key), Some(new.ticket));
         drop(new);
-        assert!(!PROBES.lock().unwrap().pending.contains_key(key));
+        assert!(!a.probes.lock().unwrap().pending.contains_key(key));
     }
 
     #[tokio::test]
@@ -942,12 +952,12 @@ mod gpu_telemetry_tests {
             panic!("duplicate check started");
         })
         .await;
-        assert!(!fresh(key));
+        assert!(!fresh(&a, key));
         release.notify_one();
         work.await;
-        assert!(fresh(key));
-        PROBES.lock().unwrap().invalidate(key);
-        FAIL.lock().unwrap().remove(key);
+        assert!(fresh(&a, key));
+        a.probes.lock().unwrap().invalidate(key);
+        a.probe_failures.lock().unwrap().remove(key);
     }
 
     #[tokio::test]
@@ -971,8 +981,8 @@ mod gpu_telemetry_tests {
         });
         tokio::pin!(work);
         assert!(futures::poll!(work.as_mut()).is_pending());
-        assert!(fresh(fast));
-        assert!(!fresh(slow));
+        assert!(fresh(&a, fast));
+        assert!(!fresh(&a, slow));
         assert_eq!(a.lv.lock().unwrap().hst[fast]["cpu"], 8.0);
         assert!(!a.lv.lock().unwrap().hst.contains_key(slow));
 
@@ -980,12 +990,12 @@ mod gpu_telemetry_tests {
         down(&a, slow);
         release.notify_one();
         work.await;
-        assert!(fresh(fast));
-        assert!(!fresh(slow));
+        assert!(fresh(&a, fast));
+        assert!(!fresh(&a, slow));
         assert!(!a.lv.lock().unwrap().hst.contains_key(slow));
         for key in [fast, slow] {
-            PROBES.lock().unwrap().invalidate(key);
-            FAIL.lock().unwrap().remove(key);
+            a.probes.lock().unwrap().invalidate(key);
+            a.probe_failures.lock().unwrap().remove(key);
         }
     }
 
@@ -1000,20 +1010,20 @@ mod gpu_telemetry_tests {
         let healthy = "fixture-selective-healthy";
         let missing = "fixture-selective-missing";
         let keys = [healthy.to_string()];
-        let ticket = begin_probe(healthy);
+        let ticket = begin_probe(&a, healthy);
         publish_probe_results(&a, &keys, vec![ticket], vec![(true, Some(hw("cpu 8")))]);
         let a_ref = &a;
         let result = need_once_with(&a, &[healthy, missing], |keys| async move {
             assert_eq!(keys, vec![missing.to_string()]);
-            let ticket = begin_probe(missing);
+            let ticket = begin_probe(a_ref, missing);
             publish_probe_results(a_ref, &keys, vec![ticket], vec![(true, Some(hw("cpu 4")))]);
         })
         .await;
         assert!(result.is_ok());
         assert_eq!(a.lv.lock().unwrap().hst[healthy]["cpu"], 8.0);
         for key in [healthy, missing] {
-            PROBES.lock().unwrap().invalidate(key);
-            FAIL.lock().unwrap().remove(key);
+            a.probes.lock().unwrap().invalidate(key);
+            a.probe_failures.lock().unwrap().remove(key);
         }
     }
 
@@ -1035,22 +1045,23 @@ mod gpu_telemetry_tests {
             rounds_ref.set(round + 1);
             if round == 0 {
                 assert_eq!(keys, vec![fast.to_string(), slow.to_string()]);
-                let ticket = begin_probe(fast);
+                let ticket = begin_probe(a_ref, fast);
                 let fast_keys = [fast.to_string()];
                 publish_probe_results(a_ref, &fast_keys, vec![ticket], vec![(true, None)]);
                 // Simulate completions at 1s and 25s without real sleeps.
-                PROBES
+                a_ref
+                    .probes
                     .lock()
                     .unwrap()
                     .checked
                     .insert(fast.to_string(), now() - 24_000);
-                let ticket = begin_probe(slow);
+                let ticket = begin_probe(a_ref, slow);
                 let slow_keys = [slow.to_string()];
                 publish_probe_results(a_ref, &slow_keys, vec![ticket], vec![(true, None)]);
             } else {
                 assert_eq!(round, 1);
                 assert_eq!(keys, vec![fast.to_string()]);
-                let ticket = begin_probe(fast);
+                let ticket = begin_probe(a_ref, fast);
                 publish_probe_results(a_ref, &keys, vec![ticket], vec![(true, None)]);
             }
         };
@@ -1061,8 +1072,8 @@ mod gpu_telemetry_tests {
         assert!(result.is_ok());
         assert_eq!(rounds.get(), 2);
         for key in [fast, slow] {
-            PROBES.lock().unwrap().invalidate(key);
-            FAIL.lock().unwrap().remove(key);
+            a.probes.lock().unwrap().invalidate(key);
+            a.probe_failures.lock().unwrap().remove(key);
         }
     }
 
@@ -1122,11 +1133,11 @@ mod gpu_telemetry_tests {
         );
         let keys = [host];
         for outcome in [Some(true), Some(false), None] {
-            let lease = try_begin_probe(host).unwrap();
+            let lease = try_begin_probe(&a, host).unwrap();
             let work = need_once(&a, &keys);
             tokio::pin!(work);
             assert!(futures::poll!(work.as_mut()).is_pending());
-            assert_eq!(PROBES.lock().unwrap().ticket(host), Some(lease.ticket));
+            assert_eq!(a.probes.lock().unwrap().ticket(host), Some(lease.ticket));
             if let Some(ok) = outcome {
                 publish_probe_results(
                     &a,
@@ -1145,7 +1156,7 @@ mod gpu_telemetry_tests {
                 assert!(matches!(result, Err(X::Defer(_))));
             }
         }
-        let lease = try_begin_probe(host).unwrap();
+        let lease = try_begin_probe(&a, host).unwrap();
         let revoked = std::cell::Cell::new(false);
         let work = need_once_checked(&a, &keys, || {
             if revoked.get() {
@@ -1180,7 +1191,7 @@ mod gpu_telemetry_tests {
             "insert into hs(id,on_) values(?,1)",
             crate::pa![host.to_string()],
         );
-        let lease = try_begin_probe(host).unwrap();
+        let lease = try_begin_probe(&a, host).unwrap();
         let waits = std::cell::Cell::new(0);
         let a_ref = &a;
         let check = |keys: Vec<String>| async move {
@@ -1193,7 +1204,7 @@ mod gpu_telemetry_tests {
         let wait = |ms| {
             assert_eq!(ms, 30_000);
             assert_eq!(waits.get(), 0);
-            assert!(!fresh(host));
+            assert!(!fresh(&a, host));
             waits.set(1);
             let keys = [host.to_string()];
             publish_probe_results(&a, &keys, vec![lease.ticket], vec![(true, None)]);
@@ -1202,10 +1213,10 @@ mod gpu_telemetry_tests {
         let result = need_with(&a, "watcher", &[host], check, wait).await;
         assert!(result.is_ok());
         assert_eq!(waits.get(), 1);
-        assert!(fresh(host));
+        assert!(fresh(&a, host));
         drop(lease);
-        PROBES.lock().unwrap().invalidate(host);
-        FAIL.lock().unwrap().remove(host);
+        a.probes.lock().unwrap().invalidate(host);
+        a.probe_failures.lock().unwrap().remove(host);
     }
 
     #[tokio::test]
@@ -1227,9 +1238,10 @@ mod gpu_telemetry_tests {
         let result = need_once_with(&a, &[host], |keys| async move {
             rounds_ref.set(rounds_ref.get() + 1);
             assert_eq!(keys, vec![host.to_string()]);
-            let ticket = begin_probe(host);
+            let ticket = begin_probe(a_ref, host);
             publish_probe_results(a_ref, &keys, vec![ticket], vec![(true, None)]);
-            PROBES
+            a_ref
+                .probes
                 .lock()
                 .unwrap()
                 .checked
@@ -1238,8 +1250,8 @@ mod gpu_telemetry_tests {
         .await;
         assert!(matches!(result, Err(X::Defer(_))));
         assert_eq!(rounds.get(), 3);
-        PROBES.lock().unwrap().invalidate(host);
-        FAIL.lock().unwrap().remove(host);
+        a.probes.lock().unwrap().invalidate(host);
+        a.probe_failures.lock().unwrap().remove(host);
     }
 
     #[test]
@@ -1252,16 +1264,16 @@ mod gpu_telemetry_tests {
         ));
         let key = "fixture-probe-explicit-availability";
         let keys = [key.to_string()];
-        let ticket = begin_probe(key);
+        let ticket = begin_probe(&a, key);
         publish_probe_results(&a, &keys, vec![ticket], vec![(true, None)]);
         assert!(missing_keys(&a, &keys).is_empty());
 
         a.lv.lock().unwrap().o.net.remove(key);
-        assert!(fresh(key));
+        assert!(fresh(&a, key));
         assert_eq!(missing_keys(&a, &keys), keys.to_vec());
 
-        PROBES.lock().unwrap().invalidate(key);
-        FAIL.lock().unwrap().remove(key);
+        a.probes.lock().unwrap().invalidate(key);
+        a.probe_failures.lock().unwrap().remove(key);
     }
 
     #[tokio::test]
@@ -1279,23 +1291,23 @@ mod gpu_telemetry_tests {
         );
         let a_ref = &a;
         let result = need_once_with(&a, &[host], |keys| async move {
-            let ticket = begin_probe(host);
+            let ticket = begin_probe(a_ref, host);
             publish_probe_results(a_ref, &keys, vec![ticket], vec![(false, None)]);
         })
         .await;
         assert!(matches!(result, Err(X::Defer(_))));
-        assert!(!fresh(host));
+        assert!(!fresh(&a, host));
         assert_eq!(a.lv.lock().unwrap().o.net.get(host), Some(&true));
 
         let result = need_once_with(&a, &[host], |keys| async move {
-            let ticket = begin_probe(host);
+            let ticket = begin_probe(a_ref, host);
             publish_probe_results(a_ref, &keys, vec![ticket], vec![(true, None)]);
         })
         .await;
         assert!(result.is_ok());
-        assert!(fresh(host));
-        PROBES.lock().unwrap().invalidate(host);
-        FAIL.lock().unwrap().remove(host);
+        assert!(fresh(&a, host));
+        a.probes.lock().unwrap().invalidate(host);
+        a.probe_failures.lock().unwrap().remove(host);
     }
 
     #[tokio::test]
@@ -1335,12 +1347,12 @@ mod gpu_telemetry_tests {
 
         for available in [true, false] {
             cancelled.set(false);
-            PROBES.lock().unwrap().invalidate(host);
+            a.probes.lock().unwrap().invalidate(host);
             let result = need_once_checked_with(
                 &a,
                 &[host],
                 |keys| {
-                    let ticket = begin_probe(host);
+                    let ticket = begin_probe(&a, host);
                     publish_probe_results(&a, &keys, vec![ticket], vec![(available, None)]);
                     cancelled.set(true);
                     calls.set(calls.get() + 1);
@@ -1358,7 +1370,7 @@ mod gpu_telemetry_tests {
             &a,
             &[host],
             |keys| {
-                let ticket = begin_probe(host);
+                let ticket = begin_probe(&a, host);
                 publish_probe_results(&a, &keys, vec![ticket], vec![(true, None)]);
                 std::future::ready(())
             },
@@ -1366,8 +1378,8 @@ mod gpu_telemetry_tests {
         )
         .await;
         assert!(result.is_ok());
-        PROBES.lock().unwrap().invalidate(host);
-        FAIL.lock().unwrap().remove(host);
+        a.probes.lock().unwrap().invalidate(host);
+        a.probe_failures.lock().unwrap().remove(host);
     }
 
     #[tokio::test]
@@ -1387,14 +1399,14 @@ mod gpu_telemetry_tests {
         let a_ref = &a;
         let newer_ref = &newer;
         let result = need_once_with(&a, &[host], |keys| async move {
-            let older = begin_probe(host);
-            newer_ref.set(begin_probe(host));
+            let older = begin_probe(a_ref, host);
+            newer_ref.set(begin_probe(a_ref, host));
             publish_probe_results(a_ref, &keys, vec![older], vec![(true, Some(hw("cpu 8")))]);
         })
         .await;
         assert!(matches!(result, Err(X::Defer(_))));
-        assert_eq!(PROBES.lock().unwrap().ticket(host), Some(newer.get()));
-        assert!(!fresh(host));
+        assert_eq!(a.probes.lock().unwrap().ticket(host), Some(newer.get()));
+        assert!(!fresh(&a, host));
         let keys = [host.to_string()];
         publish_probe_results(
             &a,
@@ -1404,8 +1416,8 @@ mod gpu_telemetry_tests {
         );
         assert!(need_once(&a, &[host]).await.is_ok());
         assert_eq!(a.lv.lock().unwrap().hst[host]["cpu"], 16.0);
-        PROBES.lock().unwrap().invalidate(host);
-        FAIL.lock().unwrap().remove(host);
+        a.probes.lock().unwrap().invalidate(host);
+        a.probe_failures.lock().unwrap().remove(host);
     }
 
     #[test]
