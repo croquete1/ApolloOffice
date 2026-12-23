@@ -83,7 +83,8 @@ class BenchmarkIsolationTests(unittest.TestCase):
         report = {"fixture": {"jobs": 100, "history": 1000, "cost_rows": 1000,
                               "repos": 10, "samples_per_endpoint": 7, "rounds": 2,
                               "include_cost": True, "dashboard_rows_per_inventory": 80,
-                              "admission_history": False},
+                              "admission_history": False, "runtime_ready_hosts": 0,
+                              "soak_seconds": 0},
                   "scope": "synthetic fixture",
                   "measurements": {
                       name: {"sha256": digest, "runs": 2, "seed_sha256": "d" * 64,
@@ -127,7 +128,7 @@ class BenchmarkIsolationTests(unittest.TestCase):
                 with self.subTest(raw=raw[-100:]):
                     path.write_text(raw, encoding="utf-8")
                     result = subprocess.run(
-                        [sys.executable, "-c", reader, str(path), "control",
+                        [sys.executable, "-c", reader, str(path), "control", "control",
                          "base", "candidate", "base-tree", "candidate-tree",
                          baseline_hash, candidate_hash, "1.100.1", "incremental", "head"],
                         cwd=ROOT, capture_output=True, timeout=10)

@@ -1,6 +1,42 @@
 # Registo de aprendizagem de engenharia
 
 
+
+
+
+
+
+
+**P4.18 — comparação causal pre/post #680 com readiness runtime e soak de 300 s**
+
+**Comparação sintética pre/post #680 (#686; CI [51129726893](https://github.com/croquete1/ApolloOffice/actions/runs/51129726893); HEAD `ebfbd133c0ff0143ee3ec50adcdeae8fcbb031bd`).** Foram compilados os commits exatos `c7c35bdb929d36b643a11cb45e5036c2eb634c5e` e `2967b8386449e650c1d04fa3c77cd3c0cf61e828`; o squash foi confirmado contra o pai base, a árvore integral do head original da PR #680 e o diff esperado de três ficheiros `src/`. A fixture cria 16 hosts pelo endpoint normal, apaga as chaves persistidas `up:` e valida readiness runtime. Com carga representativa (14 amostras), `/api/state` p50/p95 foi 42,47/43,67 → 42,06/45,91 ms; `/api/cost` foi 88,85/93,40 → 84,98/88,87 ms.
+
+Na soak de 300 s por binário, state-only p95 foi 46,68 → 48,65 ms; state+cost 230,51 → 237,91 ms; cost 107,72 → 112,33 ms. A razão de p95 state sob custo concorrente ficou 4,94 → 4,89. Commits SQLite: 28 643–28 833 → 28 658–28 731. RSS (602 amostras) iniciou/terminou em 36 820/53 590 → 35 988/52 932 KiB; inclinação +3 450 → +3 866 KiB/min; máximos 53 948 → 53 700 KiB. Os p95 de state pioraram nesta carga, enquanto cost melhorou na amostra representativa mas piorou na soak. Ambos os processos cresceram cerca de 16–17 MiB; não há evidência de redução de memória nem de ganho global robusto. Resultado sintético num runner, sem extrapolação para produção. P4.3 real de 24 h continua pendente por decisão do proprietário.
+
+**Repetição pre/post #680 — CI [51138033973](https://github.com/croquete1/ApolloOffice/actions/runs/51138033973), HEAD documental `657fcf2caf674c6b0d0e731243eb6d1e26e542ce`.** O segundo A/B manteve a fixture de 16 hosts runtime-ready e a soak de 300 s por binário. No representativo (14 amostras), state p50/p95 foi 54,47/55,56 → 55,71/56,65 ms; cost 115,26/116,59 → 113,35/116,01 ms. Na soak, p95 state-only 59,60 → 59,78 ms; state+cost 403,06 → 408,93 ms; cost 144,61 → 145,63 ms; razão state sob custo 6,76 → 6,84. RSS (602 amostras): início/fim 38 632/54 076 → 35 442/53 182 KiB; inclinação +3 156 → +3 495 KiB/min; máximos 54 312 → 54 184 KiB. Os dois runs apontam p95 de state maior no candidato, cost representativo ligeiramente menor e cost na soak ligeiramente maior. A inclinação RSS também ficou maior no candidato em ambos. Com 14 amostras e um runner por execução, isto mantém a conclusão mista e não prova benefício global nem redução de memória.
+
+**P4.17 — soak SQLite de cinco minutos com readiness runtime (#686; CI/A/B verde)**
+
+CI [51108580415](https://github.com/croquete1/ApolloOffice/actions/runs/51108580415) passou em Ubuntu e Windows no HEAD `4be4fe73c2abc94b4da42bfd3f2a72677c0cb671`. A fixture representativa usa 16 hosts criados pelo endpoint e sem chaves persistidas `up:`, obrigando `/api/state` a consultar readiness runtime. Duas rondas e 14 amostras deram state p50/p95 46,97/48,35→47,84/54,92 ms e cost 97,76/98,34→98,45/100,84 ms; denso state (10 amostras) 121,35/124,58→123,08/135,21. Naquele HEAD, #686 ainda não alterava `src/`; as diferenças mediam variabilidade do runner. O HEAD final acrescenta tratamento fail-closed de leituras SQLite em `src/web.rs`, sem alegação de ganho de desempenho.
+
+A soak de 300 s escreveu SQLite isoladamente a cada 10 ms e balanceou state-only com state+cost. p95: state-only 50,05→49,53 ms; state+cost 353,73→351,15 ms; cost 122,25→121,51 ms. Foram 29 008–29 296 commits na base e 29 265–29 285 na candidata. RSS mediano aumentou 37 408→52 772 KiB na base e 38 934→53 226 KiB na candidata; as inclinações foram +3 920 e +2 968 KiB/min. Ambos cresceram cerca de 14–15 MiB; isto não prova redução nem estabilidade prolongada. P4.3 real de 24 h permanece pendente por decisão do proprietário.
+
+**P4.16 — repetição A/B e causalidade de /api/state e /api/cost (#686; 22/12/2026)**
+
+A segunda execução [51096230427](https://github.com/croquete1/ApolloOffice/actions/runs/51096230427), no HEAD documental `00770e70d4ae720c0bf7f6d7f2d73d6198c6b4e2`, passou integralmente. Representativo, 14 amostras: state p50/p95 55,22/56,80→55,74/57,35 ms; cost 114,46/118,12→116,14/118,72 ms. O p95 extremo do primeiro run não se repetiu. Denso state p95 163,03→150,06 ms, enquanto a escala absoluta variou fortemente entre runs.
+
+A soak de 120 s deu state-only p95 63,37→61,34 ms, state+cost 408,76→410,75 ms e cost p95 145,12→146,72 ms; RSS mediano subiu de 38 696 para 54 614 KiB na base e de 36 136 para 54 766 KiB na candidata. Os dados não demonstram uma redução de memória. A queda anterior de 11,1% da mediana de cost também não foi repetida.
+
+Naquele HEAD, a lista de ficheiros da #686 ainda não incluía `src/`; o A/B media variabilidade de build/runner. O HEAD final acrescenta tratamento fail-closed de leituras SQLite em `src/web.rs` e não estabelece ganho de desempenho. Para concluir causalidade, comparar revisões pre/post da otimização sob condições de runner estáveis e com número maior de amostras. P4.3 real de 24 h continua pendente.
+
+**P4.15 — readiness runtime, custo concorrente e soak de memória (#686; 22/12/2026)**
+
+Uma fixture de readiness só cobre o caminho runtime se criar hosts pelo endpoint de produção, apagar as chaves persistidas de prontidão e exigir `/api/state` com `up/on=true`, `preparing=false` e `setup_pending=false`. A aceitação #686 faz isto com 16 hosts e transporte Docker/SSH isolado.
+
+No A/B autenticado do CI [51090629366](https://github.com/croquete1/ApolloOffice/actions/runs/51090629366), base `8f25a03d1952624141b2fa9a43cfb0cb0ebcb6ff`, HEAD `3b0c7874d4fd692a45c3e77b697a355c6e1cd424`, seed e ledger coincidem. Duas rondas por lado: representante `/api/state` p50/p95 44,23/47,42→44,80/69,79 ms; `/api/cost` 89,62/93,61→90,81/128,48 ms. Denso `/api/state` 120,34/123,24→119,59/123,77 ms. Com 14 amostras, um p95 próximo do máximo é sensível a outliers; não declarar regressão sustentada sem repetição. Também não se reproduziu o ganho mediano de custo de 11,1% de uma medição anterior.
+
+A soak sintética de 120 s intercalou state-only e state+cost com escrita SQLite isolada a cada 10 ms: state p95 48,05→48,71 ms em state-only e 247,68→244,58 ms com custo concorrente; cost p95 114,27→112,23 ms. RSS mediano cresceu 36 072→51 930 KiB na base e 36 260→52 968 KiB na candidata. Inclinações positivas (10 181 e 8 582 KiB/min) não provam nem excluem leak; janela curta, startup e allocator dominam. Repetir com carga e janela prolongadas. P4.3 real de 24 h segue pendente por decisão do proprietário.
+
 **P4.11 — readiness de hosts no snapshot do /api/state (PR #680; CI/A/B validados; sem ganho robusto)**
 
 Capturar SQLite e mapas de memória sob a mesma transição evita filtrar readiness contra configurações diferentes e remove uma consulta por host. A publicação de sucesso agora limpa “a preparar” na transição; cleanup tardio não pode apagar um ciclo posterior. O caminho sem hosts em readiness retorna cedo, sem construir índice.
@@ -1258,6 +1294,18 @@ Lição: depois de cada merge, confirmar o run de push no SHA exato (`gh run lis
 
 **P4.2 — mudança de estratégia para aceitação A/B real (15/12/2026):** a #594 deixa de ser apenas uma fixture: execução de comparação de releases no runner Linux já existente, opt-in explícito `[perf-acceptance]` em PR do próprio repositório, sem workflow novo nem alteração aos gates existentes. Baseline ancestral fixada em `779ca6a488a33cbfd1de0bea035d23b28d74920d` (antes do lote de scheduler, custos, dashboard e Steward), mesma toolchain 1.100.1, compilação isolada offline e candidata construída pelo CI; prova com SHA dos executáveis e das árvores, duas rondas alternadas, sete amostras por endpoint, controlo e carga 500 jobs/10 mil históricos/20 mil recibos/10 mil issues+10 mil PRs. Limites: prova ainda não executada no daemon nesta sessão, CI opt-in obrigatório; sem inferir redução global ou marcar P4.2. P4.1 contagem HTTP efetiva e P4.3 24h reais permanecem abertos.
 **P4.3 — origem do relógio de cadência (18/12/2026):** calcular intervalos start-to-start a partir da primeira amostra observada e usar a mesma origem no limite da janela; o tempo de preparação do coletor não deve encurtar o intervalo seguinte nem a duração configurada.
+
+
+**P4.18 — /api/cost propaga falhas de persistência (#686)**
+
+No HEAD funcional 2e115310705446068829c45efb15c6bfd1d8d8b0, as leituras SQLite necessárias passaram a ser estritas. Falhas geram log do lado do servidor e HTTP 503 com texto genérico, em vez de um relatório parcial com métricas vazias. O teste cost_endpoint_returns_503_when_required_sqlite_read_fails cobre o caminho. CI [51157206423](https://github.com/croquete1/ApolloOffice/actions/runs/51157206423) passou em Ubuntu/Windows. A A/B deste run é descritiva; não afirma ganho causal. Recolha real P4.3 de 24 h segue pendente.
+
+### P4.19 — configuração SQLite e A/B sem soak (#686, 22/12/2026)
+
+- No HEAD `369416a2387571aa952e5a943e3692143c16e0a0`, `/api/cfg` e respostas que incluem a configuração passam por leituras fallíveis; erros SQLite são registados no servidor e devolvem 503 genérico. `cfg_endpoint_returns_503_when_repository_metrics_read_fails` cobre a tabela `prs` indisponível. CI [51174094231](https://github.com/croquete1/ApolloOffice/actions/runs/51174094231) passou integralmente em Ubuntu e Windows.
+- A A/B do mesmo run usou 16 hosts com readiness runtime, mas o relatório registou `soak_seconds=0`. No representativo (14 amostras), state p50/p95 73,75/74,67→73,72/74,28 ms; cost 153,25/154,36→152,96/155,58 ms. No denso (10 amostras), state 189,59/193,27→190,92/204,50 ms. A mediana do custo mudou pouco e o p95 denso subiu; não há ganho global demonstrado nem evidência de memória prolongada.
+- O gate de soak histórica P4.11 só é ativado com `[perf-p411]` no título. O título da PR foi atualizado para habilitar a próxima validação de 300 s por binário. Isto permanece sintético e não substitui P4.3 real de 24 h, pendente por decisão do proprietário.
+- A auditoria das estruturas observáveis confirmou limites de 40 entradas no log em RAM, 256 entradas/16 MiB no cache de API e 256 observações HEAD; estes limites não provam ausência de crescimento de RSS em execução prolongada.
 
 ### Perfil local das quotas
 
