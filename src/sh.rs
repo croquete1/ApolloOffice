@@ -1429,6 +1429,16 @@ RUN apt-get -o APT::Update::Error-Mode=any update && apt-get upgrade -y --no-ins
     libx11-dev libxcursor-dev libxi-dev libxkbcommon-dev libxrandr-dev libudev-dev xvfb \
     && test ! -e /usr/bin/ssh && test ! -e /usr/bin/wget \
     && rm -rf /var/lib/apt/lists/*
+# Scope the signed backports index to the headers only (CVE-2026-143060).
+RUN --mount=type=tmpfs,target=/tmp/headers set -eu; \
+    cd /tmp/headers; \
+    printf '%s\n' 'deb [signed-by=/usr/share/keyrings/debian-archive-keyring.gpg] https://deb.debian.org/debian trixie-backports main' > backports.list; \
+    backports() { apt-get -o Dir::Etc::sourcelist=/tmp/headers/backports.list -o Dir::Etc::sourceparts=- -o Dir::State::lists=/tmp/headers/lists "$@"; }; \
+    mkdir -p lists/partial; \
+    backports -o APT::Update::Error-Mode=any update; \
+    backports install -y --only-upgrade --no-install-recommends --no-remove linux-libc-dev; \
+    dpkg --compare-versions "$(dpkg-query -W -f='${Version}' linux-libc-dev)" ge 7.3.7-1; \
+    backports check
 RUN set -eux; \
     case "$(dpkg --print-architecture)" in \
         amd64) node_arch=x64; node_sha256=4f2b175a6d53a5c617a80dba2676238a0688cef28c6da4eba35c7d844e66fcfb ;; \
@@ -1448,6 +1458,29 @@ RUN set -eux; \
     rm -f /tmp/npm.tgz; \
     rm -rf /tmp/apollo-image-npm-cache; \
     test "$(npm --version)" = 12.2.3
+# npm 12 uses Node streams. tar 8 returns Web streams and breaks pacote.
+RUN --mount=type=tmpfs,target=/tmp/npm-update set -eu; \
+    cd /usr/local/lib/node_modules/npm/node_modules; \
+    test "$(node -p 'require("./tar/package.json").version')" = 7.5.22; \
+    curl --proto '=https' --proto-redir '=https' -fsSL https://registry.npmjs.org/tar/-/tar-7.5.24.tgz -o /tmp/npm-update/tar.tgz; \
+    echo "c6720e7bb10839d1bc01261741b12ec0e5f46d16f15f5e5691ce6bae561d85f6  /tmp/npm-update/tar.tgz" | sha256sum -c -; \
+    mv tar /tmp/npm-update/original; mkdir tar; \
+    tar -xzf /tmp/npm-update/tar.tgz --strip-components=1 --no-same-owner -C tar; \
+    test "$(node -p 'require("./tar/package.json").version')" = 7.5.24
+# Guard dynamic parameter names until promzard ships a fix. Require exact upstream source.
+RUN --network=none set -eu; \
+    cd /usr/local/lib/node_modules/npm/node_modules/promzard; \
+    echo "4d15120547acffc5d1d453e1630167677b9c2d732de4bacc33d902b5242710a0  lib/index.js" | sha256sum -c -; \
+    sed -i '/^    const body = /i\    if (Object.keys(this.#ctx).some(key => !/^[a-zA-Z_$][a-zA-Z0-9_$]*$/.test(key))) throw new TypeError("Invalid prompt context key")' lib/index.js; \
+    echo "36190dab1cadd5c82af78d1127550c37ae56341783faf87177846f965c93d02b  lib/index.js" | sha256sum -c -; \
+    node -e 'const p=require("."); const assert=require("node:assert/strict"); (async()=>{assert.equal((await p.fromBuffer("module.exports={ok:value}",{value:42})).ok,42); await assert.rejects(p.fromBuffer("module.exports={}",{"invalid-key":1}),/Invalid prompt context key/)})().catch(e=>{console.error(e);process.exitCode=1})'
+RUN --network=none --mount=type=tmpfs,target=/tmp/npm-check set -eu; \
+    export npm_config_cache=/tmp/npm-check/cache npm_config_offline=true; \
+    mkdir /tmp/npm-check/pkg /tmp/npm-check/client; cd /tmp/npm-check/pkg; \
+    npm init -y; npm pack; cd ../client; \
+    npm install --no-audit --ignore-scripts ../pkg/pkg-1.0.0.tgz; \
+    npm ci --no-audit --ignore-scripts; \
+    test "$(node -p 'require("./node_modules/pkg/package.json").version')" = 1.0.0
 # Pin and verify fnm without changing the existing pinned Node/npm toolchain.
 RUN set -eu; \
     case "$(dpkg --print-architecture)" in \
@@ -2169,6 +2202,28 @@ mod t {
         assert!(digest.bytes().all(|b| b.is_ascii_hexdigit()));
         assert!(!DF.contains("--allow-unauthenticated"));
         assert!(!DF.contains("--allow-insecure-repositories"));
+    }
+
+    #[test]
+    fn worker_security_updates_are_scoped_and_tested_offline() {
+        let installs: Vec<_> = DF
+            .lines()
+            .map(str::trim)
+            .filter(|line| line.starts_with("backports install "))
+            .collect();
+        assert_eq!(
+            installs,
+            [
+                r"backports install -y --only-upgrade --no-install-recommends --no-remove linux-libc-dev; \"
+            ]
+        );
+        assert!(DF.contains("signed-by=/usr/share/keyrings/debian-archive-keyring.gpg"));
+        assert!(DF.contains("backports -o APT::Update::Error-Mode=any update"));
+        assert!(DF.contains("linux-libc-dev)\" ge 7.3.7-1"));
+        assert!(DF.contains("https://registry.npmjs.org/tar/-/tar-7.5.24.tgz"));
+        assert!(DF.contains("npm_config_offline=true"));
+        assert!(DF.contains("npm ci --no-audit --ignore-scripts"));
+        assert!(DF.contains("Invalid prompt context key"));
     }
 
     #[test]
