@@ -2167,7 +2167,13 @@ mod t {
         let (build, install) = DF.split_once("\nFROM worker\n").unwrap();
         assert!(build.contains("FROM worker AS xmlbuild"));
         assert!(build.contains("USER nobody\nRUN --network=none"));
-        assert!(build.contains("6653 86140 74860 86138 86142 86143 86144"));
+        assert!(build.contains("for id in 86140 74860 86138 86142 86143 86144"));
+        assert!(!build.contains("for id in 6653 86140"));
+        assert!(build.contains("cp ../CVE-2026-6653.patch debian/patches/CVE-2026-6653.patch"));
+        assert!(build.contains("echo CVE-2026-6653.patch >> debian/patches/series"));
+        assert!(build.contains("Origin: upstream, commits f19a9510 and e129c1d1"));
+        assert!(build.contains("748d3eb30c5ea70f33ca161cbc5787e3de08968bfd7317bedd607887c35e9d13"));
+        assert!(build.contains("CVE-2026-6653 regression failed with exit $status"));
         assert!(build.contains("$(MAKE) -C builddir/main check"));
         assert!(build.contains("test -f ../checked"));
         let xbuild = build.split_once("FROM worker AS xbuild").unwrap().1;
