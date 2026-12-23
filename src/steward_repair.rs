@@ -10,8 +10,8 @@ const ALLOWED_REVIEWERS: &[&str] = &["OWNER", "MEMBER", "COLLABORATOR"];
 
 // Compare actual instants, not RFC3339 strings (offsets and fractional
 // seconds can sort differently). Ambiguous revocations block automation.
-fn review_time(review: &Value) -> Option<chrono::DateTime<chrono::FixedOffset>> {
-    chrono::DateTime::parse_from_rfc3339(review["submitted_at"].as_str()?).ok()
+fn review_time(review: &Value) -> Option<crate::clock::RemoteTime> {
+    crate::clock::remote_time(review["submitted_at"].as_str()?).ok()
 }
 
 fn actionable_request(
@@ -183,7 +183,7 @@ fn admit_review(
     }
     let updated = body["source_updated_at"]
         .as_str()
-        .filter(|value| chrono::DateTime::parse_from_rfc3339(value).is_ok())
+        .filter(|value| crate::clock::remote_time(value).is_ok())
         .ok_or(rusqlite::Error::InvalidQuery)?;
     let base_sha = body["steward_base_sha"]
         .as_str()
@@ -288,7 +288,7 @@ fn repair_snapshot_matches(listed: &Value, detail: &Value, number: i64) -> bool 
             .is_some_and(|name| !name.trim().is_empty())
         && listed["updatedAt"]
             .as_str()
-            .is_some_and(|at| chrono::DateTime::parse_from_rfc3339(at).is_ok())
+            .is_some_and(|at| crate::clock::remote_time(at).is_ok())
         && detail["head"]["sha"] == listed["headRefOid"]
         && detail["base"]["sha"] == listed["baseRefOid"]
         && detail["base"]["ref"] == listed["baseRefName"]

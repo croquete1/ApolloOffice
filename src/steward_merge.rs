@@ -303,8 +303,8 @@ fn review_inventory(reviews: &Value) -> Option<&[Value]> {
         .then_some(rows.as_slice())
 }
 
-fn review_time(row: &Value) -> Option<chrono::DateTime<chrono::FixedOffset>> {
-    chrono::DateTime::parse_from_rfc3339(row["submitted_at"].as_str()?).ok()
+fn review_time(row: &Value) -> Option<crate::clock::RemoteTime> {
+    crate::clock::remote_time(row["submitted_at"].as_str()?).ok()
 }
 
 fn no_outstanding_reviews(reviews: &Value, head: &str) -> bool {
@@ -1439,7 +1439,7 @@ fn merge_confirmed(pr: &Value, expected: &ExpectedMerge<'_>, merge_sha: &str) ->
         && pr["merge_commit_sha"] == merge_sha
         && pr["merged_at"]
             .as_str()
-            .is_some_and(|at| chrono::DateTime::parse_from_rfc3339(at).is_ok())
+            .is_some_and(|at| crate::clock::remote_time(at).is_ok())
         && pr["head"]["sha"] == expected.head
         && pr["base"]["ref"] == expected.base
         && pr["base"]["repo"]["full_name"] == expected.repo
@@ -1702,7 +1702,7 @@ fn pending_merge_attempts_on(c: &rusqlite::Connection, repo: &str) -> rusqlite::
             if !receipt["merge_sha"].as_str().is_some_and(valid_sha)
                 || !receipt["merged_at"]
                     .as_str()
-                    .is_some_and(|at| chrono::DateTime::parse_from_rfc3339(at).is_ok())
+                    .is_some_and(|at| crate::clock::remote_time(at).is_ok())
                 || ["head", "base", "base_sha", "author"]
                     .iter()
                     .any(|field| receipt[*field] != record[*field])

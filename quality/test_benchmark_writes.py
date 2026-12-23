@@ -3,6 +3,10 @@ from pathlib import Path
 import sqlite3
 import tempfile
 import unittest
+from unittest.mock import patch
+import json
+
+import soak_writes
 
 from benchmark_writes import paired
 
@@ -35,6 +39,8 @@ class PairedWriteTests(unittest.TestCase):
         for result in results:
             self.assertEqual(result["checkpoint_limit"], limits[result["schema"]])
             self.assertEqual(result["block"], 2)
+            self.assertGreaterEqual(result["block_cv_pct"], 0)
+            self.assertLessEqual(result["slowest_block_jobs_per_s"], result["active_jobs_per_s"])
             self.assertLessEqual(result["jobs_per_s_with_final_checkpoint"], result["active_jobs_per_s"])
         with self.assertRaises(ValueError):
             list(paired(self.paths, 1000, "2026-12-23", 5, limits, 2))
@@ -50,3 +56,25 @@ class PairedWriteTests(unittest.TestCase):
             db.execute("pragma journal_mode=delete")
         with self.assertRaisesRegex(RuntimeError, "expected WAL"):
             next(paired(self.paths, 1000, "2026-12-23", 2))
+
+    def test_soak_reopens_and_refuses_reuse(self):
+        output = self.paths["before"].parent / "samples"
+        with patch.object(soak_writes, "fixture", return_value=self.paths["before"]), \
+                patch.object(soak_writes, "time") as clock:
+            clock.monotonic.side_effect = [0, 0, 0, 0, 60, 60]
+            clock.time.side_effect = [0, 0, 60]
+            soak_writes.run(Path(__file__), output, 1)
+            with self.assertRaises(FileExistsError):
+                soak_writes.run(Path(__file__), output, 1)
+        rows = (output / "samples.jsonl").read_text().splitlines()
+        self.assertEqual(json.loads(rows[-1])["verified_jobs"], 10)
+
+    def test_soak_gap_never_certifies(self):
+        output = self.paths["before"].parent / "samples"
+        with patch.object(soak_writes, "fixture", return_value=self.paths["before"]), \
+                patch.object(soak_writes, "time") as clock:
+            clock.monotonic.side_effect = [0, 0, 0, 0, 90]
+            clock.time.side_effect = [0, 0, 90]
+            with self.assertRaisesRegex(RuntimeError, "sampling gap"):
+                soak_writes.run(Path(__file__), output, 1)
+        self.assertNotIn("verified_jobs", (output / "samples.jsonl").read_text())

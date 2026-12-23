@@ -1,5 +1,6 @@
 mod ai;
 mod app;
+mod clock;
 mod codex_forecast;
 mod codex_usage;
 mod db;

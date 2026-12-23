@@ -229,7 +229,7 @@ fn issue_age_key(issue: &Value) -> i64 {
     issue["createdAt"]
         .as_str()
         .or_else(|| issue["updatedAt"].as_str())
-        .and_then(|value| chrono::DateTime::parse_from_rfc3339(value).ok())
+        .and_then(|value| crate::clock::remote_time(value).ok())
         .map(|value| value.timestamp_millis())
         .unwrap_or(i64::MAX)
 }
@@ -293,7 +293,7 @@ fn scout_cached_order_preserves_priority_age_number_and_ties() {
 }
 
 fn issue_updated_at(value: &str) -> Option<i64> {
-    chrono::DateTime::parse_from_rfc3339(value)
+    crate::clock::remote_time(value)
         .ok()
         .map(|value| value.timestamp_millis())
 }
@@ -566,8 +566,8 @@ fn admit_scout_issue(a: &Ax, request: ScoutAdmission<'_>) -> rusqlite::Result<Op
 // reserves the ticket and verifies the fingerprint before remote I/O.
 fn scout_delta_since(receipt: &Value) -> Option<String> {
     let cursor = receipt["at"].as_i64()?;
-    let since = chrono::DateTime::from_timestamp_millis(cursor.checked_sub(120_000)?)?;
-    Some(since.format("%Y-%m-%dT%H:%M:%SZ").to_string())
+    let since = jiff::Timestamp::from_millisecond(cursor.checked_sub(120_000)?).ok()?;
+    Some(since.strftime("%Y-%m-%dT%H:%M:%SZ").to_string())
 }
 
 #[cfg(test)]
@@ -2827,14 +2827,14 @@ pub async fn vet(a: Ax) {
 const MA: &[&str] = &["OWNER", "MEMBER", "COLLABORATOR"];
 
 pub fn pending(cs: Vec<Value>, last: &str) -> Vec<Value> {
-    let Ok(l) = chrono::DateTime::parse_from_rfc3339(last) else {
+    let Ok(l) = crate::clock::remote_time(last) else {
         return cs;
     };
     cs.into_iter()
         .filter(|c| {
             c["at"]
                 .as_str()
-                .and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok())
+                .and_then(|t| crate::clock::remote_time(t).ok())
                 .map(|t| t > l)
                 .unwrap_or(false)
         })
@@ -3499,7 +3499,7 @@ fn watcher_poll_recent(at: i64, stored: Option<i64>, gap: i64) -> bool {
 fn watcher_gap(p: &Value, at: i64) -> i64 {
     let age = p["upd"]
         .as_str()
-        .and_then(|u| chrono::DateTime::parse_from_rfc3339(u).ok())
+        .and_then(|u| crate::clock::remote_time(u).ok())
         .and_then(|u| at.checked_sub(u.timestamp_millis()))
         .unwrap_or(0);
     if age > 14 * 86_400_000 {

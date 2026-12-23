@@ -100,7 +100,7 @@ jobs:
           audit_version="$("$audit_bin" --version)"
           printf '%s\n' "$audit_version"
           [[ "$audit_version" == 'cargo-audit 0.23.0' ]]
-          cargo audit --deny warnings --ignore RUSTSEC-2026-0543
+          cargo audit --deny warnings
       - name: Clippy
         if: runner.os == 'Linux'
         timeout-minutes: 20
@@ -209,6 +209,23 @@ jobs:
           PERF_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
           set -euo pipefail
+          # Warm only the locked dependency cache. Baseline builds and fixtures stay offline.
+          export GIT_NO_REPLACE_OBJECTS=1
+          base="$PERF_BASE_SHA"
+          if [[ "$PERF_INCREMENTAL" != true ]]; then
+            base="$(cat quality/performance-baseline.txt)"
+            if [[ "$PERF_WEBSOCKET" == true ]]; then
+              base="$(cat quality/websocket-performance-baseline.txt)"
+            fi
+          fi
+          [[ "$base" =~ ^[0-9a-f]{40}$ ]]
+          git merge-base --is-ancestor "$base" "$GITHUB_SHA"
+          manifest="$(mktemp -d)"
+          mkdir "$manifest/src"
+          touch "$manifest/src/main.rs"
+          git show "$base:Cargo.toml" > "$manifest/Cargo.toml"
+          git show "$base:Cargo.lock" > "$manifest/Cargo.lock"
+          cargo fetch --locked --manifest-path "$manifest/Cargo.toml" --target "$(rustc -vV | sed -n 's/^host: //p')"
           if [[ "$PERF_INCREMENTAL" == true ]]; then
             bash quality/benchmark_release_pair.sh "$GITHUB_SHA" "$PERF_BASE_SHA" "$PERF_HEAD_SHA"
           else

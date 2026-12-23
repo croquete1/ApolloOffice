@@ -2181,10 +2181,10 @@ impl Db {
             }
             let updated = issue["updatedAt"]
                 .as_str()
-                .filter(|value| chrono::DateTime::parse_from_rfc3339(value).is_ok())
+                .filter(|value| crate::clock::remote_time(value).is_ok())
                 .ok_or(rusqlite::Error::InvalidQuery)?;
-            let updated_at = chrono::DateTime::parse_from_rfc3339(updated)
-                .map_err(|_| rusqlite::Error::InvalidQuery)?;
+            let updated_at =
+                crate::clock::remote_time(updated).map_err(|_| rusqlite::Error::InvalidQuery)?;
             let labels: Vec<&str> = issue["labels"]
                 .as_array()
                 .ok_or(rusqlite::Error::InvalidQuery)?
@@ -2206,7 +2206,7 @@ impl Db {
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )?;
             if !old_updated.is_empty() {
-                let old_at = chrono::DateTime::parse_from_rfc3339(&old_updated)
+                let old_at = crate::clock::remote_time(&old_updated)
                     .map_err(|_| rusqlite::Error::InvalidQuery)?;
                 if updated_at < old_at {
                     continue;
@@ -4872,20 +4872,15 @@ impl Job {
 }
 
 pub fn now() -> i64 {
-    chrono::Utc::now().timestamp_millis()
+    jiff::Timestamp::now().as_millisecond()
 }
 
 pub fn day() -> String {
-    chrono::Local::now().format("%Y-%m-%d").to_string()
+    jiff::ZonedDateTime::now().date().to_string()
 }
 
 pub fn day0() -> i64 {
-    let n = chrono::Local::now();
-    n.date_naive()
-        .and_hms_opt(0, 0, 0)
-        .and_then(|d| d.and_local_timezone(chrono::Local).single())
-        .map(|d| d.timestamp_millis())
-        .unwrap_or(0)
+    crate::clock::midnight(&jiff::ZonedDateTime::now()).unwrap_or(0)
 }
 
 #[cfg(test)]
@@ -6861,11 +6856,11 @@ mod strict_db_tests {
         let db = Db::mem();
         db.ks("set", &json!({"tokday": 1, "budday": 0}));
         let today = day();
-        let yesterday = chrono::NaiveDate::parse_from_str(&today, "%Y-%m-%d")
+        let yesterday = today
+            .parse::<jiff::civil::Date>()
             .unwrap()
-            .pred_opt()
+            .yesterday()
             .unwrap()
-            .format("%Y-%m-%d")
             .to_string();
         db.0.lock()
             .unwrap()

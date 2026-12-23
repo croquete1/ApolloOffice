@@ -23,7 +23,7 @@ hex = "0.4"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
 regex = "1"
 clap = { version = "4", features = ["derive"] }
-chrono = "0.4"
+jiff = "1.1"
 dirs = "5"
 anyhow = "1"
 mime_guess = "2"

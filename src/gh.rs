@@ -489,7 +489,7 @@ where
     F: FnMut(String) -> Fut,
     Fut: std::future::Future<Output = Result<Vec<Value>, String>>,
 {
-    if chrono::DateTime::parse_from_rfc3339(since).is_err() {
+    if crate::clock::remote_time(since).is_err() {
         return Err("Invalid issue delta cursor".into());
     }
     let endpoint = format!(
@@ -545,7 +545,7 @@ fn normalize_issue_deltas(rows: Vec<Value>) -> Result<Vec<Value>, String> {
             || !row["html_url"].as_str().is_some_and(|url| !url.is_empty())
             || !row["updated_at"]
                 .as_str()
-                .is_some_and(|value| chrono::DateTime::parse_from_rfc3339(value).is_ok())
+                .is_some_and(|value| crate::clock::remote_time(value).is_ok())
             || !row["labels"]
                 .as_array()
                 .is_some_and(|items| items.iter().all(|item| item["name"].is_string()))
@@ -619,7 +619,7 @@ fn normalize_open_pr_updates(
             .ok_or("PR inventory contains an invalid number")?;
         let updated = row["updated_at"]
             .as_str()
-            .filter(|value| chrono::DateTime::parse_from_rfc3339(value).is_ok())
+            .filter(|value| crate::clock::remote_time(value).is_ok())
             .ok_or("PR inventory contains an invalid timestamp")?;
         if row["state"] != "open" || updates.insert(number, updated.to_string()).is_some() {
             return Err(format!(
@@ -727,10 +727,10 @@ fn normalize_open_issues(rows: Vec<Value>) -> Result<Vec<Value>, String> {
             || !row["html_url"].as_str().is_some_and(|v| !v.is_empty())
             || !row["updated_at"]
                 .as_str()
-                .is_some_and(|v| chrono::DateTime::parse_from_rfc3339(v).is_ok())
+                .is_some_and(|v| crate::clock::remote_time(v).is_ok())
             || !row["created_at"]
                 .as_str()
-                .is_some_and(|v| chrono::DateTime::parse_from_rfc3339(v).is_ok())
+                .is_some_and(|v| crate::clock::remote_time(v).is_ok())
             || !row["labels"]
                 .as_array()
                 .is_some_and(|v| v.iter().all(|x| x["name"].is_string()))
@@ -1399,9 +1399,7 @@ fn timeline_refs(rows: Vec<Value>) -> Result<Vec<Rf>, String> {
         ) {
             (Some("open"), None | Some(Value::Null)) => "open",
             (Some("closed"), Some(Value::Null)) => "closed",
-            (Some("closed"), Some(Value::String(at)))
-                if chrono::DateTime::parse_from_rfc3339(at).is_ok() =>
-            {
+            (Some("closed"), Some(Value::String(at))) if crate::clock::remote_time(at).is_ok() => {
                 "merged"
             }
             _ => {
@@ -1843,9 +1841,7 @@ fn related_pr_inventory(rows: Vec<Value>) -> Result<RelatedPrInventory, String> 
         let state = match (row["state"].as_str(), row["merged_at"].as_str()) {
             (Some("open"), None) if row["merged_at"].is_null() => "open",
             (Some("closed"), None) if row["merged_at"].is_null() => "closed",
-            (Some("closed"), Some(at)) if chrono::DateTime::parse_from_rfc3339(at).is_ok() => {
-                "merged"
-            }
+            (Some("closed"), Some(at)) if crate::clock::remote_time(at).is_ok() => "merged",
             _ => return Err(format!("PR #{number} has invalid state or merge timestamp")),
         };
         let title = row["title"].as_str().ok_or("Invalid PR title")?;
@@ -2017,7 +2013,7 @@ fn overlap_snapshot(rows: Vec<Value>) -> Result<std::collections::BTreeMap<i64, 
             || !sha(&row["base"]["sha"])
             || !row["updated_at"]
                 .as_str()
-                .is_some_and(|s| chrono::DateTime::parse_from_rfc3339(s).is_ok())
+                .is_some_and(|s| crate::clock::remote_time(s).is_ok())
         {
             return Err("Incomplete overlap inventory metadata".into());
         }
