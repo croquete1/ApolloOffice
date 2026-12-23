@@ -1421,12 +1421,13 @@ pub async fn hx_maintenance(a: &App, id: &str, s: &str, t: u64) -> Out {
     hxo(a, id, s, t, None, false, false).await
 }
 
-pub const DF: &str = r#"FROM rust:1-trixie
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    pkg-config libssl-dev clang cmake git curl ca-certificates procps xz-utils unzip libxdo-dev mesa-vulkan-drivers \
+pub const DF: &str = r#"FROM rust:1.100.1-slim-trixie@sha256:bdf548b9314415469f081d13981d641e7720fb716ca288af2006993cdf8fd819
+RUN apt-get -o APT::Update::Error-Mode=any update && apt-get upgrade -y --no-install-recommends && apt-get install -y --no-install-recommends \
+    build-essential file patch pkg-config libssl-dev clang cmake git curl ca-certificates procps xz-utils unzip libxdo-dev mesa-vulkan-drivers \
     python3 python3-pip python3-venv python3-dev golang-go \
     libasound2-dev libfontconfig1-dev libfreetype-dev libgl1-mesa-dev libgtk-3-dev libwayland-dev \
     libx11-dev libxcursor-dev libxi-dev libxkbcommon-dev libxrandr-dev libudev-dev xvfb \
+    && test ! -e /usr/bin/ssh && test ! -e /usr/bin/wget \
     && rm -rf /var/lib/apt/lists/*
 RUN set -eux; \
     case "$(dpkg --print-architecture)" in \
@@ -2142,6 +2143,20 @@ mod t {
     }
 
     #[test]
+    fn worker_image_pins_debian_and_requires_complete_updates() {
+        let base = DF.lines().next().unwrap();
+        let digest = base
+            .strip_prefix("FROM rust:1.100.1-slim-trixie@sha256:")
+            .unwrap();
+        assert_eq!(digest.len(), 64);
+        assert!(digest.bytes().all(|b| b.is_ascii_hexdigit()));
+        assert!(DF.contains("RUN apt-get -o APT::Update::Error-Mode=any update && apt-get upgrade -y --no-install-recommends && apt-get install"));
+        assert!(DF.contains("test ! -e /usr/bin/ssh && test ! -e /usr/bin/wget"));
+        assert!(!DF.contains("--allow-unauthenticated"));
+        assert!(!DF.contains("--allow-insecure-repositories"));
+    }
+
+    #[test]
     fn worker_image_uses_verified_node24_instead_of_debian_node20() {
         assert!(DF.contains("node-v24.22.3-linux-${node_arch}.tar.xz"));
         assert!(!DF.contains("nodejs npm"));
@@ -2694,10 +2709,16 @@ mod t {
         let stages = [
             (
                 "base_metadata",
-                "load metadata for docker.io/library/rust:1-trixie",
+                "load metadata for docker.io/library/rust:1.100.1-slim-trixie",
             ),
-            ("base_image", "FROM docker.io/library/rust:1-trixie"),
-            ("apt_packages", "RUN apt-get update && apt-get install"),
+            (
+                "base_image",
+                "FROM docker.io/library/rust:1.100.1-slim-trixie",
+            ),
+            (
+                "apt_packages",
+                "RUN apt-get -o APT::Update::Error-Mode=any update",
+            ),
             ("node_npm", "RUN set -eux;"),
             ("fnm", "RUN set -eu;"),
             ("toolchains", "RUN rustup component add"),
@@ -2725,9 +2746,9 @@ mod t {
     #[cfg(target_os = "linux")]
     #[test]
     fn docker_build_stage_evidence_requires_unique_header_and_terminal_result() {
-        let output = "#2 [internal] load metadata for docker.io/library/rust:1-trixie\n\
+        let output = "#2 [internal] load metadata for docker.io/library/rust:1.100.1-slim-trixie\n\
                       #2 DONE 1.2s\n\
-                      #4 [2/6] RUN apt-get update && apt-get install -y pkg-config\n\
+                      #4 [2/6] RUN apt-get -o APT::Update::Error-Mode=any update && apt-get upgrade -y --no-install-recommends && apt-get install -y pkg-config\n\
                       #4 0.3 downloading packages\n\
                       #4 DONE 31.7s\n\
                       #5 [3/6] RUN set -eux; node\n\
@@ -2735,7 +2756,7 @@ mod t {
                       #8 exporting to image\n\
                       #8 DONE 2.4s\n";
         assert_eq!(
-            ci_docker_build_stage(output, "RUN apt-get update && apt-get install"),
+            ci_docker_build_stage(output, "RUN apt-get -o APT::Update::Error-Mode=any update"),
             Some(("done", Some(31.7)))
         );
         assert_eq!(
@@ -2750,12 +2771,12 @@ mod t {
         for extra in [
             "#4 DONE 31.7s",
             "#4 CACHED",
-            "#9 [2/6] RUN apt-get update && apt-get install -y pkg-config",
+            "#9 [2/6] RUN apt-get -o APT::Update::Error-Mode=any update && apt-get upgrade -y --no-install-recommends && apt-get install -y pkg-config",
         ] {
             assert_eq!(
                 ci_docker_build_stage(
                     &format!("{output}{extra}"),
-                    "RUN apt-get update && apt-get install"
+                    "RUN apt-get -o APT::Update::Error-Mode=any update"
                 ),
                 None
             );
@@ -2766,9 +2787,11 @@ mod t {
     #[test]
     fn docker_build_stage_evidence_rejects_truncation_and_invalid_durations() {
         for terminal in ["", "DONE NaNs", "DONE -1s", "DONE 3601s", "DONE 2", "ERROR"] {
-            let output = format!("#3 [2/6] RUN apt-get update && apt-get install\n#3 {terminal}");
+            let output = format!(
+                "#3 [2/6] RUN apt-get -o APT::Update::Error-Mode=any update\n#3 {terminal}"
+            );
             assert_eq!(
-                ci_docker_build_stage(&output, "RUN apt-get update && apt-get install"),
+                ci_docker_build_stage(&output, "RUN apt-get -o APT::Update::Error-Mode=any update"),
                 None
             );
         }
