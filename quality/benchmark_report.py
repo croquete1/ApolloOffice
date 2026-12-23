@@ -40,6 +40,35 @@ def memory(values):
                 and 0 <= row["rss_kib"] <= row["peak_rss_kib"])
 
 
+def validate_soak(value, duration):
+    require(isinstance(value, dict) and set(value) == {
+        "duration_seconds", "state_only_wall_ms", "state_with_cost_wall_ms", "cost_wall_ms",
+        "state_p95_with_cost_ratio", "sqlite_commits", "rss"})
+    require(type(value["duration_seconds"]) is int and value["duration_seconds"] == duration)
+    count_keys = ("state_only_wall_ms", "state_with_cost_wall_ms", "cost_wall_ms")
+    for key in count_keys:
+        row = value[key]
+        require(isinstance(row, dict) and set(row) == {"samples", "p50", "p95"})
+        require(type(row["samples"]) is int and row["samples"] > 0)
+        require(number(row["p50"], 0, 1e15) and number(row["p95"], row["p50"], 1e15)
+                and row["p50"] > 0)
+    require(number(value["state_p95_with_cost_ratio"], 0, 1e6)
+            and value["state_p95_with_cost_ratio"] > 0)
+    commits = value["sqlite_commits"]
+    require(isinstance(commits, dict) and set(commits) == {"min", "max"}
+            and type(commits["min"]) is int and type(commits["max"]) is int
+            and commits["min"] >= duration and commits["min"] <= commits["max"])
+    rss = value["rss"]
+    require(isinstance(rss, dict) and set(rss) == {
+        "samples", "start_median_kib", "end_median_kib", "max_kib", "peak_max_kib",
+        "slope_median_kib_per_minute"})
+    require(type(rss["samples"]) is int and rss["samples"] >= duration)
+    for key in ("start_median_kib", "end_median_kib", "max_kib", "peak_max_kib"):
+        require(type(rss[key]) in (int, float) and rss[key] >= 0)
+    require(rss["max_kib"] <= rss["peak_max_kib"])
+    require(number(rss["slope_median_kib_per_minute"], -1e9, 1e9))
+
+
 def validate_report(report, scenario):
     require(isinstance(report, dict) and set(report) == {"fixture", "measurements", "scope"})
     require(isinstance(report["scope"], str) and bool(report["scope"].strip()))
@@ -79,9 +108,16 @@ def validate_report(report, scenario):
         return
     require(scenario in {"control", "representative", "dense_queue"})
     fixture.update(samples_per_endpoint=7, include_cost=True, admission_history=False)
+    fixture.update(runtime_ready_hosts=0, soak_seconds=0)
     if scenario == "control":
         fixture.update(jobs=100, history=1000, cost_rows=1000, repos=10,
                        dashboard_rows_per_inventory=80)
+    elif scenario == "representative":
+        observed_fixture = report.get("fixture")
+        require(isinstance(observed_fixture, dict))
+        soak_seconds = observed_fixture.get("soak_seconds")
+        require(type(soak_seconds) is int and soak_seconds in {0, 300})
+        fixture.update(runtime_ready_hosts=16, soak_seconds=soak_seconds)
     elif scenario == "dense_queue":
         fixture.update(jobs=20000, history=50000, cost_rows=0,
                        dashboard_rows_per_inventory=0, samples_per_endpoint=5,
@@ -92,12 +128,16 @@ def validate_report(report, scenario):
         endpoints.add("/api/cost")
     count = fixture["samples_per_endpoint"] * fixture["rounds"]
     for variant, row in measured.items():
-        require(isinstance(row, dict) and set(row) == {
-            "sha256", "runs", "seed_sha256", "ledger_sha256", "memory_kib", "endpoints"})
+        row_keys = {"sha256", "runs", "seed_sha256", "ledger_sha256", "memory_kib", "endpoints"}
+        if fixture["soak_seconds"]:
+            row_keys.add("soak")
+        require(isinstance(row, dict) and set(row) == row_keys)
         require(all(digest(row[k]) for k in ("sha256", "seed_sha256", "ledger_sha256")))
         require(type(row["runs"]) is int and row["runs"] == 2)
         memory(row["memory_kib"])
         require(isinstance(row["endpoints"], dict) and set(row["endpoints"]) == endpoints)
+        if fixture["soak_seconds"]:
+            validate_soak(row["soak"], fixture["soak_seconds"])
         for metrics in row["endpoints"].values():
             keys = {"wall_ms", "process_cpu_ms", "body_bytes"}
             if variant == "candidate":

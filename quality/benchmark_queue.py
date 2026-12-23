@@ -15,6 +15,7 @@ from pathlib import Path
 import socket
 import statistics
 import subprocess
+import threading
 import time
 
 from operational_deadline import request_deadline
@@ -31,6 +32,9 @@ ROLES = ("scout", "guard", "vet", "watcher", "hunter", "repro",
 FIXTURE_HOST_COUNT = 128
 FIXTURE_SETUP_PENDING_EVERY = 8
 FIXTURE_STATE_REPO_COUNT = 128
+FIXTURE_RUNTIME_READY_HOSTS = 16
+MIN_SOAK_SECONDS = 60
+MAX_SOAK_SECONDS = 300
 MAX_BODY = 8 * 1024 * 1024
 
 
@@ -54,6 +58,10 @@ def expected_host_setup():
 
 def expected_state_repositories():
     return [f"fixture/state-{index:03}" for index in range(FIXTURE_STATE_REPO_COUNT)]
+
+
+def expected_runtime_ready_hosts(count=FIXTURE_RUNTIME_READY_HOSTS):
+    return [f"fixture-ready-{index:03}" for index in range(count)]
 
 
 def expected_intake_skips():
@@ -96,7 +104,7 @@ def seed_state_repositories(db, at):
     )
 
 
-def semantic_queue(path, payload, expected, *, active_intake=False):
+def semantic_queue(path, payload, expected, *, active_intake=False, runtime_ready_hosts=0):
     if path == "/api/state":
         ops = payload["ops"]
         if ops["waiting"] != expected or ops["paused"] is not False:
@@ -123,6 +131,16 @@ def semantic_queue(path, payload, expected, *, active_intake=False):
         if ([(host.get("id"), host.get("setup_pending")) for host in fixture_hosts]
                 != expected_hosts):
             raise ValueError("state host setup inventory changed")
+        ready_ids = expected_runtime_ready_hosts(runtime_ready_hosts)
+        fixture_ready = [host for host in hosts if isinstance(host, dict)
+                         and isinstance(host.get("id"), str)
+                         and host["id"].startswith("fixture-ready-")] if isinstance(hosts, list) else []
+        expected_ready = [(host, True, True, False, False) for host in ready_ids]
+        observed_ready = [(host.get("id"), host.get("on"), host.get("up"),
+                           host.get("preparing"), host.get("setup_pending"))
+                          for host in fixture_ready]
+        if observed_ready != expected_ready:
+            raise ValueError("state did not exercise runtime Docker readiness")
         expected_hunts = [
             ("fixture/state-000", True, 3, "fixture", 17),
             ("fixture/state-001", True, None, "storage_write_failed", None),
@@ -153,6 +171,7 @@ def semantic_queue(path, payload, expected, *, active_intake=False):
               ("unassigned_total", "eligible_total", "job_age_known", "blocked_counts")}
     if path == "/api/state":
         result["hosts"] = expected_host_setup()
+        result["runtime_ready_hosts"] = expected_runtime_ready_hosts(runtime_ready_hosts)
     if path == "/api/queue":
         result.update({key: queue[key] for key in
                        ("total", "next", "paused", "draining", "reconciling_hunter_results")})
@@ -160,6 +179,32 @@ def semantic_queue(path, payload, expected, *, active_intake=False):
                           for job in queue["jobs"]]
     return hashlib.sha256(json.dumps(result, sort_keys=True,
                                      separators=(",", ":")).encode()).hexdigest()
+
+
+def request_json(port, path, payload, timeout=30):
+    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
+    try:
+        encoded = json.dumps(payload, separators=(",", ":")).encode()
+        with request_deadline(connection, timeout) as check:
+            connection.request("POST", path, body=encoded, headers={
+                "Cookie": "ao=" + TOKEN, "Origin": f"http://127.0.0.1:{port}",
+                "X-AO": "1", "Content-Type": "application/json",
+            })
+            with connection.getresponse() as response:
+                validate_response_framing(response)
+                raw = response.read(MAX_BODY + 1)
+                check()
+                if len(raw) > MAX_BODY:
+                    raise RuntimeError(f"{path}: fixture setup response exceeded its bound")
+                result = loads(raw)
+                if response.status != 200:
+                    detail = result.get("error", "") if isinstance(result, dict) else ""
+                    raise RuntimeError(
+                        f"{path}: fixture setup request failed ({response.status}): {detail}"
+                    )
+        return result
+    finally:
+        connection.close()
 
 
 def request(port, path, timeout=30):
@@ -538,7 +583,8 @@ def expected_worker_holds(*, active_intake=False):
     return {role: not active_intake or role != "scout" for role in ROLES}
 
 
-def fixture_controls(db, groups, *, active_intake=False):
+def fixture_controls(db, groups, *, active_intake=False, runtime_ready_hosts=0,
+                     ready_hosts=False):
     row = db.execute("select v from kv where k='hold'").fetchone()
     holds = loads(row[0]) if row is not None else None
     expected_holds = expected_worker_holds(active_intake=active_intake)
@@ -551,10 +597,23 @@ def fixture_controls(db, groups, *, active_intake=False):
         raise RuntimeError("fixture local intake host state changed")
     if not active_intake and any(row[0] is None or row[0] != 0 for row in local_hosts):
         raise RuntimeError("fixture local intake host state changed")
-    if db.execute(
-            "select count(*) from hs where id<>'local' and (on_ is null or on_!=0)"
-    ).fetchone() != (0,):
-        raise RuntimeError("fixture non-local host enabled")
+    ready_ids = set(expected_runtime_ready_hosts(runtime_ready_hosts))
+    host_rows = db.execute("select id,on_ from hs where id<>'local' order by id").fetchall()
+    host_ids = {row[0] for row in host_rows}
+    if ready_hosts and not ready_ids.issubset(host_ids):
+        raise RuntimeError("runtime readiness fixture host disappeared")
+    for host_id, on in host_rows:
+        expected_on = int(ready_hosts and host_id in ready_ids)
+        if on is None or on != expected_on:
+            raise RuntimeError("fixture host admission changed")
+    if ready_hosts:
+        for host_id in ready_ids:
+            config = db.execute("select dk,raw from hs where id=?", (host_id,)).fetchone()
+            durable = db.execute("select count(*) from kv where k=?", (f"up:{host_id}",)).fetchone()
+            if config != (1, 0):
+                raise RuntimeError("runtime readiness fixture host configuration changed")
+            if durable != (0,):
+                raise RuntimeError("runtime readiness fixture did not isolate the process map")
     enabled = [row[0] for row in db.execute("select full from rp where on_=1 order by full")]
     if enabled != sorted([*groups, *expected_state_repositories()]):
         raise RuntimeError("fixture enabled repositories changed")
@@ -569,6 +628,166 @@ def check_live_holds(payload, *, active_intake=False):
             or "job" not in workers[role] or workers[role]["job"] is not None
             for role, expected in expected_holds.items()):
         raise RuntimeError("fixture live worker holds or admissions changed")
+
+
+def write_fixture_worker_tools(root):
+    tools = root / "fixture-bin"
+    tools.mkdir()
+    docker = tools / "docker"
+    docker.write_text(
+        """#!/bin/sh
+case "$1" in
+  info)
+    case "$3" in
+      '{{.NCPU}}') echo 4 ;;
+      '{{.MemTotal}}') echo 8589934592 ;;
+      *) echo fixture ;;
+    esac ;;
+  inspect)
+    case "$3" in
+      '{{.State.Paused}}') echo false ;;
+      '{{.State.Running}}'|'{{.HostConfig.Init}}') echo true ;;
+      *) echo '' ;;
+    esac ;;
+  image) [ "$2" = inspect ] ;;
+  images) exit 0 ;;
+  update|start|rm|run|build) exit 0 ;;
+  *) exit 0 ;;
+esac
+"""
+    )
+    ssh = tools / "ssh"
+    ssh.write_text("""#!/bin/sh
+exec /bin/bash -s
+""")
+    docker.chmod(0o700)
+    ssh.chmod(0o700)
+    return tools, docker, ssh
+
+
+def configure_runtime_ready_hosts(port, count):
+    for host in expected_runtime_ready_hosts(count):
+        response = request_json(port, "/api/host", {
+            "op": "add", "id": host, "ssh": host, "dk": True,
+            "ln": 1, "ci": 1, "gb": 5, "on": True, "cpu": 0, "trust": "any",
+        })
+        if response.get("ok") is not True:
+            detail = response.get("m")
+            raise RuntimeError(
+                f"fixture host setup did not confirm runtime readiness: {detail}"
+            )
+
+
+def clear_fixture_durable_readiness(root, count):
+    from watcher_process_acceptance import db_connection
+    with closing(db_connection(root)) as db, db:
+        db.executemany("delete from kv where k=?",
+                       ((f"up:{host}",) for host in expected_runtime_ready_hosts(count)))
+
+
+def rss_slope_kib_per_minute(samples):
+    if len(samples) < 2:
+        return 0.0
+    times = [sample["elapsed_s"] for sample in samples]
+    values = [sample["rss_kib"] for sample in samples]
+    mean_time = statistics.mean(times)
+    mean_value = statistics.mean(values)
+    variance = sum((time_value - mean_time) ** 2 for time_value in times)
+    if variance == 0:
+        return 0.0
+    covariance = sum((time_value - mean_time) * (value - mean_value)
+                     for time_value, value in zip(times, values))
+    return covariance / variance * 60
+
+
+def prolonged_soak(port, process, root, duration, semantic, fingerprints):
+    writer_stop = threading.Event()
+    writer_result = {"commits": 0, "errors": []}
+    request_errors = []
+    rss_samples = []
+    state_only = []
+    state_with_cost = []
+    cost_samples = []
+
+    def write_loop():
+        key = "benchmark:sqlite-soak"
+        try:
+            from watcher_process_acceptance import db_connection
+            with closing(db_connection(root)) as db:
+                counter = 0
+                while not writer_stop.is_set():
+                    with db:
+                        db.execute(
+                            "insert into kv(k,v) values(?,?) "
+                            "on conflict(k) do update set v=excluded.v",
+                            (key, str(counter)),
+                        )
+                    counter += 1
+                    writer_result["commits"] = counter
+                    writer_stop.wait(0.01)
+                with db:
+                    db.execute("delete from kv where k=?", (key,))
+        except Exception as error:
+            writer_result["errors"].append(type(error).__name__)
+
+    writer = threading.Thread(target=write_loop, name="sqlite-soak-writer", daemon=True)
+    writer.start()
+    started = time.monotonic()
+    phase_seconds = duration / 4
+    phases = ((False, state_only), (True, state_with_cost),
+              (True, state_with_cost), (False, state_only))
+    try:
+        for with_cost, state_target in phases:
+            phase_stop = threading.Event()
+
+            def request_loop(path, target):
+                try:
+                    while not phase_stop.is_set():
+                        payload, elapsed, _ = request(port, path, timeout=30)
+                        if semantic(path, payload) != fingerprints[path]:
+                            raise RuntimeError("soak endpoint semantics changed")
+                        target.append(elapsed)
+                        if phase_stop.wait(0.01):
+                            break
+                except Exception as error:
+                    request_errors.append(f"{path}:{type(error).__name__}")
+                    phase_stop.set()
+
+            workers = [threading.Thread(target=request_loop,
+                                        args=("/api/state", state_target), daemon=True)]
+            if with_cost:
+                workers.append(threading.Thread(target=request_loop,
+                                                args=(COST_PATH, cost_samples), daemon=True))
+            for worker in workers:
+                worker.start()
+            phase_end = time.monotonic() + phase_seconds
+            while time.monotonic() < phase_end and not phase_stop.is_set():
+                memory = memory_kib(process.pid)
+                rss_samples.append({"elapsed_s": time.monotonic() - started,
+                                    "rss_kib": memory["rss_kib"],
+                                    "peak_rss_kib": memory["peak_rss_kib"]})
+                phase_stop.wait(min(1.0, max(0.0, phase_end - time.monotonic())))
+            phase_stop.set()
+            for worker in workers:
+                worker.join(30)
+                if worker.is_alive():
+                    request_errors.append("request-worker:timeout")
+        memory = memory_kib(process.pid)
+        rss_samples.append({"elapsed_s": time.monotonic() - started,
+                            "rss_kib": memory["rss_kib"],
+                            "peak_rss_kib": memory["peak_rss_kib"]})
+    finally:
+        writer_stop.set()
+        writer.join(30)
+    if writer.is_alive():
+        writer_result["errors"].append("writer-timeout")
+    if writer_result["errors"] or request_errors:
+        raise RuntimeError("synthetic SQLite soak did not complete cleanly")
+    if not state_only or not state_with_cost or not cost_samples or writer_result["commits"] < duration:
+        raise RuntimeError("synthetic SQLite soak produced incomplete evidence")
+    return {"duration_seconds": duration, "state_only_wall_ms": state_only,
+            "state_with_cost_wall_ms": state_with_cost, "cost_wall_ms": cost_samples,
+            "sqlite_commits": writer_result["commits"], "rss_samples": rss_samples}
 
 
 def write_fixture_gh(root):
@@ -601,7 +820,8 @@ def write_fixture_gh(root):
 
 def run_fixture(source, *, jobs, history, cost_rows, repos, samples, day, at,
                 include_cost=False, dashboard_rows=0, websocket_measure=None,
-                admission_history=False, active_intake=False):
+                admission_history=False, active_intake=False, runtime_ready_hosts=0,
+                soak_seconds=0):
     paths = (*PATHS, COST_PATH) if include_cost else PATHS
     expected_costs = expected_cost_history(history, cost_rows) if include_cost else None
     breakdown = expected_cost_breakdown(history, cost_rows, repos) if include_cost else None
@@ -612,7 +832,8 @@ def run_fixture(source, *, jobs, history, cost_rows, repos, samples, day, at,
     def semantic(path, payload):
         if path == COST_PATH:
             return semantic_cost(payload, jobs, expected_costs, breakdown)
-        signature = semantic_queue(path, payload, jobs, active_intake=active_intake)
+        signature = semantic_queue(path, payload, jobs, active_intake=active_intake,
+                                    runtime_ready_hosts=runtime_ready_hosts)
         if path == "/api/state":
             check_live_holds(payload, active_intake=active_intake)
             if expected_dash is not None:
@@ -631,8 +852,10 @@ def run_fixture(source, *, jobs, history, cost_rows, repos, samples, day, at,
         binary_hash = digest(binary)
         (root / "home").mkdir()
         fake = write_fixture_gh(root)
-        env = {"PATH": "/usr/bin:/bin", "HOME": str(root / "home"), "TZ": "UTC",
-               "APOLLO_OFFICE_GH": str(fake), "APOLLO_OFFICE_CLAUDE": "/bin/false",
+        tools, fake_docker, fake_ssh = write_fixture_worker_tools(root)
+        env = {"PATH": f"{tools}:/usr/bin:/bin", "HOME": str(root / "home"), "TZ": "UTC",
+               "APOLLO_OFFICE_GH": str(fake), "APOLLO_OFFICE_DOCKER": str(fake_docker),
+               "APOLLO_OFFICE_SSH": str(fake_ssh), "APOLLO_OFFICE_CLAUDE": "/bin/false",
                "APOLLO_OFFICE_CODEX": "/bin/false", "APOLLO_OFFICE_OPENCODE": "/bin/false"}
         subprocess.run([str(binary), "--data", str(root / "data"), "status"],
                        env=env, cwd=root, check=True, capture_output=True, timeout=30)
@@ -644,7 +867,8 @@ def run_fixture(source, *, jobs, history, cost_rows, repos, samples, day, at,
             if include_cost:
                 seed_cost_history(db, jobs, history, repos, at)
             seed_dashboard(db, groups, at)
-            fixture_controls(db, groups, active_intake=active_intake)
+            fixture_controls(db, groups, active_intake=active_intake,
+                             runtime_ready_hosts=runtime_ready_hosts)
             before_ledger = ledger_fingerprint(db, include_cost=include_cost,
                                                admission_history=admission_history)
             seed_hash = ledger_fingerprint(db, seeded_fields_only=True, include_cost=include_cost,
@@ -672,6 +896,9 @@ def run_fixture(source, *, jobs, history, cost_rows, repos, samples, day, at,
                     break
                 except OSError:
                     time.sleep(0.1)
+            if runtime_ready_hosts:
+                configure_runtime_ready_hosts(port, runtime_ready_hosts)
+                clear_fixture_durable_readiness(root, runtime_ready_hosts)
             # Let Scout settle after the disabled-provider startup probe.
             # Idle intake diagnostics remain read-only and use the seeded SQLite data.
             if active_intake:
@@ -707,6 +934,8 @@ def run_fixture(source, *, jobs, history, cost_rows, repos, samples, day, at,
                     for key, value in (("wall_ms", elapsed), ("process_cpu_ms", cpu),
                                        ("body_bytes", size)):
                         observations[path][key].append(value)
+            soak = (prolonged_soak(port, process, root, soak_seconds, semantic, fingerprints)
+                    if soak_seconds else None)
             websocket = (websocket_measure(port, process, root, semantic,
                                            fingerprints["/api/state"])
                          if websocket_measure is not None else None)
@@ -716,7 +945,9 @@ def run_fixture(source, *, jobs, history, cost_rows, repos, samples, day, at,
         if datetime.now(timezone.utc).date().isoformat() != day:
             raise RuntimeError("benchmark crossed UTC midnight")
         with closing(db_connection(root)) as db:
-            fixture_controls(db, groups, active_intake=active_intake)
+            fixture_controls(db, groups, active_intake=active_intake,
+                             runtime_ready_hosts=runtime_ready_hosts,
+                             ready_hosts=bool(runtime_ready_hosts))
             counts = dict(db.execute("select st,count(*) from jobs group by st"))
             expected = {"ready": jobs, **({"done": history} if history else {})}
             if counts != expected or db.execute("select count(*) from cost").fetchone() != (cost_rows,):
@@ -730,6 +961,7 @@ def run_fixture(source, *, jobs, history, cost_rows, repos, samples, day, at,
         return {"sha256": binary_hash, "observations": observations,
                 "fingerprints": fingerprints, "memory": memory,
                 "seed_sha256": seed_hash, "ledger_sha256": before_ledger,
+                "soak": soak,
                 **({"websocket": websocket} if websocket is not None else {})}
 
 
@@ -741,6 +973,7 @@ def validate_measurements(runs, paths, *, samples=None, rounds=None):
         raise ValueError("invalid benchmark endpoints")
     expected_rounds = rounds if rounds is not None else len(runs["candidate"])
     expected_samples = samples
+    soak_presence = set()
     for entries in runs.values():
         if not entries or len(entries) != expected_rounds:
             raise ValueError("unbalanced benchmark rounds")
@@ -770,6 +1003,42 @@ def validate_measurements(runs, paths, *, samples=None, rounds=None):
                                      and (metric != "wall_ms" or value > 0))
                         if not valid:
                             raise ValueError("invalid measurement")
+            soak = entry.get("soak")
+            soak_presence.add(soak is not None)
+            if soak is not None:
+                if not isinstance(soak, dict) or set(soak) != {
+                        "duration_seconds", "state_only_wall_ms", "state_with_cost_wall_ms",
+                        "cost_wall_ms", "sqlite_commits", "rss_samples"}:
+                    raise ValueError("incomplete SQLite soak evidence")
+                duration = soak["duration_seconds"]
+                if type(duration) is not int or not MIN_SOAK_SECONDS <= duration <= MAX_SOAK_SECONDS:
+                    raise ValueError("invalid SQLite soak duration")
+                if type(soak["sqlite_commits"]) is not int or soak["sqlite_commits"] < duration:
+                    raise ValueError("incomplete SQLite write evidence")
+                for metric in ("state_only_wall_ms", "state_with_cost_wall_ms", "cost_wall_ms"):
+                    values = soak[metric]
+                    if (not isinstance(values, list) or not values
+                            or any(type(value) not in (int, float) or not math.isfinite(value)
+                                   or value <= 0 for value in values)):
+                        raise ValueError("invalid SQLite soak latency samples")
+                rss = soak["rss_samples"]
+                if not isinstance(rss, list) or len(rss) < duration // 2:
+                    raise ValueError("incomplete SQLite soak memory samples")
+                previous = -1.0
+                for sample in rss:
+                    if not isinstance(sample, dict) or set(sample) != {
+                            "elapsed_s", "rss_kib", "peak_rss_kib"}:
+                        raise ValueError("invalid SQLite soak memory sample")
+                    elapsed, current, peak = (sample["elapsed_s"], sample["rss_kib"],
+                                              sample["peak_rss_kib"])
+                    if (type(elapsed) not in (int, float) or not math.isfinite(elapsed)
+                            or elapsed <= previous or elapsed > duration + 30
+                            or type(current) is not int or type(peak) is not int
+                            or current < 0 or current > peak):
+                        raise ValueError("invalid SQLite soak memory sample")
+                    previous = elapsed
+    if len(soak_presence) > 1:
+        raise ValueError("unbalanced SQLite soak evidence")
 
 
 def compare(runs, paths=PATHS, *, samples=None, rounds=None):
@@ -798,6 +1067,38 @@ def compare(runs, paths=PATHS, *, samples=None, rounds=None):
                 reference = entry["fingerprints"]
             if entry["fingerprints"] != reference:
                 raise ValueError("benchmark semantic mismatch")
+        soak_entries = [entry.get("soak") for entry in entries]
+        if any(value is not None for value in soak_entries):
+            if any(not isinstance(value, dict) for value in soak_entries):
+                raise ValueError("incomplete SQLite soak evidence")
+            state_only_values = [value for soak_entry in soak_entries
+                                 for value in soak_entry["state_only_wall_ms"]]
+            state_cost_values = [value for soak_entry in soak_entries
+                                 for value in soak_entry["state_with_cost_wall_ms"]]
+            cost_values = [value for soak_entry in soak_entries
+                           for value in soak_entry["cost_wall_ms"]]
+            rss = [sample for soak_entry in soak_entries for sample in soak_entry["rss_samples"]]
+            slopes = [rss_slope_kib_per_minute(soak_entry["rss_samples"])
+                      for soak_entry in soak_entries]
+            state_only_stats = summarize(state_only_values)
+            state_cost_stats = summarize(state_cost_values)
+            result["soak"] = {
+                "duration_seconds": soak_entries[0]["duration_seconds"],
+                "state_only_wall_ms": state_only_stats,
+                "state_with_cost_wall_ms": state_cost_stats,
+                "cost_wall_ms": summarize(cost_values),
+                "state_p95_with_cost_ratio": state_cost_stats["p95"] / state_only_stats["p95"],
+                "sqlite_commits": {"min": min(item["sqlite_commits"] for item in soak_entries),
+                                   "max": max(item["sqlite_commits"] for item in soak_entries)},
+                "rss": {"samples": len(rss),
+                        "start_median_kib": statistics.median(item["rss_samples"][0]["rss_kib"]
+                                                               for item in soak_entries),
+                        "end_median_kib": statistics.median(item["rss_samples"][-1]["rss_kib"]
+                                                             for item in soak_entries),
+                        "max_kib": max(item["rss_kib"] for item in rss),
+                        "peak_max_kib": max(item["peak_rss_kib"] for item in rss),
+                        "slope_median_kib_per_minute": statistics.median(slopes)},
+            }
         for path in paths:
             result["endpoints"][path] = {
                 metric: summarize([value for entry in entries
@@ -814,12 +1115,17 @@ def compare(runs, paths=PATHS, *, samples=None, rounds=None):
 
 def benchmark(candidate, baseline=None, *, jobs=500, history=10000, cost_rows=20000,
               repos=20, samples=7, rounds=2, include_cost=False, dashboard_rows=0,
-              admission_history=False, active_intake=False):
+              admission_history=False, active_intake=False, runtime_ready_hosts=0,
+              soak_seconds=0):
     max_jobs = 20000 if admission_history else 2000
     if not (1 <= repos <= jobs <= max_jobs and 0 <= history <= 50000
             and 0 <= cost_rows <= 100000 and 3 <= samples <= 20 and 1 <= rounds <= 5
-            and 0 <= dashboard_rows <= 10000):
+            and 0 <= dashboard_rows <= 10000 and type(runtime_ready_hosts) is int
+            and 0 <= runtime_ready_hosts <= 64 and type(soak_seconds) is int
+            and (soak_seconds == 0 or MIN_SOAK_SECONDS <= soak_seconds <= MAX_SOAK_SECONDS)):
         raise ValueError("fixture or sample count outside bounds")
+    if soak_seconds and (not include_cost or runtime_ready_hosts == 0):
+        raise ValueError("SQLite soak requires cost load and runtime readiness hosts")
     if admission_history and (history == 0 or include_cost):
         raise ValueError("admission history requires historical jobs and a queue-only comparison")
     if include_cost and not (6 <= history <= cost_rows):
@@ -840,15 +1146,19 @@ def benchmark(candidate, baseline=None, *, jobs=500, history=10000, cost_rows=20
                                           day=day, at=at, include_cost=include_cost,
                                           dashboard_rows=dashboard_rows,
                                           admission_history=admission_history,
-                                          active_intake=active_intake))
+                                          active_intake=active_intake,
+                                          runtime_ready_hosts=runtime_ready_hosts,
+                                          soak_seconds=soak_seconds))
     return {"fixture": {"jobs": jobs, "history": history, "cost_rows": cost_rows,
                         "repos": repos, "samples_per_endpoint": samples, "rounds": rounds,
                         "include_cost": include_cost, "dashboard_rows_per_inventory": dashboard_rows,
-                        "admission_history": admission_history},
+                        "admission_history": admission_history,
+                        "runtime_ready_hosts": runtime_ready_hosts, "soak_seconds": soak_seconds},
             "measurements": compare(runs, (*PATHS, COST_PATH) if include_cost else PATHS,
                                     samples=samples, rounds=rounds),
             "scope": "authenticated loopback HTTP; synthetic queue, optional linked PR history and dashboard inventories; "
                      "optional retained admission history; process CPU excludes children; RSS high-water includes startup; "
+                     "optional runtime Docker readiness and bounded concurrent SQLite write soak are synthetic; "
                      "not production or full agent lifecycle"}
 
 
@@ -867,6 +1177,10 @@ def main():
                         help="seed scheduling rows and retained admissions; queue-only dense workload")
     parser.add_argument("--active-intake", action="store_true",
                         help="enable the local host and exercise Scout's idle intake path")
+    parser.add_argument("--runtime-ready-hosts", type=int, default=0,
+                        help="configure this many synthetic Docker hosts through the runtime API")
+    parser.add_argument("--soak-seconds", type=int, default=0,
+                        help="run a bounded SQLite write and concurrent state/cost soak (60-300 seconds)")
     args = vars(parser.parse_args())
     args["candidate"] = args["candidate"].resolve(strict=True)
     if args["baseline"] is not None:
