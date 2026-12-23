@@ -1594,3 +1594,5 @@ No HEAD funcional 2e115310705446068829c45efb15c6bfd1d8d8b0, leituras necessária
 
 ### #690 · corrida nos marcadores da aceitação Vet (23/12/2026)
 **Worker Docker, 23/12/2026.** security/debian-worker sobre 38078ad ([CI](https://github.com/croquete1/ApolloOffice/actions/runs/51284560287)). Em validação, base Debian reduzida por digest, atualização APT obrigatória, SSH no host e testes de imagem. Sem fecho de critério. A redução na base não demonstra o resultado no worker após instalar GTK, LLVM e restantes ferramentas. Pendente validação da imagem final e identificação do relatório original de 290 CVE.
+
+**#689, segunda candidata.** [CI de eb1add1](https://github.com/croquete1/ApolloOffice/actions/runs/51295723258) aprovado em Windows/Ubuntu, incluindo Docker e SSH. Inventário dpkg da primeira candidata revelou duas críticas adicionais em Go 1.24.4. Atualização para Go 1.27.5 por digest, a validar novamente no novo HEAD. Sem integração.

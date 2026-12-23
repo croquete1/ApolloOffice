@@ -1424,7 +1424,7 @@ pub async fn hx_maintenance(a: &App, id: &str, s: &str, t: u64) -> Out {
 pub const DF: &str = r#"FROM rust:1.100.1-slim-trixie@sha256:bdf548b9314415469f081d13981d641e7720fb716ca288af2006993cdf8fd819
 RUN apt-get -o APT::Update::Error-Mode=any update && apt-get upgrade -y --no-install-recommends && apt-get install -y --no-install-recommends \
     build-essential file patch pkg-config libssl-dev clang cmake git curl ca-certificates procps xz-utils unzip libxdo-dev mesa-vulkan-drivers \
-    python3 python3-pip python3-venv python3-dev golang-go \
+    python3 python3-pip python3-venv python3-dev \
     libasound2-dev libfontconfig1-dev libfreetype-dev libgl1-mesa-dev libgtk-3-dev libwayland-dev \
     libx11-dev libxcursor-dev libxi-dev libxkbcommon-dev libxrandr-dev libudev-dev xvfb \
     && test ! -e /usr/bin/ssh && test ! -e /usr/bin/wget \
@@ -1472,6 +1472,10 @@ RUN rustup component add rustfmt clippy && rustup target add wasm32-unknown-unkn
     && npm install -g pnpm yarn --cache /tmp/apollo-image-npm-cache \
     && rm -rf /tmp/apollo-image-npm-cache \
     && pip3 install --break-system-packages --no-cache-dir pytest
+# Debian 13 ships Go 1.24.4. Import only the official toolchain, not its OS.
+COPY --from=golang:1.27.5-trixie@sha256:9e90ede802d84ae4c908cea5ebd9751386bd5c925d94e51c45b38844341e4e50 /usr/local/go/ /usr/local/go/
+RUN ln -s /usr/local/go/bin/go /usr/bin/go && ln -s /usr/local/go/bin/gofmt /usr/bin/gofmt \
+    && test "$(go env GOVERSION)" = go1.27.5 && printf "package main\n" | gofmt >/dev/null
 ENV CARGO_TERM_COLOR=never CARGO_INCREMENTAL=0 PIP_BREAK_SYSTEM_PACKAGES=1
 WORKDIR /work
 "#;
@@ -2152,6 +2156,14 @@ mod t {
         assert!(digest.bytes().all(|b| b.is_ascii_hexdigit()));
         assert!(DF.contains("RUN apt-get -o APT::Update::Error-Mode=any update && apt-get upgrade -y --no-install-recommends && apt-get install"));
         assert!(DF.contains("test ! -e /usr/bin/ssh && test ! -e /usr/bin/wget"));
+        assert!(!DF.contains("golang-go"));
+        let go = DF
+            .lines()
+            .find_map(|line| line.strip_prefix("COPY --from=golang:1.27.5-trixie@sha256:"))
+            .unwrap();
+        let digest = go.strip_suffix(" /usr/local/go/ /usr/local/go/").unwrap();
+        assert_eq!(digest.len(), 64);
+        assert!(digest.bytes().all(|b| b.is_ascii_hexdigit()));
         assert!(!DF.contains("--allow-unauthenticated"));
         assert!(!DF.contains("--allow-insecure-repositories"));
     }
