@@ -3078,7 +3078,16 @@ open(os.path.join(d, "finished"), "w").write("0")
         let tree = ok("git rev-parse HEAD^{tree}");
         let second = ok("printf second > tracked && git add tracked && git -c user.name=Fixture -c user.email=fixture@example.invalid commit -qm second && git rev-parse HEAD");
         let other_tree = ok("git rev-parse HEAD^{tree}");
+        let precheck = rewrite_preconditions(false);
+        assert!(run(&precheck).status.success());
+        std::fs::write(root.join("extra"), "untracked").unwrap();
+        for partial in [true, false] {
+            assert!(!run(&rewrite_preconditions(partial)).status.success());
+        }
+        std::fs::remove_file(root.join("extra")).unwrap();
         ok(&format!("git checkout -q --detach {first}"));
+        let publication = ok(&publication_snapshot_script());
+        assert_eq!(publication_snapshot(&publication).unwrap(), (first.clone(), tree.clone(), "first".into()));
         let snapshot = ci_snapshot_script();
         assert_eq!(parse_ci_snapshot(&ok(&snapshot)).unwrap(), (first.clone(), tree.clone()));
         let ci = |command: &str| {
@@ -3120,6 +3129,11 @@ open(os.path.join(d, "finished"), "w").write("0")
         assert_eq!(parse_worktree(&status).unwrap().1, ["new file", "old file"]);
         assert!(parse_worktree(status.trim_end_matches('\0')).is_err());
         assert!(parse_worktree("bad\n").is_err());
+        let message = format!("{id}\n{id}\nsubject\n\nbody\n");
+        assert_eq!(publication_snapshot(&message).unwrap().2, "subject\n\nbody");
+        for bad in [format!("{id}\n{id}"), format!("bad\n{id}\nm"), format!("{id}\nbad\nm")] {
+            assert!(publication_snapshot(&bad).is_err());
+        }
         let reply = format!("endtopic\nclean\n{id}\n{id}\n{id} {id}\nsubject\n\nbody\nend");
         let read = |s: &str| parse_rewrite(observation_body(s, "end")?, "topic");
         assert!(read(&reply[3..]).is_err());
@@ -7102,7 +7116,12 @@ else:
         let reference = "refs/ao/push/1";
         let source_ref = "refs/heads/candidate";
         assert_eq!(mirror_bundle_ref(&a, repo, reference).await.unwrap(), None);
+        assert!(!mirror_has_commit(&a, repo, &first).await);
+        assert!(!mirror_has_commit(&a, repo, "HEAD").await);
         assert!(mirror_bundle_fetch(&a, repo, file, source_ref, &second).await);
+        assert!(mirror_has_commit(&a, repo, &first).await);
+        let tree = lok(&a, repo, &["rev-parse", &format!("{first}^{{tree}}")], false, 60).await.unwrap();
+        assert!(!mirror_has_commit(&a, repo, &tree).await);
         assert!(!mir(&a, repo).join("FETCH_HEAD").exists());
         assert_eq!(mirror_bundle_ref(&a, repo, reference).await.unwrap(), None);
         mirror_bundle_cas(&a, repo, reference, &first, None).await.unwrap();
@@ -8282,6 +8301,22 @@ print(json.dumps({"type":"turn.completed","usage":{"input_tokens":10,"output_tok
         let id = db.jnew("o/r", 0, "fix", "wrong addition", "", "fix", "", json!({"h":"local","base":base,"br":"work","repro":{"how":"add 2 3 prints -1"}}), None, 0.0);
         let a = std::sync::Arc::new(crate::app::App::new(db, dd.clone(), 1, "apollo-office".into()));
         (a, id, dd, repo)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn worker_observations_do_not_run_after_failed_cd() {
+        let (a, id, root, repo) = staged_fixture();
+        let _cleanup = crate::test_support::TempDirGuard::new(root.clone());
+        let job = a.db.jg(id).unwrap();
+        let marker = root.join("invoked");
+        let probe = format!("touch {} && printf observed", q(marker.to_str().unwrap()));
+        std::fs::rename(&repo, root.join("parked")).unwrap();
+        assert!(git_observation(&a, &job, &probe).await.is_err());
+        assert!(!marker.exists());
+        std::fs::rename(root.join("parked"), &repo).unwrap();
+        assert_eq!(git_observation(&a, &job, &probe).await.unwrap(), "observed");
+        assert!(marker.exists());
     }
 
     #[cfg(unix)]
