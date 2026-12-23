@@ -1442,9 +1442,12 @@ RUN set -eux; \
     tar -xJf /tmp/node.tar.xz --strip-components=1 -C /usr/local; \
     rm -f /tmp/node.tar.xz; \
     test "$(node --version)" = v24.22.3; \
-    npm install --global npm@12.2.0 --cache /tmp/apollo-image-npm-cache; \
+    curl --proto '=https' --proto-redir '=https' -fsSL "https://registry.npmjs.org/npm/-/npm-12.2.3.tgz" -o /tmp/npm.tgz; \
+    echo "fa0711dd513fa1386bbad3962a292cb813461cb57dedf07d6eb7efe76dffe897  /tmp/npm.tgz" | sha256sum -c -; \
+    npm install --global /tmp/npm.tgz --offline --ignore-scripts --no-audit --no-fund --cache /tmp/apollo-image-npm-cache; \
+    rm -f /tmp/npm.tgz; \
     rm -rf /tmp/apollo-image-npm-cache; \
-    test "$(npm --version)" = 12.2.0
+    test "$(npm --version)" = 12.2.3
 # Pin and verify fnm without changing the existing pinned Node/npm toolchain.
 RUN set -eu; \
     case "$(dpkg --print-architecture)" in \
@@ -2859,7 +2862,7 @@ mod t {
         let first = hx(
             &a,
             "local",
-            "set -e; test $(node --version) = v24.22.3; test $(npm --version) = 12.2.0; test -L \"$npm_config_cache/_cacache\"; mkdir -p /work/smoke-node20 /work/smoke-default; echo alive > /work/smoke-sentinel; printf '%s' \"$npm_config_cache\"",
+            "set -e; test $(node --version) = v24.22.3; test $(npm --version) = 12.2.3; test -L \"$npm_config_cache/_cacache\"; mkdir -p /work/smoke-node20 /work/smoke-default; echo alive > /work/smoke-sentinel; printf '%s' \"$npm_config_cache\"",
             120,
         )
         .await;
@@ -4106,9 +4109,11 @@ mod tests {
     fn worker_image_pins_supported_node_and_npm_runtime() {
         for marker in [
             "node-v24.22.3-linux-${node_arch}.tar.xz",
-            "npm install --global npm@12.2.0",
+            "https://registry.npmjs.org/npm/-/npm-12.2.3.tgz",
+            "fa0711dd513fa1386bbad3962a292cb813461cb57dedf07d6eb7efe76dffe897  /tmp/npm.tgz\" | sha256sum -c -",
+            "npm install --global /tmp/npm.tgz --offline --ignore-scripts --no-audit --no-fund",
             "test \"$(node --version)\" = v24.22.3",
-            "test \"$(npm --version)\" = 12.2.0",
+            "test \"$(npm --version)\" = 12.2.3",
         ] {
             assert!(
                 super::DF.contains(marker),
