@@ -125,6 +125,12 @@ See [Fork security and configuration](docs/fork-security.md) for safe updates an
 Este fork fixa Node.js **24.24.0** na definição da imagem Docker do ApolloOffice e verifica
 o arquivo através dos SHA-256 oficiais. Não depende do Node 20 do Debian.
 
+O worker recompila libxml2 e libsqlite3-0 a partir das fontes Debian com correções
+de segurança do Ubuntu Noble. O BuildKit verifica os hashes e executa os testes
+sem rede. Se a versão Debian mudar, a instalação para antes de substituir o
+pacote. Reveja os patches e remova os que o Debian já integrou antes de atualizar
+as versões e os hashes. A biblioteca SQLite do daemon é independente.
+
 **Antes de instalar a versão corrigida**, selecione **Pause office** na aplicação
 antiga e confirme que todos os jobs ativos terminaram (`apollo-office status`
 deve indicar `0 running`). Desative temporariamente novos hunts do FixFlow.

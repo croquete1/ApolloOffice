@@ -1546,22 +1546,85 @@ RUN --network=none set -eu; cd src; \
     printf '\nexecute_after_dh_auto_test-arch:\n\t$(MAKE) -C builddir/main check\n\ttouch ../checked\n' >> debian/rules; \
     dpkg-buildpackage -B -Pnopython -j4 --no-sign; \
     test -f ../checked
-FROM worker
-RUN --network=none --mount=type=tmpfs,target=/tmp/abi --mount=type=bind,from=xmlbuild,source=/tmp/xml-build,target=/tmp/xml set -eu; \
-    version=2.12.7+dfsg+really2.9.14-2.1+deb13u3; \
-    test "$(dpkg-query -W -f='${Version}' libxml2)" = "$version"; \
-    library="/usr/lib/$(dpkg-architecture -qDEB_HOST_MULTIARCH)/libxml2.so.2"; \
-    nm -D --defined-only "$library" > /tmp/abi/before; \
-    dpkg -i "/tmp/xml/libxml2_${version}+apollo1_$(dpkg --print-architecture).deb"; \
-    test "$(dpkg-query -W -f='${Version}' libxml2)" = "$version+apollo1"; \
-    apt-get check; \
-    nm -D --defined-only "$library" > /tmp/abi/after; \
-    cd /tmp/abi; \
-    for name in before after; do \
-        awk '{print $2,$3}' "$name" > "$name.names"; \
-        LC_ALL=C sort "$name.names" > "$name.sorted"; \
+FROM worker AS sqlbuild
+RUN set -e; apt-get -o APT::Update::Error-Mode=any update && apt-get install -y --no-install-recommends debhelper autoconf libtool automake pkgconf chrpath lynx libreadline-dev tcl8.6-dev libicu-dev
+WORKDIR /tmp/sql-build
+RUN set -e -u; \
+    base=https://deb.debian.org/debian/pool/main/s/sqlite3/sqlite3_3.46.1; \
+    curl -fsS "$base.orig.tar.xz" -o upstream.tar.xz; \
+    curl -fsS "$base-7+deb13u2.debian.tar.xz" -o debian.tar.xz; \
+    curl --proto '=https' --proto-redir '=https' -fsSL https://launchpad.net/ubuntu/+archive/primary/+sourcefiles/sqlite3/3.45.1-1ubuntu2.12/sqlite3_3.45.1-1ubuntu2.12.debian.tar.xz -o noble.tar.xz; \
+    echo "d0cdd2ece271b29e7ce18095745d892517ee26d0f270065b3a25c2e9eb11639c  upstream.tar.xz" | sha256sum -c -; \
+    echo "59d33bc436258603702bb051d645743ab03612b82f79e7c7d638c65127c21261  debian.tar.xz" | sha256sum -c -; \
+    echo "f7eebde63597105d9b59bc5379796994835482455c0c7af136478026b11ad171  noble.tar.xz" | sha256sum -c -; \
+    curl -fsS "$base.orig-www.tar.xz" -o www.tar.xz; \
+    echo "648df41a8e532882b1905df45919aae4bafaf74c455f66bc86f1f52f45c8b8f0  www.tar.xz" | sha256sum -c -; \
+    mkdir src; chown nobody:nogroup . src
+USER nobody
+RUN --network=none set -eu; \
+    cd src; export HOME=/tmp; tar -xf ../upstream.tar.xz --strip-components=1; tar -xf ../debian.tar.xz; tar -xf ../www.tar.xz; \
+    for id in 119373 119374 119379; do \
+        file="CVE-2026-$id.patch"; tar -xf ../noble.tar.xz "debian/patches/$file"; \
+        echo "$file" >> debian/patches/series; \
     done; \
-    test -s before.sorted && cmp before.sorted after.sorted
+    version=3.46.1-7+deb13u2; test "$(dpkg-parsechangelog -S Version)" = "$version"; \
+    { printf 'sqlite3 (%s+apollo1) trixie; urgency=high\n\n  * Backport Noble FTS5 and Session security patches.\n\n -- Apollo Office <build@example.invalid>  Wed, 23 Dec 2026 00:00:00 +0000\n\n' "$version"; cat debian/changelog; } > changelog.new; \
+    mv changelog.new debian/changelog; \
+    dpkg-source --before-build .; \
+    dpkg-buildpackage -B -j4 --no-sign
+RUN --network=none set -eu; \
+    cd src; export HOME=/tmp; \
+    dpkg-source --before-build .; make -j4 testfixture USE_AMALGAMATION=1 OPTS="-DSQLITE_ENABLE_FTS5 -DSQLITE_ENABLE_SESSION -DSQLITE_ENABLE_PREUPDATE_HOOK"; \
+    check_suite() { \
+        suite=$1; shift; \
+        ./testfixture "$suite" > ../results || { cat ../results; exit 1; }; \
+        cat ../results; grep -Eq '^0 errors out of [1-9][0-9]* tests' ../results; \
+        for case_id in "$@"; do grep -Fx "$case_id... Ok" ../results; done; \
+    }; \
+    check_suite ext/fts5/test/fts5prefix2.test fts5prefix2-4-full-2 fts5prefix2-4-col-2 fts5prefix2-4-none-2; \
+    check_suite ext/fts5/test/fts5corruptB.test fts5corruptB-4.1; \
+    check_suite ext/session/sessioncorrupt.test sessioncorrupt-1.2
+FROM worker
+RUN --network=none --mount=type=tmpfs,target=/tmp/abi --mount=type=bind,from=xmlbuild,source=/tmp/xml-build,target=/tmp/xml --mount=type=bind,from=sqlbuild,source=/tmp/sql-build,target=/tmp/sql set -eu; \
+    cd /tmp/abi; \
+    install_checked() { \
+        package=$1; version=$2; library="/usr/lib/$(dpkg-architecture -qDEB_HOST_MULTIARCH)/$3"; \
+        test "$(dpkg-query -W -f='${Version}' "$package")" = "$version"; \
+        nm -D --defined-only "$library" > before; \
+        dpkg -i "/tmp/$4/${package}_${version}+apollo1_$(dpkg --print-architecture).deb"; \
+        test "$(dpkg-query -W -f='${Version}' "$package")" = "$version+apollo1"; \
+        nm -D --defined-only "$library" > after; \
+        for name in before after; do \
+            awk '{print $2,$3}' "$name" > "$name.names"; \
+            LC_ALL=C sort "$name.names" > "$name.sorted"; \
+        done; \
+        test -s before.sorted; cmp before.sorted after.sorted; \
+    }; \
+    install_checked libxml2 2.12.7+dfsg+really2.9.14-2.1+deb13u3 libxml2.so.2 xml; \
+    install_checked libsqlite3-0 3.46.1-7+deb13u2 libsqlite3.so.0 sql; \
+    apt-get check
+RUN --network=none --mount=type=tmpfs,target=/tmp/sql-check python3 - <<'PY'
+import sqlite3
+
+path = "/tmp/sql-check/probe.db"
+db = sqlite3.connect(path)
+if db.execute("pragma journal_mode=wal").fetchone() != ("wal",):
+    raise RuntimeError("WAL unavailable")
+if db.execute("select sqlite_compileoption_used('ENABLE_SESSION')").fetchone() != (1,):
+    raise RuntimeError("Session unavailable")
+db.execute("create virtual table docs using fts5(body, detail=none)")
+db.executemany("insert into docs values (?)", [("alpha",)] * 55)
+db.execute("insert into docs(rowid,body) values (?,?)", (-(2**63), "abc"))
+db.commit()
+db.execute("delete from docs")
+db.rollback()
+db.close()
+db = sqlite3.connect(path)
+if db.execute("select count(*) from docs where docs match ?", ("a*",)).fetchone() != (56,):
+    raise RuntimeError("FTS5 prefix or rollback failed")
+db.close()
+PY
+
 RUN --network=none --mount=type=tmpfs,target=/tmp/xml-check set -eu; \
     cd /tmp/xml-check; \
     wayland-scanner client-header /usr/share/wayland/wayland.xml client.h; test -s client.h; \
@@ -2287,13 +2350,25 @@ mod t {
     }
 
     #[test]
-    fn xml_backport_requires_tests_and_preserves_debian_identity() {
+    fn backports_require_tests_and_preserve_debian_identity() {
         let (build, install) = DF.split_once("\nFROM worker\n").unwrap();
         assert!(build.contains("FROM worker AS xmlbuild"));
         assert!(build.contains("USER nobody\nRUN --network=none"));
         assert!(build.contains("6653 86140 74860 86138 86142 86143 86144"));
         assert!(build.contains("$(MAKE) -C builddir/main check"));
         assert!(build.contains("test -f ../checked"));
+        assert!(build.contains("FROM worker AS sqlbuild"));
+        assert!(build.contains("119373 119374 119379"));
+        for case in [
+            "fts5prefix2-4-none-2",
+            "fts5corruptB-4.1",
+            "sessioncorrupt-1.2",
+        ] {
+            assert!(build.contains(case));
+        }
+        assert!(build.contains(r#"grep -Fx "$case_id... Ok""#));
+        assert!(install.contains("install_checked libsqlite3-0 3.46.1-7+deb13u2"));
+        assert!(install.contains("install_checked libxml2 2.12.7+dfsg+really2.9.14-2.1+deb13u3"));
         assert!(install.contains("dpkg-query -W"));
         assert!(install.contains("$version+apollo1"));
         assert!(install.contains("cmp before.sorted after.sorted"));
