@@ -743,9 +743,7 @@ impl App {
         } else if lim && !free_first && !mixed_providers {
             format!(
                 "Claude usage limit reached, paused until {}",
-                chrono::DateTime::from_timestamp_millis(l.o.rst)
-                    .map(|d| d.with_timezone(&chrono::Local).format("%H:%M").to_string())
-                    .unwrap_or_default()
+                crate::clock::local_label(l.o.rst, "%H:%M")
             )
         } else if td > 0 && used.is_some_and(|u| u >= td) {
             "daily token limit reached, paused until midnight".into()
@@ -850,12 +848,7 @@ impl App {
             Ok(Some(v)) => Some(format!(
                 "{provider} cooldown ({}) until {}",
                 v["kind"].as_str().unwrap_or("unavailable"),
-                chrono::DateTime::from_timestamp_millis(v["until"].as_i64().unwrap_or(at))
-                    .map(|d| d
-                        .with_timezone(&chrono::Local)
-                        .format("%H:%M:%S")
-                        .to_string())
-                    .unwrap_or_default()
+                crate::clock::local_label(v["until"].as_i64().unwrap_or(at), "%H:%M:%S")
             )),
             Ok(None) => None,
             Err(_) => Some(format!("{provider} cooldown ledger unavailable")),
@@ -1051,9 +1044,8 @@ pub fn off_hours(w: &Value) -> Option<String> {
     if f == t {
         return None;
     }
-    use chrono::Timelike;
-    let n = chrono::Local::now();
-    let x = n.hour() * 60 + n.minute();
+    let n = jiff::ZonedDateTime::now();
+    let x = n.hour() as u32 * 60 + n.minute() as u32;
     let inside = if f < t {
         x >= f && x < t
     } else {

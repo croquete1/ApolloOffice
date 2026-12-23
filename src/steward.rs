@@ -39,7 +39,7 @@ fn inventory_row(row: &Value) -> Result<(i64, PrIdentity), String> {
     };
     let updated = row["updated_at"]
         .as_str()
-        .filter(|s| chrono::DateTime::parse_from_rfc3339(s).is_ok())
+        .filter(|s| crate::clock::remote_time(s).is_ok())
         .ok_or("PR without valid updated_at")?;
     let base_ref = row["base"]["ref"]
         .as_str()
@@ -836,7 +836,7 @@ fn suggested_group_identity_match(group: &Value, observed: &Inventory) -> Option
             .filter(|branch| !branch.trim().is_empty())?;
         let updated_at = identity["updated_at"]
             .as_str()
-            .filter(|value| chrono::DateTime::parse_from_rfc3339(value).is_ok())?;
+            .filter(|value| crate::clock::remote_time(value).is_ok())?;
         if number_value.as_i64() != Some(number)
             || !seen.insert(number)
             || member_base_sha != base_sha
@@ -893,7 +893,7 @@ fn detailed_inventory(prs: &[Value]) -> Option<Inventory> {
             .filter(|branch| !branch.trim().is_empty())?;
         let updated_at = pr["updatedAt"]
             .as_str()
-            .filter(|value| chrono::DateTime::parse_from_rfc3339(value).is_ok())?;
+            .filter(|value| crate::clock::remote_time(value).is_ok())?;
         if snapshot
             .insert(
                 number,
@@ -1778,7 +1778,7 @@ fn conflict_request(listed: &Value, fresh: &Value, saved: &Value, login: &str) -
         .as_str()
         .filter(|s| crate::db::valid_git_sha(s))?;
     let updated = listed["updatedAt"].as_str()?;
-    chrono::DateTime::parse_from_rfc3339(updated).ok()?;
+    crate::clock::remote_time(updated).ok()?;
     let base = listed["baseRefName"]
         .as_str()
         .filter(|s| !s.trim().is_empty())?;
@@ -2164,7 +2164,7 @@ async fn review_observed_pr(a: &Ax, p: Value, me: &str) -> crate::app::R<()> {
     };
     let Some(updated) = p["upd"]
         .as_str()
-        .filter(|s| chrono::DateTime::parse_from_rfc3339(s).is_ok())
+        .filter(|s| crate::clock::remote_time(s).is_ok())
     else {
         return Ok(());
     };

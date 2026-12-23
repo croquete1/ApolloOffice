@@ -791,7 +791,7 @@ fn steward_rebase_work_authorized(db: &crate::db::Db, j: &Job) -> R<()> {
         .ok_or_else(|| X::Drop("Missing Steward rebase base SHA; manual review required".into()))?;
     let updated = j.d["watcher_observed_at"]
         .as_str()
-        .filter(|s| chrono::DateTime::parse_from_rfc3339(s).is_ok())
+        .filter(|s| crate::clock::remote_time(s).is_ok())
         .ok_or_else(|| X::Drop("Missing Steward rebase timestamp; manual review required".into()))?;
     let token = j.d["steward_rebase_activation"]
         .as_str()
@@ -5484,7 +5484,7 @@ fn race_issue_claim(j: &Job, me: &str, thread: &Value) -> R<Option<String>> {
             .ok_or_else(|| X::Defer("Invalid issue comment body during race check".into()))?;
         let at = comment["createdAt"]
             .as_str()
-            .and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok())
+            .and_then(|at| crate::clock::remote_time(at).ok())
             .map(|at| at.timestamp_millis())
             .ok_or_else(|| X::Defer("Invalid issue comment timestamp during race check".into()))?;
         // A deleted author can legitimately be null; never treat it as us.
@@ -5865,7 +5865,7 @@ fn record_submitted_pr(db: &crate::db::Db, j: &Job, number: i64, title: &str, ur
     let encoded = pd.to_string();
     if tx.execute(
         "insert into prs(repo,num,st,title,url,upd,d,t0) values(?,?,'open',?,?,?,?,?) on conflict(repo,num) do update set d=excluded.d where prs.st='open'",
-        rusqlite::params![j.repo,number,title,url,chrono::Utc::now().to_rfc3339(),encoded,now()],
+        rusqlite::params![j.repo,number,title,url,jiff::Timestamp::now().to_string(),encoded,now()],
     )? != 1 {
         return Err(rusqlite::Error::InvalidQuery);
     }

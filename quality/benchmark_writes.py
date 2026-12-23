@@ -13,6 +13,7 @@ import os
 from pathlib import Path
 import shutil
 import sqlite3
+import statistics
 import subprocess
 import tempfile
 import time
@@ -123,7 +124,10 @@ def paired(sources, at, day, count, checkpoints=None, block=1):
         verify(path, count)
     for key in labels:
         elapsed = sum(times[key])
-        yield {"schema": key, "sqlite": sqlite3.sqlite_version, "jobs": count,
+        rates = [block * 1e9 / sum(times[key][i:i + block]) for i in range(0, count, block)]
+        yield {"block_cv_pct": round(100 * statistics.pstdev(rates) / statistics.mean(rates), 2),
+               "slowest_block_jobs_per_s": round(min(rates), 2),
+               "schema": key, "sqlite": sqlite3.sqlite_version, "jobs": count,
                "checkpoint_limit": checkpoints[key], "block": block,
                "jobs_per_s_with_final_checkpoint": round(count * 1e9 / (elapsed + final[key]), 2),
                "commit_p99_ms": round(sorted(commits[key])[math.ceil(count * .99) - 1] / 1e6, 3),
