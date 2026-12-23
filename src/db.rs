@@ -7161,6 +7161,71 @@ mod strict_db_tests {
     }
 
     #[test]
+    fn history_long_reader_pins_wal_then_checkpoint_recovers_without_data_loss() {
+        let root =
+            std::env::temp_dir().join(format!("apollo-wal-reader-{}", rand::random::<u64>()));
+        std::fs::create_dir(&root).unwrap();
+        let _cleanup = crate::test_support::TempDirGuard::new(root.clone());
+        let path = root.join("office.db");
+        let writer = Db::open(&path).unwrap();
+        let reader = Connection::open(&path).unwrap();
+        let count = |c: &Connection| {
+            c.query_row("select count(*) from fixture_wal", [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .unwrap()
+        };
+        {
+            let c = writer.0.lock().unwrap();
+            c.execute_batch("create table fixture_wal(id integer primary key, payload blob not null); pragma wal_checkpoint(truncate)").unwrap();
+            reader.execute_batch("begin").unwrap();
+            assert_eq!(count(&reader), 0);
+            let page: i64 = c
+                .pragma_query_value(None, "page_size", |r| r.get(0))
+                .unwrap();
+            let limit: i64 = c
+                .pragma_query_value(None, "wal_autocheckpoint", |r| r.get(0))
+                .unwrap();
+            for id in 1..=5 {
+                c.execute(
+                    "insert into fixture_wal values(?,zeroblob(?))",
+                    rusqlite::params![id, page * limit / 4],
+                )
+                .unwrap();
+            }
+            assert_eq!(count(&reader), 0);
+            assert_eq!(count(&c), 5);
+            let (frames, copied): (i64, i64) = c
+                .query_row("pragma wal_checkpoint(passive)", [], |r| {
+                    Ok((r.get(1)?, r.get(2)?))
+                })
+                .unwrap();
+            assert!(frames > limit && copied < frames);
+            reader.execute_batch("commit").unwrap();
+            assert_eq!(count(&reader), 5);
+            let result: (i64, i64, i64) = c
+                .query_row("pragma wal_checkpoint(truncate)", [], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                })
+                .unwrap();
+            assert_eq!(result, (0, 0, 0));
+            assert_eq!(
+                std::fs::metadata(root.join("office.db-wal")).unwrap().len(),
+                0
+            );
+        }
+        drop(reader);
+        drop(writer);
+        let reopened = Db::open(&path).unwrap();
+        let c = reopened.0.lock().unwrap();
+        assert_eq!(count(&c), 5);
+        let integrity: String = c
+            .pragma_query_value(None, "quick_check", |r| r.get(0))
+            .unwrap();
+        assert_eq!(integrity, "ok");
+    }
+
+    #[test]
     fn history_checkpoint_policy_preserves_full_sync_on_reopen() {
         let root =
             std::env::temp_dir().join(format!("apollo-checkpoint-{}", rand::random::<u64>()));
