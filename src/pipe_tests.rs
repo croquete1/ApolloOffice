@@ -3045,6 +3045,25 @@ open(os.path.join(d, "finished"), "w").write("0")
 
     #[cfg(unix)]
     #[test]
+    fn named_evidence_preserves_literal_order_and_limits() {
+        let names = ["-x='$(exit 3)'", "item.*", "missing"].map(String::from);
+        let script = named_evidence(&names);
+        let log = format!("item.*1\nitem.*2\nitem.*3\nitem.*4\nitem.*5{}\nitemZZ\n{}\n", "a".repeat(1500), names[0]);
+        let root = std::env::temp_dir().join(hex::encode(rand::random::<[u8; 16]>()));
+        std::fs::create_dir(&root).unwrap();
+        let _cleanup = TempDirGuard::new(root.clone());
+        let file = root.join("log");
+        std::fs::write(&file, log).unwrap();
+        let out = std::process::Command::new("/bin/bash")
+            .args(["-c", &script])
+            .env("ao_t_log", file)
+            .output().unwrap();
+        assert!(out.status.success());
+        assert_eq!(String::from_utf8(out.stdout).unwrap(), format!("\n[Named check evidence]\n{}\nitem.*2\nitem.*3\nitem.*4\nitem.*5{}\n\n[End named check evidence]\n", names[0], "a".repeat(993)));
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn canonical_ci_guards_reject_replacements_and_dirty_tracked_state() {
         let root = std::env::temp_dir().join(format!(
             "apollo-ci-objects-{}",
@@ -3078,6 +3097,15 @@ open(os.path.join(d, "finished"), "w").write("0")
         let tree = ok("git rev-parse HEAD^{tree}");
         let second = ok("printf second > tracked && git add tracked && git -c user.name=Fixture -c user.email=fixture@example.invalid commit -qm second && git rev-parse HEAD");
         let other_tree = ok("git rev-parse HEAD^{tree}");
+        ok(&format!("git update-ref refs/remotes/origin/main {first}"));
+        let gate = gate_snapshot_script("main");
+        assert_eq!(ok(&gate), format!("{first}\n{second}\n{other_tree}"));
+        assert!(!run(&gate_snapshot_script("missing")).status.success());
+        assert_eq!(ok(&gate_history_script(&first, &second, 42)), "");
+        assert!(!run(&gate_history_script(&"0".repeat(40), &second, 42)).status.success());
+        let next = ok("git -c user.name=Fixture -c user.email=fixture@example.invalid commit-tree HEAD^{tree} -p HEAD -m 'close #42'");
+        assert!(ok(&gate_history_script(&second, &next, 42)).ends_with("close #42"));
+        assert_eq!(ok(&gate_history_script(&second, &next, 4)), "");
         let precheck = rewrite_preconditions(false);
         assert!(run(&precheck).status.success());
         std::fs::write(root.join("extra"), "untracked").unwrap();
@@ -3094,6 +3122,7 @@ open(os.path.join(d, "finished"), "w").write("0")
             run(&format!("{}{}", crate::sh::PRE, ci_run_script(root.to_str().unwrap(), command, "fixture")))
         };
         ok(&format!("git replace {first} {second}"));
+        assert!(!run(&gate).status.success());
         assert_eq!(ok("git rev-parse HEAD"), first);
         assert_eq!(ok("git rev-parse HEAD^{tree}"), other_tree);
         assert_eq!(ok(&format!("{}git rev-parse HEAD^{{tree}}", crate::sh::PRE)), tree);

@@ -1816,22 +1816,54 @@ const MAX_NAMED_CHECKS: usize = 64;
 const MAX_NAMED_CHECK_NAME_BYTES: usize = 512;
 const VERIFY_LOG_SETUP: &str = r#"umask 077; ao_t_log=$(mktemp /tmp/ao-t-XXXXXXXX) || { echo "could not create private verification log" >&2; exit 1; }; trap 'rm -f "$ao_t_log"' EXIT"#;
 
+// Prefix each argument so awk never treats a check name as an option or assignment.
+// Keep only four byte-bounded lines per check, in the same order as the request.
+const CHECK_LINES: &str = r#"BEGIN {
+    n = ARGC - 1
+    for (i = 1; i <= n; i++) {
+        name[i] = substr(ARGV[i], 2)
+        delete ARGV[i]
+    }
+}
+{
+    for (i = 1; i <= n; i++)
+        if (index($0, name[i])) {
+            line[i, count[i] % 4] = substr($0, 1, 1000)
+            count[i]++
+        }
+}
+END {
+    for (i = 1; i <= n; i++)
+        for (j = (count[i] > 4 ? count[i] - 4 : 0); j < count[i]; j++)
+            print line[i, j % 4]
+}"#;
+
+fn named_evidence(named: &[String]) -> String {
+    if named.is_empty() {
+        return String::new();
+    }
+    let fallback = named.iter().map(|name| {
+        format!("grep -F -- {} \"$ao_t_log\" | tail -n 4 | cut -b 1-1000", q(name))
+    }).collect::<Vec<_>>().join("; ");
+    if named.len() == 1 {
+        return format!("printf '\\n[Named check evidence]\\n'; {fallback}; printf '\\n[End named check evidence]\\n';");
+    }
+    let names = named.iter().map(|name| q(&format!(":{name}"))).collect::<Vec<_>>().join(" ");
+    let patterns = q(&named.join("\n"));
+    format!(r#"printf '\n[Named check evidence]\n'
+if command -v awk >/dev/null 2>&1; then
+    # Filter once with the same literal matcher. Only status 1 means no matches.
+    (set -o pipefail
+     {{ grep -F -- {patterns} "$ao_t_log" || test "$?" = 1; }} | LC_ALL=C awk {} {names}
+    ) || exit 1
+else
+    {fallback}
+fi
+printf '\n[End named check evidence]\n';"#, q(CHECK_LINES))
+}
+
 async fn run_t(a: &Ax, j: &Job, at: &str, c: &str, named: &[String]) -> R<(i32, String)> {
-    let evidence = named
-        .iter()
-        .map(|name| {
-            format!(
-                "grep -F -- {} \"$ao_t_log\" | tail -n 4 | cut -b 1-1000",
-                q(name)
-            )
-        })
-        .collect::<Vec<_>>()
-        .join("; ");
-    let evidence = if evidence.is_empty() {
-        String::new()
-    } else {
-        format!("printf '\\n[Named check evidence]\\n'; {evidence}; printf '\\n[End named check evidence]\\n';")
-    };
+    let evidence = named_evidence(named);
     let nonce = hex::encode(rand::random::<[u8; 16]>());
     // Group the whole script behind x()'s directory check. Emit the receipt
     // only after checkout, output collection, identity and cleanup succeed.
@@ -5525,6 +5557,20 @@ async fn revalidate_gate_ci(a: &Ax, j: &mut Job) -> R<()> {
     Ok(())
 }
 
+fn gate_snapshot_script(branch: &str) -> String {
+    let remote = q(&format!("refs/remotes/origin/{branch}"));
+    format!(r#"{CI_OBJECT_GUARD}
+git rev-parse --verify --end-of-options {remote} || exit 1
+git rev-parse HEAD 'HEAD^{{tree}}'"#)
+}
+
+fn gate_history_script(base: &str, observed: &str, issue: i64) -> String {
+    let range = q(&format!("{base}..{observed}"));
+    format!(r#"{CI_OBJECT_GUARD}
+set -o pipefail
+git log --format='%h %s' {range} | {{ grep -E '#{issue}([^0-9]|$)' || test "$?" = 1; }}"#)
+}
+
 async fn gate(a: &Ax, j: &mut Job) -> R<()> {
     submission_phase_admit(a, j, SubmissionPhase::Gate)?;
     a.st("submit", "work", Some(j.id), "");
@@ -5564,23 +5610,19 @@ async fn gate(a: &Ax, j: &mut Job) -> R<()> {
         &format!("refs/remotes/origin/{mn}"),
     )
     .await?;
-    let nb = ok(a, j, &format!("git rev-parse origin/{}", q(&mn)), 60).await?;
-    if !crate::db::valid_git_sha(&nb) || !crate::db::valid_git_sha(&j.s("base")) {
+    let observation = git_observation(a, j, &gate_snapshot_script(&mn)).await?;
+    let Some((nb, candidate)) = observation.split_once('\n') else {
+        return drop("Incomplete gate observation");
+    };
+    let nb = nb.trim_end_matches('\r').to_string();
+    let base = j.s("base");
+    if !crate::db::valid_git_sha(&nb) || !crate::db::valid_git_sha(&base) {
         return drop("Gate base identity unavailable");
     }
-    if !j.own() && j.num > 0 {
-        let hit = ok(
-            a,
-            j,
-            &format!(
-                "git log --format='%h %s' {}..origin/{} | grep -E '#{}([^0-9]|$)' || true",
-                j.s("base"),
-                q(&mn),
-                j.num
-            ),
-            60,
-        )
-        .await?;
+    let snapshot = parse_ci_snapshot(candidate)?;
+    // Equal endpoints imply an empty range. Otherwise inspect the pinned commits.
+    if nb != base && !j.own() && j.num > 0 {
+        let hit = git_observation(a, j, &gate_history_script(&base, &nb, j.num)).await?;
         if !hit.is_empty() {
             return drop(format!(
                 "someone was faster: commit on {mn} mentions #{}: {}",
@@ -5589,8 +5631,7 @@ async fn gate(a: &Ax, j: &mut Job) -> R<()> {
             ));
         }
     }
-    if nb == j.s("base") {
-        let snapshot = ci_snapshot(a, j).await?;
+    if nb == base {
         if !gate_ci_current(j, &snapshot) {
             a.say(
                 "submit",
