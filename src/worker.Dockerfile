@@ -1,0 +1,515 @@
+FROM rust:1.100.1-slim-trixie@sha256:bdf548b9314415469f081d13981d641e7720fb716ca288af2006993cdf8fd819 AS worker
+RUN apt-get -o APT::Update::Error-Mode=any update && apt-get upgrade -y --no-install-recommends && apt-get install -y --no-install-recommends \
+    build-essential file patch pkg-config libssl-dev clang cmake git curl ca-certificates procps xz-utils unzip libxdo-dev mesa-vulkan-drivers \
+    python3 python3-pip python3-venv python3-dev \
+    libasound2-dev libfontconfig1-dev libfreetype-dev libgl1-mesa-dev libgtk-3-dev libwayland-dev \
+    libx11-dev libxcursor-dev libxi-dev libxkbcommon-dev libxrandr-dev libudev-dev xvfb \
+    && test ! -e /usr/bin/ssh && test ! -e /usr/bin/wget \
+    && rm -rf /var/lib/apt/lists/*
+# Scope the signed backports index to the headers only (CVE-2026-143060).
+RUN --mount=type=tmpfs,target=/tmp/headers set -eu; \
+    cd /tmp/headers; \
+    printf '%s\n' 'deb [signed-by=/usr/share/keyrings/debian-archive-keyring.gpg] https://deb.debian.org/debian trixie-backports main' > backports.list; \
+    backports() { apt-get -o Dir::Etc::sourcelist=/tmp/headers/backports.list -o Dir::Etc::sourceparts=- -o Dir::State::lists=/tmp/headers/lists "$@"; }; \
+    mkdir -p lists/partial; \
+    backports -o APT::Update::Error-Mode=any update; \
+    backports install -y --only-upgrade --no-install-recommends --no-remove linux-libc-dev; \
+    dpkg --compare-versions "$(dpkg-query -W -f='${Version}' linux-libc-dev)" ge 7.3.7-1; \
+    backports check
+RUN set -eux; \
+    case "$(dpkg --print-architecture)" in \
+        amd64) node_arch=x64; node_sha256=e18f625c59096773a08eabc889e41a9b44a265478ca3ad36441b66f8216dde17 ;; \
+        arm64) node_arch=arm64; node_sha256=1d72b6c0f94bed300f455af7a57c373b1b899cf6768c51176b336a200db5de31 ;; \
+        ppc64el) node_arch=ppc64le; node_sha256=1b9c39f20f4eaa1c54b2627effd91141c9c069e57dcc395d3bfe57e62d45ef72 ;; \
+        s390x) node_arch=s390x; node_sha256=5051aa0174448b533fb43a470de638111931d9b4e3d136a238070fe3358a0046 ;; \
+        *) echo "Unsupported Node.js worker architecture: $(dpkg --print-architecture)" >&2; exit 1 ;; \
+    esac; \
+    curl --proto '=https' --proto-redir '=https' -fsSL "https://nodejs.org/dist/v24.24.0/node-v24.24.0-linux-${node_arch}.tar.xz" -o /tmp/node.tar.xz; \
+    printf '%s  %s\n' "$node_sha256" /tmp/node.tar.xz | sha256sum -c -; \
+    tar -xJf /tmp/node.tar.xz --strip-components=1 -C /usr/local; \
+    rm -f /tmp/node.tar.xz; \
+    test "$(node --version)" = v24.24.0; \
+    curl --proto '=https' --proto-redir '=https' -fsSL "https://registry.npmjs.org/npm/-/npm-12.2.3.tgz" -o /tmp/npm.tgz; \
+    echo "fa0711dd513fa1386bbad3962a292cb813461cb57dedf07d6eb7efe76dffe897  /tmp/npm.tgz" | sha256sum -c -; \
+    npm install --global /tmp/npm.tgz --offline --ignore-scripts --no-audit --no-fund --cache /tmp/apollo-image-npm-cache; \
+    rm -f /tmp/npm.tgz; \
+    rm -rf /tmp/apollo-image-npm-cache; \
+    test "$(npm --version)" = 12.2.3
+# Local tar 8 port for npm 12.2.3. Reassess all consumers before updating npm.
+RUN --mount=type=tmpfs,target=/tmp/npm-update set -eu; \
+    cd /usr/local/lib/node_modules/npm/node_modules; \
+    test "$(node -p 'require("./tar/package.json").version')" = 7.5.22; \
+    curl --proto '=https' --proto-redir '=https' -fsSL https://registry.npmjs.org/tar/-/tar-8.1.12.tgz -o /tmp/npm-update/tar.tgz; \
+    echo "002aba3677e222829f8f3800e537bce7259a95ff0f6c7e2e9a300eaccf9669a0  /tmp/npm-update/tar.tgz" | sha256sum -c -; \
+    mv tar /tmp/npm-update/original; mkdir tar; \
+    tar -xzf /tmp/npm-update/tar.tgz --strip-components=1 --no-same-owner -C tar; \
+    test "$(node -p 'require("./tar/package.json").version')" = 8.1.12
+RUN --network=none <<'MIGRATE'
+set -eu
+cd /usr/local/lib/node_modules/npm
+sha256sum -c - <<'HASHES'
+3505d44ebff0d0a0eac3372a0b3bd61d7278e4dab0b5af84c310fe23a8c627cd  package.json
+9e94fa709325911bbfbce7617209ab3aceabce938f240b03a6ed0d5780b8ff2e  node_modules/pacote/package.json
+f474d7e9a0a6e4f4cba59f2dc0d51faefad21e4af55b56ccea212e1a426d85b9  node_modules/libnpmdiff/package.json
+038c5fdecbe6b54483dc803a74530ce0efb85e6460fa5875d81c2aa5d59a84b9  node_modules/node-gyp/package.json
+4e2b3f4dd2d35e3eb31fe27c91ca89798e832aa813db946c8773fffab50ceae6  lib/utils/tar.js
+2db24308b3221cb1a0260c654961727c648c4490d8910c0c10c1f4c24e0546c5  lib/commands/stage/download.js
+b7d5a642322323017f778d113729a87dd340d4155bab90c44089b8b0ffced486  node_modules/pacote/lib/fetcher.js
+8ac1c50bdb3a74d6c3e3730185b681fe3f474b3e907cc0614b905338c3b55339  node_modules/pacote/lib/dir.js
+87c387d44fea5d1aaef41decd6896e19c45a8a8dfd560334777db2f2cf02a840  node_modules/pacote/lib/util/tar-create-options.js
+fb5db8efd2c8c708ab556ceeaa808083032b6ef6a4f86e843c9aef3e55e0a2a7  node_modules/libnpmdiff/lib/tarball.js
+945beeab5e36f3f0097570fb52767e51b1dd0fb5b214c32ac3028f71ea37a9f2  node_modules/libnpmdiff/lib/untar.js
+f0a0017fec48692a8eb8922b6eaff8d12f4a4eb1af4e42f23efa3e8797dff2c3  node_modules/node-gyp/lib/install.js
+HASHES
+patch --batch --forward --fuzz=0 -p1 <<'DIFF'
+--- a/package.json
++++ b/package.json
+@@ -111,3 +111,3 @@
+     "supports-color": "^10.2.2",
+-    "tar": "^7.5.22",
++    "tar": "8.1.12",
+     "text-table": "~0.2.0",
+--- a/node_modules/pacote/package.json
++++ b/node_modules/pacote/package.json
+@@ -64,3 +64,3 @@
+     "ssri": "^14.0.0",
+-    "tar": "^7.4.3"
++    "tar": "8.1.12"
+   },
+--- a/node_modules/libnpmdiff/package.json
++++ b/node_modules/libnpmdiff/package.json
+@@ -56,3 +56,3 @@
+     "pacote": "^22.0.0",
+-    "tar": "^7.5.1"
++    "tar": "8.1.12"
+   },
+--- a/node_modules/node-gyp/package.json
++++ b/node_modules/node-gyp/package.json
+@@ -30,3 +30,3 @@
+     "semver": "^7.3.5",
+-    "tar": "^7.5.4",
++    "tar": "8.1.12",
+     "tinyglobby": "^0.2.12",
+--- a/lib/utils/tar.js
++++ b/lib/utils/tar.js
+@@ -56,4 +56,5 @@
+   // reads contents of tarball
+-  const stream = tar.t({
+-    onentry (entry) {
++  await tar.list({
++    input: tarball,
++    onEntry (entry) {
+       totalEntries++
+@@ -72,3 +73,2 @@
+   })
+-  stream.end(tarball)
+
+--- a/lib/commands/stage/download.js
++++ b/lib/commands/stage/download.js
+@@ -47,12 +47,7 @@
+     let manifestJson
+-    const stream = tar.t({
+-      onentry (entry) {
++    await tar.list({
++      input: tarballData,
++      async onEntry (entry) {
+         if (entry.path === 'package/package.json') {
+-          const chunks = []
+-          entry.on('data', c => chunks.push(c))
+-          entry.on('end', () => {
+-            manifestJson = JSON.parse(Buffer.concat(chunks).toString())
+-          })
+-        } else {
+-          entry.resume()
++          manifestJson = JSON.parse(await entry.text())
+         }
+@@ -60,4 +55,2 @@
+     })
+-    // node-tar uses Minipass which processes synchronously on .end()
+-    stream.end(tarballData)
+     if (!manifestJson) {
+--- a/node_modules/pacote/lib/fetcher.js
++++ b/node_modules/pacote/lib/fetcher.js
+@@ -387,24 +387,9 @@
+
+-  #extract (dest, tarball) {
+-    const extractor = tar.x(this.#tarxOptions({ cwd: dest }))
+-    const p = new Promise((resolve, reject) => {
+-      extractor.on('end', () => {
+-        resolve({
+-          resolved: this.resolved,
+-          integrity: this.integrity && String(this.integrity),
+-          from: this.from,
+-        })
+-      })
+-
+-      extractor.on('error', er => {
+-        log.warn('tar', er.message)
+-        log.silly('tar', er)
+-        reject(er)
+-      })
+-
+-      tarball.on('error', er => reject(er))
+-    })
+-
+-    tarball.pipe(extractor)
+-    return p
++  async #extract (dest, tarball) {
++    await tar.extract({ ...this.#tarxOptions({ cwd: dest }), input: tarball })
++    return {
++      resolved: this.resolved,
++      integrity: this.integrity && String(this.integrity),
++      from: this.from,
++    }
+   }
+@@ -428,3 +413,3 @@
+       cwd,
+-      noChmod: true,
++      chmod: false,
+       noMtime: true,
+--- a/node_modules/pacote/lib/dir.js
++++ b/node_modules/pacote/lib/dir.js
+@@ -1,4 +1,3 @@
+ const { resolve, join } = require('node:path')
+-const { mkdtemp, writeFile, rm } = require('node:fs/promises')
+-const { tmpdir } = require('node:os')
++const { Readable } = require('node:stream')
+ const packlist = require('npm-packlist')
+@@ -84,7 +83,4 @@
+       .then(async files => {
+-        const { options, cleanup } = await this.#tarOptions()
+-        const source = tar.c(options, files)
+-        // the strip temp file must outlive content consumption, so clean up once the stream is done
+-        source.once('end', cleanup)
+-        source.once('error', cleanup)
++        const options = await this.#tarOptions()
++        const source = Readable.from(tar.create(options, files), { objectMode: false })
+         return source.on('error', er => stream.emit('error', er)).pipe(stream)
+@@ -104,3 +100,3 @@
+     if (!('patchedDependencies' in pkgJson.content)) {
+-      return { options, cleanup: () => {} }
++      return options
+     }
+@@ -115,26 +111,11 @@
+
+-    // write the stripped copy to a temp dir, removing it if the write itself fails.
+-    const dir = await mkdtemp(join(tmpdir(), 'pacote-pack-'))
+-    const strippedPath = join(dir, 'package.json')
+-    try {
+-      await writeFile(strippedPath, stripped)
+-    } catch (er) {
+-      /* istanbul ignore next - writing to a freshly created temp dir is not deterministically failable */
+-      await rm(dir, { recursive: true, force: true })
+-      /* istanbul ignore next */
+-      throw er
+-    }
+-    const size = Buffer.byteLength(stripped)
+-
+-    // point only the top-level package.json entry at the stripped copy; every other file is untouched.
+-    // onWriteEntry runs before the tar header and the file's hardlink check, so size and nlink here are honored.
+-    options.onWriteEntry = (entry) => {
++    const setBinMode = options.onWriteEntry
++    options.onWriteEntry = entry => {
++      setBinMode(entry)
+       if (entry.path === 'package.json') {
+-        entry.absolute = strippedPath
+-        entry.stat.size = size
+-        entry.stat.nlink = 1
++        entry.body = Buffer.from(stripped)
++        entry.size = entry.body.length
+       }
+     }
+-
+-    return { options, cleanup: () => rm(dir, { recursive: true, force: true }) }
++    return options
+   }
+--- a/node_modules/pacote/lib/util/tar-create-options.js
++++ b/node_modules/pacote/lib/util/tar-create-options.js
+@@ -18,7 +18,6 @@
+   // .npmignore or package.json "files", etc.
+-  filter: (path, stat) => {
+-    if (isPackageBin(manifest, path)) {
+-      stat.mode |= 0o111
++  onWriteEntry: entry => {
++    if (isPackageBin(manifest, entry.path)) {
++      entry.mode |= 0o111
+     }
+-    return true
+   },
+--- a/node_modules/libnpmdiff/lib/tarball.js
++++ b/node_modules/libnpmdiff/lib/tarball.js
+@@ -17,3 +17,3 @@
+     .then(files =>
+-      tar.c(tarCreateOptions(manifest), files).concat()
++      require('node:stream/consumers').buffer(tar.create(tarCreateOptions(manifest), files))
+     )
+--- a/node_modules/libnpmdiff/lib/untar.js
++++ b/node_modules/libnpmdiff/lib/untar.js
+@@ -10,4 +10,6 @@
+ const untar = ({ files, refs }, { filterFiles, item, prefix }) => {
+-  tar.list({
+-    filter: (path, entry) => {
++  tar.listSync({
++    input: item,
++    onEntry: entry => {
++      const path = entry.path
+       const fileMatch = () =>
+@@ -39,3 +41,3 @@
+         try {
+-          content = entry.concat()
++          content = Buffer.from(entry.bytes())
+         } catch (e) {
+@@ -56,6 +58,3 @@
+   })
+-    .on('error', /* istanbul ignore next */ e => {
+-      throw e
+-    })
+-    .end(item)
++
+ }
+--- a/node_modules/node-gyp/lib/install.js
++++ b/node_modules/node-gyp/lib/install.js
+@@ -233,3 +233,4 @@
+               }),
+-              tar.extract({
++              async input => tar.extract({
++                input,
+                 strip: 1,
+DIFF
+MIGRATE
+# Guard dynamic parameter names until promzard ships a fix. Require exact upstream source.
+RUN --network=none set -eu; \
+    cd /usr/local/lib/node_modules/npm/node_modules/promzard; \
+    echo "4d15120547acffc5d1d453e1630167677b9c2d732de4bacc33d902b5242710a0  lib/index.js" | sha256sum -c -; \
+    sed -i '/^    const body = /i\    if (Object.keys(this.#ctx).some(key => !/^[a-zA-Z_$][a-zA-Z0-9_$]*$/.test(key))) throw new TypeError("Invalid prompt context key")' lib/index.js; \
+    echo "36190dab1cadd5c82af78d1127550c37ae56341783faf87177846f965c93d02b  lib/index.js" | sha256sum -c -; \
+    node -e 'const p=require("."); const assert=require("node:assert/strict"); (async()=>{assert.equal((await p.fromBuffer("module.exports={ok:value}",{value:42})).ok,42); await assert.rejects(p.fromBuffer("module.exports={}",{"invalid-key":1}),/Invalid prompt context key/)})().catch(e=>{console.error(e);process.exitCode=1})'
+RUN --network=none --mount=type=tmpfs,target=/tmp/check <<'TEST'
+set -eu
+export npm_config_cache=/tmp/check/cache npm_config_offline=true
+cd /tmp/check
+mkdir pkg client
+cd pkg
+printf '%s\n' '{"name":"example","version":"1.0.0","bin":"cli.js","patchedDependencies":{"private":"local.patch"}}' > package.json
+printf '#!/usr/bin/env node\nconsole.log(123)\n' > cli.js
+npm pack --json > ../meta
+
+node -e 'const p=JSON.parse(require("fs").readFileSync("../meta")).example; if(p.entryCount !== 2 || !(p.files.find(f=>f.path==="cli.js").mode & 0o111)) throw Error("bin mode or entry count")'
+cd ../client
+npm init -y
+npm install --no-audit --ignore-scripts ../pkg/example-1.0.0.tgz
+npm ci --no-audit --ignore-scripts
+test "$(node_modules/.bin/example)" = 123
+node -e 'if ("patchedDependencies" in require("./node_modules/example/package.json")) throw Error("not stripped")'
+echo changed > node_modules/example/cli.js
+npm diff --diff=example --diff=file:../pkg --diff-name-only > diff.txt
+grep -Fx cli.js diff.txt
+printf 'invalid archive' > invalid.tgz
+if npm install --fetch-retries=0 --no-audit --ignore-scripts ./invalid.tgz 2>invalid.log; then exit 1; fi
+grep -q TAR_BAD_ARCHIVE invalid.log
+node -e 'const p=require("./package-lock.json"); p.packages["node_modules/example"].integrity="sha512-"+Buffer.alloc(64).toString("base64"); require("fs").writeFileSync("package-lock.json",JSON.stringify(p))'
+if npm ci --no-audit --ignore-scripts --fetch-retries=0 2>integrity.log; then exit 1; fi
+grep -q EINTEGRITY integrity.log
+test ! -f node_modules/example/cli.js
+cd /tmp/check
+node <<'LOOP'
+const http = require('node:http')
+const fs = require('node:fs')
+const { createHash } = require('node:crypto')
+const { promisify } = require('node:util')
+const exec = promisify(require('node:child_process').execFile)
+const assert = require('node:assert/strict')
+const npm = '/usr/local/lib/node_modules/npm'
+const tar = require(npm + '/node_modules/tar')
+const archive = fs.readFileSync('pkg/example-1.0.0.tgz')
+const stage = '12345678-1234-4234-8234-123456789012'
+const headers = 'node-v24.24.0-headers.tar.gz'
+fs.mkdirSync('node/include/node', {recursive:true})
+fs.writeFileSync('node/include/node/test.h', 'ok')
+fs.writeFileSync('node/ignored.txt', 'ignored')
+tar.createSync({file:headers,gzip:true},['node'])
+const data = fs.readFileSync(headers)
+let bad = false
+const server = http.createServer((req, res) => {
+  if(req.url === '/v24.24.0/' + headers) return res.end(data)
+  if(req.url === '/v24.24.0/SHASUMS256.txt') {
+    const hash = createHash('sha256').update(bad ? archive : data).digest('hex')
+    return res.end(hash + '  ' + headers + '\n')
+  }
+  if(req.url === '/-/stage/' + stage + '/tarball') return res.end(archive)
+  res.writeHead(404).end()
+})
+server.listen(0,'127.0.0.1',async () => {
+  const url = 'http://127.0.0.1:' + server.address().port
+  const run = (dir) => exec(process.execPath,[npm+'/node_modules/node-gyp/bin/node-gyp.js','install','24.24.0','--devdir='+process.cwd()+'/'+dir,'--dist-url='+url])
+  try {
+    await run('good')
+    assert.equal(fs.readFileSync('good/24.24.0/include/node/test.h','utf8'),'ok')
+    assert(!fs.existsSync('good/24.24.0/ignored.txt'))
+    bad = true
+    await assert.rejects(run('bad'), /not match remote/)
+    assert(!fs.existsSync('bad/24.24.0/include/node/test.h'))
+    await exec('npm',['stage','download',stage,'--registry='+url,'--offline=false','--fetch-retries=0'])
+    assert.deepEqual(fs.readFileSync('example-1.0.0-'+stage+'.tgz'),archive)
+  } finally { server.close() }
+})
+LOOP
+TEST
+RUN --network=none --mount=type=tmpfs,target=/tmp/npm-check set -eu; \
+    export npm_config_cache=/tmp/npm-check/cache npm_config_offline=true; \
+    mkdir /tmp/npm-check/pkg /tmp/npm-check/client; cd /tmp/npm-check/pkg; \
+    npm init -y; npm pack; cd ../client; \
+    npm install --no-audit --ignore-scripts ../pkg/pkg-1.0.0.tgz; \
+    npm ci --no-audit --ignore-scripts; \
+    test "$(node -p 'require("./node_modules/pkg/package.json").version')" = 1.0.0
+# Pin and verify fnm without changing the existing pinned Node/npm toolchain.
+RUN set -eu; \
+    case "$(dpkg --print-architecture)" in \
+      amd64) asset=fnm-linux.zip; checksum=7807664f39d39fc518da1c35ba0181e4b3267603c4b1dedeb4b5fc6ae440a224 ;; \
+      arm64) asset=fnm-arm64.zip; checksum=4eaff58b2c5bf30d0934027572dd0b5bbb60d2a1af309230b53662d4b1d45599 ;; \
+      *) echo "fnm unavailable on this architecture; retaining pinned system Node"; exit 0 ;; \
+    esac; \
+    url="https://github.com/Schniz/fnm/releases/download/v1.39.0/$asset"; \
+    if http=$(curl --fail --location --retry 3 --retry-max-time 120 --connect-timeout 10 --max-time 60 --silent --show-error --write-out '%{http_code}' "$url" -o /tmp/fnm.zip); then :; \
+    else rc=$?; \
+      if [ "$rc" = 22 ] && [ "$http" = 618 ]; then \
+        rm -f /tmp/fnm.zip; \
+        echo 'APOLLO_FNM_REFRESH_618' >&2; \
+        if http=$(curl --fail --location --silent --show-error --connect-timeout 10 --max-time 60 --header 'Cache-Control: no-cache' --write-out '%{http_code}' "$url?apollo_refresh=$(date +%s%N)" -o /tmp/fnm.zip); then rc=0; else rc=$?; fi; \
+      fi; \
+      if [ "$rc" != 0 ]; then printf 'APOLLO_FNM_DOWNLOAD_FAILED curl=%s http=%s\n' "$rc" "$http" >&2; exit "$rc"; fi; \
+    fi; \
+    if ! echo "$checksum  /tmp/fnm.zip" | sha256sum --check --status; then echo 'APOLLO_FNM_CHECKSUM_FAILED' >&2; exit 1; fi; \
+    unzip -j /tmp/fnm.zip fnm -d /usr/local/bin; \
+    chmod 755 /usr/local/bin/fnm; \
+    rm /tmp/fnm.zip; \
+    fnm --version
+ENV FNM_DIR=/opt/apollo-fnm APOLLO_OFFICE_FNM=1
+RUN rustup component add rustfmt clippy && rustup target add wasm32-unknown-unknown \
+    && npm install -g pnpm yarn --cache /tmp/apollo-image-npm-cache \
+    && rm -rf /tmp/apollo-image-npm-cache \
+    && pip3 install --break-system-packages --no-cache-dir pytest
+# Debian 13 ships Go 1.24.4. Import only the official toolchain, not its OS.
+COPY --from=golang:1.27.5-trixie@sha256:9e90ede802d84ae4c908cea5ebd9751386bd5c925d94e51c45b38844341e4e50 /usr/local/go/ /usr/local/go/
+RUN ln -s /usr/local/go/bin/go /usr/bin/go && ln -s /usr/local/go/bin/gofmt /usr/bin/gofmt \
+    && test "$(go env GOVERSION)" = go1.27.5 && printf "package main\n" | gofmt >/dev/null
+ENV CARGO_TERM_COLOR=never CARGO_INCREMENTAL=0 PIP_BREAK_SYSTEM_PACKAGES=1
+WORKDIR /work
+# Rebuild the Debian package with selected Noble security patches. Only the
+# resulting library enters the worker. The upstream test data is build-only.
+FROM worker AS xmlbuild
+RUN set -e; apt-get -o APT::Update::Error-Mode=any update && apt-get install -y --no-install-recommends debhelper liblzma-dev rename zlib1g-dev
+WORKDIR /tmp/xml-build
+RUN set -e -u; \
+    base=https://deb.debian.org/debian/pool/main/libx/libxml2/libxml2_2.12.7+dfsg+really2.9.14; \
+    curl -fsS "$base.orig.tar.xz" -o upstream.tar.xz; \
+    curl -fsS "$base-2.1+deb13u3.debian.tar.xz" -o debian.tar.xz; \
+    curl --proto '=https' --proto-redir '=https' -fsSL https://launchpad.net/ubuntu/+archive/primary/+sourcefiles/libxml2/2.9.14+dfsg-1.3ubuntu3.10/libxml2_2.9.14+dfsg-1.3ubuntu3.10.debian.tar.xz -o noble.tar.xz; \
+    echo "4fe913dec8b1ab89d13b489b419a8203176ea39e931eaa0d25b17eafb9c279e9  upstream.tar.xz" | sha256sum -c -; \
+    echo "3b6d265f482d6a8fbe3c056d2006fb3b563b4a838f7258b388ac5f0b29206921  debian.tar.xz" | sha256sum -c -; \
+    echo "d2d821830eb60edbcfcbe30e2827420e9e439e98c85c812352969cdda764d60b  noble.tar.xz" | sha256sum -c -; \
+    curl --proto '=https' --proto-redir '=https' -fsSL https://download.gnome.org/sources/libxml2/2.9/libxml2-2.9.14.tar.xz -o fixtures.tar.xz; \
+    echo "60d74a257d1ccec0475e749cba2f21559e48139efba6ff28224357c7c798dfee  fixtures.tar.xz" | sha256sum -c -; \
+    mkdir src; chown nobody:nogroup . src
+USER nobody
+RUN --network=none set -eu; cd src; \
+    tar -xf ../upstream.tar.xz --strip-components=1; tar -xf ../debian.tar.xz; \
+    tar -xf ../fixtures.tar.xz --strip-components=1 libxml2-2.9.14/test libxml2-2.9.14/result; \
+    for id in 6653 86140 74860 86138 86142 86143 86144; do \
+        file="CVE-2026-$id.patch"; \
+        tar -xf ../noble.tar.xz "debian/patches/$file"; \
+        echo "$file" >> debian/patches/series; \
+    done; \
+    version=2.12.7+dfsg+really2.9.14-2.1+deb13u3; \
+    test "$(dpkg-parsechangelog -S Version)" = "$version"; \
+    { printf 'libxml2 (%s+apollo1) trixie; urgency=high\n\n  * Backport Noble security patches to Debian sources.\n\n -- Apollo Office <build@example.invalid>  Wed, 23 Dec 2026 00:00:00 +0000\n\n' "$version"; cat debian/changelog; } > changelog.new; \
+    mv changelog.new debian/changelog; \
+    printf '\nexecute_after_dh_auto_test-arch:\n\t$(MAKE) -C builddir/main check\n\ttouch ../checked\n' >> debian/rules; \
+    dpkg-buildpackage -B -Pnopython -j4 --no-sign; \
+    test -f ../checked
+FROM worker AS sqlbuild
+RUN set -e; apt-get -o APT::Update::Error-Mode=any update && apt-get install -y --no-install-recommends debhelper autoconf libtool automake pkgconf chrpath lynx libreadline-dev tcl8.6-dev libicu-dev
+WORKDIR /tmp/sql-build
+RUN set -e -u; \
+    base=https://deb.debian.org/debian/pool/main/s/sqlite3/sqlite3_3.46.1; \
+    curl -fsS "$base.orig.tar.xz" -o upstream.tar.xz; \
+    curl -fsS "$base-7+deb13u2.debian.tar.xz" -o debian.tar.xz; \
+    curl --proto '=https' --proto-redir '=https' -fsSL https://launchpad.net/ubuntu/+archive/primary/+sourcefiles/sqlite3/3.45.1-1ubuntu2.12/sqlite3_3.45.1-1ubuntu2.12.debian.tar.xz -o noble.tar.xz; \
+    echo "d0cdd2ece271b29e7ce18095745d892517ee26d0f270065b3a25c2e9eb11639c  upstream.tar.xz" | sha256sum -c -; \
+    echo "59d33bc436258603702bb051d645743ab03612b82f79e7c7d638c65127c21261  debian.tar.xz" | sha256sum -c -; \
+    echo "f7eebde63597105d9b59bc5379796994835482455c0c7af136478026b11ad171  noble.tar.xz" | sha256sum -c -; \
+    curl -fsS "$base.orig-www.tar.xz" -o www.tar.xz; \
+    echo "648df41a8e532882b1905df45919aae4bafaf74c455f66bc86f1f52f45c8b8f0  www.tar.xz" | sha256sum -c -; \
+    mkdir src; chown nobody:nogroup . src
+USER nobody
+RUN --network=none set -eu; \
+    cd src; export HOME=/tmp; tar -xf ../upstream.tar.xz --strip-components=1; tar -xf ../debian.tar.xz; tar -xf ../www.tar.xz; \
+    for id in 119373 119374 119379; do \
+        file="CVE-2026-$id.patch"; tar -xf ../noble.tar.xz "debian/patches/$file"; \
+        echo "$file" >> debian/patches/series; \
+    done; \
+    version=3.46.1-7+deb13u2; test "$(dpkg-parsechangelog -S Version)" = "$version"; \
+    { printf 'sqlite3 (%s+apollo1) trixie; urgency=high\n\n  * Backport Noble FTS5 and Session security patches.\n\n -- Apollo Office <build@example.invalid>  Wed, 23 Dec 2026 00:00:00 +0000\n\n' "$version"; cat debian/changelog; } > changelog.new; \
+    mv changelog.new debian/changelog; \
+    dpkg-source --before-build .; \
+    dpkg-buildpackage -B -j4 --no-sign
+RUN --network=none set -eu; \
+    cd src; export HOME=/tmp; \
+    dpkg-source --before-build .; make -j4 testfixture USE_AMALGAMATION=1 OPTS="-DSQLITE_ENABLE_FTS5 -DSQLITE_ENABLE_SESSION -DSQLITE_ENABLE_PREUPDATE_HOOK"; \
+    check_suite() { \
+        suite=$1; shift; \
+        ./testfixture "$suite" > ../results || { cat ../results; exit 1; }; \
+        cat ../results; grep -Eq '^0 errors out of [1-9][0-9]* tests' ../results; \
+        for case_id in "$@"; do grep -Fx "$case_id... Ok" ../results; done; \
+    }; \
+    check_suite ext/fts5/test/fts5prefix2.test fts5prefix2-4-full-2 fts5prefix2-4-col-2 fts5prefix2-4-none-2; \
+    check_suite ext/fts5/test/fts5corruptB.test fts5corruptB-4.1; \
+    check_suite ext/session/sessioncorrupt.test sessioncorrupt-1.2
+FROM worker
+RUN --network=none --mount=type=tmpfs,target=/tmp/abi --mount=type=bind,from=xmlbuild,source=/tmp/xml-build,target=/tmp/xml --mount=type=bind,from=sqlbuild,source=/tmp/sql-build,target=/tmp/sql set -eu; \
+    cd /tmp/abi; \
+    install_checked() { \
+        package=$1; version=$2; library="/usr/lib/$(dpkg-architecture -qDEB_HOST_MULTIARCH)/$3"; \
+        test "$(dpkg-query -W -f='${Version}' "$package")" = "$version"; \
+        nm -D --defined-only "$library" > before; \
+        dpkg -i "/tmp/$4/${package}_${version}+apollo1_$(dpkg --print-architecture).deb"; \
+        test "$(dpkg-query -W -f='${Version}' "$package")" = "$version+apollo1"; \
+        nm -D --defined-only "$library" > after; \
+        for name in before after; do \
+            awk '{print $2,$3}' "$name" > "$name.names"; \
+            LC_ALL=C sort "$name.names" > "$name.sorted"; \
+        done; \
+        test -s before.sorted; cmp before.sorted after.sorted; \
+    }; \
+    install_checked libxml2 2.12.7+dfsg+really2.9.14-2.1+deb13u3 libxml2.so.2 xml; \
+    install_checked libsqlite3-0 3.46.1-7+deb13u2 libsqlite3.so.0 sql; \
+    apt-get check
+RUN --network=none --mount=type=tmpfs,target=/tmp/sql-check python3 - <<'PY'
+import sqlite3
+
+path = "/tmp/sql-check/probe.db"
+db = sqlite3.connect(path)
+if db.execute("pragma journal_mode=wal").fetchone() != ("wal",):
+    raise RuntimeError("WAL unavailable")
+if db.execute("select sqlite_compileoption_used('ENABLE_SESSION')").fetchone() != (1,):
+    raise RuntimeError("Session unavailable")
+db.execute("create virtual table docs using fts5(body, detail=none)")
+db.executemany("insert into docs values (?)", [("alpha",)] * 55)
+db.execute("insert into docs(rowid,body) values (?,?)", (-(2**63), "abc"))
+db.commit()
+db.execute("delete from docs")
+db.rollback()
+db.close()
+db = sqlite3.connect(path)
+if db.execute("select count(*) from docs where docs match ?", ("a*",)).fetchone() != (56,):
+    raise RuntimeError("FTS5 prefix or rollback failed")
+db.close()
+PY
+
+RUN --network=none --mount=type=tmpfs,target=/tmp/xml-check set -eu; \
+    cd /tmp/xml-check; \
+    wayland-scanner client-header /usr/share/wayland/wayland.xml client.h; test -s client.h; \
+    cmake -E tar cf check.tar client.h; cmake -E tar tf check.tar > files; grep -Fx client.h files; \
+    printf 'int main(void){return 0;}' | clang -x c - -o test; \
+    mkdir -p mime/packages; cp /usr/share/mime/packages/freedesktop.org.xml mime/packages/; \
+    XDG_DATA_HOME="$PWD" update-mime-database mime; test -s mime/mime.cache

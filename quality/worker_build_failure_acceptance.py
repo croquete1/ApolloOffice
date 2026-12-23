@@ -22,12 +22,13 @@ def worker_state(name):
 
 def production_fragments():
     source = (ROOT / 'src/sh.rs').read_text(encoding='utf-8')
-    dockerfiles = re.findall(r'pub const DF: &str = r#"(.*?)"#;', source, re.S)
+    dockerfiles = re.findall(r'pub const DF: &str = include_str!\("(worker\.Dockerfile)"\);', source)
     wrappers = re.findall(r'pub fn dkup\(h: &Ho, cpu: i64\) -> String \{.*?r#"(.*?)"#,',
                           source, re.S)
     if len(dockerfiles) != 1 or len(wrappers) != 1:
         raise RuntimeError('Expected exactly one production Dockerfile and wrapper')
-    fragment = dockerfiles[0].split('# Pin and verify fnm without changing the existing pinned Node/npm toolchain.\n', 1)[1]
+    dockerfile = (ROOT / 'src' / dockerfiles[0]).read_bytes().decode('utf-8')
+    fragment = dockerfile.split('# Pin and verify fnm without changing the existing pinned Node/npm toolchain.\n', 1)[1]
     fragment = fragment.split('\nENV FNM_DIR=', 1)[0]
     if not fragment.startswith('RUN ') or fragment.count(FNM_URL) != 1:
         raise RuntimeError('Unexpected fnm production block')

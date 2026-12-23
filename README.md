@@ -125,6 +125,14 @@ See [Fork security and configuration](docs/fork-security.md) for safe updates an
 Este fork fixa Node.js **24.24.0** na definição da imagem Docker do ApolloOffice e verifica
 o arquivo através dos SHA-256 oficiais. Não depende do Node 20 do Debian.
 
+O npm 12.2.3 do worker inclui uma adaptação local para tar 8.1.12.
+A receita [worker.Dockerfile](src/worker.Dockerfile) é incorporada no executável.
+Verifica os hashes dos 12 ficheiros de origem antes de aplicar a migração a npm,
+pacote, node-gyp e libnpmdiff. Uma divergência exige revisão. A compilação testa
+empacotamento, instalação, comparação, integridade e transferências em loopback.
+Ao atualizar o npm, prefira uma versão oficial que suporte tar 8 e conserve
+os testes de compatibilidade. A alteração não atualiza instalações do host.
+
 O worker recompila libxml2 e libsqlite3-0 a partir das fontes Debian com correções
 de segurança do Ubuntu Noble. O BuildKit verifica os hashes e executa os testes
 sem rede. Se a versão Debian mudar, a instalação para antes de substituir o
