@@ -1447,3 +1447,37 @@ Face à primeira referência histórica de uma execução (119,31 / 90,26 s), a 
 | /api/cost | 228,98 | 231,21 | 252,87 | 250,34 |
 
 O p95 da fila aumentou 5,12 ms. Na série de 591dbed o p95 foi 29,84 → 30,05 ms e em f32bc46 foi 29,64 → 24,24 ms. Sem tendência estável ou alteração do SQL neste lote. Os hashes da fila e custos corresponderam aos esperados, o estado refletiu os totais e bloqueios e o ledger ficou intacto. Chromium, mediana de 11 leituras de estado com aplicação e layout forçado. A 1440 px, clássico 61,0 → 61,1 ms, moderno 58,8 → 58,9 ms. A 390 px, clássico 59,7 → 59,7 ms, moderno 59,0 → 58,8 ms. Receção WebSocket em todas as vistas. Sem ganho consistente no painel.
+
+## P4.11 — Leituras Git e resultados de testes
+
+Código 5873e79 contra 83731b3 na [PR #687](https://github.com/croquete1/ApolloOffice/pull/687). A main 8f25a03 tinha [CI de push aprovado](https://github.com/croquete1/ApolloOffice/actions/runs/51074868075). O [CI anterior da PR](https://github.com/croquete1/ApolloOffice/actions/runs/51210585569) cobre apenas 83731b3. Sem revisão independente ou integração. Coordenar os três documentos com #686.
+
+- Na validação antes da publicação, ler a referência remota local, HEAD e árvore na mesma sessão após o fetch. Se os extremos forem iguais, o intervalo está vazio. Se diferirem, pesquisar a issue entre OIDs fixos quando aplicável. Falhas de Git ou grep interrompem a operação. O teste com Git real distingue #4 de #42 e rejeita referência ausente, histórico indisponível e objetos substituídos. A observação local não impede mudanças posteriores no remoto. Mantêm-se autorização, lease e reconciliação.
+- Para vários testes, grep filtra uma vez e awk retém as quatro últimas linhas por nome, por ordem, até 1000 bytes cada. Manter o caminho anterior para um nome ou sem awk. O teste cobre nomes literais, ausência, ordem, rotação e truncagem. No ensaio Windows com Git Bash, comparar cinco execuções por versão em ordem alternada, 16 000 linhas de ruído e seis repetições de 100 nomes. Exigir saída idêntica e quatro linhas por nome. Medir apenas a extração.
+- Rust 1.100.1, preflight, fmt, Clippy, release e diff verificados. Windows 882 testes unitários e 7 de integração aprovados, uma fixture ignorada na execução direta e chamada pelo teste pai. Recuperação com falhas em 119,64 s no privado e 89,33 s no público. Linux isolado 67 testes Rust selecionados, 439 de qualidade e 71 do adaptador. Node 164 aprovados. Auditoria estrita bloqueada pelo aviso preexistente RUSTSEC-2026-0543 de chrono 0.4.45, sem atualização corrigida indicada. Passou com a exceção já configurada no CI.
+
+### Perfil do ciclo
+
+Médias em ms de duas execuções por versão e cenário, ordem nova, anterior, anterior, nova. Mesma fixture local de sucesso sem injeção de falhas, relógio normal, binários release, Git e CI locais, fornecedor e GitHub simulados. Oito execuções concluídas com uma tentativa de publicação por job. Intervalos de quality/profile_lifecycle.py e relógio do processo. As linhas de detalhe sobrepõem-se aos totais.
+
+| Etapa | Privado anterior | Privado novo | Público anterior | Público novo |
+|---|---:|---:|---:|---:|
+| Recolha até reprodução | 3984,5 | 4018,5 | 2646 | 2662 |
+| Correção | 3024,5 | 3053 | 3218,5 | 3202,5 |
+| CI | 1482 | 1534 | 1495 | 1516,5 |
+| Primeira validação | 2059 | 1808,5 | 1765,5 | 1463,5 |
+| Despacho após aprovação | 677 | 805,5 | 355,5 | 362,5 |
+| Última validação | 1495,5 | 1140 | 1148 | 812 |
+| Publicação final | 5481 | 5429 | 6412 | 6546,5 |
+| Submissão total | 7991 | 7469 | 8234 | 7740,5 |
+| Ciclo completo | 24384 | 23607 | 22995 | 22310,5 |
+
+A última validação melhorou nas quatro comparações. O despacho privado variou entre 228 e 1126 ms. Não há ganho consistente na preparação, na correção de um único teste ou na publicação final. A próxima medição deve separar o transporte do candidato, a escrita remota e a confirmação durável sem antecipar efeitos. Sem evidência para fechar critérios ou afirmar 10× global.
+
+### Extração de resultados e controlos
+
+Mediana em ms, incluindo arranque do Git Bash. Um nome 233,90 → 233,75 com o mesmo comando. Dez nomes 640,38 → 219,12 (2,92×). Cinquenta nomes 2620,89 → 219,21 (11,96×). A série preliminar sob outra carga chegou a 22,65× com 50 nomes e mostrou uma penalização de 13 ms para um nome. A versão final evita essa penalização. O ganho varia com a máquina, o volume de linhas correspondentes e o número de nomes.
+
+Com 30 mil registos sintéticos e 32 pedidos alternados por versão, mediana/p95 em ms. Fila 10,17/30,82 → 5,22/29,82. Estado 53,00/71,58 → 52,66/76,28. Custos 231,43/255,43 → 227,81/247,43. Respostas verificadas e ledger preservado. Chromium clássico e moderno a 1440 e 390 px, medianas de 58,2 a 60,1 ms e WebSocket recebido nas quatro vistas. O lote não altera SQL nem interface. Não atribuir a variação da fila a estas mudanças.
+
+Escrita SQLite 3.50.4, quatro amostras de 12 s por versão, ordem ABBA e BAAB. A anterior 330,96 / 175,97 / 163,23 / 200,96 trabalhos por segundo, B nova 181,89 / 143,25 / 155,31 / 178,48. Mediana 188,47 → 166,90 (−11,4%). O ensaio executa o mesmo escritor Python com o daemon parado e não exercita o código Rust alterado. As oito bases do ciclo têm as mesmas 106 entradas de esquema e o teste de 1500 trabalhos gerou 31 987 páginas WAL de 4096 bytes em ambas. A queda observada continua sem causa demonstrada. Repetir em armazenamento isolado com telemetria de latência de sincronização.
