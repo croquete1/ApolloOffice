@@ -10959,7 +10959,7 @@ fn lane_poll_delay(a: &Ax, scan_started: i64, at: i64) -> u64 {
 const LANE_COALESCE_MS: u64 = 1_000;
 
 fn lane_wake_delay_ms(idle: Option<std::time::Duration>) -> u64 {
-    // Credit only time spent parked after an empty pick. An event that
+    // Credit only time parked after an empty scan. An event that
     // arrived during selection still gets the full coalescing interval.
     let credit = idle.unwrap_or_default().as_millis().min(u128::from(LANE_COALESCE_MS));
     LANE_COALESCE_MS - credit as u64
@@ -11322,7 +11322,9 @@ pub async fn lanes(a: Ax) {
         if let Err(error) = settle_hunter_results(&a) {
             eprintln!("Hunter result inventory unavailable: {error}");
         }
-        for x in hosts(&a) {
+        let inventory = hosts(&a);
+        let no_hosts = inventory.is_empty();
+        for x in inventory {
             if !x.on {
                 continue;
             }
@@ -11393,7 +11395,10 @@ pub async fn lanes(a: Ax) {
         }
         // Cancellation/host/queue changes can request an earlier pass; the
         // periodic fallback still settles jobs when notifications are lost.
-        wait_for_lane_event(wake, 30_000, None).await;
+        // On first registration there is no lane yet to receive the
+        // notification. Credit only time parked with an empty inventory.
+        let parked = no_hosts.then(std::time::Instant::now);
+        wait_for_lane_event(wake, 30_000, parked).await;
     }
 }
 
