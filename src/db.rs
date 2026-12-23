@@ -404,7 +404,7 @@ fn init(c: &mut Connection) -> anyhow::Result<()> {
     tx.execute_batch(
         "create unique index if not exists cost_attempt_unique on cost(attempt) where attempt is not null;
          create index if not exists cost_day_repo on cost(day,repo);
-         create index if not exists cost_attempt_scope on cost(job,repo,w,md,state);
+         create index if not exists cost_unbound_scope on cost(repo,w,md) where job is null;
          create unique index if not exists cost_codex_background_slot on cost(codex_background) where codex_background=1 and state='reserved';",
     )?;
     validate_provider_indexes(&tx)?;
@@ -876,7 +876,7 @@ fn init(c: &mut Connection) -> anyhow::Result<()> {
              on conflict(repo,number,job) do update set charged=max(charged,excluded.charged);",
         )?;
     }
-    // Additive read-path indexes, after the legacy jobs table rebuild.
+    // Read-path indexes, after the legacy jobs table rebuild.
     // Keep the existing schema/trust version: older binaries can ignore
     // these indexes, and no data or authorization semantics change.
     tx.execute_batch(
@@ -886,8 +886,32 @@ fn init(c: &mut Connection) -> anyhow::Result<()> {
          create index if not exists jobs_fix_pr_time on jobs(repo,pr,t0) where kind='fix' and pr>0;
          create index if not exists hunter_rank_hunts on jobs(repo,t0) where kind='hunt';
          create index if not exists hunter_rank_fixes on jobs(repo,t0,pr) where kind='fix' and num=0;
+         create index if not exists prs_other_repo_time on prs(repo,t0) where st is not 'open';
          create index if not exists hunter_rank_open_prs on prs(repo,t0) where st='open';",
     )?;
+    // Retire only our exact redundant indexes. Preserve custom/unique definitions.
+    for (definition, ddl) in [
+        (
+            "CREATE INDEX cost_attempt_scope on cost(job,repo,w,md,state)",
+            "drop index main.cost_attempt_scope",
+        ),
+        (
+            "CREATE INDEX cost_job_metrics on cost(job,id,usd,state,usage_complete,sub,md)",
+            "drop index main.cost_job_metrics",
+        ),
+        (
+            "CREATE INDEX prs_repo_time on prs(repo,t0)",
+            "drop index main.prs_repo_time",
+        ),
+    ] {
+        if tx.query_row(
+            "select exists(select 1 from main.sqlite_master where type='index' and sql=?)",
+            [definition],
+            |row| row.get::<_, bool>(0),
+        )? {
+            tx.execute_batch(ddl)?;
+        }
+    }
     tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     sync_trust_schema_version(&tx)?;
     tx.commit()?;
@@ -1163,6 +1187,16 @@ impl Db {
     pub fn open(f: &Path) -> anyhow::Result<Db> {
         let mut c = Connection::open(f)?;
         init(&mut c)?;
+        // The daemon shares one connection. Keep hot history pages across
+        // metrics windows without indexing every settlement field on writes.
+        // Negative cache_size is a per-connection KiB target, allocated on demand.
+        const HISTORY_CACHE_KIB: i64 = 16 * 1024;
+        c.pragma_update(None, "cache_size", -HISTORY_CACHE_KIB)?;
+        // Amortize checkpoint work without batching commits or relaxing sync.
+        // On larger legacy pages never increase the target beyond 16 MiB.
+        let page_bytes: i64 = c.pragma_query_value(None, "page_size", |r| r.get(0))?;
+        let pages = (16 * 1024 * 1024 / page_bytes).clamp(1000, 4096);
+        c.pragma_update(None, "wal_autocheckpoint", pages)?;
         Ok(Db(Arc::new(Mutex::new(c))))
     }
 
@@ -1367,8 +1401,15 @@ impl Db {
         } else {
             receipt.model.clone()
         };
+        // cost_job already selects the attempts of a single job. Only the
+        // unbound pool needs a separate scope index. Expose its predicate to SQLite.
+        let unbound = if receipt.job.is_none() {
+            "job is null and "
+        } else {
+            ""
+        };
         let unresolved_sql = format!(
-            "select exists(select 1 from cost where job is ? and repo=? and w=? and md in (?,?) and (state in ('reserved','uncertain') or {INVALID_DAILY_COST_SQL}))"
+            "select exists(select 1 from cost where {unbound}job is ? and repo=? and w=? and md in (?,?) and (state in ('reserved','uncertain') or {INVALID_DAILY_COST_SQL}))"
         );
         let unresolved: bool = tx.query_row(
             &unresolved_sql,
@@ -5919,6 +5960,34 @@ mod strict_db_tests {
     }
 
     #[test]
+    fn history_upgrade_retires_only_known_redundant_indexes() {
+        let mut c = Connection::open_in_memory().unwrap();
+        init(&mut c).unwrap();
+        c.execute_batch(
+            "create index cost_attempt_scope on cost(job,repo,w,md,state);
+             create index cost_job_metrics on cost(job,id,usd,state,usage_complete,sub,md);
+                         create index prs_repo_time on prs(repo,t0);",
+        )
+        .unwrap();
+        init(&mut c).unwrap();
+        let count = |db: &Connection| {
+            db.query_row(
+            "select count(*) from sqlite_master where type='index' and name in ('cost_job_metrics','prs_repo_time','cost_attempt_scope')",
+            [], |row| row.get::<_, i64>(0),
+        ).unwrap()
+        };
+        assert_eq!(count(&c), 0);
+        c.execute_batch(
+            "create unique index cost_attempt_scope on cost(job,repo,w,md,state);
+             create unique index cost_job_metrics on cost(job);
+                         create index prs_repo_time on prs(t0,repo);",
+        )
+        .unwrap();
+        init(&mut c).unwrap();
+        assert_eq!(count(&c), 3);
+    }
+
+    #[test]
     fn history_read_indexes_preserve_legacy_rows_and_query_results() {
         let mut c = Connection::open_in_memory().unwrap();
         // Exercise the real v4 rebuild (no AUTOINCREMENT), not only a
@@ -5973,6 +6042,8 @@ mod strict_db_tests {
             ("jobs_fix_pr_time", "repo,pr,t0"),
             ("hunter_rank_hunts", "repo,t0"),
             ("hunter_rank_fixes", "repo,t0,pr"),
+            ("cost_job", "job"),
+            ("prs_other_repo_time", "repo,t0"),
             ("hunter_rank_open_prs", "repo,t0"),
         ] {
             let actual: String = c
@@ -5998,7 +6069,7 @@ mod strict_db_tests {
             "drop index jobs_repo_state; drop index jobs_state_time_repo;
              drop index jobs_fix_time; drop index jobs_fix_pr_time;
              drop index hunter_rank_hunts; drop index hunter_rank_fixes;
-             drop index hunter_rank_open_prs;",
+             drop index cost_job; drop index prs_other_repo_time; drop index hunter_rank_open_prs;",
         )
         .unwrap();
         assert_eq!(read(&c), indexed);
@@ -7087,6 +7158,96 @@ mod strict_db_tests {
             )
             .is_err());
         assert_eq!(db.n("select count(*) from cost", pa![]), 1);
+    }
+
+    #[test]
+    fn history_long_reader_pins_wal_then_checkpoint_recovers_without_data_loss() {
+        let root =
+            std::env::temp_dir().join(format!("apollo-wal-reader-{}", rand::random::<u64>()));
+        std::fs::create_dir(&root).unwrap();
+        let _cleanup = crate::test_support::TempDirGuard::new(root.clone());
+        let path = root.join("office.db");
+        let writer = Db::open(&path).unwrap();
+        let reader = Connection::open(&path).unwrap();
+        let count = |c: &Connection| {
+            c.query_row("select count(*) from fixture_wal", [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .unwrap()
+        };
+        {
+            let c = writer.0.lock().unwrap();
+            c.execute_batch("create table fixture_wal(id integer primary key, payload blob not null); pragma wal_checkpoint(truncate)").unwrap();
+            reader.execute_batch("begin").unwrap();
+            assert_eq!(count(&reader), 0);
+            let page: i64 = c
+                .pragma_query_value(None, "page_size", |r| r.get(0))
+                .unwrap();
+            let limit: i64 = c
+                .pragma_query_value(None, "wal_autocheckpoint", |r| r.get(0))
+                .unwrap();
+            for id in 1..=5 {
+                c.execute(
+                    "insert into fixture_wal values(?,zeroblob(?))",
+                    rusqlite::params![id, page * limit / 4],
+                )
+                .unwrap();
+            }
+            assert_eq!(count(&reader), 0);
+            assert_eq!(count(&c), 5);
+            let (frames, copied): (i64, i64) = c
+                .query_row("pragma wal_checkpoint(passive)", [], |r| {
+                    Ok((r.get(1)?, r.get(2)?))
+                })
+                .unwrap();
+            assert!(frames > limit && copied < frames);
+            reader.execute_batch("commit").unwrap();
+            assert_eq!(count(&reader), 5);
+            let result: (i64, i64, i64) = c
+                .query_row("pragma wal_checkpoint(truncate)", [], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                })
+                .unwrap();
+            assert_eq!(result, (0, 0, 0));
+            assert_eq!(
+                std::fs::metadata(root.join("office.db-wal")).unwrap().len(),
+                0
+            );
+        }
+        drop(reader);
+        drop(writer);
+        let reopened = Db::open(&path).unwrap();
+        let c = reopened.0.lock().unwrap();
+        assert_eq!(count(&c), 5);
+        let integrity: String = c
+            .pragma_query_value(None, "quick_check", |r| r.get(0))
+            .unwrap();
+        assert_eq!(integrity, "ok");
+    }
+
+    #[test]
+    fn history_checkpoint_policy_preserves_full_sync_on_reopen() {
+        let root =
+            std::env::temp_dir().join(format!("apollo-checkpoint-{}", rand::random::<u64>()));
+        std::fs::create_dir(&root).unwrap();
+        let _cleanup = crate::test_support::TempDirGuard::new(root.clone());
+        for (size, target) in [(4096, 4096), (8192, 2048), (32768, 1000)] {
+            let path = root.join(size.to_string());
+            let conn = Connection::open(&path).unwrap();
+            conn.pragma_update(None, "page_size", size).unwrap();
+            conn.execute_batch("vacuum").unwrap();
+            drop(conn);
+            for _ in 0..2 {
+                let db = Db::open(&path).unwrap();
+                let c = db.0.lock().unwrap();
+                let setting = |key| {
+                    c.pragma_query_value(None, key, |row| row.get::<_, i64>(0))
+                        .unwrap()
+                };
+                assert_eq!(setting("wal_autocheckpoint"), target);
+                assert!(setting("synchronous") >= 2);
+            }
+        }
     }
 
     #[test]

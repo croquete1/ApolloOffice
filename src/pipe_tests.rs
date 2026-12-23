@@ -917,6 +917,31 @@ open(os.path.join(d, "finished"), "w").write("0")
     }
 
     #[test]
+    fn quota_counts_only_reserved_ready_fixes_and_all_approvals() {
+        let db = crate::db::Db::mem();
+        let c = db.0.lock().unwrap();
+        c.execute_batch(
+            "insert into rp(full,maxo,maxd) values('o/a',10,20);
+             insert into jobs(id,repo,num,kind,st) values
+             (1,'o/a',1,'fix','ready'),(2,'o/a',2,'review','ready'),
+             (3,'o/a',3,'review','approve'),(4,'o/a',4,'fix','approve'),
+             (5,'o/a',5,'fix','done'),(6,'o/b',6,'fix','ci'),
+             (7,'o/a',7,'review','ci'),(8,'o/a',8,'fix','submit');
+             insert into prs(repo,num,st,t0) values
+             ('o/a',9,'open',99),('o/a',10,'merged',100),('o/b',11,'open',101);",
+        ).unwrap();
+        for reserved in ["[]", "[2,5,6,7]"] {
+            assert_eq!(admission_quota_snapshot(&c, "o/a", reserved, 100).unwrap(), (10,20,4,1));
+        }
+        assert_eq!(admission_quota_snapshot(&c, "o/a", "[1,1,2]", 100).unwrap(), (10,20,5,1));
+        c.execute_batch("insert into prs(repo,num,st,t0) values
+            ('o/a',12,null,100),('o/a',13,'open',100),('o/a',14,'closed',99);").unwrap();
+        assert_eq!(admission_quota_snapshot(&c, "o/a", "[]", 100).unwrap(), (10,20,5,3));
+        c.execute_batch("update prs set st='closed' where num=13").unwrap();
+        assert_eq!(admission_quota_snapshot(&c, "o/a", "[]", 100).unwrap(), (10,20,4,3));
+    }
+
+    #[test]
     fn queue_quota_observations_are_per_repository_and_refresh_per_view() {
         let db=crate::db::Db::mem();
         db.run("insert into rp(full,ci,on_,maxo,maxd) values('o/a','true',0,1,0),('o/b','true',0,0,0),('o/invalid','true',0,-1,0)",pa![]);
@@ -3020,6 +3045,25 @@ open(os.path.join(d, "finished"), "w").write("0")
 
     #[cfg(unix)]
     #[test]
+    fn named_evidence_preserves_literal_order_and_limits() {
+        let names = ["-x='$(exit 3)'", "item.*", "missing"].map(String::from);
+        let script = named_evidence(&names);
+        let log = format!("item.*1\nitem.*2\nitem.*3\nitem.*4\nitem.*5{}\nitemZZ\n{}\n", "a".repeat(1500), names[0]);
+        let root = std::env::temp_dir().join(hex::encode(rand::random::<[u8; 16]>()));
+        std::fs::create_dir(&root).unwrap();
+        let _cleanup = TempDirGuard::new(root.clone());
+        let file = root.join("log");
+        std::fs::write(&file, log).unwrap();
+        let out = std::process::Command::new("/bin/bash")
+            .args(["-c", &script])
+            .env("ao_t_log", file)
+            .output().unwrap();
+        assert!(out.status.success());
+        assert_eq!(String::from_utf8(out.stdout).unwrap(), format!("\n[Named check evidence]\n{}\nitem.*2\nitem.*3\nitem.*4\nitem.*5{}\n\n[End named check evidence]\n", names[0], "a".repeat(993)));
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn canonical_ci_guards_reject_replacements_and_dirty_tracked_state() {
         let root = std::env::temp_dir().join(format!(
             "apollo-ci-objects-{}",
@@ -3053,13 +3097,32 @@ open(os.path.join(d, "finished"), "w").write("0")
         let tree = ok("git rev-parse HEAD^{tree}");
         let second = ok("printf second > tracked && git add tracked && git -c user.name=Fixture -c user.email=fixture@example.invalid commit -qm second && git rev-parse HEAD");
         let other_tree = ok("git rev-parse HEAD^{tree}");
+        ok(&format!("git update-ref refs/remotes/origin/main {first}"));
+        let gate = gate_snapshot_script("main");
+        assert_eq!(ok(&gate), format!("{first}\n{second}\n{other_tree}"));
+        assert!(!run(&gate_snapshot_script("missing")).status.success());
+        assert_eq!(ok(&gate_history_script(&first, &second, 42)), "");
+        assert!(!run(&gate_history_script(&"0".repeat(40), &second, 42)).status.success());
+        let next = ok("git -c user.name=Fixture -c user.email=fixture@example.invalid commit-tree HEAD^{tree} -p HEAD -m 'close #42'");
+        assert!(ok(&gate_history_script(&second, &next, 42)).ends_with("close #42"));
+        assert_eq!(ok(&gate_history_script(&second, &next, 4)), "");
+        let precheck = rewrite_preconditions(false);
+        assert!(run(&precheck).status.success());
+        std::fs::write(root.join("extra"), "untracked").unwrap();
+        for partial in [true, false] {
+            assert!(!run(&rewrite_preconditions(partial)).status.success());
+        }
+        std::fs::remove_file(root.join("extra")).unwrap();
         ok(&format!("git checkout -q --detach {first}"));
+        let publication = ok(&publication_snapshot_script());
+        assert_eq!(publication_snapshot(&publication).unwrap(), (first.clone(), tree.clone(), "first".into()));
         let snapshot = ci_snapshot_script();
         assert_eq!(parse_ci_snapshot(&ok(&snapshot)).unwrap(), (first.clone(), tree.clone()));
         let ci = |command: &str| {
             run(&format!("{}{}", crate::sh::PRE, ci_run_script(root.to_str().unwrap(), command, "fixture")))
         };
         ok(&format!("git replace {first} {second}"));
+        assert!(!run(&gate).status.success());
         assert_eq!(ok("git rev-parse HEAD"), first);
         assert_eq!(ok("git rev-parse HEAD^{tree}"), other_tree);
         assert_eq!(ok(&format!("{}git rev-parse HEAD^{{tree}}", crate::sh::PRE)), tree);
@@ -3086,6 +3149,33 @@ open(os.path.join(d, "finished"), "w").write("0")
         let output = String::from_utf8(valid.stdout).unwrap();
         assert!(output.contains("CI_STARTED"));
         assert_eq!(ci_run_result(0, output, "fixture").0, 0);
+    }
+
+    #[test]
+    fn worker_observations_require_complete_identity_and_framing() {
+        let id = "a".repeat(40);
+        let status = format!("{id}\nR  new file\0old file\0");
+        assert_eq!(parse_worktree(&status).unwrap().1, ["new file", "old file"]);
+        assert!(parse_worktree(status.trim_end_matches('\0')).is_err());
+        assert!(parse_worktree("bad\n").is_err());
+        let message = format!("{id}\n{id}\nsubject\n\nbody\n");
+        assert_eq!(publication_snapshot(&message).unwrap().2, "subject\n\nbody");
+        for bad in [format!("{id}\n{id}"), format!("bad\n{id}\nm"), format!("{id}\nbad\nm")] {
+            assert!(publication_snapshot(&bad).is_err());
+        }
+        let reply = format!("endtopic\nclean\n{id}\n{id}\n{id} {id}\nsubject\n\nbody\nend");
+        let read = |s: &str| parse_rewrite(observation_body(s, "end")?, "topic");
+        assert!(read(&reply[3..]).is_err());
+        assert!(read(reply.trim_end_matches("end")).is_err());
+        assert!(read(&reply.replace("body","\u{fffd}")).is_err());
+        let o = read(&reply).unwrap();
+        assert!(o.clean);
+        assert_eq!(o.message, "subject\n\nbody");
+        assert_eq!(o.parents, format!("{id} {id}"));
+        assert!(!read(&reply.replace("clean","dirty")).unwrap().clean);
+        for bad in [reply.replace("topic","other"), reply.replace("clean",""), reply.replace(&id,"bad"), reply.replace("end","")] {
+            assert!(read(&bad).is_err());
+        }
     }
 
     #[test]
@@ -3506,6 +3596,44 @@ open(os.path.join(d, "finished"), "w").write("0")
         assert!(a.db.schedule_eligible(id, "o/r", at + 5_000).is_err());
     }
 
+    #[test]
+    fn lane_wake_credit_is_bounded_and_never_waives_a_busy_lane_delay() {
+        use std::time::Duration;
+        assert_eq!(lane_wake_delay_ms(None), 1_000);
+        for (elapsed, remaining) in [(0, 1000), (1, 999), (990, 10), (999, 1), (1000, 0), (5000, 0)] {
+            assert_eq!(lane_wake_delay_ms(Some(Duration::from_millis(elapsed))), remaining);
+        }
+        assert_eq!(lane_wake_delay_ms(Some(Duration::MAX)), 0);
+    }
+
+    #[tokio::test]
+    async fn lane_approval_interrupts_an_already_coalescing_scan() {
+        let approval = tokio::sync::Notify::new();
+        let wait = wait_for_idle_lane(approval.notified(), std::future::ready(()), 20_000);
+        tokio::pin!(wait);
+        assert!(futures::poll!(&mut wait).is_pending());
+        approval.notify_waiters();
+        assert!(futures::poll!(&mut wait).is_ready());
+    }
+
+    #[tokio::test]
+    async fn lane_event_after_idle_can_run_on_the_first_poll() {
+        use std::time::{Duration, Instant};
+        let signal = tokio::sync::Notify::new();
+        let wake = signal.notified();
+        tokio::pin!(wake);
+        wake.as_mut().enable();
+        signal.notify_waiters();
+        let parked = Instant::now().checked_sub(Duration::from_secs(2)).unwrap();
+        let wait = wait_for_lane_event(wake, 20_000, Some(parked));
+        tokio::pin!(wait);
+        tokio::select! {
+            biased;
+            notified = &mut wait => assert!(notified),
+            _ = std::future::ready(()) => panic!("idle worker slept again after notification"),
+        }
+    }
+
     #[tokio::test]
     async fn lane_event_registered_before_wait_is_not_lost() {
         let signal = tokio::sync::Notify::new();
@@ -3516,12 +3644,12 @@ open(os.path.join(d, "finished"), "w").write("0")
         assert!(
             tokio::time::timeout(
                 std::time::Duration::from_secs(3),
-                wait_for_lane_event(wake, 20_000),
+                wait_for_lane_event(wake, 20_000, None),
             )
             .await
             .unwrap()
         );
-        assert!(!wait_for_lane_event(signal.notified(), 1).await);
+        assert!(!wait_for_lane_event(signal.notified(), 1, None).await);
     }
 
     #[tokio::test]
@@ -6475,13 +6603,17 @@ if args == ["api","user"]:
 elif args == ["api","repos/o/r"]:
     print(json.dumps({"full_name":"o/r","id":12,"permissions":{"push":False}}))
 elif args == ["api","repos/worker/r"]:
-    if stage == "absent":
+    if stage in ("absent","create","create_wrong","delayed"):
         print("gh: Not Found (HTTP 404)",file=sys.stderr)
         sys.exit(1)
     print(json.dumps({"full_name":"worker/r","fork":True,"owner":{"id":9},
           "parent":{"id":12 if stage=="healthy" else 99,"full_name":"o/r"},
           "permissions":{"push":True},"archived":False,"disabled":False}))
 elif args[:4] == ["api","-X","POST","repos/o/r/forks"]:
+    if stage in ("create","create_wrong","delayed"):
+        Path(os.environ["APOLLO_FORK_STAGE"]).write_text({"create":"healthy","create_wrong":"wrong","delayed":"absent"}[stage])
+        print(json.dumps({"full_name":"worker/r"}))
+        sys.exit(0)
     print("connection lost",file=sys.stderr)
     sys.exit(1)
 else:
@@ -6511,6 +6643,26 @@ else:
         let calls = std::fs::read_to_string(&marker).unwrap();
         assert_eq!(calls.lines().filter(|line| line.starts_with("api -X POST")).count(),1);
         assert_eq!(job.d["ap"],true);
+        for (number, stage) in [(2,"create"),(3,"create_wrong"),(4,"delayed")] {
+            std::fs::write(&stage_file,stage).unwrap();
+            std::fs::write(&marker,"").unwrap();
+            let id = a.db.jnew("o/r",number,"fix","fixture","","submit","",json!({"ap":true}),None,0.0);
+            let mut job = a.db.jg(id).unwrap();
+            let result = fix_publication_destination(&a,&mut job,true).await;
+            if stage == "create" {
+                assert_eq!(result.unwrap(),"worker/r");
+            } else {
+                assert!(matches!(result,Err(X::Defer(_))));
+                assert_eq!(a.db.jg(id).unwrap().d["fork_intent"]["target"],"worker/r");
+                std::fs::write(&stage_file,"healthy").unwrap();
+                assert_eq!(fix_publication_destination(&a,&mut job,true).await.unwrap(),"worker/r");
+            }
+            let calls = std::fs::read_to_string(&marker).unwrap();
+            assert_eq!(calls.lines().filter(|line| line.starts_with("api -X POST")).count(),1);
+            let post = calls.lines().position(|line| line.starts_with("api -X POST")).unwrap();
+            assert_eq!(calls.lines().skip(post+1).take(3).collect::<Vec<_>>(),
+                ["api user","api repos/o/r","api repos/worker/r"]);
+        }
         std::fs::remove_dir_all(directory).unwrap();
     }
 
@@ -7031,7 +7183,12 @@ else:
         let reference = "refs/ao/push/1";
         let source_ref = "refs/heads/candidate";
         assert_eq!(mirror_bundle_ref(&a, repo, reference).await.unwrap(), None);
+        assert!(!mirror_has_commit(&a, repo, &first).await);
+        assert!(!mirror_has_commit(&a, repo, "HEAD").await);
         assert!(mirror_bundle_fetch(&a, repo, file, source_ref, &second).await);
+        assert!(mirror_has_commit(&a, repo, &first).await);
+        let tree = lok(&a, repo, &["rev-parse", &format!("{first}^{{tree}}")], false, 60).await.unwrap();
+        assert!(!mirror_has_commit(&a, repo, &tree).await);
         assert!(!mir(&a, repo).join("FETCH_HEAD").exists());
         assert_eq!(mirror_bundle_ref(&a, repo, reference).await.unwrap(), None);
         mirror_bundle_cas(&a, repo, reference, &first, None).await.unwrap();
@@ -8215,6 +8372,22 @@ print(json.dumps({"type":"turn.completed","usage":{"input_tokens":10,"output_tok
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn worker_observations_do_not_run_after_failed_cd() {
+        let (a, id, root, repo) = staged_fixture();
+        let _cleanup = crate::test_support::TempDirGuard::new(root.clone());
+        let job = a.db.jg(id).unwrap();
+        let marker = root.join("invoked");
+        let probe = format!("touch {} && printf observed", q(marker.to_str().unwrap()));
+        std::fs::rename(&repo, root.join("parked")).unwrap();
+        assert!(git_observation(&a, &job, &probe).await.is_err());
+        assert!(!marker.exists());
+        std::fs::rename(root.join("parked"), &repo).unwrap();
+        assert_eq!(git_observation(&a, &job, &probe).await.unwrap(), "observed");
+        assert!(marker.exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn local_publication_rewrite_recovers_partial_reset_and_ignored_receipt() {
         let (a,id,root,repo)=staged_fixture();
         let _cleanup=crate::test_support::TempDirGuard::new(root.clone());
@@ -8240,17 +8413,20 @@ print(json.dumps({"type":"turn.completed","usage":{"input_tokens":10,"output_tok
         assert_eq!(git(&["rev-parse","HEAD"]),source);
         assert!(job.d.get("local_rewrite_intent").is_none());
         a.db.0.lock().unwrap().execute_batch("drop trigger fault").unwrap();
-        start_local_rewrite(&a,&mut job,"Fix addition",&[]).await.unwrap();
+        let initial=start_local_rewrite(&a,&mut job,"Fix addition",&[]).await.unwrap();
         git(&["reset","--soft",&base]);
+        // The freshly captured source cannot authorize a checkout changed after the intent.
+        assert!(matches!(reconcile_local_rewrite(&a,&mut job,Some(initial)).await,Err(X::Defer(_))));
+        assert_eq!(git(&["rev-parse","HEAD"]),base);
         recover(&a).unwrap();
         let mut job=a.db.jg(id).unwrap();
         assert_eq!(job.st,"submit");
         std::fs::write(repo.join("untracked"),"do not erase").unwrap();
-        assert!(matches!(reconcile_local_rewrite(&a,&mut job).await,Err(X::Defer(_))));
+        assert!(matches!(reconcile_local_rewrite(&a,&mut job,None).await,Err(X::Defer(_))));
         assert_eq!(git(&["rev-parse","HEAD"]),base);
         std::fs::remove_file(repo.join("untracked")).unwrap();
         a.db.0.lock().unwrap().execute_batch("create trigger fault before update on jobs when json_extract(new.d,'$.sq')=1 begin select raise(ignore); end").unwrap();
-        assert!(matches!(reconcile_local_rewrite(&a,&mut job).await,Err(X::Defer(_))));
+        assert!(matches!(reconcile_local_rewrite(&a,&mut job,None).await,Err(X::Defer(_))));
         let candidate=git(&["rev-parse","HEAD"]);
         assert_ne!(candidate,base);
         assert_eq!(git(&["rev-parse","HEAD^{tree}"]),tree);
@@ -8259,7 +8435,9 @@ print(json.dumps({"type":"turn.completed","usage":{"input_tokens":10,"output_tok
         a.db.0.lock().unwrap().execute_batch("drop trigger fault").unwrap();
         recover(&a).unwrap();
         let mut job=a.db.jg(id).unwrap();
-        reconcile_local_rewrite(&a,&mut job).await.unwrap();
+        let confirmed = reconcile_local_rewrite(&a,&mut job,None).await.unwrap();
+        assert_eq!(confirmed.head,candidate);
+        assert_eq!(confirmed.tree,tree);
         assert_eq!(git(&["rev-parse","HEAD"]),candidate);
         assert_eq!(job.d["sq"],true);
         assert_eq!(job.d["publish_tree"],tree);

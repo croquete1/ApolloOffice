@@ -4234,6 +4234,10 @@ async fn api(a: &Ax, m: &Method, p: &str, q: &str, b: Value) -> Response<Body> {
                     if owner_job_transition(&a.db, id, approve, assigned, &b).is_err() {
                         return er(StatusCode::CONFLICT, "job transition was not saved");
                     }
+                    if approve {
+                        // Only a committed owner decision may interrupt lane coalescing.
+                        a.approval_wake.notify_waiters();
+                    }
                     a.sw.notify_one();
                 }
                 "requeue" => match crate::drop_recovery::retry_manual(a, id).await {

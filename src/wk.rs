@@ -555,6 +555,9 @@ fn admit_scout_issue(a: &Ax, request: ScoutAdmission<'_>) -> rusqlite::Result<Op
         return Err(rusqlite::Error::InvalidQuery);
     }
     tx.commit()?;
+    if state == "vet" {
+        a.vet_wake.notify_waiters();
+    }
     crate::app::chg();
     Ok(Some(id))
 }
@@ -2684,6 +2687,11 @@ pub(crate) fn admit_vet(a: &Ax, id: i64) -> bool {
 async fn vetl(a: Ax) {
     loop {
         a.held("vet").await;
+        // Subscribe before taking the snapshot so an admission racing
+        // an empty scan cannot be missed. Never shorten error backoff.
+        let wake = a.vet_wake.notified();
+        tokio::pin!(wake);
+        wake.as_mut().enable();
         let mut n = None;
         let mut fu = std::collections::HashMap::new();
         let candidates = match read_vet_scheduler_candidates(&a.db) {
@@ -2747,7 +2755,14 @@ async fn vetl(a: Ax) {
                     if candidate_read_error { "err" } else { "" },
                 );
             }
-            sl(30_000).await;
+            if candidate_read_error {
+                sl(30_000).await;
+            } else {
+                tokio::select! {
+                    _ = sl(30_000) => {},
+                    _ = wake => {},
+                }
+            }
             continue;
         };
         // Retain the pre-dispatch observation through provider I/O.
@@ -4733,6 +4748,9 @@ mod t {
                 },
             )
         };
+        use futures::FutureExt;
+        let mut wake = Box::pin(a.vet_wake.notified());
+        wake.as_mut().enable();
         record_scout_skip(&a, "o/r", 10, &issue, "Permanent verdict", true).unwrap();
         assert_eq!(admit(10, 1).unwrap(), None);
         record_scout_skip(&a, "o/r", 10, &issue, SCOUT_RELATED_PR, true).unwrap();
@@ -4754,7 +4772,9 @@ mod t {
             .unwrap()
             .execute_batch("drop trigger corrupt_admission")
             .unwrap();
+        assert!(wake.as_mut().now_or_never().is_none());
         assert!(admit(10, 1).unwrap().is_some());
+        assert!(wake.as_mut().now_or_never().is_some());
         assert_eq!(a.db.n("select count(*) from seen", pa![]), 0);
         assert_eq!(admit(10, 2).unwrap(), None);
         a.db.run("update jobs set st='drop'", pa![]);

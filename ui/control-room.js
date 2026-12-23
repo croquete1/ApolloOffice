@@ -363,20 +363,31 @@
       '<span class="ao-project-chip" title="' + escapeHTML(job.repo) + '"><i aria-hidden="true"></i>' + escapeHTML(projectName(job.repo)) + '</span>' +
       bar + '</button>';
   };
-  // Map a PR to a real status badge, cross-referencing the live job stage.
-  const prBadge = (s, p) => {
+  const indexPRStages = (jobs) => {
+    const stages = new Map();
+    for (const job of jobs) {
+      // For fixes, num identifies the issue. Only PR jobs can fall back to num.
+      const number = job.pr ?? (["review", "rebase", "mergecheck"].includes(job.kind) ? job.num : null);
+      if (number == null) continue;
+      if (!stages.has(job.repo)) stages.set(job.repo, new Map());
+      const repo = stages.get(job.repo);
+      const key = String(number);
+      if (!repo.has(key) || job.st === "review") repo.set(key, job.st);
+    }
+    return stages;
+  };
+  const prBadge = (stage, p) => {
     if (p.st === "merged") return {t: "Integrado", tone: "ao-badge-ok"};
     if (p.st === "closed") return {t: "Fechado", tone: ""};
-    const job = safeArray(s.q).find((j) => j.repo === p.repo && String(j.num) === String(p.num));
-    if (job) {
-      if (job.st === "review") return {t: "Em revisão", tone: "ao-badge-review"};
-      if (job.st === "ci") return {t: "Testes", tone: "ao-badge-wait"};
-      if (["approve", "gate", "submit"].includes(job.st)) return {t: "Pronto", tone: "ao-badge-ok"};
+    if (stage) {
+      if (stage === "review") return {t: "Em revisão", tone: "ao-badge-review"};
+      if (stage === "ci") return {t: "Testes", tone: "ao-badge-wait"};
+      if (["approve", "gate", "submit"].includes(stage)) return {t: "Pronto", tone: "ao-badge-ok"};
     }
     return {t: "Aberto", tone: "ao-badge-open"};
   };
-  const pullRowHTML = (s, p) => {
-    const badge = prBadge(s, p);
+  const pullRowHTML = (stage, p) => {
+    const badge = prBadge(stage, p);
     const commentValue = p.comments_count ?? p.comment_count ?? p.comments;
     const commentCount = Array.isArray(commentValue) ? commentValue.length : Number(commentValue);
     const comments = commentValue != null && Number.isFinite(commentCount)
@@ -401,7 +412,9 @@
     const q = filtered(s.q).filter(matchesTask), prs = filtered(s.pr);
     const totals = countTotals(s);
     const openPRs = prs.filter((x) => x.st === "open");
-    const reviewPRs = openPRs.filter((p) => safeArray(s.q).some((j) => j.repo === p.repo && String(j.num) === String(p.num) && j.st === "review"));
+    const stages = indexPRStages(safeArray(s.q));
+    const stageFor = (p) => stages.get(p.repo)?.get(String(p.num));
+    const reviewPRs = openPRs.filter((p) => stageFor(p) === "review");
     byId("aoMetricQueue").textContent = formatNum(totals.active);
     const qbar = byId("aoMetricQueueBar");
     qbar.hidden = totals.active <= 0;
@@ -419,7 +432,7 @@
     const activeTasks = q.filter((job) => activeStages.includes(job.st));
     const approvals = q.filter((job) => job.st === "approve");
     const otherOpenTasks = q.filter((job) => !activeStages.includes(job.st) && !["approve", "done", "drop"].includes(job.st));
-    const signature = JSON.stringify([selectedRepo, taskFilterText, q, prs, safeArray(s.ev).slice(0, 8), s.pr_steward]);
+    const signature = JSON.stringify([selectedRepo, taskFilterText, q, prs, prs.map(stageFor), safeArray(s.ev).slice(0, 8), s.pr_steward]);
     if (signature === lastListSignature) return;
     lastListSignature = signature;
     // A backend update should not unexpectedly reset keyboard navigation.
@@ -441,7 +454,7 @@
       approvals.map((j) => rowHTML(j.title, j.repo + (j.num ? " · #" + j.num : ""), "Aprovação pendente", "data-job", j.id, {extraClass: "is-approval", badgeTone: "ao-badge-wait"}))
     );
     const allTasksHTML = allTaskRows.join("") || '<p class="ao-empty">Sem tarefas ou decisões pendentes.</p>';
-    const allPRsHTML = prs.map((p) => pullRowHTML(s, p)).join("") || '<p class="ao-empty">Sem pull requests registados.</p>';
+    const allPRsHTML = prs.map((p) => pullRowHTML(stageFor(p), p)).join("") || '<p class="ao-empty">Sem pull requests registados.</p>';
     const allEventsHTML = events.map(eventRowHTML).join("") || '<p class="ao-empty">Sem atividade recente.</p>';
     listDialogData = {tasks: allTasksHTML, prs: allPRsHTML, activity: allEventsHTML};
     const previewTasks = taskFilterText ? activeTasks.concat(otherOpenTasks, approvals) : activeTasks;
@@ -450,7 +463,7 @@
         : rowHTML(job.title, job.repo + (job.num ? " · #" + job.num : ""), stageLabels[job.st] || (job.st === "approve" ? "Aprovação pendente" : job.st), "data-job", job.id)
     ).join("") ||
       '<p class="ao-empty">Sem tarefas em aberto.</p>';
-    byId("aoPRList").innerHTML = openPRs.slice(0, 3).map((p) => pullRowHTML(s, p)).join("") ||
+    byId("aoPRList").innerHTML = openPRs.slice(0, 3).map((p) => pullRowHTML(stageFor(p), p)).join("") ||
       '<p class="ao-empty">Sem pull requests registados.</p>';
     byId("aoEventList").innerHTML = events.slice(0, 8).map(eventRowHTML).join("") ||
       '<p class="ao-empty">Sem atividade recente.</p>';
@@ -766,21 +779,27 @@
    * @param {object} s Server state with hosts, telemetry and connectivity.
    */
   const renderMachines = (s) => {
-    const signature = JSON.stringify([s.hs, s.hst, s.o?.net, app.classList.contains("ao-data-stale"), Math.floor(Date.now() / 60000)]);
+    const hosts = safeArray(s.hs).slice(0, 4), live = s.hst || {};
+    const now = Date.now();
+    const isRecent = (info) => {
+      const age = now - Number(info?.t || 0);
+      return age >= 0 && age < 120_000;
+    };
+    const stale = app.classList.contains("ao-data-stale");
+    const signature = JSON.stringify([stale, hosts.map(({id, on_}) =>
+      [id, on_, live[id], s.o?.net?.[id], isRecent(live[id])])]);
     if (signature === lastMachineSignature) return;
     lastMachineSignature = signature;
-    const hosts = safeArray(s.hs), live = s.hst || {};
     const machineList = byId("aoMachines");
     if (!hosts.length) {
       machineList.innerHTML = '<p class="ao-empty">Ainda não existem máquinas configuradas.</p>';
       return;
     }
-    machineList.innerHTML = hosts.slice(0, 4).map((host) => {
+    machineList.innerHTML = hosts.map((host) => {
       const info = live[host.id] || {};
       const enabled = !!host.on_;
       const unavailable = enabled && s.o?.net?.[host.id] === false;
-      const age = Date.now() - Number(info.t || 0);
-      const recent = enabled && !unavailable && !app.classList.contains("ao-data-stale") && age >= 0 && age < 120_000;
+      const recent = enabled && !unavailable && !stale && isRecent(info);
       const status = !enabled ? "Desativada" : unavailable ? "Indisponível" : recent ? "Dados recentes" : "Por confirmar";
       const pieces = [];
       if (Number.isFinite(Number(info.cpu)) && Number(info.cpu) > 0) pieces.push(info.cpu + " núcleos");
