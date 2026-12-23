@@ -1324,3 +1324,55 @@ A diferença média de −1,5% está dentro da variação observada. O máximo d
 **Índices separados.** Oito rondas de 15 s, na ordem A, PR, custo, B, B, custo, PR, A, sem observação do cabeçalho. Mais 31 820 transações verificadas. Médias por segundo de 263,8 sem índices adicionais, 274,25 só com prs_repo_time, 275,05 só com cost_job_metrics e 247,35 com ambos (−6,2%). B variou de 216,4 a 278,3/s e teve um commit de 1,85 s. Nenhum índice isolado explica consistentemente a perda. Manter a análise de latência de escrita aberta antes de integrar. Os resultados das três séries não medem concorrência entre vários escritores.
 
 **Recuperação.** cargo test --locked em Windows com os faults habituais de tests/e2e.rs passou. Antes e depois, o ciclo público levou 92,8 e 94,5 s e o privado 120,9 e 127,0 s. Uma execução por versão, sem ganho demonstrado neste cenário. As esperas de 30/60 s após perda de respostas continuaram ativas. Em Linux isolado, passaram os testes dirigidos de sonda concorrente e de confirmação de fork (incluindo origem incorreta e disponibilidade tardia).
+
+### Escritas e observações Git na submissão
+
+P4.11, #687, e16a9e1 → ef3c718. O [CI anterior](https://github.com/croquete1/ApolloOffice/actions/runs/51199543954) passou em Windows e Ubuntu. As medições seguintes substituem as anteriores para esta revisão. Não demonstram capacidade de produção nem encerram o critério.
+
+**Escritas.** Retirados os índices largos da #687 apenas se a definição corresponde à criada pelo projeto. A contagem diária soma PRs abertas e restantes, incluindo estados nulos, na mesma instrução. Uma PR aberta já usa o índice do Hunter. Verificados o limite temporal, transição para fechada e preservação de índices personalizados. Dois binários release sobre uma base temporária passaram atualização, reabertura, regresso à versão anterior e nova atualização com integrity_check e linhas de custos e PRs intactas. A versão anterior recria os seus índices. A migração precisa de espaço durante a transação e não compacta a base.
+
+Em Windows, Python SQLite 3.50.4, executar `py -3 quality/benchmark_writes.py ANTES DEPOIS --seconds 20`, depois inverter os binários com 25 s por janela. Cada série alterna ABBA sobre cópias com 30 mil jobs históricos, 30 mil recibos, 100 jobs em espera e 32 repositórios. Um escritor, WAL, synchronous FULL, checkpoint automático a 1000 páginas. Cada transação sintética insere e avança o job, reserva e liquida o recibo e cria uma PR aberta. A ligação Python mede o esquema, não usa a cache da aplicação e não reproduz as transações separadas do fornecedor. Verificações após reabrir incluem quick_check e correspondência dos jobs com PRs e custos.
+
+Para contar páginas sem reutilização do WAL, `--frames 1500` desativa o checkpoint automático apenas no ensaio de contagem, com checkpoint explícito no fim. 35 964 → 31 987 páginas de 4096 bytes (−11,1%). Num diagnóstico separado com cópias da mesma base e índices reconstruídos, 32 141 sem os índices da PR, 35 817 com ambos e 32 121 com a solução atual. Não inferir débito a partir do volume do WAL.
+
+**Execução e submissão.** As fases RED e GREEN leem HEAD e caminhos com separadores NUL na mesma sessão supervisionada, novamente após executar o teste. A reescrita local lê branch, estado, commit, árvore, pais e mensagem numa sessão em cada checkpoint. Os marcadores inicial e final permitem rejeitar cortes do transporte. A descodificação ambígua obriga a reconciliar a checkout. Permanecem as verificações de identidade, testes, aprovação, reservas, checkpoints e recuperação. Não há garantia de imutabilidade entre observações.
+
+**Leituras.** Alvo de cache SQLite de 16 MiB por ligação aberta por Db::open, alocado a pedido, sem persistir alterações ao ficheiro nem guardar resultados de autorização. A aplicação partilha a ligação. O pico de memória residente inclui as outras alocações do processo. O custo adicional pode não compensar em instalações pequenas.
+
+**Validação.** Rust 1.100.1, rustfmt preflight, fmt, Clippy com warnings como erros, build release locked. Em Windows passaram 880 testes unitários e 7 de integração. A única fixture ignorada é invocada pelo teste pai de crash. Em Linux isolado passaram 39 testes Rust dirigidos, incluindo as fases RED/GREEN e recuperação de reescrita após reset parcial. Node 164, Python Linux 437 + 71. A primeira exportação para Linux herdou CRLF e falhou em scripts de shell. Repetidos os testes sobre os bytes LF do Git, sem mudar os testes. O audit estrito acusa chrono 0.4.45 sem versão corrigida, RUSTSEC-2026-0543. Passou com a exceção já configurada no CI. Sem alteração de dependências ou gates.
+
+Nos testes E2E habituais com falhas injetadas, 122,46 s privado e 95,08 s público, contra 127,0 e 94,5 s na medição anterior. Uma amostra de cada. As pausas de recuperação perante resultados incertos continuam em vigor.
+
+**Limites de comparação.** Uma série HTTP ABBA de 31 pedidos por rota e janela coincidiu com compilação e testes. Medianas por janela, em ms, por ordem de execução A, B, B, A. Fila 7,56 / 8,41 / 8,55 / 6,16. Estado 87,30 / 199,54 / 64,37 / 75,82. Custos 388,20 / 345,13 / 361,05 / 294,14. Picos de memória residente do processo de 27,1–27,5 MiB antes e 40,5–40,9 MiB depois. A variação dentro da mesma versão impede extrapolar ganhos a partir desta série.
+
+**Perfil do ciclo release.** Mesma variante local da secção anterior, tempos normais, Git e CI reais da fixture, respostas GitHub e fornecedores simuladas e aprovação programática. Verificada a correção na branch publicada e uma única PR por cenário. O primeiro par coincidiu com testes de integração e parte do segundo com o fim desses testes. Não é uma comparação isolada entre máquinas.
+
+| Etapa em segundos | e16a9e1, duas amostras | ef3c718, duas amostras |
+|---|---|---|
+| Privado até aprovação após registo | 18,97 / 16,46 | 19,01 / 18,52 |
+| Privado, submissão | 11,29 / 10,27 | 9,26 / 8,23 |
+| Privado, ciclo completo | 31,90 / 28,05 | 29,77 / 28,38 |
+| Público até aprovação após registo | 14,89 / 15,86 | 17,50 / 14,92 |
+| Público, submissão | 10,75 / 11,32 | 11,29 / 9,77 |
+| Público, ciclo completo | 27,04 / 28,63 | 30,43 / 26,11 |
+
+No registo de fases final, medidos 1,02–1,03 s entre ready e reserva pelo worker, 3,11–5,07 s entre reserva e repro, 3,24–4,03 s em fix e 6,22–8,20 s em submit depois do último gate. O tempo até aprovação não melhorou de forma consistente. A variante não mede o ganho específico da rota opcional RED/GREEN por fases. Em versões intermédias houve um ciclo público de 40,66 s com compilação concorrente, dos quais 13,36 s em fix. Próximos alvos para instrumentação são os subprocessos da preparação e da publicação, mantendo as consultas de autorização e os limites de retry.
+
+**Resultados de escrita.** O primeiro par de binários já tinha o esquema final. A segunda série usou os binários finais e começou pela versão nova. O teste utiliza ligações Python idênticas depois de cada binário criar o esquema.
+
+| Ordem e duração | e16a9e1, jobs/s | Novo, jobs/s | P95 antigo por janela, ms | P95 novo por janela, ms |
+|---|---|---|---|---|
+| ABBA, 4 × 20 s | 239,91 / 260,64 | 228,52 / 239,04 | 7,21 / 6,27 | 11,60 / 11,90 |
+| BAAB, 4 × 25 s | 209,07 / 254,39 | 286,45 / 273,91 | 13,13 / 6,09 | 5,06 / 5,75 |
+
+Em 90 s por esquema, 21 601 → 23 362 transações verificadas, cerca de 240 → 260/s (+8,2%). A primeira série perdeu 6,6%, a segunda ganhou 20,9%. A redução do WAL foi reproduzida, a melhoria de débito e de latência de cauda não foi uniforme. Repetir com vários escritores e armazenamento representativo antes de assumir uma meta de produção.
+
+**Repetição sem compilação ou testes em paralelo.** Dois daemons release em loopback com a mesma fixture de 30 mil jobs históricos e 100 em espera. Pedidos sequenciais alternando AB/BA por par, 32 amostras por versão e rota, medianas e p95 de HTTP em ms. Mesmos hashes normalizados da fila e custos da referência, totais e bloqueios da fila coerentes no estado e ledger inalterado após o ensaio.
+
+| Rota | P50 anterior | P50 novo | P95 anterior | P95 novo |
+|---|---:|---:|---:|---:|
+| /api/queue | 15,49 | 15,45 | 30,11 | 30,49 |
+| /api/state | 75,48 | 66,93 | 119,46 | 82,65 |
+| /api/cost | 264,97 | 241,75 | 319,82 | 287,93 |
+
+Em Chromium headless, nova versão primeiro, mediana de 11 leituras de estado com aplicação e layout forçado. A 1440 px, clássico 73,7 → 64,2 ms, moderno 72,9 → 66,5. A 390 px, clássico 72,6 → 60,7 ms, moderno 73,0 → 61,3. Receção WebSocket confirmada em todas as vistas. Não mede pintura nem todo o tempo de interação. O ganho de 13,1× da fila registado anteriormente tem outra referência e não se soma aos resultados deste ensaio.
