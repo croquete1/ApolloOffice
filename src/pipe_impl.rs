@@ -10956,15 +10956,27 @@ fn lane_poll_delay(a: &Ax, scan_started: i64, at: i64) -> u64 {
     }
 }
 
+const LANE_COALESCE_MS: u64 = 1_000;
+
+fn lane_wake_delay_ms(idle: Option<std::time::Duration>) -> u64 {
+    // Credit only time spent parked after an empty pick. An event that
+    // arrived during selection still gets the full coalescing interval.
+    let credit = idle.unwrap_or_default().as_millis().min(u128::from(LANE_COALESCE_MS));
+    LANE_COALESCE_MS - credit as u64
+}
+
 async fn wait_for_lane_event(
     wake: impl std::future::Future<Output = ()>,
     fallback_ms: u64,
+    idle_since: Option<std::time::Instant>,
 ) -> bool {
     tokio::select! {
         _ = sl(fallback_ms) => false,
         _ = wake => {
-            // Coalesce bursts; never spin on repeated queue notifications.
-            sl(1_000).await;
+            let delay = lane_wake_delay_ms(idle_since.map(|start| start.elapsed()));
+            if delay > 0 {
+                sl(delay).await;
+            }
             true
         }
     }
@@ -11019,7 +11031,7 @@ async fn lane(a: Ax, h: String, k: i64) {
         tokio::pin!(wake);
         wake.as_mut().enable();
         if !a.net(&h) {
-            wait_for_lane_event(wake, 60_000).await;
+            wait_for_lane_event(wake, 60_000, None).await;
             continue;
         }
         // Capacity reservation: when a host has two or more lanes, the top lane
@@ -11027,7 +11039,7 @@ async fn lane(a: Ax, h: String, k: i64) {
         // never starved by continuous hunting.
         let effective = crate::resources::host_capacity(&a,&h,x.ln).0;
         if effective == 0 || k > effective {
-            wait_for_lane_event(wake, 20_000).await;
+            wait_for_lane_event(wake, 20_000, None).await;
             continue;
         }
         let reserve_for_fixes = effective >= 2 && k == effective;
@@ -11040,7 +11052,8 @@ async fn lane(a: Ax, h: String, k: i64) {
         let Some((id, r)) = pick(&a, &h, !reserve_for_fixes).await else {
             // A retry can become due during pick's remote reads. Keep that
             // deadline in the idle calculation instead of sleeping 20s.
-            wait_for_lane_event(wake, lane_poll_delay(&a, scan_started, now())).await;
+            let delay = lane_poll_delay(&a, scan_started, now());
+            wait_for_lane_event(wake, delay, Some(std::time::Instant::now())).await;
             continue;
         };
         run_lane_job(&a, id, &h, &r, &key).await;
@@ -11380,7 +11393,7 @@ pub async fn lanes(a: Ax) {
         }
         // Cancellation/host/queue changes can request an earlier pass; the
         // periodic fallback still settles jobs when notifications are lost.
-        wait_for_lane_event(wake, 30_000).await;
+        wait_for_lane_event(wake, 30_000, None).await;
     }
 }
 

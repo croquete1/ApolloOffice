@@ -3567,6 +3567,34 @@ open(os.path.join(d, "finished"), "w").write("0")
         assert!(a.db.schedule_eligible(id, "o/r", at + 5_000).is_err());
     }
 
+    #[test]
+    fn lane_wake_credit_is_bounded_and_never_waives_a_busy_lane_delay() {
+        use std::time::Duration;
+        assert_eq!(lane_wake_delay_ms(None), 1_000);
+        for (elapsed, remaining) in [(0, 1000), (1, 999), (990, 10), (999, 1), (1000, 0), (5000, 0)] {
+            assert_eq!(lane_wake_delay_ms(Some(Duration::from_millis(elapsed))), remaining);
+        }
+        assert_eq!(lane_wake_delay_ms(Some(Duration::MAX)), 0);
+    }
+
+    #[tokio::test]
+    async fn lane_event_after_idle_can_run_on_the_first_poll() {
+        use std::time::{Duration, Instant};
+        let signal = tokio::sync::Notify::new();
+        let wake = signal.notified();
+        tokio::pin!(wake);
+        wake.as_mut().enable();
+        signal.notify_waiters();
+        let parked = Instant::now().checked_sub(Duration::from_secs(2)).unwrap();
+        let wait = wait_for_lane_event(wake, 20_000, Some(parked));
+        tokio::pin!(wait);
+        tokio::select! {
+            biased;
+            notified = &mut wait => assert!(notified),
+            _ = std::future::ready(()) => panic!("idle worker slept again after notification"),
+        }
+    }
+
     #[tokio::test]
     async fn lane_event_registered_before_wait_is_not_lost() {
         let signal = tokio::sync::Notify::new();
@@ -3577,12 +3605,12 @@ open(os.path.join(d, "finished"), "w").write("0")
         assert!(
             tokio::time::timeout(
                 std::time::Duration::from_secs(3),
-                wait_for_lane_event(wake, 20_000),
+                wait_for_lane_event(wake, 20_000, None),
             )
             .await
             .unwrap()
         );
-        assert!(!wait_for_lane_event(signal.notified(), 1).await);
+        assert!(!wait_for_lane_event(signal.notified(), 1, None).await);
     }
 
     #[tokio::test]
