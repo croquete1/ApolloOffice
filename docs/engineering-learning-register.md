@@ -1531,3 +1531,59 @@ A instrumentação temporária do Git local registou operação e instantes, sem
 ### Escrita sustentada
 
 Dois ensaios --seconds 12, ordem ABBA e BAAB, A anterior, B nova. Trabalhos/s de A 216,90 / 181,72 / 119,54 / 187,49, de B 143,69 / 128,14 / 251,31 / 176,13. O primeiro ensaio favoreceu A e o segundo B. Média de blocos de duração igual 176,41 → 174,82 (−0,9%), mediana 184,61 → 159,91 (−13,4%). O resultado intercalado não elimina o risco de regressão em carga contínua. Manter a escrita sustentada em aberto e repetir em volume dedicado com medição de latência do disco e checkpoints. Não reduzir synchronous nem agrupar decisões de autorização independentes.
+
+## P4.11 — Espera após aprovação e transporte Git
+
+Código 747ee7a e 1ea52b8 da [PR #687](https://github.com/croquete1/ApolloOffice/pull/687), comparação com b995506. [CI anterior aprovado](https://github.com/croquete1/ApolloOffice/actions/runs/51220411419). A main 8f25a03 tinha [CI de push aprovado](https://github.com/croquete1/ApolloOffice/actions/runs/51074868075). Coordenar src/web.rs e a documentação com #686. Nenhum critério fechado.
+
+- A decisão de aprovação confirmada pela transação interrompe a agregação de eventos do trabalhador ocioso. O sinal apenas repete a seleção normal, incluindo autorização, capacidade e prazos. Teste de notificação durante a espera. O perfil distingue a primeira recolha após aprovação do tempo até à validação, exige evento único e manteve a leitura de 48 bases anteriores.
+- A triagem podia aguardar 30 s depois de um inventário vazio. A inscrição na notificação antecede o inventário e só há sinal após admissão confirmada pelo Scout. Teste de escrita alterada com rollback e de admissão válida. Os erros de leitura e do fornecedor mantêm os prazos anteriores.
+- O transporte sobrepõe leituras do espelho e do trabalhador, leitura da base e referência de um espelho já inicializado, e inventário remoto com a árvore do OID importado. Mantêm-se transporte incremental, verificação do bundle, rejeição de referências simbólicas, CAS e confirmação local, autorização, lease e recuperação. Não há paralelização das mutações remotas.
+- O checkpoint automático passa de 1000 para 4096 páginas de 4 KiB, até cerca de 16 MiB de dados por ciclo em bases novas. Para páginas maiores o alvo é reduzido sem descer abaixo das 1000 páginas anteriores. É um limiar de tentativa, não um limite de tamanho do WAL. Leitores prolongados podem impedir reciclagem. Mantêm-se transações individuais e sincronização completa. Testes de reabertura com três tamanhos de página. Alteração por ligação, reversível ao reabrir com o binário anterior.
+
+### Método e variação
+
+SQLite 3.50.4, WAL FULL, cache de 16 MiB por ligação. Escritor Python sobre bases sintéticas criadas pelos binários, sem daemon durante a escrita. Os limites de checkpoint são explícitos porque a ligação Python não herda essa configuração. Todos os resultados exigem verificação após reabrir. Com --frames 1500 ambas as versões escreveram 30 274 páginas. O volume de escrita lógica não mudou.
+
+O piloto favoreceu 4096 páginas em 28 de 32 blocos. Na repetição com --pairs 3200 --block 100 --checkpoints 1000 4096, incluindo checkpoint final, 250,13 → 267,01 trabalhos/s. Invertendo ordem e limites, 230,40 → 223,89. p95 de COMMIT 7,35 → 5,61 ms e 8,30 → 6,83 ms. Máximos 115 → 68 ms e 92 → 171 ms. Nos blocos separados de 12 s em ordem ABBA e BAAB, A anterior 329,14 / 141,12 / 254,45 / 231,97 e B nova 196,38 / 156,65 / 206,33 / 264,03. Mediana 243,21 → 201,36 trabalhos/s. Não omitir esta série desfavorável.
+
+Ensaios do ciclo com relógio normal e Git real local, CI de teste, GitHub e IA simulados. A série intermédia de 1ea52b8 teve espera após aprovação de 288 → 239 ms no privado e 594 → 34,5 ms no público. O ciclo privado anterior incluiu uma espera de 27,08 s até ao início da triagem numa execução de 53,35 s. Esta observação motivou 747ee7a. Não usar essa média como estimativa do ganho habitual.
+
+Rust 1.100.1, fmt, Clippy, release e diff verificados. Windows 884 testes unitários e sete de integração, uma fixture ignorada pela execução direta e invocada pelo teste pai. Recuperação com falhas em 120,39 s no privado e 91,46 s no público. Linux isolado 146 testes Rust selecionados, Python 443 de qualidade e 71 do adaptador. Node 164 aprovados. Auditoria estrita bloqueada pelo aviso preexistente RUSTSEC-2026-0543 de chrono, sem correção disponível. Auditoria com a exceção do CI aprovada.
+
+### Perfil final por fase
+
+Médias em ms, duas execuções por versão e cenário em ordem anterior, nova, nova, anterior. Verificadas oito conclusões com uma tentativa de publicação cada. A duração entre o início do primeiro Git do espelho e o retorno do push inclui preparação, transferência e validação. Os marcadores temporários guardaram apenas operação e instantes. As linhas de detalhe fazem parte dos totais.
+
+| Fase | Privado anterior | Privado novo | Público anterior | Público novo |
+|---|---:|---:|---:|---:|
+| Triagem | 1861 | 716,5 | 1903,5 | 589 |
+| Espera na fila | 19 | 29 | 23,5 | 54 |
+| Preparação | 4356 | 4182 | 2937 | 2978 |
+| Reprodução | 1061 | 1289,5 | 1276,5 | 988 |
+| Correção | 3407 | 3340,5 | 3349 | 3667,5 |
+| CI | 1573,5 | 1566 | 1632,5 | 1708,5 |
+| Revisão | 474 | 461 | 518 | 517,5 |
+| Primeira validação | 1857,5 | 1770 | 1704 | 1622 |
+| Aprovação até recolha | 662,5 | 311,5 | 73 | 109,5 |
+| Recolha até validação | 190 | 192,5 | 204 | 196,5 |
+| Última validação | 1229 | 1372 | 861,5 | 894,5 |
+| Espelho até push | 2478,5 | 2403,5 | 3061,5 | 2867 |
+| Publicação final | 5334 | 5599 | 6631 | 6409 |
+| Submissão total | 7705 | 7719,5 | 7990,5 | 7943,5 |
+| Ciclo completo | 24685 | 23350 | 23804,5 | 22514,5 |
+
+A triagem melhorou nas quatro comparações. A espera após aprovação no público variou entre séries. No conjunto das duas séries, com o mesmo mecanismo de aprovação, privado 475,25 → 275,25 ms e público 333,5 → 72 ms. A redução do transporte não eliminou as outras despesas de publicação. Sem prova de 10× globais.
+
+32 pedidos alternados por versão e rota, mediana/p95 em ms. Fila 6,30/28,85 → 6,31/29,53. Estado 54,47/76,36 → 53,97/78,52. Custos 239,91/269,92 → 238,42/307,50. Investigar a cauda dos custos. Respostas verificadas e ledger preservado. Chromium, mediana de 11 leituras de estado com layout. A 1440 px, clássico 60,3 → 60,1 ms e moderno 58,7 → 58,2 ms. A 390 px, clássico 59,2 → 59,1 ms e moderno 58,7 → 58,1 ms. Receção WebSocket em todas as vistas.
+
+### Escrita prolongada
+
+Reprodução com py -3 quality/benchmark_writes.py ANTERIOR NOVO --pairs 10000 --block 500 --checkpoints 1000 4096 e depois NOVO ANTERIOR --pairs 10000 --block 500 --checkpoints 4096 1000. Cada trabalho tem commit próprio. Reabrir ambas as bases e verificar integridade e recibos antes de emitir resultados. Tempo ativo de cada escritor incluindo o checkpoint final, excluindo o intervalo do outro escritor.
+
+| Série | Trabalhos/s anterior → novo | p95 COMMIT ms | p99 COMMIT ms | Máximo ms |
+|---|---:|---:|---:|---:|
+| Direta | 216,48 → 248,05 | 11,591 → 6,928 | 33,021 → 28,612 | 257,728 → 74,099 |
+| Invertida | 271,90 → 274,61 | 5,774 → 5,177 | 18,075 → 32,233 | 84,484 → 75,172 |
+
+20 000 trabalhos por versão divididos pelo tempo ativo somado, 241,05 → 260,66 trabalhos/s (+8,1%). O débito e o p95 melhoraram nas duas séries longas. O p99 piorou na série invertida. O COMMIT absorveu mais de 97% do tempo ativo. As séries de 12 segundos continuam desfavoráveis pela mediana. Não extrapolar para outro armazenamento ou afirmar que todas as regressões estão resolvidas. Confirmar a latência de cauda e o crescimento do WAL com leitores prolongados antes de integrar.
