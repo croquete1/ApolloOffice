@@ -1192,6 +1192,11 @@ impl Db {
         // Negative cache_size is a per-connection KiB target, allocated on demand.
         const HISTORY_CACHE_KIB: i64 = 16 * 1024;
         c.pragma_update(None, "cache_size", -HISTORY_CACHE_KIB)?;
+        // Amortize checkpoint work without batching commits or relaxing sync.
+        // On larger legacy pages never increase the target beyond 16 MiB.
+        let page_bytes: i64 = c.pragma_query_value(None, "page_size", |r| r.get(0))?;
+        let pages = (16 * 1024 * 1024 / page_bytes).clamp(1000, 4096);
+        c.pragma_update(None, "wal_autocheckpoint", pages)?;
         Ok(Db(Arc::new(Mutex::new(c))))
     }
 
@@ -7153,6 +7158,31 @@ mod strict_db_tests {
             )
             .is_err());
         assert_eq!(db.n("select count(*) from cost", pa![]), 1);
+    }
+
+    #[test]
+    fn history_checkpoint_policy_preserves_full_sync_on_reopen() {
+        let root =
+            std::env::temp_dir().join(format!("apollo-checkpoint-{}", rand::random::<u64>()));
+        std::fs::create_dir(&root).unwrap();
+        let _cleanup = crate::test_support::TempDirGuard::new(root.clone());
+        for (size, target) in [(4096, 4096), (8192, 2048), (32768, 1000)] {
+            let path = root.join(size.to_string());
+            let conn = Connection::open(&path).unwrap();
+            conn.pragma_update(None, "page_size", size).unwrap();
+            conn.execute_batch("vacuum").unwrap();
+            drop(conn);
+            for _ in 0..2 {
+                let db = Db::open(&path).unwrap();
+                let c = db.0.lock().unwrap();
+                let setting = |key| {
+                    c.pragma_query_value(None, key, |row| row.get::<_, i64>(0))
+                        .unwrap()
+                };
+                assert_eq!(setting("wal_autocheckpoint"), target);
+                assert!(setting("synchronous") >= 2);
+            }
+        }
     }
 
     #[test]

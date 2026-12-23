@@ -72,51 +72,71 @@ def verify(path, count):
             raise RuntimeError("incomplete or duplicated fixture after reopen")
 
 
-def prepare_writer(db, frames):
+def prepare_writer(db, frames, checkpoint=1000):
     if db.execute("pragma journal_mode").fetchone() != ("wal",):
         raise RuntimeError("expected WAL")
     db.execute("pragma synchronous=FULL")
-    db.execute("pragma wal_autocheckpoint=0" if frames else "pragma wal_autocheckpoint=1000")
+    # Both daemon versions use a 16 MiB cache. Checkpoint settings are
+    # per connection, so a newly opened Python connection must set them too.
+    db.execute("pragma cache_size=-16384")
+    if checkpoint not in (1000, 4096):
+        raise ValueError("unsupported checkpoint policy")
+    page_bytes = db.execute("pragma page_size").fetchone()[0]
+    target = max(1000, min(checkpoint, 16 * 1024 * 1024 // page_bytes))
+    pages = 0 if frames else target
+    if db.execute(f"pragma wal_autocheckpoint={pages}").fetchone() != (pages,):
+        raise RuntimeError("unexpected WAL checkpoint setting")
     if db.execute("pragma wal_checkpoint(truncate)").fetchone()[0]:
         raise RuntimeError("initial checkpoint busy")
     if db.execute("pragma synchronous").fetchone() != (2,):
         raise RuntimeError("expected FULL durability")
 
 
-def paired(sources, at, day, count):
-    """Alternate the first writer each pair. Include checkpoint stalls in commit time."""
+def paired(sources, at, day, count, checkpoints=None, block=1):
+    """Alternate the first writer each block of independently committed jobs. Include checkpoint stalls in commit time."""
     labels = tuple(sources)
+    if not 1 <= block <= count or count % block:
+        raise ValueError("expected complete blocks")
+    checkpoints = checkpoints or dict.fromkeys(labels, 1000)
+    final = {}
     times = {key: [] for key in labels}
     commits = {key: [] for key in labels}
     with ExitStack() as stack:
         writers = {}
         for key, path in sources.items():
             db = stack.enter_context(closing(sqlite3.connect(path, isolation_level=None)))
-            prepare_writer(db, False)
+            prepare_writer(db, False, checkpoints[key])
             writers[key] = db
-        for number in range(1, count + 1):
-            for key in labels if number % 2 else labels[::-1]:
-                start = time.perf_counter_ns()
-                commit = write_job(writers[key], number, at + number, day)
-                times[key].append(time.perf_counter_ns() - start)
-                commits[key].append(commit)
-        for db in writers.values():
+        for batch in range(count // block):
+            for key in labels if batch % 2 == 0 else labels[::-1]:
+                for number in range(batch * block + 1, (batch + 1) * block + 1):
+                    start = time.perf_counter_ns()
+                    commit = write_job(writers[key], number, at + number, day)
+                    times[key].append(time.perf_counter_ns() - start)
+                    commits[key].append(commit)
+        for key, db in writers.items():
+            start = time.perf_counter_ns()
             if db.execute("pragma wal_checkpoint(truncate)").fetchone()[0]:
                 raise RuntimeError("final checkpoint busy")
+            final[key] = time.perf_counter_ns() - start
     for path in sources.values():
         verify(path, count)
     for key in labels:
         elapsed = sum(times[key])
         yield {"schema": key, "sqlite": sqlite3.sqlite_version, "jobs": count,
+               "checkpoint_limit": checkpoints[key], "block": block,
+               "jobs_per_s_with_final_checkpoint": round(count * 1e9 / (elapsed + final[key]), 2),
+               "commit_p99_ms": round(sorted(commits[key])[math.ceil(count * .99) - 1] / 1e6, 3),
+               "max_commit_ms": round(max(commits[key]) / 1e6, 3),
                "active_jobs_per_s": round(count * 1e9 / elapsed, 2),
                "commit_pct": round(100 * sum(commits[key]) / elapsed, 2),
                "commit_p95_ms": round(sorted(commits[key])[math.ceil(count * .95) - 1] / 1e6, 3),
                "precommit_mean_ms": round((elapsed - sum(commits[key])) / count / 1e6, 3)}
 
 
-def sample(path, at, day, seconds, frames):
+def sample(path, at, day, seconds, frames, checkpoint=1000):
     with closing(sqlite3.connect(path, isolation_level=None)) as db:
-        prepare_writer(db, frames)
+        prepare_writer(db, frames, checkpoint)
         latencies = []
         start = time.perf_counter()
         while len(latencies) < frames if frames else time.perf_counter() - start < seconds:
@@ -135,7 +155,7 @@ def sample(path, at, day, seconds, frames):
             result = {"wal_frames": pages, "page_bytes": page}
         else:
             latencies.sort()
-            result = {"jobs_per_s": round(count / duration, 2),
+            result = {"checkpoint_limit": checkpoint, "jobs_per_s": round(count / duration, 2),
                       "ms": {q: round(latencies[math.ceil(q * count / 100) - 1], 3)
                              for q in (50, 95, 99, 100)}}
         if db.execute("pragma wal_checkpoint(truncate)").fetchone()[0]:
@@ -152,7 +172,14 @@ def main():
     mode.add_argument("--seconds", type=int, default=20)
     mode.add_argument("--frames", type=int, help="fixed jobs for WAL accounting only")
     mode.add_argument("--pairs", type=int, help="alternate writers for N pairs of durable jobs")
+    parser.add_argument("--block", type=int, default=1, help="jobs per turn with --pairs")
+    parser.add_argument("--checkpoints", nargs=2, choices=(1000, 4096), type=int,
+                        default=(1000, 1000), metavar=("BEFORE", "AFTER"),
+                        help="WAL page limits of the two daemon versions")
     args = parser.parse_args()
+    checkpoints = dict(zip(("before", "after"), args.checkpoints))
+    if args.block != 1 and (not args.pairs or args.block < 1 or args.pairs % args.block):
+        parser.error("--block must divide --pairs")
     if args.pairs is not None and not 1 <= args.pairs <= 10000:
         parser.error("use 1–10000 pairs")
     if not 1 <= args.seconds <= 600 or (args.frames is not None and not 1 <= args.frames <= 5000):
@@ -164,14 +191,14 @@ def main():
         sources = {label: fixture(binary.resolve(strict=True), root / label, at, day)
                    for label, binary in (("before", args.before), ("after", args.after))}
         if args.pairs:
-            for result in paired(sources, at, day, args.pairs):
+            for result in paired(sources, at, day, args.pairs, checkpoints, args.block):
                 print(json.dumps(result), flush=True)
             return
         order = ["before", "after"]
         for label in order if args.frames else order + order[::-1]:
             path = root / "sample.db"
             shutil.copyfile(sources[label], path)
-            results = sample(path, at, day, args.seconds, args.frames)
+            results = sample(path, at, day, args.seconds, args.frames, checkpoints[label])
             print(json.dumps({"schema": label, "sqlite": sqlite3.sqlite_version, **results}), flush=True)
 
 

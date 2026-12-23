@@ -413,17 +413,17 @@ base64 < "$_ao_bundle/transfer.bundle" | tr -d '\n\r'
 }
 
 async fn ship(a: &Ax, j: &Job, src: &str, dst: &str) -> R<()> {
-    let tg = checkout_head(lok(a, &j.repo, &["rev-parse", src], false, 60).await?)?;
-    let observed = x(
-        a,
-        j,
-        &format!(
-            "git symbolic-ref -q {0} >/dev/null 2>&1; [ $? = 1 ] && git for-each-ref '--format=%(refname) %(objectname)' -- {0}",
-            q(dst)
-        ),
-        60,
-    )
-    .await;
+    // Independent read-only probes. Nothing is exported until both are validated.
+    let command = format!(
+        "git symbolic-ref -q {0} >/dev/null 2>&1; [ $? = 1 ] && git for-each-ref '--format=%(refname) %(objectname)' -- {0}",
+        q(dst)
+    );
+    let args = ["rev-parse", src];
+    let (target, observed) = tokio::join!(
+        lok(a, &j.repo, &args, false, 60),
+        x(a, j, &command, 60)
+    );
+    let tg = checkout_head(target?)?;
     let have = bundle_ref_observation(&observed, dst)?;
     if have.as_deref() == Some(tg.as_str()) {
         return Ok(());
@@ -6925,11 +6925,18 @@ async fn submit(a: &Ax, j: &mut Job) -> R<(String, i64)> {
     let url = format!("{}{}.git", gitb(), hr);
     let br = j.s("br");
     let pr = format!("refs/ao/push/{}", j.id);
-    let previous = mirror_bundle_ref(a, &j.repo, &pr).await?;
+    let base = j.s("base");
+    // Avoid racing mirror initialization on a public job's first use.
+    let (previous, has_base) = if mir(a, &j.repo).join("HEAD").is_file() {
+        tokio::join!(mirror_bundle_ref(a, &j.repo, &pr), mirror_has_commit(a, &j.repo, &base))
+    } else {
+        let previous = mirror_bundle_ref(a, &j.repo, &pr).await?;
+        (Ok(previous), mirror_has_commit(a, &j.repo, &base).await)
+    };
+    let previous = previous?;
     // This fetch only supplies the incremental bundle prerequisite. The
     // private gate already fetched it. Never use this as a remote freshness check.
-    let base = j.s("base");
-    if !mirror_has_commit(a, &j.repo, &base).await {
+    if !has_base {
         let _ = lg(
             a,
             &j.repo,
@@ -6993,14 +7000,17 @@ async fn submit(a: &Ax, j: &mut Job) -> R<(String, i64)> {
     if !got {
         return e("could not take the commits from the build machine");
     }
-    let output = lok(
-        a,
-        &j.repo,
-        &["ls-remote", "--refs", &url, &format!("refs/heads/{br}")],
-        true,
-        120,
-    )
-    .await.map_err(|_| X::Defer("remote publication branch inventory unavailable; no push".into()))?;
+    // The local tree is addressed by immutable OID. Its result is only
+    // required for new pushes and updates, never to reconcile an existing push.
+    let branch_ref = format!("refs/heads/{br}");
+    let tree_ref = format!("{sha}^{{tree}}");
+    let remote_args = ["ls-remote", "--refs", &url, &branch_ref];
+    let tree_args = ["rev-parse", &tree_ref];
+    let (output, imported_tree) = tokio::join!(
+        lok(a, &j.repo, &remote_args, true, 120),
+        lok(a, &j.repo, &tree_args, false, 60)
+    );
+    let output = output.map_err(|_| X::Defer("remote publication branch inventory unavailable; no push".into()))?;
     let rem = remote_branch_sha(&output,&br)?;
     let update = if matches!(j.kind.as_str(),"review" | "rebase") {
         let number=j.pr.filter(|n|*n>0).ok_or_else(||X::Drop("PR operation has no original PR number".into()))?;
@@ -7025,7 +7035,7 @@ async fn submit(a: &Ax, j: &mut Job) -> R<(String, i64)> {
     // allowing any further publication or stage retry.
     let lease = submit_branch_lease(&j.kind,&br,rem.as_deref(),&sha,&j.s("old"))?;
     let refspec = if lease.is_some() || update.is_some() {
-        let imported_tree = lok(a,&j.repo,&["rev-parse",&format!("{sha}^{{tree}}")],false,60).await?;
+        let imported_tree = imported_tree?;
         Some(tested_publication_refspec(j,&sha,&imported_tree,&br)?)
     } else { None };
     if lease.is_some() || update.is_some() {
@@ -11073,6 +11083,19 @@ async fn run_lane_job(a: &Ax, id: i64, host: &str, repo: &str, key: &str) {
     go(a, id, host).await;
 }
 
+async fn wait_for_idle_lane(
+    approval: impl std::future::Future<Output = ()>,
+    wake: impl std::future::Future<Output = ()>,
+    delay: u64,
+) {
+    // Approval only requests a fresh scan. Capacity, network, holds, deadlines
+    // and authorization are checked again by the ordinary lane loop.
+    tokio::select! {
+        _ = approval => {},
+        _ = wait_for_lane_event(wake, delay, Some(std::time::Instant::now())) => {},
+    }
+}
+
 async fn lane(a: Ax, h: String, k: i64) {
     let key = format!("{h}#{k}");
     while let Some(x) = ho(&a, &h) {
@@ -11105,12 +11128,15 @@ async fn lane(a: Ax, h: String, k: i64) {
             && !a.drain.load(std::sync::atomic::Ordering::Relaxed)
             && mk_hunt(&a)
         {}
+        let approval = a.approval_wake.notified();
+        tokio::pin!(approval);
+        approval.as_mut().enable();
         let scan_started = now();
         let Some((id, r)) = pick(&a, &h, !reserve_for_fixes).await else {
             // A retry can become due during pick's remote reads. Keep that
             // deadline in the idle calculation instead of sleeping 20s.
             let delay = lane_poll_delay(&a, scan_started, now());
-            wait_for_lane_event(wake, delay, Some(std::time::Instant::now())).await;
+            wait_for_idle_lane(approval, wake, delay).await;
             continue;
         };
         run_lane_job(&a, id, &h, &r, &key).await;

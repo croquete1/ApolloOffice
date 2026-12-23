@@ -3607,6 +3607,16 @@ open(os.path.join(d, "finished"), "w").write("0")
     }
 
     #[tokio::test]
+    async fn lane_approval_interrupts_an_already_coalescing_scan() {
+        let approval = tokio::sync::Notify::new();
+        let wait = wait_for_idle_lane(approval.notified(), std::future::ready(()), 20_000);
+        tokio::pin!(wait);
+        assert!(futures::poll!(&mut wait).is_pending());
+        approval.notify_waiters();
+        assert!(futures::poll!(&mut wait).is_ready());
+    }
+
+    #[tokio::test]
     async fn lane_event_after_idle_can_run_on_the_first_poll() {
         use std::time::{Duration, Instant};
         let signal = tokio::sync::Notify::new();

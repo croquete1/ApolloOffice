@@ -29,6 +29,16 @@ class PairedWriteTests(unittest.TestCase):
             self.assertTrue(0 <= result["commit_pct"] <= 100)
             self.assertGreater(result["active_jobs_per_s"], 0)
 
+    def test_blocks_keep_independent_commits_and_charge_final_checkpoint(self):
+        limits = {"before": 1000, "after": 4096}
+        results = list(paired(self.paths, 1000, "2026-12-23", 8, limits, 2))
+        for result in results:
+            self.assertEqual(result["checkpoint_limit"], limits[result["schema"]])
+            self.assertEqual(result["block"], 2)
+            self.assertLessEqual(result["jobs_per_s_with_final_checkpoint"], result["active_jobs_per_s"])
+        with self.assertRaises(ValueError):
+            list(paired(self.paths, 1000, "2026-12-23", 5, limits, 2))
+
     def test_no_timings_before_both_receipts_verified(self):
         with closing(sqlite3.connect(self.paths["after"])) as db:
             db.execute("create trigger fault before insert on prs begin select raise(ignore); end")
