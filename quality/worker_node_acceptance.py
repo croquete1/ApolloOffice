@@ -59,14 +59,14 @@ def run_acceptance():
         execute(f"set -eu\ncd {fixture}\nmkdir versioned invalid default\nprintf '20.19.0\\n' > versioned/.node-version\nprintf 'invalid version!\\n' > invalid/.node-version\n")
         # The real lifecycle step has already installed Node 20. Do not install
         # another version or mutate fnm's shared default in this acceptance test.
-        execute(pre + f"\nset -eu\ncd {fixture}/versioned\ntest \"$(node --version)\" = v20.19.0\ncd ../default\ntest \"$(node --version)\" = v24.22.3\n")
-        execute(pre + f"\nset -eu\ncd {fixture}/invalid\ntest \"$(node --version)\" = v24.22.3\n"
+        execute(pre + f"\nset -eu\ncd {fixture}/versioned\ntest \"$(node --version)\" = v20.19.0\ncd ../default\ntest \"$(node --version)\" = v24.24.0\n")
+        execute(pre + f"\nset -eu\ncd {fixture}/invalid\ntest \"$(node --version)\" = v24.24.0\n"
                 + f"if timeout 30s bash -c {shlex.quote(select)}; then echo 'Invalid version accepted' >&2; exit 1; else status=$?; test \"$status\" -lt 124; fi\n"
-                + "test \"$(node --version)\" = v24.22.3\n")
+                + "test \"$(node --version)\" = v24.24.0\n")
         setup = 'set -eu; fnm use --silent-if-unchanged 20.19.0; hash -r; test "$(node --version)" = v20.19.0'
         execute(pre + f"\nset -eu\ncd {fixture}/default\nbash -c {shlex.quote(setup)}\n")
         # A new worker shell must not inherit the setup's per-shell override.
-        execute(pre + f"\nset -eu\ncd {fixture}/default\ntest \"$(node --version)\" = v24.22.3\n")
+        execute(pre + f"\nset -eu\ncd {fixture}/default\ntest \"$(node --version)\" = v24.24.0\n")
     finally:
         execute(f"set -eu\nrm -rf -- {fixture}\n")
     print("F01: Node 20, Node 24, invalid version and isolated setup checks passed")

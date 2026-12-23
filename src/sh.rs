@@ -1421,7 +1421,7 @@ pub async fn hx_maintenance(a: &App, id: &str, s: &str, t: u64) -> Out {
     hxo(a, id, s, t, None, false, false).await
 }
 
-pub const DF: &str = r#"FROM rust:1.100.1-slim-trixie@sha256:bdf548b9314415469f081d13981d641e7720fb716ca288af2006993cdf8fd819
+pub const DF: &str = r#"FROM rust:1.100.1-slim-trixie@sha256:bdf548b9314415469f081d13981d641e7720fb716ca288af2006993cdf8fd819 AS worker
 RUN apt-get -o APT::Update::Error-Mode=any update && apt-get upgrade -y --no-install-recommends && apt-get install -y --no-install-recommends \
     build-essential file patch pkg-config libssl-dev clang cmake git curl ca-certificates procps xz-utils unzip libxdo-dev mesa-vulkan-drivers \
     python3 python3-pip python3-venv python3-dev \
@@ -1441,17 +1441,17 @@ RUN --mount=type=tmpfs,target=/tmp/headers set -eu; \
     backports check
 RUN set -eux; \
     case "$(dpkg --print-architecture)" in \
-        amd64) node_arch=x64; node_sha256=4f2b175a6d53a5c617a80dba2676238a0688cef28c6da4eba35c7d844e66fcfb ;; \
-        arm64) node_arch=arm64; node_sha256=6e51a2ada00f0011cc266f65d98922b403d7ad88f809ca2aa615a5fe1ce6e86c ;; \
-        ppc64el) node_arch=ppc64le; node_sha256=c4b446699171f64763304a0bc6fb972b0fb4acb1de5358e52b4c52a95883593a ;; \
-        s390x) node_arch=s390x; node_sha256=b5dbeb563ffb81946478fd765ae92efc21117e410e4e9b7d966bf59b00cee55d ;; \
+        amd64) node_arch=x64; node_sha256=e18f625c59096773a08eabc889e41a9b44a265478ca3ad36441b66f8216dde17 ;; \
+        arm64) node_arch=arm64; node_sha256=1d72b6c0f94bed300f455af7a57c373b1b899cf6768c51176b336a200db5de31 ;; \
+        ppc64el) node_arch=ppc64le; node_sha256=1b9c39f20f4eaa1c54b2627effd91141c9c069e57dcc395d3bfe57e62d45ef72 ;; \
+        s390x) node_arch=s390x; node_sha256=5051aa0174448b533fb43a470de638111931d9b4e3d136a238070fe3358a0046 ;; \
         *) echo "Unsupported Node.js worker architecture: $(dpkg --print-architecture)" >&2; exit 1 ;; \
     esac; \
-    curl -fsSL "https://nodejs.org/dist/v24.22.3/node-v24.22.3-linux-${node_arch}.tar.xz" -o /tmp/node.tar.xz; \
+    curl --proto '=https' --proto-redir '=https' -fsSL "https://nodejs.org/dist/v24.24.0/node-v24.24.0-linux-${node_arch}.tar.xz" -o /tmp/node.tar.xz; \
     printf '%s  %s\n' "$node_sha256" /tmp/node.tar.xz | sha256sum -c -; \
     tar -xJf /tmp/node.tar.xz --strip-components=1 -C /usr/local; \
     rm -f /tmp/node.tar.xz; \
-    test "$(node --version)" = v24.22.3; \
+    test "$(node --version)" = v24.24.0; \
     curl --proto '=https' --proto-redir '=https' -fsSL "https://registry.npmjs.org/npm/-/npm-12.2.3.tgz" -o /tmp/npm.tgz; \
     echo "fa0711dd513fa1386bbad3962a292cb813461cb57dedf07d6eb7efe76dffe897  /tmp/npm.tgz" | sha256sum -c -; \
     npm install --global /tmp/npm.tgz --offline --ignore-scripts --no-audit --no-fund --cache /tmp/apollo-image-npm-cache; \
@@ -1514,6 +1514,61 @@ RUN ln -s /usr/local/go/bin/go /usr/bin/go && ln -s /usr/local/go/bin/gofmt /usr
     && test "$(go env GOVERSION)" = go1.27.5 && printf "package main\n" | gofmt >/dev/null
 ENV CARGO_TERM_COLOR=never CARGO_INCREMENTAL=0 PIP_BREAK_SYSTEM_PACKAGES=1
 WORKDIR /work
+# Rebuild the Debian package with selected Noble security patches. Only the
+# resulting library enters the worker. The upstream test data is build-only.
+FROM worker AS xmlbuild
+RUN set -e; apt-get -o APT::Update::Error-Mode=any update && apt-get install -y --no-install-recommends debhelper liblzma-dev rename zlib1g-dev
+WORKDIR /tmp/xml-build
+RUN set -e -u; \
+    base=https://deb.debian.org/debian/pool/main/libx/libxml2/libxml2_2.12.7+dfsg+really2.9.14; \
+    curl -fsS "$base.orig.tar.xz" -o upstream.tar.xz; \
+    curl -fsS "$base-2.1+deb13u3.debian.tar.xz" -o debian.tar.xz; \
+    curl --proto '=https' --proto-redir '=https' -fsSL https://launchpad.net/ubuntu/+archive/primary/+sourcefiles/libxml2/2.9.14+dfsg-1.3ubuntu3.10/libxml2_2.9.14+dfsg-1.3ubuntu3.10.debian.tar.xz -o noble.tar.xz; \
+    echo "4fe913dec8b1ab89d13b489b419a8203176ea39e931eaa0d25b17eafb9c279e9  upstream.tar.xz" | sha256sum -c -; \
+    echo "3b6d265f482d6a8fbe3c056d2006fb3b563b4a838f7258b388ac5f0b29206921  debian.tar.xz" | sha256sum -c -; \
+    echo "d2d821830eb60edbcfcbe30e2827420e9e439e98c85c812352969cdda764d60b  noble.tar.xz" | sha256sum -c -; \
+    curl --proto '=https' --proto-redir '=https' -fsSL https://download.gnome.org/sources/libxml2/2.9/libxml2-2.9.14.tar.xz -o fixtures.tar.xz; \
+    echo "60d74a257d1ccec0475e749cba2f21559e48139efba6ff28224357c7c798dfee  fixtures.tar.xz" | sha256sum -c -; \
+    mkdir src; chown nobody:nogroup . src
+USER nobody
+RUN --network=none set -eu; cd src; \
+    tar -xf ../upstream.tar.xz --strip-components=1; tar -xf ../debian.tar.xz; \
+    tar -xf ../fixtures.tar.xz --strip-components=1 libxml2-2.9.14/test libxml2-2.9.14/result; \
+    for id in 6653 86140 74860 86138 86142 86143 86144; do \
+        file="CVE-2026-$id.patch"; \
+        tar -xf ../noble.tar.xz "debian/patches/$file"; \
+        echo "$file" >> debian/patches/series; \
+    done; \
+    version=2.12.7+dfsg+really2.9.14-2.1+deb13u3; \
+    test "$(dpkg-parsechangelog -S Version)" = "$version"; \
+    { printf 'libxml2 (%s+apollo1) trixie; urgency=high\n\n  * Backport Noble security patches to Debian sources.\n\n -- Apollo Office <build@example.invalid>  Wed, 23 Dec 2026 00:00:00 +0000\n\n' "$version"; cat debian/changelog; } > changelog.new; \
+    mv changelog.new debian/changelog; \
+    printf '\nexecute_after_dh_auto_test-arch:\n\t$(MAKE) -C builddir/main check\n\ttouch ../checked\n' >> debian/rules; \
+    dpkg-buildpackage -B -Pnopython -j4 --no-sign; \
+    test -f ../checked
+FROM worker
+RUN --network=none --mount=type=tmpfs,target=/tmp/abi --mount=type=bind,from=xmlbuild,source=/tmp/xml-build,target=/tmp/xml set -eu; \
+    version=2.12.7+dfsg+really2.9.14-2.1+deb13u3; \
+    test "$(dpkg-query -W -f='${Version}' libxml2)" = "$version"; \
+    library="/usr/lib/$(dpkg-architecture -qDEB_HOST_MULTIARCH)/libxml2.so.2"; \
+    nm -D --defined-only "$library" > /tmp/abi/before; \
+    dpkg -i "/tmp/xml/libxml2_${version}+apollo1_$(dpkg --print-architecture).deb"; \
+    test "$(dpkg-query -W -f='${Version}' libxml2)" = "$version+apollo1"; \
+    apt-get check; \
+    nm -D --defined-only "$library" > /tmp/abi/after; \
+    cd /tmp/abi; \
+    for name in before after; do \
+        awk '{print $2,$3}' "$name" > "$name.names"; \
+        LC_ALL=C sort "$name.names" > "$name.sorted"; \
+    done; \
+    test -s before.sorted && cmp before.sorted after.sorted
+RUN --network=none --mount=type=tmpfs,target=/tmp/xml-check set -eu; \
+    cd /tmp/xml-check; \
+    wayland-scanner client-header /usr/share/wayland/wayland.xml client.h; test -s client.h; \
+    cmake -E tar cf check.tar client.h; cmake -E tar tf check.tar > files; grep -Fx client.h files; \
+    printf 'int main(void){return 0;}' | clang -x c - -o test; \
+    mkdir -p mime/packages; cp /usr/share/mime/packages/freedesktop.org.xml mime/packages/; \
+    XDG_DATA_HOME="$PWD" update-mime-database mime; test -s mime/mime.cache
 "#;
 
 /// Only verified npm download blobs persist in this new named volume.
@@ -2184,7 +2239,12 @@ mod t {
 
     #[test]
     fn worker_image_pins_debian_and_requires_complete_updates() {
-        let base = DF.lines().next().unwrap();
+        let base = DF
+            .lines()
+            .next()
+            .unwrap()
+            .strip_suffix(" AS worker")
+            .unwrap();
         let digest = base
             .strip_prefix("FROM rust:1.100.1-slim-trixie@sha256:")
             .unwrap();
@@ -2227,8 +2287,22 @@ mod t {
     }
 
     #[test]
+    fn xml_backport_requires_tests_and_preserves_debian_identity() {
+        let (build, install) = DF.split_once("\nFROM worker\n").unwrap();
+        assert!(build.contains("FROM worker AS xmlbuild"));
+        assert!(build.contains("USER nobody\nRUN --network=none"));
+        assert!(build.contains("6653 86140 74860 86138 86142 86143 86144"));
+        assert!(build.contains("$(MAKE) -C builddir/main check"));
+        assert!(build.contains("test -f ../checked"));
+        assert!(install.contains("dpkg-query -W"));
+        assert!(install.contains("$version+apollo1"));
+        assert!(install.contains("cmp before.sorted after.sorted"));
+        assert!(!install.contains("--force"));
+    }
+
+    #[test]
     fn worker_image_uses_verified_node24_instead_of_debian_node20() {
-        assert!(DF.contains("node-v24.22.3-linux-${node_arch}.tar.xz"));
+        assert!(DF.contains("node-v24.24.0-linux-${node_arch}.tar.xz"));
         assert!(!DF.contains("nodejs npm"));
         assert!(DF.contains("sha256sum -c -"));
         assert!(DF.contains("tar -xJf /tmp/node.tar.xz --strip-components=1 -C /usr/local"));
@@ -2917,7 +2991,7 @@ mod t {
         let first = hx(
             &a,
             "local",
-            "set -e; test $(node --version) = v24.22.3; test $(npm --version) = 12.2.3; test -L \"$npm_config_cache/_cacache\"; mkdir -p /work/smoke-node20 /work/smoke-default; echo alive > /work/smoke-sentinel; printf '%s' \"$npm_config_cache\"",
+            "set -e; test $(node --version) = v24.24.0; test $(npm --version) = 12.2.3; test -L \"$npm_config_cache/_cacache\"; mkdir -p /work/smoke-node20 /work/smoke-default; echo alive > /work/smoke-sentinel; printf '%s' \"$npm_config_cache\"",
             120,
         )
         .await;
@@ -2929,7 +3003,7 @@ mod t {
         let next = hx(
             &a,
             "local",
-            &format!("set -e; test ! -e '{}'; test -f /work/smoke-sentinel; test -L \"$npm_config_cache/_cacache\"; fnm install 20.19.0; echo 20.19.0 > /work/smoke-node20/.node-version; cd /work/smoke-node20; test $(node --version) = v20.19.0; cd /work/smoke-default; test $(node --version) = v24.22.3",cache),
+            &format!("set -e; test ! -e '{}'; test -f /work/smoke-sentinel; test -L \"$npm_config_cache/_cacache\"; fnm install 20.19.0; echo 20.19.0 > /work/smoke-node20/.node-version; cd /work/smoke-node20; test $(node --version) = v20.19.0; cd /work/smoke-default; test $(node --version) = v24.24.0",cache),
             300,
         )
         .await;
@@ -2955,7 +3029,7 @@ mod t {
         let resumed = hx(
             &a,
             "local",
-            "set -e; test $(cat /work/smoke-sentinel) = alive; cd /work/smoke-default; test $(node --version) = v24.22.3",
+            "set -e; test $(cat /work/smoke-sentinel) = alive; cd /work/smoke-default; test $(node --version) = v24.24.0",
             60,
         )
         .await;
@@ -4163,11 +4237,11 @@ mod tests {
     #[test]
     fn worker_image_pins_supported_node_and_npm_runtime() {
         for marker in [
-            "node-v24.22.3-linux-${node_arch}.tar.xz",
+            "node-v24.24.0-linux-${node_arch}.tar.xz",
             "https://registry.npmjs.org/npm/-/npm-12.2.3.tgz",
             "fa0711dd513fa1386bbad3962a292cb813461cb57dedf07d6eb7efe76dffe897  /tmp/npm.tgz\" | sha256sum -c -",
             "npm install --global /tmp/npm.tgz --offline --ignore-scripts --no-audit --no-fund",
-            "test \"$(node --version)\" = v24.22.3",
+            "test \"$(node --version)\" = v24.24.0",
             "test \"$(npm --version)\" = 12.2.3",
         ] {
             assert!(
