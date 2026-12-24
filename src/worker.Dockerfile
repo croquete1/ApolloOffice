@@ -1080,3 +1080,17 @@ RUN --network=none --mount=type=tmpfs,target=/tmp/xml-check set -eu; \
     printf 'int main(void){return 0;}' | clang -x c - -o test; \
     mkdir -p mime/packages; cp /usr/share/mime/packages/freedesktop.org.xml mime/packages/; \
     XDG_DATA_HOME="$PWD" update-mime-database mime; test -s mime/mime.cache
+
+# Keep the compiler chain used by worker jobs, but remove Debian package-build tooling used only above.
+RUN set -eu; \
+    apt-mark manual bzip2 gcc g++ make libc6-dev; \
+    apt-get purge -y build-essential dpkg-dev; \
+    apt-get autoremove --purge -y; \
+    apt-get check; \
+    for tool in git cargo rustc node npm python3 gcc g++ make cmake clang bzip2; do command -v "$tool" >/dev/null; done; \
+    test ! -x /usr/bin/dpkg-buildpackage; \
+    test ! -x /usr/bin/dpkg-source; \
+    test ! -e /usr/bin/ssh; \
+    test ! -e /usr/bin/wget; \
+    apt-get clean; \
+    rm -rf /var/lib/apt/lists/*
