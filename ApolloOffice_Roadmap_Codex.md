@@ -2,6 +2,8 @@
 
 ## Estado da auditoria
 
+**Estado atual do worker (#689, 24/12/2026):** `main` remoto `7dba46173ca8c05ab8754bd379139646f9f3f51c`; PR aberta em draft no HEAD remoto `6b76e352e53ff4f712961e7b63624c5a28579de4`. CI integral [51465982599](https://github.com/croquete1/ApolloOffice/actions/runs/51465982599) passou em Ubuntu/Windows; P4 A/B foi skipped por não se aplicar. Scan Trixie integral mantém 2 Critical e 117 High, 255 ocorrências sem `FixedVersion`. O probe Ubuntu 26.10 com `apt-get upgrade` aumentou para 25 Critical/461 High e CVE-2026-143060 continua vulnerável no kernel; rejeitado. Focal fica excluído porque o proprietário confirmou não haver Ubuntu Pro ativo. O backport Debian libxml2 2.15.4 instala a ABI `libxml2-16` em paralelo e não substitui a `libxml2` vulnerável; removê-la retira 39 pacotes usados pelo worker. Debian Trixie continua sem correção rastreada para CVE-2026-6653 e CVE-2026-143060. Nenhum finding foi suprimido nem critério fechado. Não há host escolhido. A auditoria Codex Security Deep Scan não iniciou porque o runtime não forneceu um perfil de filesystem gerido; não existe resultado a contar. PR permanece draft e não é apta para produção.
+
 **Ponto de auditoria (22/12/2026; base anterior a este lote):** main `23d86862847977c22b91cf375be4b9d5c4a27cf7`; #681–#684 integradas; CI pós-merge de #683 [51058472568](https://github.com/croquete1/ApolloOffice/actions/runs/51058472568) passou em Ubuntu e Windows. À data, a checklist funcional estava documentada como 39/39 critérios e 16/16 fases, separada da pendência operacional P4.3. A recolha real de 24 horas permanece pendente por decisão do proprietário e aguarda preflight e captura num host Linux autorizado, com daemon ativo e referência assinada.
 
 
