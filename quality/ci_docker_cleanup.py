@@ -23,7 +23,7 @@ def owned(kind, name, resource):
     untrusted = re.escape(name) + r"-u-[0-9a-f]{12}"
     fixture = name + "-build-failure"
     if kind == "containers":
-        return resource in (name, fixture) or bool(re.fullmatch(untrusted, resource))
+        return resource in (name, fixture, name + "-util-linux") or bool(re.fullmatch(untrusted, resource))
     if kind == "volumes":
         suffixes = ("-work", "-cargo", "-npm-downloads")
         return (resource in {base + suffix for base in (name, fixture) for suffix in suffixes}
