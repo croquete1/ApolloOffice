@@ -878,7 +878,97 @@ make -C build -j4 check
 build/tests/runtests --verbose > ../results
 grep -E '^100%: Checks: [1-9][0-9]+, Failed: 0$' ../results
 EXPAT_CHECK
+# Debian 13's util-linux lacks these upstream fixes in the current stable
+# source. Pin both the source revision and every patch; fail closed on drift.
+FROM worker AS utilbuild
+WORKDIR /tmp/util-build
+RUN set -eu; \
+    source_version=2.41.5-0+deb13u1; \
+    test "$(dpkg-query -W -f='${Version}' util-linux)" = "$source_version"; \
+    printf '%s\n' 'deb-src [signed-by=/usr/share/keyrings/debian-archive-keyring.pgp] https://deb.debian.org/debian trixie main' > /etc/apt/sources.list.d/apollo-util-linux-src.list; \
+    apt-get -o APT::Update::Error-Mode=any update; \
+    apt-get source "util-linux=$source_version"; \
+    source_dir=$(find . -maxdepth 1 -type d -name 'util-linux-*' -print -quit); \
+    test -n "$source_dir"; \
+    cd "$source_dir"; \
+    apt-get build-dep -y --no-install-recommends .
+RUN <<'UTIL_PATCHES'
+set -eu
+cd /tmp/util-build/util-linux-2.41.5
+mkdir -p debian/patches/apollo
+while read -r name commit sha256; do
+    patch_file="debian/patches/apollo/$name.patch"
+    curl --proto '=https' --proto-redir '=https' -fsSL \
+        "https://github.com/util-linux/util-linux/commit/$commit.patch" \
+        -o "$patch_file"
+    printf '%s  %s\n' "$sha256" "$patch_file" | sha256sum -c -
+    patch --fuzz=0 --batch --forward -p1 < "$patch_file"
+    printf 'apollo/%s.patch\n' "$name" >> debian/patches/series
+done <<'PATCHES'
+util76642 a15c00a9e545aa8b9cf6ec0f888ff6c7b3eaeedc 874e91ef452c086c94192eec0bf94b324a4e6c4b8f23bcc2e26fafe828edad91
+util78408-close 485dbb67f1b6bb18e08b1b77f4aa2373ff3a705b 0b30248db96c77926ab9ad33474003bb1b13d652368dc754a84ac51ec61f7220
+util78408-cloexec 43ec8a89f6c99130727084b3496a2ffd2b4200f0 cf12a53cd8bf86d729c14929ab00d589aa996b6479a42523c96cbbb5c1b817d1
+util78410-openat 4cccf4edc256507734e3484cfaedf5980945c2fa 95a3ecfea9c019a7e68b86589f54cfdc6e5f938b9186d9e7a9cc7b10da96a9a3
+util78410-build 339ff352b7b8b868367d2370ed077675326c3bca 1607163cdda39b21690445d31c0c4b5284d2238690bd7f990207e8c36d46bf56
+util78410-mntopen 71ff1c94be2fd2577bf600accb5c6ad2782276ef 10da28197f417a69904370cc11135b8d4f5d1601ab0e2fe18f8e8e4d1246339a
+util78410-source 9fcb98bf08d9119d07ba3a3c709b1a85e4a1bbcb 86dc6819c9465d829849734605cfe586404607fd7612f3f05ad5c829a33d0bb6
+util78410-idmap 233cf7321e9d0fd2cea901d0a97e565c725640ad 6f98c72584bbc602869f663b4e1f1394cd45f8c086199241c3e2a4293f401b4e
+util78410-include 79c2881c27a0b40889cd5433d9f125689826d1d2 ad095c0456e71636c2b9fd9c41fb24031ad5ab66dfac9e3fd6a9f40cfcecf0ab
+util78410-constant ba905a1874959c70fd706aa7d49df61076864e0a 6203e5d3dc92f6113e8e37bb7f60b6f6c8ed47cb2e79d1a3b5134df964464497
+PATCHES
+version=2.41.5-0+deb13u1
+test "$(dpkg-parsechangelog -S Version)" = "$version"
+{
+    printf 'util-linux (%s+apollo1) trixie; urgency=high\n\n  * Backport upstream fixes for CVE-2026-76642, CVE-2026-78408, and CVE-2026-78410.\n\n -- Apollo Office <build@example.invalid>  Fri, 25 Dec 2026 00:00:00 +0000\n\n' "$version"
+    cat debian/changelog
+} > changelog.new
+mv changelog.new debian/changelog
+dpkg-buildpackage -B -j"$(nproc)" --no-sign
+UTIL_PATCHES
 FROM worker
+RUN --network=none --mount=type=bind,from=utilbuild,source=/tmp/util-build,target=/tmp/util-linux <<'UTIL_INSTALL'
+set -eu
+cd /tmp
+libdir=/usr/lib/$(dpkg-architecture -qDEB_HOST_MULTIARCH)
+symbol_snapshot() {
+    for lib in libblkid.so.1 libmount.so.1 libsmartcols.so.1 libuuid.so.1 libfdisk.so.1 liblastlog2.so.2; do
+        file="$libdir/$lib"
+        if [ -e "$file" ]; then
+            nm -D --defined-only "$file" | awk '{print $2,$3}' | LC_ALL=C sort > "${1}.${lib}"
+        fi
+    done
+}
+symbol_snapshot before
+dpkg-query -W -f='${binary:Package} ${source:Package} ${db:Status-Abbrev}\n' \
+    | awk '$2 == "util-linux" && $3 ~ /^ii/ { print $1 }' > installed-packages
+test -s installed-packages
+set --
+while IFS= read -r package; do
+    package_name=${package%%:*}
+    old_version=$(dpkg-query -W -f='${Version}' "$package")
+    package_arch=$(dpkg-query -W -f='${Architecture}' "$package")
+    package_version=${old_version#*:}
+    file="/tmp/util-linux/${package_name}_${package_version}+apollo1_${package_arch}.deb"
+    test -f "$file"
+    test "$(dpkg-deb -f "$file" Package)" = "$package_name"
+    new_version=$(dpkg-deb -f "$file" Version)
+    test "$new_version" = "${old_version}+apollo1"
+    printf '%s %s\n' "$package" "$new_version" >> expected-packages
+    set -- "$@" "$file"
+done < installed-packages
+test "$#" -gt 0
+DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "$@"
+apt-get check
+while read -r package expected; do
+    test "$(dpkg-query -W -f='${Version}' "$package")" = "$expected"
+done < expected-packages
+symbol_snapshot after
+for lib in libblkid.so.1 libmount.so.1 libsmartcols.so.1 libuuid.so.1; do
+    cmp "before.${lib}" "after.${lib}"
+done
+test "$(stat -c '%a:%u:%g' /usr/bin/mount)" = 4755:0:0
+mount --version >/dev/null
+UTIL_INSTALL
 RUN --network=none --mount=type=tmpfs,target=/tmp/graphics --mount=type=bind,from=xbuild,source=/tmp/x-build,target=/tmp/xlibs --mount=type=bind,from=xvfbbuild,source=/tmp/xserver,target=/tmp/xserver <<'XLIBS'
 set -eu
 cd /tmp/graphics
