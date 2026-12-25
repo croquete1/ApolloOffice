@@ -900,9 +900,90 @@ fetch() {
 }
 fetch https://github.com/python/cpython/commit/f4e43ba525187282f2011da0e6ffc0d2b08d8062.patch ../python19553.patch 858c259bc5c99a471c688f91c0c5fd37f919d4465e09a6f3a147134696ff3b52
 fetch https://github.com/python/cpython/commit/b8f23e307097552eaea2604383a12ab280520d0d.patch ../python82049.patch 42faef088a0f83fafebba1ad550fc0af0c902184c2eac52cd350eaca578444a5
+fetch https://github.com/python/cpython/commit/7933f4bf7131aa4140750f9404f5de0aa2969ced.patch ../python15308.patch d8913b46e769704d0e810994909ee81c8af6aaa7230b79ff4c0d849fe1f305a4
+fetch https://github.com/python/cpython/commit/61edc1ac064fc3245bd0c0ab8c197fef4c3e117f.patch ../python19445.patch 46e9ff78294c31e16464cc9330e98732e301929b34369fc58829616f88e79ab7
+fetch https://github.com/python/cpython/commit/47c9d32583821997bb6bf11e6293a4e2d0d590c2.patch ../python7210.patch 6b9ec716041b4945d622cbf3b35d0a43ad11a6a2c7db4e4cb3b38f476f3adc2a
 git apply --include=Lib/ssl.py ../python19553.patch
+git apply --include=Lib/test/test_htmlparser.py ../python15308.patch
+git apply --include=Lib/test/test_ssl.py --include=Modules/_ssl.c ../python19445.patch
+git apply --include=Include/internal/pycore_pyhash.h --include=Modules/_elementtree.c --include=Modules/pyexpat.c ../python7210.patch
+python3 - <<'PY'
+from pathlib import Path
+
+parser_path = Path("Lib/html/parser.py")
+parser_source = parser_path.read_text(encoding="utf-8")
+replacements = (
+    (
+        "        self.cdata_elem = None\n        super().reset()\n",
+        "        self.cdata_elem = None\n"
+        "        self._pending = []\n"
+        "        self._pending_len = 0\n"
+        "        self._parse_threshold = 1\n"
+        "        super().reset()\n",
+    ),
+    (
+        "        self.rawdata = self.rawdata + data\n        self.goahead(0)\n",
+        "        # Accumulate input until the unprocessed buffer doubles, avoiding\n"
+        "        # repeated concatenation and rescanning of incomplete constructs.\n"
+        "        self._pending_len += len(data)\n"
+        "        if self._pending_len < self._parse_threshold:\n"
+        "            self._pending.append(data)\n"
+        "        else:\n"
+        "            if not self._pending:\n"
+        "                self.rawdata += data\n"
+        "            else:\n"
+        "                self._pending.append(data)\n"
+        "                self.rawdata += ''.join(self._pending)\n"
+        "                self._pending.clear()\n"
+        "            self._pending_len = 0\n"
+        "            n = len(self.rawdata)\n"
+        "            self.goahead(0)\n"
+        "            if len(self.rawdata) < n:\n"
+        "                self._parse_threshold = 1\n"
+        "            else:\n"
+        "                self._parse_threshold = len(self.rawdata)\n",
+    ),
+    (
+        '    def close(self):\n        """Handle any buffered data."""\n'
+        "        self.goahead(1)\n",
+        '    def close(self):\n        """Handle any buffered data."""\n'
+        "        if self._pending:\n"
+        "            self.rawdata += ''.join(self._pending)\n"
+        "            self._pending.clear()\n"
+        "            self._pending_len = 0\n"
+        "        self.goahead(1)\n",
+    ),
+)
+for original, replacement in replacements:
+    if parser_source.count(original) != 1:
+        raise SystemExit("unexpected Debian HTMLParser source context")
+    parser_source = parser_source.replace(original, replacement, 1)
+parser_path.write_text(parser_source, encoding="utf-8")
+
+header_path = Path("Include/pyexpat.h")
+header = header_path.read_text(encoding="utf-8")
+original = (
+    "    XML_Bool (*SetReparseDeferralEnabled)(XML_Parser parser, XML_Bool enabled);\n"
+    "    /* always add new stuff to the end! */"
+)
+replacement = (
+    "    XML_Bool (*SetReparseDeferralEnabled)(XML_Parser parser, XML_Bool enabled);\n"
+    "    /* might be NULL for expat < 2.8.0 */\n"
+    "    XML_Bool (*SetHashSalt16Bytes)(\n"
+    "        XML_Parser parser, const uint8_t entropy[16]);\n"
+    "    /* always add new stuff to the end! */"
+)
+if header.count(original) != 1:
+    raise SystemExit("unexpected Debian pyexpat C API context")
+header_path.write_text(header.replace(original, replacement, 1), encoding="utf-8")
+PY
 grep -Fq 'def _check_sslobject_params' Lib/ssl.py
 grep -Fq '+                    os.link(os.path.realpath(tarinfo._link_target), targetpath)' ../python82049.patch
+grep -Fq 'self._parse_threshold = len(self.rawdata)' Lib/html/parser.py
+grep -Fq 'def test_incremental_no_quadratic_complexity' Lib/test/test_htmlparser.py
+grep -Fq 'def test_sni_callback_context_released_before_second_client_hello' Lib/test/test_ssl.py
+grep -Fq 'SetHashSalt16Bytes' Include/pyexpat.h
+grep -Fq 'XML_SetHashSalt16Bytes(self->itself, _Py_HashSecret.expat.hashsalt16)' Modules/pyexpat.c
 python3 - <<'PY'
 from pathlib import Path
 
@@ -919,7 +1000,7 @@ grep -Fq 'os.link(os.path.realpath(tarinfo._link_target), targetpath)' Lib/tarfi
 source_version=3.13.5-2+deb13u5
 test "$(dpkg-parsechangelog -S Version)" = "$source_version"
 {
-    printf 'python3.13 (%s+apollo1) trixie; urgency=high\n\n  * Backport upstream fixes for CVE-2026-19553 and CVE-2026-82049.\n\n -- Apollo Office <build@example.invalid>  Fri, 25 Dec 2026 00:00:00 +0000\n\n' "$source_version"
+    printf 'python3.13 (%s+apollo1) trixie; urgency=high\n\n  * Backport upstream fixes for CVE-2026-15308, CVE-2026-19445, CVE-2026-19553, CVE-2026-7210, and CVE-2026-82049.\n\n -- Apollo Office <build@example.invalid>  Fri, 25 Dec 2026 00:00:00 +0000\n\n' "$source_version"
     cat debian/changelog
 } > changelog.new
 mv changelog.new debian/changelog

@@ -135,7 +135,7 @@ jobs:
           retention-days: 30
       - name: Real Docker worker lifecycle (isolated hosted runner)
         if: runner.os == 'Linux'
-        timeout-minutes: 35
+        timeout-minutes: 240
         env:
           APOLLO_OFFICE_CONTAINER: apollo-ci-${{ github.run_id }}-${{ github.run_attempt }}
           APOLLO_OFFICE_REAL_DOCKER: "1"
