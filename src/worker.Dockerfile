@@ -878,8 +878,55 @@ make -C build -j4 check
 build/tests/runtests --verbose > ../results
 grep -E '^100%: Checks: [1-9][0-9]+, Failed: 0$' ../results
 EXPAT_CHECK
-# Debian 13's util-linux lacks these upstream fixes in the current stable
-# source. Pin both the source revision and every patch; fail closed on drift.
+# Debian Trixie's Python 3.13 source lacks these upstream fixes.
+# Pin the source and patch hashes, then fail closed on source drift.
+FROM worker AS pythonbuild
+WORKDIR /tmp/python-build
+RUN set -eu; \
+    source_version=3.13.5-2+deb13u5; \
+    test "$(dpkg-query -W -f='${Version}' libpython3.13-minimal)" = "$source_version"; \
+    printf '%s\n' 'deb-src [signed-by=/usr/share/keyrings/debian-archive-keyring.pgp] https://deb.debian.org/debian trixie main' > /etc/apt/sources.list.d/apollo-python-src.list; \
+    apt-get -o APT::Update::Error-Mode=any update; \
+    apt-get install -y --no-install-recommends dpkg-dev; \
+    apt-get source "python3.13=$source_version"; \
+    cd python3.13-3.13.5; \
+    apt-get build-dep -y --no-install-recommends .
+RUN <<'PYTHON_PATCHES'
+set -eu
+cd /tmp/python-build/python3.13-3.13.5
+fetch() {
+    curl --proto '=https' --proto-redir '=https' -fsSL "$1" -o "$2"
+    printf '%s  %s\n' "$3" "$2" | sha256sum -c -
+}
+fetch https://github.com/python/cpython/commit/f4e43ba525187282f2011da0e6ffc0d2b08d8062.patch ../python19553.patch 858c259bc5c99a471c688f91c0c5fd37f919d4465e09a6f3a147134696ff3b52
+fetch https://github.com/python/cpython/commit/b8f23e307097552eaea2604383a12ab280520d0d.patch ../python82049.patch 42faef088a0f83fafebba1ad550fc0af0c902184c2eac52cd350eaca578444a5
+git apply --include=Lib/ssl.py ../python19553.patch
+grep -Fq 'def _check_sslobject_params' Lib/ssl.py
+grep -Fq '+                    os.link(os.path.realpath(tarinfo._link_target), targetpath)' ../python82049.patch
+python3 - <<'PY'
+from pathlib import Path
+
+path = Path("Lib/tarfile.py")
+source = path.read_text(encoding="utf-8")
+# Debian's surrounding tarfile fixes differ; preserve them and adapt this exact upstream change.
+old = "                    os.link(tarinfo._link_target, targetpath)\n"
+new = "                    os.link(os.path.realpath(tarinfo._link_target), targetpath)\n"
+if source.count(old) != 1:
+    raise SystemExit("unexpected Debian tarfile link implementation")
+path.write_text(source.replace(old, new, 1), encoding="utf-8")
+PY
+grep -Fq 'os.link(os.path.realpath(tarinfo._link_target), targetpath)' Lib/tarfile.py
+source_version=3.13.5-2+deb13u5
+test "$(dpkg-parsechangelog -S Version)" = "$source_version"
+{
+    printf 'python3.13 (%s+apollo1) trixie; urgency=high\n\n  * Backport upstream fixes for CVE-2026-19553 and CVE-2026-82049.\n\n -- Apollo Office <build@example.invalid>  Fri, 25 Dec 2026 00:00:00 +0000\n\n' "$source_version"
+    cat debian/changelog
+} > changelog.new
+mv changelog.new debian/changelog
+dpkg-buildpackage -B -j"$(nproc)" --no-sign
+PYTHON_PATCHES
+# Debian 13's util-linux lacks these upstream fixes in stable.
+# Pin both the source revision and every patch; fail closed on drift.
 FROM worker AS utilbuild
 WORKDIR /tmp/util-build
 RUN set -eu; \
@@ -969,6 +1016,30 @@ done
 test "$(stat -c '%a:%u:%g' /usr/bin/mount)" = 4755:0:0
 mount --version >/dev/null
 UTIL_INSTALL
+RUN --network=none --mount=type=bind,from=pythonbuild,source=/tmp/python-build,target=/tmp/python-build <<'PYTHON_INSTALL'
+set -eu
+source_version=3.13.5-2+deb13u5
+dpkg-query -W -f='${binary:Package} ${source:Package} ${db:Status-Abbrev}\n' \
+    | awk '$2 == "python3.13" && $3 ~ /^ii/ { print $1 }' > installed-packages
+test -s installed-packages
+set --
+while IFS= read -r package; do
+    package_name=${package%%:*}
+    old_version=$(dpkg-query -W -f='${Version}' "$package")
+    test "$old_version" = "$source_version"
+    package_arch=$(dpkg-query -W -f='${Architecture}' "$package")
+    file="/tmp/python-build/${package_name}_${source_version}+apollo1_${package_arch}.deb"
+    test -f "$file"
+    test "$(dpkg-deb -f "$file" Package)" = "$package_name"
+    test "$(dpkg-deb -f "$file" Version)" = "${source_version}+apollo1"
+    set -- "$@" "$file"
+done < installed-packages
+test "$#" -gt 0
+dpkg -i "$@"
+apt-get check
+test "$(dpkg-query -W -f='${Version}' libpython3.13-minimal)" = "${source_version}+apollo1"
+test "$(python3.13 --version)" = 'Python 3.13.5'
+PYTHON_INSTALL
 RUN --network=none --mount=type=tmpfs,target=/tmp/graphics --mount=type=bind,from=xbuild,source=/tmp/x-build,target=/tmp/xlibs --mount=type=bind,from=xvfbbuild,source=/tmp/xserver,target=/tmp/xserver <<'XLIBS'
 set -eu
 cd /tmp/graphics

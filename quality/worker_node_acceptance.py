@@ -124,6 +124,102 @@ printf '%s\n' 'CVE-2026-76642: failed helper preserved target; successful helper
     print(result.stdout.strip(), flush=True)
 
 
+def python_security_acceptance(image_id):
+    """Exercise Python TLS checks and tar extraction in the final image."""
+    if not re.fullmatch(r"sha256:[0-9a-f]{64}", image_id):
+        raise ValueError("Unexpected immutable worker image ID")
+    script = r'''import io
+import pathlib
+import ssl
+import subprocess
+import tarfile
+import tempfile
+
+version = subprocess.run(
+    ["dpkg-query", "-W", "-f=${Version}", "libpython3.13-minimal"],
+    check=True, capture_output=True, text=True,
+).stdout.strip()
+if version != "3.13.5-2+deb13u5+apollo1":
+    raise RuntimeError(f"unexpected patched Python package version: {version}")
+
+context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+context.check_hostname = True
+incoming, outgoing = ssl.MemoryBIO(), ssl.MemoryBIO()
+try:
+    context.wrap_bio(incoming, outgoing, server_hostname=None)
+except ValueError:
+    pass
+else:
+    raise RuntimeError("CVE-2026-19553: missing server_hostname was accepted")
+
+incoming, outgoing = ssl.MemoryBIO(), ssl.MemoryBIO()
+client = context.wrap_bio(incoming, outgoing, server_hostname="worker.example")
+if not isinstance(client, ssl.SSLObject):
+    raise RuntimeError("valid server_hostname control failed")
+print("CVE-2026-19553: hostname required; valid hostname accepted")
+
+with tempfile.TemporaryDirectory() as temporary:
+    root = pathlib.Path(temporary)
+    (root / "escape").write_text("outside-marker", encoding="utf-8")
+    archive_data = io.BytesIO()
+    with tarfile.open(fileobj=archive_data, mode="w") as archive:
+        entry = tarfile.TarInfo("a/escape")
+        entry.size = 5
+        archive.addfile(entry, io.BytesIO(b"decoy"))
+        link = tarfile.TarInfo("a/b/s")
+        link.type = tarfile.SYMTYPE
+        link.linkname = "../escape"
+        archive.addfile(link)
+        link = tarfile.TarInfo("s")
+        link.type = tarfile.LNKTYPE
+        link.linkname = "a/b/s"
+        archive.addfile(link)
+    destination = root / "dest"
+    destination.mkdir()
+    with tarfile.open(fileobj=io.BytesIO(archive_data.getvalue()), mode="r:") as archive:
+        archive.extractall(destination, filter="data")
+    target = destination / "s"
+    if target.is_symlink() or target.read_bytes() != b"decoy":
+        raise RuntimeError("CVE-2026-82049: hard link to symlink escaped the destination")
+
+    legitimate = io.BytesIO()
+    with tarfile.open(fileobj=legitimate, mode="w") as archive:
+        payload = b"positive-control"
+        entry = tarfile.TarInfo("file")
+        entry.size = len(payload)
+        archive.addfile(entry, io.BytesIO(payload))
+        link = tarfile.TarInfo("link")
+        link.type = tarfile.LNKTYPE
+        link.linkname = "file"
+        archive.addfile(link)
+    positive = root / "positive"
+    positive.mkdir()
+    with tarfile.open(fileobj=io.BytesIO(legitimate.getvalue()), mode="r:") as archive:
+        archive.extractall(positive, filter="data")
+    if (positive / "link").read_bytes() != b"positive-control":
+        raise RuntimeError("regular hard-link control failed")
+print("CVE-2026-82049: symlink escape blocked; regular hard link preserved")
+'''
+    result = subprocess.run(
+        ["docker", "run", "--rm", "--network", "none", "--user", "65534:65534",
+         "-i", image_id, "python3", "-"],
+        input=script, text=True, capture_output=True, timeout=90,
+    )
+    if result.returncode != 0:
+        raise RuntimeError(
+            "Python security acceptance failed: "
+            f"exit={result.returncode}; stdout={result.stdout[-2000:]!r}; "
+            f"stderr={result.stderr[-2000:]!r}"
+        )
+    for marker in (
+        "CVE-2026-19553: hostname required; valid hostname accepted",
+        "CVE-2026-82049: symlink escape blocked; regular hard link preserved",
+    ):
+        if marker not in result.stdout:
+            raise RuntimeError(f"Python security acceptance did not report: {marker}")
+    print(result.stdout.strip(), flush=True)
+
+
 def run_acceptance():
     name = os.environ.get("APOLLO_OFFICE_CONTAINER", "")
     if os.environ.get("APOLLO_OFFICE_REAL_DOCKER") != "1" or not re.fullmatch(r"apollo-ci-[0-9]+-[0-9]+", name):
@@ -144,7 +240,9 @@ def run_acceptance():
             'yarn --version\n'
             'python3 -m pytest --version\n')
     print(f"CI Docker worker image size_bytes={worker_image_size(name)}", flush=True)
-    mount_posthook_acceptance(name, worker_image_id(name))
+    image_id = worker_image_id(name)
+    mount_posthook_acceptance(name, image_id)
+    python_security_acceptance(image_id)
     root = execute("set -eu; mktemp -d /work/apollo-f01-node.XXXXXXXX\n").strip()
     if not re.fullmatch(r"/work/apollo-f01-node\.[a-zA-Z0-9]{8}", root):
         raise RuntimeError("Unexpected fixture directory")
