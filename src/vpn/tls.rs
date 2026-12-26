@@ -14,6 +14,7 @@ use tokio_rustls::{
     },
     TlsAcceptor,
 };
+#[cfg(unix)]
 use zeroize::Zeroizing;
 
 const MAX_CHAIN_BYTES: u64 = 128 * 1024;
@@ -96,15 +97,8 @@ fn key(config: &Config) -> Result<PrivatePkcs8KeyDer<'static>> {
 }
 
 #[cfg(windows)]
-fn key(config: &Config) -> Result<PrivatePkcs8KeyDer<'static>> {
+fn decode_key(secret: &str) -> Result<PrivatePkcs8KeyDer<'static>> {
     use base64::{engine::general_purpose::STANDARD, Engine};
-    let id = &config.network.instance;
-    let target = format!("ApolloOffice/vpn-key/{id}");
-    let secret = Zeroizing::new(
-        keyring::Entry::new_with_target(&target, "ApolloOffice", id)
-            .and_then(|entry| entry.get_password())
-            .map_err(|_| anyhow::anyhow!("VPN key unavailable"))?,
-    );
     ensure!(
         (64..=1280).contains(&secret.len()),
         "invalid VPN credential length"
@@ -112,6 +106,22 @@ fn key(config: &Config) -> Result<PrivatePkcs8KeyDer<'static>> {
     Ok(PrivatePkcs8KeyDer::from(
         STANDARD.decode(secret.as_bytes())?,
     ))
+}
+
+#[cfg(windows)]
+pub(crate) fn valid_secret(secret: &str) -> bool {
+    decode_key(secret).is_ok_and(|key| {
+        rustls::crypto::ring::sign::any_supported_type(&PrivateKeyDer::Pkcs8(key)).is_ok()
+    })
+}
+
+#[cfg(windows)]
+fn key(config: &Config) -> Result<PrivatePkcs8KeyDer<'static>> {
+    use crate::windows_secret::{Entry, Purpose};
+    let key = Entry::new(Purpose::VpnKey, &config.network.instance)?
+        .read()?
+        .ok_or_else(|| anyhow::anyhow!("VPN key unavailable"))?;
+    decode_key(&key)
 }
 
 impl Identity {

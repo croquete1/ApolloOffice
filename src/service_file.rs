@@ -1,28 +1,59 @@
-//! Service secrets live outside the project and job worktrees.
+//! Handle checks shared by provisioning, the vault and temporary MCP files.
+#[cfg(unix)]
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+#[cfg(windows)]
+use std::os::windows::fs::OpenOptionsExt;
 use std::{
-    fs::OpenOptions,
-    io::{Error, Read, Result},
-    os::unix::fs::{MetadataExt, OpenOptionsExt},
-    path::Path,
+    fs::{File, OpenOptions},
+    io::{Error, Read, Result, Write},
+    path::{Path, PathBuf},
 };
 
-pub(crate) fn private_text(path: &Path, min: u64, max: u64) -> Result<String> {
-    let invalid = || Error::other("expected a private service file");
-    if !path.is_absolute() || path.canonicalize()?.as_path() != path {
+fn invalid() -> Error {
+    Error::other("expected a private service file")
+}
+
+fn check(file: &File) -> Result<()> {
+    let meta = file.metadata()?;
+    if !meta.is_file() {
         return Err(invalid());
     }
-    let file = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
-        .open(path)?;
-    let meta = file.metadata()?;
-    // SAFETY: geteuid has no arguments and cannot fail.
-    if !meta.is_file()
-        || meta.uid() != unsafe { libc::geteuid() }
-        || meta.nlink() != 1
-        || !matches!(meta.mode() & 0o7777, 0o400 | 0o600)
-        || !(min..=max).contains(&meta.len())
+    #[cfg(unix)]
     {
+        // SAFETY: geteuid has no arguments and cannot fail.
+        if meta.uid() != unsafe { libc::geteuid() }
+            || meta.nlink() != 1
+            || !matches!(meta.mode() & 0o7777, 0o400 | 0o600)
+        {
+            return Err(invalid());
+        }
+    }
+    #[cfg(windows)]
+    crate::windows_storage::private_file(file)?;
+    Ok(())
+}
+
+pub(crate) fn private_text(path: &Path, min: u64, max: u64) -> Result<String> {
+    if !path.is_absolute() {
+        return Err(invalid());
+    }
+    let mut opts = OpenOptions::new();
+    #[cfg(unix)]
+    {
+        if path.canonicalize()?.as_path() != path {
+            return Err(invalid());
+        }
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC);
+    }
+    #[cfg(windows)]
+    {
+        crate::windows_storage::validate_local_path(path)?;
+        opts.custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = opts.read(true).open(path)?;
+    check(&file)?;
+    let meta = file.metadata()?;
+    if !(min..=max).contains(&meta.len()) {
         return Err(invalid());
     }
     let mut secret = String::new();
@@ -31,4 +62,81 @@ pub(crate) fn private_text(path: &Path, min: u64, max: u64) -> Result<String> {
         return Err(invalid());
     }
     Ok(secret)
+}
+
+pub(crate) fn directory(path: &Path, exclusive: bool) -> Result<()> {
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    match builder.recursive(false).create(path) {
+        Err(e) if !exclusive && e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        other => other?,
+    }
+    #[cfg(unix)]
+    {
+        let meta = path.symlink_metadata()?;
+        // SAFETY: geteuid has no arguments and cannot fail.
+        if !meta.is_dir()
+            || meta.uid() != unsafe { libc::geteuid() }
+            || meta.mode() & 0o7777 != 0o700
+            || path.canonicalize()? != path
+        {
+            return Err(invalid());
+        }
+    }
+    #[cfg(windows)]
+    crate::windows_storage::directory(path)?;
+    Ok(())
+}
+
+/// Remove only a file we created, including when a future is cancelled.
+pub(crate) struct Temporary(Option<PathBuf>);
+
+impl Temporary {
+    pub(crate) fn write(path: &Path, value: &str) -> Result<Self> {
+        let mut opts = OpenOptions::new();
+        #[cfg(unix)]
+        opts.mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+        let mut file = opts.read(true).write(true).create_new(true).open(path)?;
+        let temp = Self(Some(path.to_owned()));
+        check(&file)?;
+        file.write_all(value.as_bytes())?;
+        file.sync_all()?;
+        drop(file);
+        let len = value.len() as u64;
+        let read = zeroize::Zeroizing::new(private_text(path, len, len)?);
+        if read.as_str() != value {
+            return Err(invalid());
+        }
+        Ok(temp)
+    }
+
+    pub(crate) fn persist(mut self) -> Result<()> {
+        #[cfg(unix)]
+        File::open(
+            self.0
+                .as_deref()
+                .and_then(Path::parent)
+                .ok_or_else(invalid)?,
+        )?
+        .sync_all()?;
+        self.0 = None;
+        Ok(())
+    }
+}
+
+impl Drop for Temporary {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            if let Err(e) = std::fs::remove_file(path) {
+                if e.kind() != std::io::ErrorKind::NotFound {
+                    eprintln!("temporary service file cleanup failed: {e}")
+                }
+            }
+        }
+    }
 }

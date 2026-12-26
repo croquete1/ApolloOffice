@@ -40,6 +40,20 @@ pub(crate) fn identifier(s: &str, n: usize) -> bool {
         && !s.bytes().all(|b| b == b'0')
 }
 
+#[cfg(windows)]
+pub(crate) fn check_provisioning(db: &Db, instance: &str) -> Result<()> {
+    let c = db.0.lock().unwrap();
+    if !identifier(instance, 32) || ledger::observed_identity(&c)?.is_some_and(|id| id != instance)
+    {
+        return Err(Error::Revoked);
+    }
+    Ok(())
+}
+
+pub(crate) fn valid_credential(token: &str) -> bool {
+    token.starts_with("github_pat_") && GitHub::valid_token(token)
+}
+
 fn digest(parts: &[&str]) -> String {
     let mut hash = Sha256::new();
     for piece in parts {

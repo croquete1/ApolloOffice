@@ -10,6 +10,8 @@ mod interface;
 #[cfg(test)]
 mod tests;
 mod tls;
+#[cfg(windows)]
+pub(crate) use tls::valid_secret;
 
 use crate::{app::Ax, session::Audience};
 use anyhow::{ensure, Context, Result};

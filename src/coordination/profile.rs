@@ -1,20 +1,21 @@
 use super::{identifier, Coordinator, LIMIT};
 use crate::github_http::{Error, GitHub, Result};
+use zeroize::Zeroizing;
 
 #[cfg(windows)]
-fn credential(instance: &str) -> Result<String> {
-    // A generic credential under the service account, outside the data directory.
-    let target = format!("ApolloOffice/coordination/{instance}");
-    keyring::Entry::new_with_target(&target, "ApolloOffice", instance)
-        .and_then(|entry| entry.get_password())
-        .map_err(|_| Error::Unavailable)
+fn credential(instance: &str) -> Result<Zeroizing<String>> {
+    use crate::windows_secret::{Entry, Purpose};
+    Entry::new(Purpose::Coordination, instance)
+        .and_then(|e| e.read())
+        .map_err(|_| Error::Unavailable)?
+        .ok_or(Error::Unavailable)
 }
 
 #[cfg(unix)]
-fn credential(_instance: &str) -> Result<String> {
+fn credential(_instance: &str) -> Result<Zeroizing<String>> {
     let path =
         std::env::var_os("APOLLO_OFFICE_COORDINATION_TOKEN_FILE").ok_or(Error::Unavailable)?;
-    read_secret(std::path::Path::new(&path))
+    read_secret(std::path::Path::new(&path)).map(Zeroizing::new)
 }
 
 #[cfg(unix)]
@@ -23,7 +24,7 @@ fn read_secret(path: &std::path::Path) -> Result<String> {
 }
 
 #[cfg(not(any(windows, unix)))]
-fn credential(_: &str) -> Result<String> {
+fn credential(_: &str) -> Result<Zeroizing<String>> {
     Err(Error::Unavailable)
 }
 
@@ -43,12 +44,16 @@ pub(super) async fn load() -> Result<Option<Coordinator>> {
         return Err(Error::Invalid);
     }
     let secret = credential(&instance)?;
-    let secret = secret.trim_end_matches(['\r', '\n']);
-    if !secret.starts_with("github_pat_") {
+    let secret = secret
+        .strip_suffix("\r\n")
+        .or_else(|| secret.strip_suffix('\n'))
+        .unwrap_or(&secret);
+    if !super::valid_credential(secret) {
         return Err(Error::Invalid);
     }
     let ordinary = crate::sh::gh(&["auth", "token", "--hostname", "github.com"], 30)
         .await
+        .map(Zeroizing::new)
         .map_err(|_| Error::Unavailable)?;
     if ordinary.trim().is_empty() || ordinary.trim() == secret {
         return Err(Error::Revoked);

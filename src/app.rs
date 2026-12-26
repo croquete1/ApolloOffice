@@ -119,7 +119,7 @@ pub struct App {
     pub steward_wake: tokio::sync::Notify,
     pub(crate) steward_review_wake: tokio::sync::Notify,
     pub merge_in_progress: Mutex<HashSet<String>>,
-    pub vk: Mutex<Option<[u8; 32]>>,
+    pub vk: Mutex<Option<zeroize::Zeroizing<[u8; 32]>>>,
     pub quit: tokio::sync::Notify,
     pub(crate) restart: Mutex<Option<crate::upd::InstallRequest>>,
     pub drain: std::sync::atomic::AtomicBool,

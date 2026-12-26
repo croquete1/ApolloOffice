@@ -4590,16 +4590,17 @@ async fn api(a: &Ax, m: &Method, p: &str, q: &str, b: Value) -> Response<Body> {
         }
         ("POST", "/api/prov") => {
             let id = b["id"].as_str().unwrap_or("");
-            let Some(p) = crate::prov::pv(id) else {
+            if crate::prov::pv(id).is_none() {
                 return er(StatusCode::BAD_REQUEST, "unknown provider");
+            }
+            if !crate::vault::accepts(id, "") {
+                return er(StatusCode::BAD_REQUEST, "this provider has no API key");
+            }
+            let Some(key) = b["key"].as_str().filter(|v| crate::vault::accepts(id, v)) else {
+                return er(StatusCode::BAD_REQUEST, "invalid provider credential");
             };
-            if let Some(k) = b["key"].as_str() {
-                if !p.key && id != "cc" {
-                    return er(StatusCode::BAD_REQUEST, "this provider has no API key");
-                }
-                if let Err(e) = crate::vault::put(a, id, k.trim()) {
-                    return er(StatusCode::INTERNAL_SERVER_ERROR, &e);
-                }
+            if let Err(e) = crate::vault::put(a, id, key) {
+                return er(StatusCode::INTERNAL_SERVER_ERROR, &e);
             }
             cfg_response(a)
         }
@@ -5059,16 +5060,29 @@ async fn dashboard(
     let q = pt.uri.query().unwrap_or("").to_string();
     let hd = pt.headers;
     if p == "/int/mcp" && m == Method::POST {
-        let t = hd
-            .get("x-run")
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("")
-            .to_string();
-        let Ok(by) = to_bytes(b, 16 << 20).await else {
+        let Some(t) = auth::single(&hd, "x-run").filter(|t| crate::mcp::active(&a, t)) else {
+            return er(StatusCode::UNAUTHORIZED, "invalid session");
+        };
+        if pt.uri.query().is_some()
+            || hd.contains_key("origin")
+            || hd.contains_key("content-encoding")
+            || auth::single(&hd, "content-type") != Some("application/json")
+            || auth::single(&hd, "host") != Some(format!("127.0.0.1:{}", a.port).as_str())
+        {
+            return er(StatusCode::FORBIDDEN, "forbidden");
+        }
+        let Ok(Ok(by)) = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            to_bytes(b, crate::mcp::REQUEST_LIMIT),
+        )
+        .await
+        else {
             return er(StatusCode::BAD_REQUEST, "body");
         };
-        let v: Value = serde_json::from_slice(&by).unwrap_or(Value::Null);
-        return js(crate::mcp::handle(&a, &t, &v).await);
+        let Some(v) = crate::mcp::request(&by) else {
+            return er(StatusCode::BAD_REQUEST, "body");
+        };
+        return js(crate::mcp::handle(&a, t, &v).await);
     }
     if p == "/auth/google" && m == Method::GET {
         return google::login(&a, &hd);

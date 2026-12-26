@@ -754,14 +754,7 @@ async fn ask1(a: &Ax, mut o: Ask) -> R<(String, Value)> {
     result
 }
 
-fn reg(a: &Ax, rn: &Rn) -> (String, std::path::PathBuf) {
-    let tk = hex::encode(rand::random::<[u8; 16]>());
-    a.runs.lock().unwrap().insert(tk.clone(), rn.clone());
-    let tf = a.dd.join("run").join(format!("{tk}.tok"));
-    let _ = std::fs::create_dir_all(tf.parent().unwrap());
-    let _ = std::fs::write(&tf, &tk);
-    (tk, tf)
-}
+mod session;
 
 pub async fn cctok(a: &Ax) -> R<Option<String>> {
     let t = crate::vault::get(a, "cc").map_err(X::E)?;
@@ -829,9 +822,9 @@ fn claude_result(
 }
 
 async fn cc(a: &Ax, o: Ask, dispatched: &mut bool) -> R<(String, Value)> {
-    let e0 = a.dd.join("empty");
-    let rd = a.dd.join("run");
-    let sf = rd.join(format!("sys-{}.md", hex::encode(rand::random::<[u8; 8]>())));
+    let scratch = session::Scratch::create(a, "cc")?;
+    let e0 = scratch.empty()?;
+    let sf = scratch.path().join("system.md");
     let sfs = sf.display().to_string();
     let md = crate::prov::parse(&o.md).1;
     let mut av: Vec<String> = vec![
@@ -858,8 +851,6 @@ async fn cc(a: &Ax, o: Ask, dispatched: &mut bool) -> R<(String, Value)> {
     // etapa é ignorado aqui; os provedores não-cc mantêm o seu esforço próprio.
     let _ = o.ef;
     av.extend(["--effort".into(), "low".into()]);
-    let mut tk = String::new();
-    let mut mf = None;
     a.st(o.w, "work", o.job, "");
     let txt = Mutex::new(String::new());
     let err = Mutex::new(String::new());
@@ -947,15 +938,12 @@ async fn cc(a: &Ax, o: Ask, dispatched: &mut bool) -> R<(String, Value)> {
         Ok(None) => {}
         Err(e) => return Err(e),
     }
-    let (receipt, effect) = start_dispatch(a, &o, None).await?;
-    let _ = std::fs::create_dir_all(&e0);
-    let _ = std::fs::create_dir_all(&rd);
-    let _ = std::fs::write(&sf, &o.sys);
-    if let Some(rn) = &o.rn {
-        let (t, tf) = reg(a, rn);
-        tk = t;
-        let f = a.dd.join("run").join(format!("{tk}.json"));
-        let _ = std::fs::write(&f, json!({"mcpServers": {"office": {"type": "stdio", "command": a.me.display().to_string(), "args": ["mcp", a.port.to_string(), format!("@{}", tf.display())]}}}).to_string());
+    let _prompt = scratch.write("system.md", &o.sys)?;
+    let session = scratch.prepare(o.rn.as_ref())?;
+    let _config = if let Some(current) = &session {
+        let f = scratch.path().join("office.json");
+        let body = json!({"mcpServers":{"office":{"type":"stdio","command":a.me.display().to_string(),"args":["mcp",a.port.to_string(),current.argument]}}});
+        let config = scratch.write("office.json", &body.to_string())?;
         av.extend([
             "--mcp-config".into(),
             f.display().to_string(),
@@ -964,10 +952,13 @@ async fn cc(a: &Ax, o: Ask, dispatched: &mut bool) -> R<(String, Value)> {
             "--allowedTools".into(),
             "mcp__office".into(),
         ]);
-        mf = Some((f, tf));
+        Some(config)
     } else {
         av.extend(["--tools".into(), "".into()]);
-    }
+        None
+    };
+    let (receipt, effect) = start_dispatch(a, &o, None).await?;
+    let active = session.as_ref().map(|current| current.activate(a));
     let (r, spawned) = crate::sh::run_with_spawn(
         &tool("claude"),
         &av,
@@ -986,14 +977,7 @@ async fn cc(a: &Ax, o: Ask, dispatched: &mut bool) -> R<(String, Value)> {
     )
     .await;
     *dispatched = spawned;
-    if !tk.is_empty() {
-        a.runs.lock().unwrap().remove(&tk);
-    }
-    let _ = std::fs::remove_file(&sf);
-    if let Some((f, tf)) = mf {
-        let _ = std::fs::remove_file(f);
-        let _ = std::fs::remove_file(tf);
-    }
+    drop(active);
     let usage = *us.lock().unwrap();
     let reported_usd = *reported_usd.lock().unwrap();
     let txt = txt.into_inner().unwrap();
@@ -1056,9 +1040,8 @@ fn codex_result(txt: String, error: &str, terminal: Option<bool>, exit: i32) -> 
 
 async fn codex(a: &Ax, o: Ask, dispatched: &mut bool, class: Option<bool>) -> R<(String, Value)> {
     let md = crate::prov::parse(&o.md).1;
-    let rd =
-        a.dd.join("run")
-            .join(format!("cx-{}", hex::encode(rand::random::<[u8; 8]>())));
+    let scratch = session::Scratch::create(a, "cx")?;
+    let rd = scratch.path().to_owned();
     let mut av: Vec<String> = [
         "exec",
         "--json",
@@ -1096,7 +1079,6 @@ async fn codex(a: &Ax, o: Ask, dispatched: &mut bool, class: Option<bool>) -> R<
     }
     let lf = rd.join("last.txt");
     av.extend(["-o".into(), lf.display().to_string()]);
-    let mut tk = String::new();
     if !md.is_empty() {
         av.extend(["-m".into(), md]);
     }
@@ -1157,11 +1139,8 @@ async fn codex(a: &Ax, o: Ask, dispatched: &mut bool, class: Option<bool>) -> R<
             _ => {}
         }
     };
-    let (receipt, effect) = start_dispatch(a, &o, class).await?;
-    let _ = std::fs::create_dir_all(&rd);
-    if let Some(rn) = &o.rn {
-        let (t, tf) = reg(a, rn);
-        tk = t;
+    let session = scratch.prepare(o.rn.as_ref())?;
+    if let Some(current) = &session {
         av.extend([
             "-c".into(),
             format!(
@@ -1173,7 +1152,7 @@ async fn codex(a: &Ax, o: Ask, dispatched: &mut bool, class: Option<bool>) -> R<
             "-c".into(),
             format!(
                 "mcp_servers.office.args={}",
-                json!(["mcp", a.port.to_string(), format!("@{}", tf.display())])
+                json!(["mcp", a.port.to_string(), current.argument])
             ),
         ]);
         for c in [
@@ -1184,6 +1163,8 @@ async fn codex(a: &Ax, o: Ask, dispatched: &mut bool, class: Option<bool>) -> R<
         }
     }
     av.push("-".into());
+    let (receipt, effect) = start_dispatch(a, &o, class).await?;
+    let active = session.as_ref().map(|current| current.activate(a));
     let (r, spawned) = crate::sh::run_with_spawn(
         &tool("codex"),
         &av,
@@ -1198,14 +1179,11 @@ async fn codex(a: &Ax, o: Ask, dispatched: &mut bool, class: Option<bool>) -> R<
     )
     .await;
     *dispatched = spawned;
-    if !tk.is_empty() {
-        a.runs.lock().unwrap().remove(&tk);
-    }
+    drop(active);
     let mut txt = txt.into_inner().unwrap();
     if txt.trim().is_empty() {
         txt = std::fs::read_to_string(&lf).unwrap_or_default();
     }
-    let _ = std::fs::remove_dir_all(&rd);
     let usage = *us.lock().unwrap();
     let er = format!(
         "{} {}",
@@ -2923,7 +2901,6 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":10,"output_token
             std::env::temp_dir().join(format!("ao-t-{}", hex::encode(rand::random::<[u8; 6]>())));
         std::fs::create_dir_all(dd.join("repo")).unwrap();
         std::fs::write(dd.join("repo/marker.txt"), "x").unwrap();
-        std::env::set_var("APOLLO_OFFICE_VAULT", "file");
         let db = crate::db::Db::mem();
         db.run(
             "insert into hs(id,ssh,dk,raw,on_) values('local','',0,1,1)",
@@ -2936,6 +2913,7 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":10,"output_token
             1,
             "apollo-office".into(),
         ));
+        *a.vk.lock().unwrap() = Some(zeroize::Zeroizing::new([7; 32]));
         crate::vault::put(&a, "anthropic", "sk-test").unwrap();
         (a, seen, dd)
     }

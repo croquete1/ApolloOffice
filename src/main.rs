@@ -22,7 +22,6 @@ mod quality;
 mod repository;
 mod resources;
 mod routing;
-#[cfg(unix)]
 mod service_file;
 mod session;
 mod sh;
@@ -38,6 +37,10 @@ mod upd;
 mod vault;
 mod vpn;
 mod web;
+#[cfg(windows)]
+mod windows_secret;
+#[cfg(windows)]
+mod windows_storage;
 mod wk;
 
 use app::{App, Ax};
@@ -74,6 +77,21 @@ struct ReleaseArgs {
 
 #[derive(Subcommand)]
 enum C {
+    #[cfg(windows)]
+    #[command(
+        about = "Provision a missing machine-local credential for this private installation"
+    )]
+    ProvisionSecret {
+        #[arg(value_enum)]
+        kind: windows_secret::Purpose,
+        #[arg(
+            long,
+            help = "Read one value from a trusted pipe instead of the console"
+        )]
+        stdin: bool,
+    },
+    #[command(about = "Create a new, empty private directory for service data")]
+    InitStorage,
     #[command(about = "Print a one-time login link (10 minutes)")]
     LoginLink,
     #[command(about = "Issue a single-use login code for an authorized VPN device")]
@@ -109,8 +127,8 @@ enum C {
 }
 
 fn prepare_data_dir(dd: &std::path::Path) -> anyhow::Result<()> {
-    #[cfg(not(unix))]
-    std::fs::create_dir_all(dd)?;
+    #[cfg(windows)]
+    windows_storage::prepare(dd, false)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
@@ -206,6 +224,8 @@ fn lock_named_file(dd: &std::path::Path, name: &str) -> anyhow::Result<std::fs::
         .truncate(false)
         .open(dd.join(name))?;
     db::security::check_file(&file.metadata()?)?;
+    #[cfg(windows)]
+    windows_storage::private_file(&file)?;
     let started = std::time::Instant::now();
     loop {
         match file.try_lock() {
@@ -291,7 +311,15 @@ async fn start_checked(
                 "Port {port} is taken ({e}). Is ApolloOffice already running? Otherwise pick --port."
             )
         })?;
+    // Port zero requests allocation by the OS. Use the actual listener for
+    // origin checks, maintenance links and local MCP, including on restart.
+    let port = l.local_addr()?.port();
     let mut app = App::new(d, dd.to_path_buf(), port, me.to_path_buf());
+    vault::prepare(
+        dd,
+        std::env::var_os("APOLLO_OFFICE_PRIVATE_INSTALLATION").is_some(),
+    )
+    .map_err(|_| anyhow::anyhow!("invalid vault configuration or unsafe service key file"))?;
     app.coordinator = coordination::Coordinator::load().await.map_err(|_| {
         anyhow::anyhow!("private installation or coordination credential unavailable")
     })?;
@@ -361,6 +389,20 @@ async fn run() -> anyhow::Result<Exit> {
         return Ok(Exit::Done);
     }
     let dd = app::ddir(a.data.clone());
+    if matches!(a.c, Some(C::InitStorage)) {
+        #[cfg(windows)]
+        windows_storage::prepare(&std::path::absolute(&dd)?, true)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            std::fs::DirBuilder::new().mode(0o700).create(&dd)?;
+            prepare_data_dir(&dd)?;
+        }
+        println!("Private directory created");
+        return Ok(Exit::Done);
+    }
+    #[cfg(windows)]
+    let dd = std::path::absolute(&dd)?;
     #[cfg(unix)]
     let dd = if matches!(a.c, Some(C::RecoverUpdate { .. } | C::Autostart { .. })) {
         dd
@@ -369,6 +411,23 @@ async fn run() -> anyhow::Result<Exit> {
     };
     let me = std::env::current_exe()?;
     match a.c {
+        #[cfg(windows)]
+        Some(C::ProvisionSecret { kind, stdin }) => {
+            let _instance = lock_data_dir(&dd)?;
+            let _transition = lock_update_transition(&dd)?;
+            upd::ensure_no_pending_install(&dd)?;
+            let instance = std::env::var("APOLLO_OFFICE_PRIVATE_INSTALLATION")
+                .ok()
+                .filter(|id| coordination::identifier(id, 32))
+                .ok_or_else(|| anyhow::anyhow!("valid private installation required"))?;
+            upd::boot(&dd, &me, false)?;
+            let db = open(&dd)?;
+            coordination::check_provisioning(&db, &instance)
+                .map_err(|_| anyhow::anyhow!("private installation identity unavailable"))?;
+            windows_secret::provision(kind, &instance, stdin, &db)?;
+            println!("Machine-local credential confirmed");
+            return Ok(Exit::Done);
+        }
         Some(C::RegisterRelease(args)) => {
             let _instance = lock_data_dir(&dd)?;
             let _transition = lock_update_transition(&dd)?;
@@ -398,7 +457,12 @@ async fn run() -> anyhow::Result<Exit> {
             upd::ensure_no_pending_install(&dd)?;
             upd::boot(&dd, &me, false)?;
             let d = open(&dd)?;
-            let p = d.kg("port").as_u64().unwrap_or(a.port as u64) as u16;
+            let p = match d.try_kg_strict("port")? {
+                Some(saved) => saved.as_u64().and_then(|n| u16::try_from(n).ok()),
+                None => Some(a.port),
+            }
+            .filter(|&p| p != 0)
+            .ok_or_else(|| anyhow::anyhow!("local office port unavailable"))?;
             println!("One-time login link (valid 10 minutes):\n{}", url(&d, p)?);
             return Ok(Exit::Done);
         }
@@ -494,7 +558,7 @@ async fn run() -> anyhow::Result<Exit> {
         println!(
             "\n  ApolloOffice {}\n\n  Open {}\n\n  Data: {}\n  Stop with Ctrl+C\n",
             app::V,
-            url(&ax.db, a.port).unwrap_or_else(|e| {
+            url(&ax.db, ax.port).unwrap_or_else(|e| {
                 format!("login link unavailable ({e}); retry with apollo-office login-link")
             }),
             dd.display()

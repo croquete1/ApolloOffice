@@ -33,12 +33,10 @@ fn instance(c: &Connection) -> Result<Option<String>> {
     .optional()?)
 }
 
-pub(super) fn bind(db: &Db, configured: Option<&str>) -> Result<()> {
-    let mut c = db.0.lock().unwrap();
-    let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let saved = instance(&tx)?;
+pub(super) fn observed_identity(c: &Connection) -> Result<Option<String>> {
+    let saved = instance(c)?;
     if saved.is_none() {
-        let receipts: bool = tx.query_row(
+        let receipts: bool = c.query_row(
             "select exists(select 1 from coordination_state)
                or exists(select 1 from coordination_completed)",
             [],
@@ -47,6 +45,15 @@ pub(super) fn bind(db: &Db, configured: Option<&str>) -> Result<()> {
         if receipts {
             return Err(Error::Storage);
         }
+    }
+    Ok(saved)
+}
+
+pub(super) fn bind(db: &Db, configured: Option<&str>) -> Result<()> {
+    let mut c = db.0.lock().unwrap();
+    let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let saved = observed_identity(&tx)?;
+    if saved.is_none() {
         if let Some(id) = configured {
             if !super::identifier(id, 32)
                 || tx.execute(

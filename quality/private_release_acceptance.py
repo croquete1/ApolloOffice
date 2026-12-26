@@ -1,9 +1,11 @@
 """Run a signed upgrade and a crash recovery in a disposable local office.
 
 Supply two previously verified, operator-approved test packages. The release
-key is independent. No account, repository, provider or real office is used.
+key is independent. No remote account, provider, or real office is used.
+The manual Windows drill creates and deletes a unique synthetic WinCred entry.
 """
 import argparse
+import base64
 from contextlib import contextmanager, closing
 import ctypes
 import hashlib
@@ -250,6 +252,56 @@ def signed_startup(binary, root, env, package, version, commit, automatic):
         db.execute("insert into kv(k,v) values('acceptance_sentinel','17')")
 
 
+def vault_drill(binary, root, env, port):
+    """Keep the signing and storage drills independent of live credential stores."""
+    data = root / "data"
+    key = data / "vault.key" if os.name == "nt" else root / "service-key"
+    if os.name == "nt":
+        env = {**env, "APOLLO_OFFICE_VAULT": "file"}
+    else:
+        with os.fdopen(os.open(key, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "wb") as stream:
+            stream.write(base64.b64encode(os.urandom(32)))
+        env = {**env, "APOLLO_OFFICE_VAULT_KEY_FILE": str(key)}
+    value = os.urandom(32).hex()
+
+    def save(cookie, credential, expected):
+        code, _, raw = request(port, "/api/prov", cookie, {"id": "anthropic", "key": credential})
+        require(code == expected, f"credential request returned {code} instead of {expected}")
+        require(value.encode() not in raw, "disclosed credential")
+
+    def stored():
+        with closing(sqlite3.connect(data / "office.db")) as db:
+            return db.execute("select v from kv where k='sec:anthropic'").fetchone()
+
+    with service(binary, root, env, port) as log:
+        wait_until(lambda: listening(port), "credential startup")
+        cookie = login(binary, root, env, port)
+        save(cookie, value, 200)
+        row = stored()
+        require(row and loads(row[0]).startswith("v2:") and value not in row[0], "unexpected credential record")
+        for invalid in [True, None, "two\nlines", "   ", "a" * 8193]:
+            save(cookie, invalid, 400)
+            require(stored() == row, "invalid input replaced the credential")
+        require(value.encode() not in log.read_bytes(), "credential in daemon log")
+    saved = key.read_bytes()
+    require(len(saved) == 44, "unexpected key length")
+    require(os.name == "nt" or not (data / "vault.key").exists(), "unexpected key fallback")
+    with service(binary, root, env, port):
+        wait_until(lambda: listening(port), "credential restart")
+        cookie = login(binary, root, env, port)
+        key.unlink()
+        save(cookie, "do-not-create", 500)
+        require(not key.exists() and stored() == row, "lost key authorized replacement")
+        with os.fdopen(os.open(key, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "wb") as stream:
+            stream.write(saved)
+        save(cookie, "recovered", 200)
+        require(stored() != row and key.read_bytes() == saved, "restored key not used")
+        save(cookie, "", 200)
+        require(stored() is None, "explicit removal ignored")
+    key.unlink()
+    print(ASSET, "vault persistence, rejection, missing key, recovery and removal passed", flush=True)
+
+
 def apply(binary, root, env, port, new, automatic):
     data = root / "data"
     staged = data / ("update.exe" if os.name == "nt" else "update.bin")
@@ -346,7 +398,23 @@ def main():
         candidate = verify_package(tool, root, env, args.candidate, args.candidate_version, args.candidate_commit)
         negative_cases(tool, root, env, args.candidate, args.candidate_version, args.candidate_commit)
         print(ASSET, "verified pair, rejected incorrect key, commit, extra files, mutations, architecture and links", flush=True)
-        binary = root / ("office.exe" if os.name == "nt" else "office")
+        installed = root / "installed"
+        subprocess.run([tool, "--data", installed, "init-storage"], env=env, cwd=root,
+                       capture_output=True, timeout=40, stdin=subprocess.DEVNULL, check=True)
+        name = "office.exe" if os.name == "nt" else "office"
+        exposed = installed / ("shared-" + name)
+        shutil.copyfile(args.previous / ASSET, exposed)
+        exposed.chmod(0o755)
+        if os.name == "nt":
+            icacls = Path(os.environ["SystemRoot"]) / "System32" / "icacls.exe"
+            subprocess.run([icacls, exposed, "/grant", "*S-1-1-0:R"], env=env, cwd=root,
+                           capture_output=True, timeout=20, stdin=subprocess.DEVNULL, check=True)
+        invoke(exposed, root, env, "register-release",
+               *flags(args.previous, args.previous_version, args.previous_commit), success=False)
+        require(not (root / "data" / "installed-release.json").exists(), "registered shared executable")
+        require(not (root / "data" / "office.db").exists(), "opened database with shared executable")
+        exposed.unlink()
+        binary = installed / name
         shutil.copyfile(args.previous / ASSET, binary)
         binary.chmod(0o700)
         require(checksum(binary) == previous["files"][ASSET], "incorrect initial executable")
@@ -354,6 +422,11 @@ def main():
         with socket.socket() as sock:
             sock.bind(("127.0.0.1", 0))
             port = sock.getsockname()[1]
+        if not args.automatic:
+            if os.name == "nt":
+                from windows_credential_acceptance import exercise
+                exercise(binary, root, env)
+            vault_drill(binary, root, env, port)
         record = apply(binary, root, env, port, candidate, args.automatic)
         mode = "automatic watcher" if args.automatic else "manual pause and tampered stage denial"
         print(ASSET, mode, "backup, queue, receipt, relaunch and confirmation passed", flush=True)

@@ -8,19 +8,27 @@ fn invalid() -> io::Error {
     io::Error::other("unsafe update file")
 }
 
-#[cfg(windows)]
-fn unique(file: &File) -> io::Result<()> {
-    use std::os::windows::io::AsRawHandle;
-    use windows_sys::Win32::Storage::FileSystem::{
-        GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_REPARSE_POINT,
-    };
-    let mut info = BY_HANDLE_FILE_INFORMATION::default();
-    // SAFETY: the File owns the live handle and info is writable throughout.
-    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
-        return Err(io::Error::last_os_error());
-    }
-    if info.nNumberOfLinks != 1 || info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-        return Err(invalid());
+pub(super) fn installed(path: &Path) -> io::Result<()> {
+    #[cfg(windows)]
+    crate::windows_storage::installed(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if path.canonicalize()? != path {
+            return Err(invalid());
+        }
+        let dir = parent(path)?.symlink_metadata()?;
+        let file = open(path)?.metadata()?;
+        // SAFETY: geteuid has no arguments and cannot fail.
+        let uid = unsafe { libc::geteuid() };
+        if !dir.is_dir()
+            || dir.uid() != uid
+            || file.uid() != uid
+            || dir.mode() & 0o7777 != 0o700
+            || file.mode() & 0o7777 != 0o700
+        {
+            return Err(invalid());
+        }
     }
     Ok(())
 }
@@ -57,7 +65,7 @@ pub(super) fn open(path: &Path) -> io::Result<File> {
         }
     }
     #[cfg(windows)]
-    unique(&file)?;
+    crate::windows_storage::unique(&file)?;
     Ok(file)
 }
 

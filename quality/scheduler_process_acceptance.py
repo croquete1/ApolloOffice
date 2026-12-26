@@ -853,6 +853,7 @@ def private_profile_proof(root, binary, env):
 
 def private_profile_scenario(source_binary):
     """Use a staged release process. The loopback namespace has no GitHub credentials."""
+    import base64
     import hashlib
     import secrets
 
@@ -861,7 +862,11 @@ def private_profile_scenario(source_binary):
         root = Path(directory)
         binary = root / "apollo-office"
         stage_binary(source_binary, binary)
+        binary.chmod(0o700)
         (root / "home").mkdir()
+        vault = root / "vault-master"
+        vault.write_bytes(base64.b64encode(secrets.token_bytes(32)))
+        vault.chmod(0o400)
         service = root / "coordination"
         fixture = "github_" + "pat_" + secrets.token_hex(20)
         service.write_text(fixture + "\n", encoding="ascii")
@@ -872,6 +877,7 @@ def private_profile_scenario(source_binary):
                          'echo invoked >> "$HOME/quota-invocations"\n'
                          'test "$*" = app-server || exit 2\n'
                          'test -z "$APOLLO_OFFICE_COORDINATION_TOKEN_FILE$APOLLO_OFFICE_PRIVATE_INSTALLATION" || echo leak > "$HOME/quota-leak"\n'
+                         'test -z "$APOLLO_OFFICE_VAULT_KEY_FILE" || echo leak > "$HOME/quota-leak"\n'
                          'test -z "$APOLLO_OFFICE_WORKER_IMAGE_ID$APOLLO_OFFICE_UPDATE_PUBKEY$APOLLO_OFFICE_UPDATE_DIR$APOLLO_SIGNING_KEY_FILE" || echo leak > "$HOME/quota-leak"\n'
                          'test -z "$APOLLO_OFFICE_GOOGLE_ID$APOLLO_OFFICE_GOOGLE_SECRET$GH_TOKEN" || echo leak > "$HOME/quota-leak"\n'
                          'echo isolated >> "$HOME/quota-checked"\n'
@@ -882,6 +888,7 @@ def private_profile_scenario(source_binary):
                       'echo invoked >> "$HOME/gh-invocations"\n'
                       'test -z "$APOLLO_OFFICE_GOOGLE_ID$APOLLO_OFFICE_GOOGLE_SECRET" || echo leak > "$HOME/gh-leak"\n'
                       'test -z "$APOLLO_OFFICE_COORDINATION_TOKEN_FILE" || exit 11\n'
+                      'test -z "$APOLLO_OFFICE_VAULT_KEY_FILE" || exit 14\n'
                       'test -z "$APOLLO_OFFICE_PRIVATE_INSTALLATION" || exit 12\n'
                       'test -z "$APOLLO_OFFICE_WORKER_IMAGE_ID" || exit 15\n'
                       'test -z "$APOLLO_OFFICE_VPN_KEY_FILE$APOLLO_OFFICE_VPN_ADDR$APOLLO_OFFICE_UPDATE_PUBKEY$APOLLO_OFFICE_UPDATE_DIR$APOLLO_SIGNING_KEY_FILE" || exit 14\n'
@@ -894,6 +901,7 @@ def private_profile_scenario(source_binary):
                 "APOLLO_OFFICE_OPENCODE": "/bin/false"}
         instance = secrets.token_hex(16)
         private = {**base, "APOLLO_OFFICE_COORDINATION_TOKEN_FILE": str(service),
+                   "APOLLO_OFFICE_VAULT_KEY_FILE": str(vault),
                    "APOLLO_OFFICE_PRIVATE_INSTALLATION": instance,
                    "APOLLO_OFFICE_WORKER_IMAGE_ID": "sha256:" + secrets.token_hex(32),
                    "APOLLO_OFFICE_GOOGLE_ID": "loopback.invalid", "APOLLO_OFFICE_GOOGLE_SECRET": google,
@@ -929,8 +937,25 @@ def private_profile_scenario(source_binary):
         reject(private)
         receipt.write_text(json.dumps(proof), encoding="ascii")
         reject({**private, "APOLLO_OFFICE_UPDATE_PUBKEY": "0" * 64})
+        binary.chmod(0o755)
+        reject(private)
+        binary.chmod(0o700)
+        subprocess.run([*command, "status"], env=private, cwd=root, check=True,
+                       capture_output=True, timeout=20)
         assert not bound(), "invalid release enrolled the service"
         assert not (root / "home" / "gh-invocations").exists(), "credential read before release verification"
+        vault.chmod(0o640)
+        reject(private)
+        vault.chmod(0o400)
+        reject({**private, "APOLLO_OFFICE_VAULT_RESET": "1"})
+        reject({**private, "APOLLO_OFFICE_VAULT": "file"})
+        shadow = root / "data" / "vault.key"
+        shadow.write_bytes(b"sentinel")
+        reject(private)
+        assert shadow.read_bytes() == b"sentinel"
+        shadow.unlink()
+        assert not bound(), "invalid vault enrolled the service"
+        assert not (root / "home" / "gh-invocations").exists(), "credential read before vault validation"
         reject({**private, "APOLLO_OFFICE_INBOUND_REPORTS": "1"})
         reject({**private, "APOLLO_OFFICE_ACTIONS_POLL": "0"})
         reject({**private, "APOLLO_OFFICE_WORKER_IMAGE_ID": "worker:latest"})

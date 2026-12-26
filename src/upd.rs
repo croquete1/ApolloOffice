@@ -784,8 +784,8 @@ fn create_recovery_dir(path: &Path) -> std::io::Result<()> {
         use std::os::unix::fs::DirBuilderExt;
         std::fs::DirBuilder::new().mode(0o700).create(path)
     }
-    #[cfg(not(unix))]
-    std::fs::create_dir(path)
+    #[cfg(windows)]
+    crate::windows_storage::prepare(&std::path::absolute(path)?, true)
 }
 
 /// Retain a consistent logical SQLite snapshot before replacing an executable.
@@ -1277,6 +1277,9 @@ pub fn rollback_in_place(dd: &Path, me: &Path) -> std::io::Result<PathBuf> {
     }
     // Prepare and verify both private copies before disturbing live data.
     let signed = proof::previous(&recovery, proof::required(dd)?)?;
+    if signed.is_some() {
+        storage::installed(me)?;
+    }
     let database_sha = receipt["database_sha256"]
         .as_str()
         .ok_or_else(|| std::io::Error::other("invalid database hash"))?;

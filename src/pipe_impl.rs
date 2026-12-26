@@ -277,20 +277,10 @@ struct BundleSpool {
 
 impl BundleSpool {
     fn new(root: &std::path::Path, job: i64) -> R<Self> {
-        let run = root.join("run");
-        std::fs::create_dir_all(&run).map_err(|e| X::E(e.to_string()))?;
-        let dir = run.join(format!(
-            "bundle-{job}-{}",
-            hex::encode(rand::random::<[u8; 16]>())
-        ));
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::DirBuilderExt;
-            std::fs::DirBuilder::new().mode(0o700).create(&dir)
-                .map_err(|e| X::E(e.to_string()))?;
-        }
-        #[cfg(not(unix))]
-        std::fs::create_dir(&dir).map_err(|e| X::E(e.to_string()))?;
+        let run=root.join("run");
+        crate::service_file::directory(&run,false).map_err(|e|X::E(e.to_string()))?;
+        let dir=run.join(format!("bundle-{job}-{}",hex::encode(rand::random::<[u8;16]>())));
+        crate::service_file::directory(&dir,true).map_err(|e|X::E(e.to_string()))?;
         let file = dir.join("transfer.bundle");
         Ok(Self { dir, file })
     }

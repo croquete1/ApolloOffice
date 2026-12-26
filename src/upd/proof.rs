@@ -75,6 +75,7 @@ pub(super) fn required(dd: &Path) -> io::Result<bool> {
 }
 
 fn authenticated(dir: &Path, name: &str, file: &Path, current: bool) -> io::Result<Proof> {
+    storage::installed(file)?;
     let proof = Proof::from_dir(dir, name)?;
     let m = proof.verify(file)?;
     if current && m["v"] != crate::app::V {
@@ -153,6 +154,7 @@ pub(crate) fn register(
     if version != crate::app::V {
         return Err(invalid());
     }
+    storage::installed(me)?;
     let expected = distribution::manifest(dir, version, commit, true).map_err(|_| invalid())?;
     let body = distribution::read(dir, distribution::INDEX, 128 * 1024).map_err(|_| invalid())?;
     let sig = distribution::read(dir, distribution::SIGNATURE, 4096).map_err(|_| invalid())?;

@@ -23,7 +23,7 @@ O verificador lê os cabeçalhos PE e ELF, a máquina x86-64, as permissões dos
 
 ## Registar a primeira instalação
 
-Fazer primeiro em dados descartáveis. Suspender admissões, terminar o trabalho ativo e desligar o daemon anterior. Verificar a cópia consistente de dados, configuração e credenciais recuperáveis antes de migrar uma instalação existente. Usar uma conta de serviço própria e diretórios locais privados, separados para executável, dados e pacote. Em Windows confirmar as ACL da conta de serviço, Administradores e SYSTEM. Em Linux usar o proprietário do serviço e modo 0700. Evitar raízes de volumes, diretórios partilhados e sincronizados. Em ambos os sistemas, guardar a chave pública de confiança na configuração do serviço e do operador de manutenção.
+Fazer primeiro em dados descartáveis. Suspender admissões, terminar o trabalho ativo e desligar o daemon anterior. Verificar a cópia consistente de dados, configuração e credenciais recuperáveis antes de migrar uma instalação existente. Usar uma conta de serviço própria e diretórios locais privados, separados para executável, dados e pacote. Em Windows criar os diretórios com o verificador atualizado e confirmar as ACL da conta de serviço, Administradores e SYSTEM. Consultar [migração, cofre e permissões](instalacoes-privadas.md#armazenamento-e-migração). Em Linux usar o proprietário do serviço e modo 0700. Evitar raízes de volumes, diretórios partilhados e sincronizados. Em ambos os sistemas, guardar a chave pública de confiança na configuração do serviço e do operador de manutenção.
 
 Verificar cada pacote com o programa de confiança. Copiar apenas o executável da plataforma para uma pasta dedicada e vazia. Antes de o executar, comparar o SHA-256 da cópia com o valor assinado devolvido pelo verificador. O registo é idempotente para o mesmo comprovativo, recusa a substituição de um registo diferente e exige o serviço parado.
 
@@ -34,7 +34,7 @@ set -euo pipefail
 test "$(sha256sum "$VERIFICADOR" | cut -d' ' -f1)" = "$HASH_VERIFICADOR"
 manifesto="$("$VERIFICADOR" verify-release --directory "$PACOTE" --version "$VERSAO" --source-commit "$COMMIT_APROVADO")"
 esperado="$(printf '%s' "$manifesto" | python3 -c 'import json,sys; print(json.load(sys.stdin)["files"]["apollo-office-linux-x64"])')"
-mkdir -m 0700 -- "$BINARIO_DIR"
+"$VERIFICADOR" --data "$BINARIO_DIR" init-storage
 app="$BINARIO_DIR/apollo-office"
 install -m 0700 -- "$PACOTE/apollo-office-linux-x64" "$app"
 test "$(sha256sum "$app" | cut -d' ' -f1)" = "$esperado"
@@ -51,7 +51,8 @@ $opcoes = @('--directory', $Pacote, '--version', $Versao, '--source-commit', $Co
 $texto = & $Verificador verify-release @opcoes
 if ($LASTEXITCODE) { throw 'Pacote recusado' }
 $esperado = ($texto | ConvertFrom-Json).files.'apollo-office-windows-x64.exe'
-New-Item -ItemType Directory -Path $BinarioDir | Out-Null
+& $Verificador --data $BinarioDir init-storage
+if ($LASTEXITCODE) { throw 'Diretório privado indisponível' }
 $app = Join-Path $BinarioDir 'apollo-office.exe'
 Copy-Item -LiteralPath (Join-Path $Pacote 'apollo-office-windows-x64.exe') -Destination $app
 if ((Get-FileHash -LiteralPath $app -Algorithm SHA256).Hash -ne $esperado) { throw 'Executável divergente' }
@@ -74,7 +75,7 @@ A instalação guarda `installed-release.json` com os bytes assinados e a assina
 
 ## Prova de aceitação
 
-Usar duas versões assinadas para ensaio, com instalações e chaves de teste. Em cada sistema correr o comando seguinte e repetir com `--automatic`. O segundo ensaio aguarda os dois intervalos reais de 60 segundos do serviço. O executável de verificação tem de ser independente e o serviço de teste nunca recebe a chave privada. Usar `py -3` em Windows e adaptar a sintaxe das variáveis à consola local.
+Usar duas versões assinadas para ensaio, com instalações e chaves de teste. Em cada sistema correr o comando seguinte e repetir com `--automatic`. O ensaio manual valida o armazenamento de uma credencial fictícia, a falta da chave, a recuperação e a remoção. Em Windows também cria e apaga uma entrada sintética no Gestor de Credenciais com nome aleatório único. Exige uma conta de ensaio local com perfil carregado. O segundo ensaio aguarda os dois intervalos reais de 60 segundos do serviço. O executável de verificação tem de ser independente e o serviço de teste nunca recebe a chave privada. Usar `py -3` em Windows e adaptar a sintaxe das variáveis à consola local.
 
 ```bash
 python3 quality/private_release_acceptance.py \
@@ -87,12 +88,13 @@ O ensaio usa uma pasta descartável, um serviço local sem credenciais, uma fila
 
 ## Evidência local de 26/12/2026
 
-Executados os percursos manual e automático com dois pacotes de ensaio. Foram compilados a partir da mesma alteração, com duas versões e identificadores sintéticos diferentes. A chave Ed25519 foi criada apenas para o ensaio num ambiente Linux sem rede. O signatário recusou uma chave pública divergente e um ficheiro de chave acessível ao grupo. Nenhum pacote foi publicado.
+Executados os percursos manual e automático com dois pacotes de ensaio. Usaram versões e identificadores de compilação sintéticos diferentes. O candidato inclui a correção da porta local e o ensaio de saúde revisto. Em Windows, uma credencial de ensaio foi criada com persistência local, verificada e removida. A chave Ed25519 foi criada apenas para o ensaio num ambiente Linux sem rede. O signatário recusou uma chave pública divergente e um ficheiro de chave acessível ao grupo. Nenhum pacote foi publicado.
 
 | Artefacto | SHA-256 do ensaio anterior | SHA-256 do ensaio candidato |
 | --- | --- | --- |
-| Windows x64 | `774671e5ba0b24718f15ae03a96ff1836a7aa29bdf3ea0a56d54f5ec31961834` | `7e32c5e26d40433290930b3e4f93aa034676d02d56a33b89dbbebe89b4c12808` |
-| Linux x64 | `c2f041e9e961a5b427e881f1aa9a8c30d597a10e96291871c901b41b70a63d8b` | `36584a182eb0541bfa9f49c5e715078a85bd26420b815f7e21a7caccf8ec2dea` |
-| Manifesto | `ba3fddf0254fafc2247836f1408ae458fd1d1b239b388b9e492b5081fd803500` | `2c92696faea6ec19f93020c08d121e11a9e2d1358dd8c85edb1246e8baa8e40b` |
+| Windows x64 | `03ce127fda63abb20d1a675e14a03add4836edc77b8ef9faacff20cd2c23f44c` | `4f66a5e8dfeab03b116557dd3ba084fb3dc7a621e0c1e52b2f12a158bdc3c0a4` |
+| Linux x64 | `d9bdede19fb59d1f09f6ff846a546f58da78eda032851b14caf66469e60ea576` | `5a7c6522c1fb871014a10333e536a143fb02c2913f96de83768a869dbe50ef85` |
+| Manifesto | `91ca4bd39ab91e4279a0abfc375d90deebfb4a2ab276264a143be284352a8a62` | `c95a79efe8aec3295d09567f8efd24c28c5eafba8b59f8b1ab3f35b1442c54f7` |
+| Assinatura | `317724069b1f78e96bb7606d2cfaee744350fcedff5f42e608517b8ef4d3aa42` | `c2fef4ec3a3b750f4f0a74ec555649d350c844b47d334f75763d52999c407129` |
 
 Nos dois sistemas o serviço recusou a aplicação manual sem pausa, detetou a alteração do executável preparado e confirmou a versão instalada após reinício. O percurso automático partiu de uma instalação ativa. Ambos preservaram a fila e o recibo em SQLite e recuperaram a cópia anterior em pausa após simular o arranque interrompido. Em Windows o ensaio correu fora de um serviço registado. Em Linux correu num contentor isolado. Estes hashes servem apenas para identificar o ensaio.

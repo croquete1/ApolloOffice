@@ -213,9 +213,33 @@ async fn wr(a: &Ax, r: &Rn, p: &str, t: &str) -> Result<(), String> {
     Ok(())
 }
 
+pub(crate) const REQUEST_LIMIT: usize = 16 << 20;
+
+pub(crate) fn session_id(token: &str) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    (token.len() == 64
+        && token
+            .bytes()
+            .all(|c| c.is_ascii_digit() || matches!(c, b'a'..=b'f')))
+    .then(|| hex::encode(Sha256::digest(token.as_bytes())))
+}
+
+pub(crate) fn active(a: &Ax, token: &str) -> bool {
+    session_id(token).is_some_and(|id| a.runs.lock().unwrap().contains_key(&id))
+}
+
+pub(crate) fn request(raw: &[u8]) -> Option<Value> {
+    let value = crate::codex_usage::unique_json(std::str::from_utf8(raw).ok()?).ok()?;
+    (value["jsonrpc"] == "2.0"
+        && (value["id"].is_string() || value["id"].is_i64() || value["id"].is_u64())
+        && value["method"].is_string()
+        && value.get("params").is_none_or(Value::is_object))
+    .then_some(value)
+}
+
 pub async fn handle(a: &Ax, t: &str, m: &Value) -> Value {
     let id = m["id"].clone();
-    let Some(r) = a.runs.lock().unwrap().get(t).cloned() else {
+    let Some(r) = session_id(t).and_then(|key| a.runs.lock().unwrap().get(&key).cloned()) else {
         return json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32001, "message": "run is over"}});
     };
     match m["method"].as_str().unwrap_or("") {
@@ -248,34 +272,81 @@ pub async fn handle(a: &Ax, t: &str, m: &Value) -> Value {
     }
 }
 
-pub async fn bridge(port: u16, t: String) {
-    let t = match t.strip_prefix('@') {
-        Some(f) => std::fs::read_to_string(f)
-            .unwrap_or_default()
-            .trim()
-            .to_string(),
-        None => t,
+fn session_token(argument: &str) -> Option<zeroize::Zeroizing<String>> {
+    let path = std::path::Path::new(argument.strip_prefix('@')?);
+    if path.file_name()? != "office.tok" {
+        return None;
+    }
+    let token = zeroize::Zeroizing::new(crate::service_file::private_text(path, 64, 64).ok()?);
+    session_id(&token)?;
+    Some(token)
+}
+
+async fn exchange(
+    client: &reqwest::Client,
+    port: u16,
+    token: &str,
+    message: &Value,
+) -> Option<Value> {
+    let mut response = client
+        .post(format!("http://127.0.0.1:{port}/int/mcp"))
+        .header("x-run", token)
+        .json(message)
+        .send()
+        .await
+        .ok()?;
+    if response.status() != reqwest::StatusCode::OK {
+        return None;
+    }
+    let mut raw = Vec::new();
+    while let Some(chunk) = response.chunk().await.ok()? {
+        if raw.len().checked_add(chunk.len())? > 1 << 20 {
+            return None;
+        }
+        raw.extend_from_slice(&chunk)
+    }
+    let value = crate::codex_usage::unique_json(std::str::from_utf8(&raw).ok()?).ok()?;
+    (value["jsonrpc"] == "2.0" && value["id"] == message["id"]).then_some(value)
+}
+
+pub async fn bridge(port: u16, argument: String) {
+    use tokio::io::AsyncReadExt;
+    let Some(token) = session_token(&argument) else {
+        return;
     };
-    let c = reqwest::Client::builder()
+    let Ok(client) = reqwest::Client::builder()
         .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .retry(reqwest::retry::never())
         .timeout(std::time::Duration::from_secs(4 * 3600))
         .build()
-        .unwrap();
-    let mut l = BufReader::new(tokio::io::stdin()).lines();
+    else {
+        return;
+    };
+    let mut input = BufReader::new(tokio::io::stdin());
     let mut out = tokio::io::stdout();
-    while let Ok(Some(ln)) = l.next_line().await {
-        let Ok(m) = serde_json::from_str::<Value>(&ln) else {
-            continue;
+    loop {
+        let mut line = Vec::new();
+        let Ok(1..) = (&mut input)
+            .take(REQUEST_LIMIT as u64 + 1)
+            .read_until(b'\n', &mut line)
+            .await
+        else {
+            break;
         };
-        if m["id"].is_null() {
-            continue;
+        if line.len() > REQUEST_LIMIT {
+            break;
         }
-        let r = match c.post(format!("http://127.0.0.1:{port}/int/mcp")).header("x-run", &t).json(&m).send().await {
-            Ok(r) => r.json::<Value>().await.unwrap_or_else(|e| json!({"jsonrpc": "2.0", "id": m["id"], "error": {"code": -32000, "message": e.to_string()}})),
-            Err(e) => json!({"jsonrpc": "2.0", "id": m["id"], "error": {"code": -32000, "message": e.to_string()}}),
-        };
-        let _ = out.write_all(format!("{r}\n").as_bytes()).await;
-        let _ = out.flush().await;
+        let Some(m) = request(&line) else { continue };
+        let reply=exchange(&client,port,&token,&m).await.unwrap_or_else(||json!({"jsonrpc":"2.0","id":m["id"],"error":{"code":-32000,"message":"office session unavailable"}}));
+        if out
+            .write_all(format!("{reply}\n").as_bytes())
+            .await
+            .is_err()
+            || out.flush().await.is_err()
+        {
+            break;
+        }
     }
 }
 
