@@ -303,7 +303,7 @@ async fn answer(
 async fn request(bin: &str) -> Result<Value, String> {
     // Execução sem shell, exclusivamente leitura da quota. Não abrir sessões,
     // não iniciar turns e nunca aceder ao ficheiro auth.json.
-    let mut child = Command::new(bin)
+    let mut child = Command::from(crate::sh::isolated_command(bin))
         .arg("app-server")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

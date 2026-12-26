@@ -1,6 +1,9 @@
+mod auth;
+mod google;
 use crate::app::{Ax, WS};
 use crate::db::now;
 use crate::pa;
+use crate::session::Audience;
 use axum::body::{to_bytes, Body};
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{FromRequestParts, State};
@@ -1041,7 +1044,6 @@ fn rs(c: StatusCode, ct: &str, b: impl Into<Body>) -> Response<Body> {
         .header("x-content-type-options", "nosniff")
         .header("x-frame-options", "DENY")
         .header("referrer-policy", "same-origin")
-        .header("content-security-policy", "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self' ws://127.0.0.1:* ws://localhost:*; frame-ancestors 'none'; form-action 'self'; base-uri 'none'")
         .body(b.into())
         .unwrap()
 }
@@ -1067,94 +1069,15 @@ fn query_value(query: &str, name: &str) -> String {
         .unwrap_or_default()
 }
 
-fn ck(h: &HeaderMap, n: &str) -> Option<String> {
-    h.get_all("cookie")
-        .iter()
-        .filter_map(|v| v.to_str().ok())
-        .flat_map(|s| s.split(';'))
-        .map(|s| s.trim())
-        .find_map(|s| s.strip_prefix(&format!("{n}=")).map(String::from))
-}
-
-fn host_ok(a: &Ax, h: &HeaderMap) -> bool {
-    let hs = h.get("host").and_then(|v| v.to_str().ok()).unwrap_or("");
-    hs == format!("127.0.0.1:{}", a.port)
-        || hs == format!("localhost:{}", a.port)
-        || hs == format!("[::1]:{}", a.port)
-}
-
-fn origin_ok(a: &Ax, h: &HeaderMap) -> bool {
-    match h.get("origin").and_then(|v| v.to_str().ok()) {
-        None => h
-            .get("sec-fetch-site")
-            .and_then(|v| v.to_str().ok())
-            .map(|s| s == "same-origin" || s == "none")
-            .unwrap_or(true),
-        Some(o) => {
-            o == format!("http://127.0.0.1:{}", a.port)
-                || o == format!("http://localhost:{}", a.port)
-                || o == format!("http://[::1]:{}", a.port)
-        }
-    }
-}
-
-fn authed(a: &Ax, h: &HeaderMap) -> bool {
-    ck(h, "ao")
-        .map(|s| {
-            a.db.n(
-                "select count(*) from ses where id=? and exp>?",
-                pa![s, now()],
-            ) > 0
-        })
-        .unwrap_or(false)
-}
-
 pub fn link_new(db: &crate::db::Db) -> rusqlite::Result<String> {
-    let code = hex::encode(rand::random::<[u8; 16]>());
-    let mut c = db.0.lock().unwrap();
-    let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    let at = now();
-    tx.execute("delete from lnk where exp<?", [at])?;
-    tx.execute(
-        "insert into lnk(c,exp) values(?,?)",
-        rusqlite::params![code, at + 600_000],
-    )?;
-    tx.commit()?;
-    Ok(code)
+    Audience::Local.issue_code(db)
 }
 
-// Consume the link only if its new session can be persisted. Concurrent
-// redemptions are serialized by SQLite, including across processes.
 fn redeem_login_link(db: &crate::db::Db, code: &str) -> rusqlite::Result<Option<String>> {
-    let mut c = db.0.lock().unwrap();
-    let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    let at = now();
-    if tx.execute(
-        "delete from lnk where c=? and exp>?",
-        rusqlite::params![code, at],
-    )? != 1
-    {
-        return Ok(None);
-    }
-    let session = hex::encode(rand::random::<[u8; 32]>());
-    tx.execute("delete from ses where exp<?", [at])?;
-    tx.execute(
-        "insert into ses(id,exp) values(?,?)",
-        rusqlite::params![session, at + 30 * 86_400_000],
-    )?;
-    tx.commit()?;
-    Ok(Some(session))
+    Audience::Local.redeem(db, code)
 }
 
 const LP: &str = "<!doctype html><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'><title>ApolloOffice</title><style>body{margin:0;min-height:100vh;display:grid;place-items:center;background:#0b0c0e;color:#ecebe6;font:14px/1.5 ui-monospace,Menlo,Consolas,monospace}div{max-width:420px;padding:24px}button{font:inherit;color:#0b0c0e;background:#ecebe6;border:0;border-radius:6px;padding:8px 16px;cursor:pointer}code{color:#4fb3e0}</style><div>";
-
-fn esc(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-        .replace('\'', "&#39;")
-}
 
 fn page(b: &str) -> Response<Body> {
     rs(
@@ -3988,30 +3911,50 @@ async fn dashboard_frames(a: Ax, sender: std::sync::Arc<DashboardSender>) {
     }
 }
 
-async fn ws(a: Ax, mut s: WebSocket) {
+async fn ws(
+    a: Ax,
+    mut s: WebSocket,
+    session: crate::session::Session,
+    tunnel: Option<tokio::sync::watch::Receiver<bool>>,
+) {
+    use std::time::Duration;
+    let active = || session.active(&a.db) && tunnel.as_ref().is_none_or(auth::tunnel_online);
+    if !active() {
+        return;
+    }
     let quit = a.quit.notified();
     tokio::pin!(quit);
     quit.as_mut().enable();
     let mut frames = a.dashboard_stream.subscribe(&a);
+    let mut check = tokio::time::interval(Duration::from_secs(1));
+    check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
-        // Release the watch borrow before network I/O. A slow connection only
-        // keeps its own in-flight frame and observes the newest version next.
+        // Release the watch borrow before network I/O. Only the in-flight
+        // frame can outlive the session check that authorized it.
         let frame = frames.borrow_and_update().clone();
         if let Some(frame) = frame {
+            if !active() {
+                return;
+            }
             tokio::select! {
-                result = s.send(frame) => if result.is_err() { return },
+                result = tokio::time::timeout(Duration::from_secs(5), s.send(frame)) => {
+                    if !matches!(result, Ok(Ok(()))) { return; }
+                },
                 _ = &mut quit => return,
             }
         }
         loop {
             tokio::select! {
                 result = frames.changed() => {
-                    if result.is_err() {
+                    if result.is_err() { return; }
+                    break;
+                },
+                _ = check.tick() => if !active() { return; },
+                m = s.recv() => {
+                    if !matches!(m, Some(Ok(Message::Ping(_) | Message::Pong(_) | Message::Text(_) | Message::Binary(_)))) {
                         return;
                     }
-                    break;
-                }
-                m = s.recv() => if !matches!(m, Some(Ok(Message::Ping(_) | Message::Pong(_) | Message::Text(_) | Message::Binary(_)))) { return },
+                },
                 _ = &mut quit => return,
             }
         }
@@ -4815,7 +4758,7 @@ async fn api(a: &Ax, m: &Method, p: &str, q: &str, b: Value) -> Response<Body> {
             let op = b["op"].as_str().unwrap_or("");
             match op {
                 "logout" => {
-                    if a.db.run("delete from ses", pa![]) < 0 {
+                    if crate::goog::logout(a).is_err() {
                         return er(StatusCode::CONFLICT, "sessions were not revoked");
                     }
                     a.say("scout", "signed out everywhere", None);
@@ -4932,25 +4875,6 @@ async fn api(a: &Ax, m: &Method, p: &str, q: &str, b: Value) -> Response<Body> {
             }
             _ => er(StatusCode::BAD_REQUEST, "op"),
         },
-        ("POST", "/api/google") => match b["op"].as_str().unwrap_or("") {
-            "link" => {
-                if !crate::goog::available() {
-                    er(
-                        StatusCode::CONFLICT,
-                        "Configure APOLLO_OFFICE_GOOGLE_SECRET before linking Google",
-                    )
-                } else {
-                    js(json!({"url": crate::goog::start(a, "link")}))
-                }
-            }
-            "unlink" => {
-                if a.db.run("delete from kv where k='google'", pa![]) < 0 {
-                    return er(StatusCode::CONFLICT, "Google account was not unlinked");
-                }
-                cfg_response(a)
-            }
-            _ => er(StatusCode::BAD_REQUEST, "unknown op"),
-        },
         ("POST", "/api/star") => match b["op"].as_str().unwrap_or("") {
             "star" => match crate::star::star(a).await {
                 Ok(()) => state_response(a),
@@ -4999,20 +4923,95 @@ async fn api(a: &Ax, m: &Method, p: &str, q: &str, b: Value) -> Response<Body> {
 }
 
 pub async fn h(State(a): State<Ax>, req: Request<Body>) -> Response<Body> {
+    serve_dashboard(a, req, Audience::Local, None).await
+}
+
+pub(crate) async fn serve_dashboard(
+    a: Ax,
+    req: Request<Body>,
+    scope: Audience,
+    tunnel: Option<tokio::sync::watch::Receiver<bool>>,
+) -> Response<Body> {
+    use axum::http::HeaderValue;
+    let vpn = matches!(scope, Audience::Vpn { .. });
+    if req.uri().authority().is_some() || !auth::host(&a, &scope, req.headers()) {
+        return er(StatusCode::MISDIRECTED_REQUEST, "unrecognized address");
+    }
+    if vpn
+        && (!tunnel.as_ref().is_some_and(auth::tunnel_online)
+            || req.headers().keys().any(|k| {
+                k.as_str().starts_with("x-forwarded-")
+                    || matches!(k.as_str(), "forwarded" | "x-real-ip")
+            }))
+    {
+        return er(StatusCode::FORBIDDEN, "forbidden");
+    }
+    let host = auth::single(req.headers(), "host").unwrap_or_default();
+    let protocol = if vpn { "wss" } else { "ws" };
+    let policy = format!("default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self' {protocol}://{host}; frame-ancestors 'none'; form-action 'self'; base-uri 'none'; object-src 'none'");
+    let mut res = dashboard(a, req, scope, tunnel).await;
+    let headers = res.headers_mut();
+    headers.insert(
+        "content-security-policy",
+        HeaderValue::from_str(&policy).expect("validated IP or localhost"),
+    );
+    headers.insert("referrer-policy", HeaderValue::from_static("same-origin"));
+    headers.insert("x-frame-options", HeaderValue::from_static("DENY"));
+    headers.insert(
+        "x-content-type-options",
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert("cache-control", HeaderValue::from_static("no-store"));
+    if vpn {
+        headers.insert(
+            "strict-transport-security",
+            HeaderValue::from_static("max-age=31536000"),
+        );
+    }
+    res
+}
+
+async fn dashboard(
+    a: Ax,
+    req: Request<Body>,
+    scope: Audience,
+    tunnel: Option<tokio::sync::watch::Receiver<bool>>,
+) -> Response<Body> {
     let (mut pt, b) = req.into_parts();
-    if pt.uri.path() == "/api/ws" {
-        if !host_ok(&a, &pt.headers) || !authed(&a, &pt.headers) {
-            return er(StatusCode::UNAUTHORIZED, "login");
+    let vpn = matches!(scope, Audience::Vpn { .. });
+    let path = pt.uri.path();
+    if vpn {
+        if path == "/auth/vpn" && pt.uri.query().is_none() {
+            let Some(signal) = tunnel.as_ref() else {
+                return er(StatusCode::FORBIDDEN, "forbidden");
+            };
+            return auth::vpn_login(&a, &scope, &pt.method, &pt.headers, b, signal).await;
         }
-        if !origin_ok(&a, &pt.headers) {
+        if path.starts_with("/v1/")
+            || path.starts_with("/int/")
+            || path.starts_with("/auth/")
+            || matches!(
+                path,
+                "/api/apitok" | "/api/hooktok" | "/api/google" | "/api/star"
+            )
+        {
+            return er(StatusCode::FORBIDDEN, "forbidden");
+        }
+    }
+    if path == "/api/ws" {
+        let Some(session) = auth::session(&a, &scope, &pt.headers) else {
+            return er(StatusCode::UNAUTHORIZED, "login");
+        };
+        if !auth::origin(&scope, &pt.headers, true) || pt.uri.query().is_some() {
             return er(StatusCode::FORBIDDEN, "forbidden");
         }
         return match WebSocketUpgrade::from_request_parts(&mut pt, &a).await {
-            Ok(u) => {
-                let a2 = a.clone();
-                u.on_upgrade(move |s| ws(a2, s)).into_response()
-            }
-            Err(e) => e.into_response(),
+            Ok(u) => u
+                .max_message_size(64 * 1024)
+                .max_frame_size(64 * 1024)
+                .on_upgrade(move |s| ws(a, s, session, tunnel))
+                .into_response(),
+            Err(_) => er(StatusCode::BAD_REQUEST, "upgrade failed"),
         };
     }
     if pt.uri.path().starts_with("/v1/") {
@@ -5039,121 +5038,77 @@ pub async fn h(State(a): State<Ax>, req: Request<Body>) -> Response<Body> {
         let v: Value = serde_json::from_slice(&by).unwrap_or(Value::Null);
         return js(crate::mcp::handle(&a, &t, &v).await);
     }
-    if !host_ok(&a, &hd) {
-        return er(StatusCode::MISDIRECTED_REQUEST, "use http://127.0.0.1");
-    }
     if p == "/auth/google" && m == Method::GET {
-        if !crate::goog::available() {
-            return page("Google sign-in is disabled until APOLLO_OFFICE_GOOGLE_SECRET is configured. Use <code>apollo-office login-link</code> instead.");
-        }
-        if crate::goog::linked(&a)["sub"].is_null() {
-            return page("No Google account is connected yet. Log in with <code>apollo-office login-link</code>, then connect Google in Settings.");
-        }
-        return Response::builder()
-            .status(StatusCode::SEE_OTHER)
-            .header("location", crate::goog::start(&a, "login"))
-            .header("cache-control", "no-store")
-            .body(Body::empty())
-            .unwrap();
+        return google::login(&a, &hd);
     }
     if p == "/auth/google/cb" && m == Method::GET {
-        let qv = |k: &str| query_value(&q, k);
-        if !qv("error").is_empty() {
-            return page("Google sign-in was cancelled. <a href='/'>Back</a>");
-        }
-        return match crate::goog::back(&a, &qv("code"), &qv("state")).await {
-            Ok((md, sub, em)) if md == "link" => {
-                if crate::goog::link(&a, &sub, &em).is_err() {
-                    return er(
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        "Google account was not saved",
-                    );
-                }
-                a.say(
-                    "scout",
-                    &format!("Google account {em} connected for sign-in"),
-                    None,
-                );
-                rs(StatusCode::OK, "text/html; charset=utf-8", format!("{LP}<meta http-equiv=refresh content='1;url=/'><p>Connected <b>{}</b>. You can now sign in with this Google account.</p></div>", esc(&em)))
-            }
-            Ok((_, sub, em)) => {
-                if !crate::goog::ok(&a, &sub) {
-                    return page(&format!("<b>{}</b> is not the Google account connected to this ApolloOffice. <a href='/'>Back</a>", esc(&em)));
-                }
-                let s = match crate::goog::session(&a.db, &sub) {
-                    Ok(Some(s)) => s,
-                    Ok(None) => {
-                        return er(
-                            StatusCode::UNAUTHORIZED,
-                            "Google account is no longer linked",
-                        )
-                    }
-                    Err(_) => return er(StatusCode::SERVICE_UNAVAILABLE, "session was not saved"),
-                };
-                Response::builder().status(StatusCode::OK).header("content-type", "text/html; charset=utf-8").header("cache-control", "no-store").header("set-cookie", format!("ao={s}; HttpOnly; SameSite=Strict; Path=/; Max-Age={}", 30 * 86400)).body(Body::from(format!("{LP}<meta http-equiv=refresh content='0;url=/'><p>Signed in as {}.</p></div>", esc(&em)))).unwrap()
-            }
-            Err(e) => page(&format!("{} <a href='/'>Back</a>", esc(&e))),
-        };
+        return google::callback(&a, &hd, &q).await;
     }
     if p == "/auth/link" {
-        let c = q
-            .split('&')
-            .find_map(|x| x.strip_prefix("c="))
-            .unwrap_or("")
-            .to_string();
-        if !c.chars().all(|x| x.is_ascii_hexdigit()) || c.len() != 32 {
+        let c = q.strip_prefix("c=").unwrap_or_default();
+        if !crate::session::valid_code(c) {
             return page("This login link is not valid. Run <code>apollo-office login-link</code> for a new one.");
         }
         if m == Method::GET {
             return page(&format!("<p>Log in to ApolloOffice on this computer?</p><form method=post action='/auth/link?c={c}'><button>Log in</button></form>"));
         }
-        if m == Method::POST && origin_ok(&a, &hd) {
-            let s = match redeem_login_link(&a.db, &c) {
+        if m == Method::POST && auth::origin(&scope, &hd, true) {
+            let s = match redeem_login_link(&a.db, c) {
                 Ok(Some(s)) => s,
                 Ok(None) => return page("This login link was already used or has expired. Run <code>apollo-office login-link</code> for a new one."),
                 Err(_) => return er(StatusCode::SERVICE_UNAVAILABLE, "login could not be saved; retry the link"),
             };
-            return Response::builder()
-                .status(StatusCode::SEE_OTHER)
-                .header("location", "/")
-                .header(
-                    "set-cookie",
-                    format!(
-                        "ao={s}; HttpOnly; SameSite=Strict; Path=/; Max-Age={}",
-                        30 * 86400
-                    ),
-                )
-                .body(Body::empty())
-                .unwrap();
+            return auth::signed_in(&s, &scope);
         }
         return er(StatusCode::FORBIDDEN, "forbidden");
     }
     if p.starts_with("/api/") {
-        if !authed(&a, &hd) {
+        let Some(session) = auth::session(&a, &scope, &hd) else {
             return er(StatusCode::UNAUTHORIZED, "login");
-        }
-        if m != Method::GET && (!origin_ok(&a, &hd) || hd.get("x-ao").is_none()) {
+        };
+        if !auth::origin(&scope, &hd, m != Method::GET)
+            || (m != Method::GET && (m != Method::POST || !auth::json(&hd)))
+        {
             return er(StatusCode::FORBIDDEN, "forbidden");
         }
-        let b: Value = if m == Method::POST {
-            match to_bytes(b, 1 << 20).await {
-                Ok(by) => serde_json::from_slice(&by).unwrap_or(json!({})),
-                Err(_) => return er(StatusCode::BAD_REQUEST, "body"),
+        let b = if m == Method::POST {
+            let Ok(Ok(bytes)) =
+                tokio::time::timeout(std::time::Duration::from_secs(10), to_bytes(b, 1 << 20))
+                    .await
+            else {
+                return er(StatusCode::BAD_REQUEST, "body");
+            };
+            let Some(value) = std::str::from_utf8(&bytes)
+                .ok()
+                .and_then(|raw| crate::codex_usage::unique_json(raw).ok())
+                .filter(Value::is_object)
+            else {
+                return er(StatusCode::BAD_REQUEST, "body");
+            };
+            if !session.active(&a.db) || !tunnel.as_ref().is_none_or(auth::tunnel_online) {
+                return er(StatusCode::UNAUTHORIZED, "login");
             }
+            value
         } else {
             Value::Null
         };
+        if p == "/api/google" && m == Method::POST {
+            return google::configure(&a, &hd, &b, session);
+        }
         return api(&a, &m, &p, &q, b).await;
-    }
-    if p == "/api/wait" {
-        return er(StatusCode::NOT_FOUND, "");
     }
     let f = if p == "/" {
         "index.html".to_string()
     } else {
         p.trim_start_matches('/').to_string()
     };
-    if f == "index.html" && !authed(&a, &hd) {
+    if (vpn || f == "index.html") && auth::session(&a, &scope, &hd).is_none() {
+        if vpn {
+            if m == Method::GET && f == "index.html" {
+                return auth::vpn_form();
+            }
+            return er(StatusCode::UNAUTHORIZED, "login");
+        }
         let g = if crate::goog::linked(&a)["sub"].is_string() {
             "<p><a href='/auth/google'><button>Sign in with Google</button></a></p><p>or, in a terminal, run</p>"
         } else {
@@ -5175,7 +5130,7 @@ pub async fn h(State(a): State<Ax>, req: Request<Body>) -> Response<Body> {
 mod t {
     use super::*;
 
-    async fn dashboard_socket(
+    pub(super) async fn dashboard_socket(
         port: u16,
         cookie: &str,
         origin: &str,
@@ -9492,5 +9447,196 @@ mod t {
                 .status(),
             StatusCode::SERVICE_UNAVAILABLE
         );
+    }
+}
+
+#[cfg(test)]
+mod private_transport_tests {
+    use super::*;
+    use std::{sync::Arc, time::Duration};
+    use tokio::io::AsyncReadExt;
+
+    fn owner(port: u16) -> Ax {
+        let a = Arc::new(crate::app::App::new(
+            crate::db::Db::mem(),
+            std::env::temp_dir(),
+            port,
+            std::env::temp_dir(),
+        ));
+        a.db.run(
+            "insert into ses(id,exp) values('owner-test',?)",
+            pa![now() + 60_000],
+        );
+        a
+    }
+
+    #[tokio::test]
+    async fn malformed_browser_requests_fail_before_session_revocation() {
+        let a = owner(8181);
+        for (i, (origin, cookie, x, body)) in [
+            (
+                "http://localhost:8181",
+                "ao=owner-test",
+                "1",
+                r#"{"op":"logout"}"#,
+            ),
+            (
+                "http://127.0.0.1:8181",
+                "ao=owner-test; ao=other",
+                "1",
+                r#"{"op":"logout"}"#,
+            ),
+            (
+                "http://127.0.0.1:8181",
+                "ao=owner-test",
+                "0",
+                r#"{"op":"logout"}"#,
+            ),
+            (
+                "http://127.0.0.1:8181",
+                "ao=owner-test",
+                "1",
+                r#"{"op":"reset","op":"logout"}"#,
+            ),
+            (
+                "http://127.0.0.1:8181",
+                "ao=owner-test",
+                "1",
+                r#"{"op":"logout""#,
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let req = Request::post("/api/danger")
+                .header("host", "127.0.0.1:8181")
+                .header("origin", origin)
+                .header("cookie", cookie)
+                .header("x-ao", x)
+                .header("content-type", "application/json")
+                .body(Body::from(body))
+                .unwrap();
+            let result = h(State(a.clone()), req).await;
+            assert!(result.status().is_client_error(), "malformed request {i}");
+            assert_eq!(a.db.n("select count(*) from ses", pa![]), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn logout_rejects_partial_revocation_and_can_be_retried() {
+        let a = owner(8181);
+        let code = Audience::Local.issue_code(&a.db).unwrap();
+        let logout = || {
+            Request::post("/api/danger")
+                .header("host", "127.0.0.1:8181")
+                .header("origin", "http://127.0.0.1:8181")
+                .header("cookie", "ao=owner-test")
+                .header("x-ao", "1")
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"op":"logout"}"#))
+                .unwrap()
+        };
+        a.db.0
+            .lock()
+            .unwrap()
+            .execute_batch(
+                "create trigger keep_session before delete on ses begin select raise(ignore); end;",
+            )
+            .unwrap();
+        assert_eq!(
+            h(State(a.clone()), logout()).await.status(),
+            StatusCode::CONFLICT
+        );
+        assert!(Audience::Local.authenticate(&a.db, "owner-test").is_some());
+        assert_eq!(a.db.n("select count(*) from lnk", pa![]), 1);
+        a.db.0
+            .lock()
+            .unwrap()
+            .execute_batch("drop trigger keep_session")
+            .unwrap();
+        assert!(h(State(a.clone()), logout()).await.status().is_success());
+        assert_eq!(
+            h(State(a.clone()), logout()).await.status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert!(Audience::Local.redeem(&a.db, &code).unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn local_link_accepts_only_one_canonical_code() {
+        let a = owner(8181);
+        let code = Audience::Local.issue_code(&a.db).unwrap();
+        for (i, q) in [
+            format!("c={code}&c={code}"),
+            format!("x=1&c={code}"),
+            format!("c={code}"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let req = Request::post(format!("/auth/link?{q}"))
+                .header("host", "127.0.0.1:8181")
+                .header("origin", "http://127.0.0.1:8181")
+                .body(Body::empty())
+                .unwrap();
+            let res = h(State(a.clone()), req).await;
+            assert_eq!(res.headers().contains_key("set-cookie"), i == 2);
+            assert_eq!(a.db.n("select count(*) from lnk", pa![]), i64::from(i != 2));
+        }
+    }
+
+    #[tokio::test]
+    async fn revoked_or_expired_websocket_does_not_send_new_dashboard_state() {
+        for expire in [false, true] {
+            let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = l.local_addr().unwrap().port();
+            let a = owner(port);
+            let app = axum::Router::new().fallback(h).with_state(a.clone());
+            let server = tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+            let (status, mut socket) =
+                super::t::dashboard_socket(port, "owner-test", &format!("http://127.0.0.1:{port}"))
+                    .await;
+            assert!(status.starts_with("HTTP/1.1 101 "));
+            let length = begin_frame(&mut socket).await.unwrap();
+            let mut raw = vec![0; length];
+            socket.read_exact(&mut raw).await.unwrap();
+            assert!(serde_json::from_slice::<Value>(&raw).unwrap()["t"].is_number());
+            let sql = if expire {
+                "update ses set exp=0"
+            } else {
+                "delete from ses"
+            };
+            assert_eq!(a.db.run(sql, pa![]), 1);
+            a.db.ks("name", &json!("after-revocation"));
+            tokio::time::timeout(Duration::from_secs(5), async {
+                // Older frames may already be buffered before revocation.
+                while let Some(len) = begin_frame(&mut socket).await {
+                    let mut raw = vec![0; len];
+                    socket.read_exact(&mut raw).await.unwrap();
+                    assert_ne!(
+                        serde_json::from_slice::<Value>(&raw).unwrap()["me"],
+                        "after-revocation"
+                    );
+                }
+            })
+            .await
+            .expect("WebSocket stayed open after revocation");
+            server.abort();
+        }
+    }
+
+    async fn begin_frame(s: &mut (impl tokio::io::AsyncRead + Unpin)) -> Option<usize> {
+        let kind = s.read_u8().await.ok()?;
+        if kind == 0x88 {
+            return None;
+        }
+        assert_eq!(kind, 0x81);
+        let len = match s.read_u8().await.unwrap() {
+            126 => u64::from(s.read_u16().await.unwrap()),
+            127 => s.read_u64().await.unwrap(),
+            x => u64::from(x),
+        };
+        assert!(len <= 8 * 1024 * 1024);
+        Some(len as usize)
     }
 }

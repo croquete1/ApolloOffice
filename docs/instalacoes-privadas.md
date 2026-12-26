@@ -19,6 +19,45 @@ Antes da atualização, suspender admissões, drenar e verificar uma cópia cons
 5. Manter `APOLLO_OFFICE_INBOUND_REPORTS` ausente ou a zero. O perfil ativa a consulta de Actions automaticamente e rejeita a desativação por `APOLLO_OFFICE_ACTIONS_POLL=0`. Fora do perfil, `APOLLO_OFFICE_ACTIONS_POLL=1` permite ensaiar apenas a observação. Não concede direito de criar trabalhos. O perfil de produção não recebe relatórios.
 6. Antes de ativar, verificar que o repositório de controlo é privado, sem colaboradores adicionais, workflows ativos, regras que impeçam as reservas ou automação de terceiros. O daemon verifica conta, ID do repositório, visibilidade, permissões, ramo principal e raiz fixada. A credencial mínima não comprova sozinha a configuração de administração, a exclusividade dos tokens ou a separação física das duas máquinas.
 
+## Painel local e HTTPS pela VPN
+
+O acesso local continua em loopback. Na primeira vinculação ao perfil privado, todos os códigos e sessões anteriores são revogados na transação que regista a instalação. Para voltar a entrar, correr `apollo-office login-link` na conta do serviço e abrir o endereço local no prazo de dez minutos. O arranque privado deixou de escrever um código no log. O acesso remoto é opcional e vem desligado. Deixar todas as variáveis `APOLLO_OFFICE_VPN_*` ausentes para operar apenas em loopback.
+
+### Sessões locais e conta Google
+
+O uso de Google é opcional e continua limitado ao acesso local. Se o proprietário já configurou `APOLLO_OFFICE_GOOGLE_ID` e `APOLLO_OFFICE_GOOGLE_SECRET`, usar o endereço `127.0.0.1` emitido por `login-link`, que corresponde à origem do callback registado. Iniciar e concluir o fluxo no mesmo navegador, um pedido de cada vez. A [verificação do estado e PKCE](https://developers.google.com/identity/openid-connect/openid-connect) é acompanhada por um cookie temporário exclusivo do callback. A associação também exige a sessão original ativa. O serviço recusa uma resposta após revogação, substituição de conta ou expiração. O contacto com os dois serviços de identidade usa HTTPS direto sem seguir redirecionamentos. Não enviar credenciais ao servidor de ensaio.
+
+Para mudar de conta, desligar primeiro a existente. Desligar o Google termina todas as sessões e invalida códigos pendentes porque as bases antigas não distinguem sessões criadas por essa via. Voltar a entrar por `login-link`. Quando existir uma sessão remota, emitir outro código com `vpn-login`. Um pedido rejeitado não confirma a alteração da conta. Rever a configuração local, o estado do serviço e o certificado antes de repetir.
+
+### Preparar a rede
+
+O primeiro perfil suportado é WireGuard com IPv4. Reservar uma interface dedicada por instalação. Usar IPs únicos e atribuir a cada dispositivo cliente o seu próprio endereço de origem /32 nas regras do WireGuard. Não usar NAT entre os clientes e o serviço. Restringir a firewall a TCP na interface, endereço, porta e origens individuais autorizadas. Bloquear a mesma porta em todas as outras interfaces. Não ativar encaminhamentos de portas, proxy ou acesso HTTP pela rede. As verificações do programa não configuram a firewall.
+
+Em Linux, instalar iproute2 do sistema. O serviço confirma o tipo e o endereço da interface, vincula o socket ao dispositivo com [SO_BINDTODEVICE](https://man7.org/linux/man-pages/man7/socket.7.html) e recusa o arranque se o sistema não o permitir. Em Windows, usar o adaptador [WireGuard Tunnel](https://git.zx2c4.com/wireguard-nt/tree/driver/wireguard.inf), com o modelo [strong host](https://learn.microsoft.com/en-us/windows/win32/api/netioapi/ns-netioapi-mib_ipinterface_row) e encaminhamento IPv4 desligado em todas as interfaces. O serviço valida o adaptador, o endereço e a rota para cada cliente. Se outra funcionalidade exigir encaminhamento, separar o serviço dessa configuração antes de habilitar o painel. Não conceder privilégios de administrador ao daemon.
+
+### Configurar a identidade HTTPS
+
+Configurar no ambiente da conta de serviço. Os endereços abaixo são exemplos de uma rede de ensaio.
+
+| Variável | Valor esperado |
+| --- | --- |
+| `APOLLO_OFFICE_VPN_ADDR` | `10.88.0.1:8443`. Endereço IPv4 exato do túnel em espaço RFC 1918 ou 100.64.0.0/10 e porta a partir de 1024. |
+| `APOLLO_OFFICE_VPN_INTERFACE` | Nome exato, por exemplo `wg0` ou o alias do adaptador Windows. |
+| `APOLLO_OFFICE_VPN_PEERS` | De um a dezasseis IPs distintos, por exemplo `10.88.0.2,10.88.0.3`. Sem espaços, sub-redes ou nomes. |
+| `APOLLO_OFFICE_VPN_CERT_FILE` | Caminho absoluto para o certificado de servidor PEM e eventuais intermédios por ordem. O SAN deve conter o IP da instalação. Omitir a raiz. |
+| `APOLLO_OFFICE_VPN_CA_FILE` | Caminho absoluto para uma única raiz PEM pública, separada. Verificar a impressão digital por canal independente e configurar a confiança no navegador autorizado. Manter a chave da CA fora das instalações. |
+| `APOLLO_OFFICE_VPN_KEY_FILE` | Só em Linux. Caminho absoluto canónico de uma chave PKCS#8 PEM da conta do serviço, num ficheiro regular com modo 0400 ou 0600. |
+
+Em Windows, guardar a chave PKCS#8 DER em Base64, numa única linha, como palavra-passe de uma credencial genérica da conta de serviço. Usar o destino `ApolloOffice/vpn-key/<identificador>` e o mesmo identificador como utilizador. Uma chave ECDSA P-256 cabe no limite de 1280 caracteres. Nunca passar chaves em argumentos, variáveis de ambiente ou repositórios. Proteger os diretórios de certificados, dados, cópias e configuração contra escrita por outras contas. Usar chaves diferentes em cada instalação. A configuração parcial, uma chave incompatível, a falta de confiança na cadeia ou uma interface inválida impedem o arranque. O serviço usa TLS 1.3. Não desativar validação do certificado no navegador.
+
+### Aceder e testar a recuperação
+
+1. Com o serviço ativo e a VPN ligada, executar localmente `apollo-office vpn-login --peer 10.88.0.2`, com a mesma conta, diretório de dados e configuração. Abrir `https://10.88.0.1:8443/auth/vpn` no navegador desse dispositivo. Introduzir o código uma única vez no formulário, dentro de cinco minutos. Não o incluir no URL. A emissão confirma a configuração e a identidade na base. Confirmar a disponibilidade da ligação separadamente.
+2. Confirmar o painel e as atualizações em tempo real. O cookie seguro está limitado à instalação, endereço, porta e IP do cliente, com validade máxima de uma hora. Um código ou cookie local não funciona pela VPN. O transporte remoto exclui a API de automação, a emissão de tokens, os handlers internos e o login Google. As operações de escrita e [WebSocket](https://cheatsheetseries.owasp.org/cheatsheets/WebSocket_Security_Cheat_Sheet.html) exigem a origem exata.
+3. Ensaiar a recusa a partir da LAN, da Internet e de outro cliente da VPN. Verificar a recusa após expiração, reutilização e encerramento de sessões. Sair de todos os dispositivos revoga sessões e códigos, incluindo os locais. Uma falha de persistência é comunicada e exige nova tentativa.
+4. Interromper a interface do serviço. Confirmar o fecho do acesso remoto, a manutenção do acesso local e a ausência de novas atualizações no WebSocket. A monitorização periódica não substitui a firewall. Verificar o túnel e os certificados antes de reiniciar o serviço. Cada reinício invalida as sessões e códigos VPN. Ao rodar ou revogar a chave, fechar o acesso na firewall, parar o serviço após drenar, substituir a credencial e a cadeia e repetir os ensaios.
+5. Conservar, por sistema, a versão do binário, os resultados de conectividade, o estado da firewall e as horas das provas sem registar códigos, cookies ou chaves. A suite de transporte usa TLS real em loopback e dados de interface de ensaio. A aceitação em duas redes reais continua em aberto.
+
 ## Deteção e execução
 
 O Scout considera um repositório elegível por ciclo. O intervalo entre ciclos é de 30 segundos, com nova consulta por repositório após cinco minutos e reserva de dez minutos em caso de falha. Os limites do [GitHub](https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api) também podem suspender operações. A reserva de quota é local e não divide automaticamente o orçamento da conta entre máquinas.

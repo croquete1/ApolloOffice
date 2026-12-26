@@ -22,7 +22,7 @@ Cada repositório pode definir o seu comando de CI. O [worker atual](../src/work
 
 ## Adaptações aprovadas
 
-- O [painel](../src/web.rs) valida endereços locais em Host e Origin. Propor um endereço HTTPS privado acessível apenas pela VPN. Validar o endereço e a origem exatos, incluindo WebSocket. Confirmar que o painel e as atualizações em tempo real funcionam com sessão válida e que pedidos remotos fora da VPN, com sessão expirada ou origem indevida são recusados.
+- O [painel](../src/web.rs) verifica o Host e a origem. O [acesso remoto](../src/vpn.rs) é opcional, exige instalação privada e usa HTTPS com endereço, interface WireGuard e clientes individuais definidos pelo proprietário. Confirmar no navegador real o funcionamento com sessão válida e a recusa após expiração, revogação, origem indevida e perda da VPN.
 - Para substituir a receção de falhas de CI, consultar o GitHub Actions na branch predefinida. Confirmar repositório, proprietário, autor, origem e SHA antes de obter logs. Evitar duplicações por execução e tentativa, incluindo após reinício.
 - Rever a ativação por defeito na [base de dados](../src/db.rs), as importações e os restauros. Bloquear trabalhos sem autorização comprovada, incluindo pedidos antigos em fila e instruções de comentários externos.
 
@@ -50,7 +50,7 @@ A [consulta de Actions](../src/actions.rs) inclui paginação, limites de pedido
 
 ### 4. Validar o painel e preparar a recuperação
 
-Ensaiar o acesso local e HTTPS pela VPN, incluindo o navegador no Windows. Testar autenticação, expiração, revogação, WebSocket e perda da VPN. Preparar cópia consistente da base de dados e configuração, restauro isolado e versão anterior assinada.
+O [guia de instalações](instalacoes-privadas.md#painel-local-e-https-pela-vpn) inclui o acesso local e HTTPS pela VPN. Os testes cobrem códigos de uso único, identidade do cliente, TLS e WebSocket em loopback. Ensaiar a perda da interface e o acesso com o navegador real em Windows e Linux. Preparar cópia consistente da base de dados e configuração, restauro isolado e versão anterior assinada.
 
 **Aprovação.** Confirmar acesso autorizado e recusa fora da VPN em dispositivos remotos. Rejeitar assinaturas inválidas e artefactos alterados antes de instalar. Restaurar a cópia e comparar integridade, permissões, fila e recibos sem repetir efeitos externos.
 

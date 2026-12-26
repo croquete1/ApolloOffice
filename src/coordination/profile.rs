@@ -19,37 +19,7 @@ fn credential(_instance: &str) -> Result<String> {
 
 #[cfg(unix)]
 fn read_secret(path: &std::path::Path) -> Result<String> {
-    use std::{
-        fs::OpenOptions,
-        io::Read,
-        os::unix::fs::{MetadataExt, OpenOptionsExt},
-    };
-    if !path.is_absolute() || path.canonicalize().as_deref().ok() != Some(path) {
-        return Err(Error::Invalid);
-    }
-    let file = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
-        .open(path)
-        .map_err(|_| Error::Unavailable)?;
-    let meta = file.metadata().map_err(|_| Error::Unavailable)?;
-    // SAFETY: geteuid has no arguments and cannot fail.
-    if !meta.is_file()
-        || meta.uid() != unsafe { libc::geteuid() }
-        || meta.nlink() != 1
-        || !matches!(meta.mode() & 0o7777, 0o400 | 0o600)
-        || !(20..=512).contains(&meta.len())
-    {
-        return Err(Error::Invalid);
-    }
-    let mut secret = String::new();
-    file.take(513)
-        .read_to_string(&mut secret)
-        .map_err(|_| Error::Unavailable)?;
-    if secret.len() as u64 != meta.len() {
-        return Err(Error::Invalid);
-    }
-    Ok(secret)
+    crate::service_file::private_text(path, 20, 512).map_err(|_| Error::Invalid)
 }
 
 #[cfg(not(any(windows, unix)))]

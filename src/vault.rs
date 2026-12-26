@@ -87,7 +87,7 @@ pub fn tight(f: &Path) {
     {
         let u = std::env::var("USERNAME").unwrap_or_default();
         if !u.is_empty() {
-            let _ = std::process::Command::new("icacls")
+            let _ = crate::sh::isolated_command("icacls")
                 .arg(f)
                 .args(["/inheritance:r", "/grant:r"])
                 .arg(format!("{u}:F"))

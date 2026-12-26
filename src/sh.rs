@@ -122,7 +122,7 @@ pub fn kill(pid: u32) {
     }
     #[cfg(windows)]
     {
-        let _ = std::process::Command::new("taskkill")
+        let _ = isolated_command("taskkill")
             .args(["/T", "/F", "/PID", &pid.to_string()])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -163,9 +163,35 @@ impl<'a> Default for Rq<'a> {
 }
 
 const SERVICE_SETTINGS: &[&str] = &[
+    "APOLLO_OFFICE_GOOGLE_ID",
+    "APOLLO_OFFICE_GOOGLE_SECRET",
     "APOLLO_OFFICE_PRIVATE_INSTALLATION",
     "APOLLO_OFFICE_COORDINATION_TOKEN_FILE",
 ];
+
+fn remove_service_settings(command: &mut std::process::Command) {
+    for key in SERVICE_SETTINGS.iter().chain(crate::vpn::SETTINGS) {
+        command.env_remove(key);
+    }
+}
+
+/// For helper processes that need no ambient service or worker credentials.
+/// The daemon itself must retain its profile across an update or restart.
+pub(crate) fn isolated_command(program: &str) -> std::process::Command {
+    let mut command = std::process::Command::new(program);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x08000000);
+    }
+    for (name, _) in std::env::vars_os() {
+        if worker_secret(&name.to_string_lossy()) {
+            command.env_remove(name);
+        }
+    }
+    remove_service_settings(&mut command);
+    command
+}
 
 fn worker_secret(name: &str) -> bool {
     let name = name.to_ascii_uppercase();
@@ -202,6 +228,8 @@ fn worker_secret(name: &str) -> bool {
             | "DOCKER_CONFIG"
             | "KUBECONFIG"
     ) || SERVICE_SETTINGS.contains(&name.as_str())
+        || name.starts_with("APOLLO_OFFICE_VPN_")
+        || crate::vpn::SETTINGS.contains(&name.as_str())
         || name.starts_with("GIT_CONFIG_")
         || name.starts_with("CARGO_REGISTRIES_") && name.ends_with("_TOKEN")
         || name.starts_with("MIGRATION_PROVIDER_")
@@ -484,11 +512,8 @@ async fn run_with_spawn_priority(
             c.env(k, v);
         }
     }
-    // Neither provider CLIs nor Git and worker transports need the daemon's
-    // coordination identity or the location of its separate credential.
-    for key in SERVICE_SETTINGS {
-        c.env_remove(key);
-    }
+    // Apply after explicit overrides, including for Git and provider CLIs.
+    remove_service_settings(c.as_std_mut());
     if let Some(d) = &r.cwd {
         c.current_dir(d);
     }
@@ -3926,9 +3951,10 @@ mod t {
     async fn private_service_settings_never_reach_cli_or_worker_children() {
         for strip_worker_secrets in [false, true] {
             let args=vec!["-c".into(),
-                "printf '%s:%s:%s' \"$APOLLO_OFFICE_PRIVATE_INSTALLATION\" \"$APOLLO_OFFICE_COORDINATION_TOKEN_FILE\" \"$APOLLO_FIXTURE_MODE\"".into()];
+                "test -z \"$APOLLO_OFFICE_GOOGLE_SECRET$APOLLO_OFFICE_GOOGLE_ID$APOLLO_OFFICE_VPN_KEY_FILE$APOLLO_OFFICE_VPN_ADDR$APOLLO_OFFICE_VPN_PEERS$APOLLO_OFFICE_VPN_CERT_FILE$APOLLO_OFFICE_VPN_CA_FILE$APOLLO_OFFICE_VPN_INTERFACE\" && printf '%s:%s:%s' \"$APOLLO_OFFICE_PRIVATE_INSTALLATION\" \"$APOLLO_OFFICE_COORDINATION_TOKEN_FILE\" \"$APOLLO_FIXTURE_MODE\"".into()];
             let mut env: Vec<(String, String)> = SERVICE_SETTINGS
                 .iter()
+                .chain(crate::vpn::SETTINGS)
                 .map(|name| ((*name).into(), "private".into()))
                 .collect();
             env.push(("APOLLO_FIXTURE_MODE".into(), "available".into()));

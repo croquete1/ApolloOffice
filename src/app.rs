@@ -122,7 +122,7 @@ pub struct App {
     pub drain: std::sync::atomic::AtomicBool,
     // Serializes new work/merge admission with the update shutdown decision.
     pub update_transition: Mutex<()>,
-    pub oa: Mutex<HashMap<String, (String, String, i64)>>,
+    pub oa: Mutex<HashMap<String, crate::goog::Pending>>,
     /// Test-only queue of scripted FIXER phase responses, so the staged state
     /// machine can be driven without a real model. Each entry may carry `_files`
     /// (a path->content map written to the run dir) and `_delete` (paths removed)

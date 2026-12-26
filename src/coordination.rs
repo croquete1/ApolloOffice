@@ -33,7 +33,7 @@ enum Backend {
     Fixture(tests::Fixture),
 }
 
-fn identifier(s: &str, n: usize) -> bool {
+pub(crate) fn identifier(s: &str, n: usize) -> bool {
     s.len() == n
         && s.bytes()
             .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
@@ -291,6 +291,10 @@ impl Api for Transport<'_> {
 }
 
 impl Coordinator {
+    pub(crate) fn instance(&self) -> &str {
+        &self.instance
+    }
+
     fn transport<'a>(&self, db: &'a Db) -> Transport<'a> {
         Transport {
             api: self.api.clone(),
@@ -298,10 +302,12 @@ impl Coordinator {
         }
     }
 
-    pub(crate) async fn configure(db: &Db) -> Result<Option<Self>> {
-        let profile = profile::load().await?;
-        ledger::bind(db, profile.as_ref().map(|p| p.instance.as_str()))?;
-        Ok(profile)
+    pub(crate) async fn load() -> Result<Option<Self>> {
+        profile::load().await
+    }
+
+    pub(crate) fn bind(db: &Db, profile: Option<&Self>) -> Result<()> {
+        ledger::bind(db, profile.map(Self::instance))
     }
 
     async fn acquire(&self, db: &Db, grant: &Grant, task: &Task) -> Result<Entry> {

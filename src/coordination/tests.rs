@@ -461,3 +461,44 @@ async fn release_unsent_work_and_stop_on_revocation_during_shared_preparation() 
     assert!(op.observed(&a).await.is_err());
     assert_eq!(api.state.lock().unwrap().applied, 3);
 }
+
+#[test]
+fn private_binding_and_revocation_commit_together() {
+    use crate::session::Audience;
+    let db = Db::mem();
+    let code = Audience::Local.issue_code(&db).unwrap();
+    let legacy = Audience::Local.redeem(&db, &code).unwrap().unwrap();
+    let pending = Audience::Local.issue_code(&db).unwrap();
+    db.0.lock()
+        .unwrap()
+        .execute_batch(
+            "create trigger ignore_logout before delete on ses begin select raise(ignore); end;",
+        )
+        .unwrap();
+    assert!(ledger::bind(&db, Some(A)).is_err());
+    assert_eq!(
+        db.n("select count(*) from private_installation", crate::pa![]),
+        0
+    );
+    assert_eq!(db.n("select count(*) from lnk", crate::pa![]), 1);
+    assert!(Audience::Local.authenticate(&db, &legacy).is_some());
+    db.0.lock()
+        .unwrap()
+        .execute_batch("drop trigger ignore_logout")
+        .unwrap();
+    ledger::bind(&db, Some(A)).unwrap();
+    assert!(Audience::Local.authenticate(&db, &legacy).is_none());
+    assert!(Audience::Local.redeem(&db, &pending).unwrap().is_none());
+    let vpn = Audience::Vpn {
+        instance: A.into(),
+        listener: "10.1.1.1:8443".parse().unwrap(),
+        peer: "10.1.1.2".parse().unwrap(),
+    };
+    let local = Audience::Local.issue_code(&db).unwrap();
+    let tunnel = vpn.issue_code(&db).unwrap();
+    assert!(ledger::bind(&db, Some(B)).is_err());
+    assert_eq!(db.n("select count(*) from lnk", crate::pa![]), 2);
+    ledger::bind(&db, Some(A)).unwrap();
+    assert!(vpn.redeem(&db, &tunnel).unwrap().is_none());
+    assert!(Audience::Local.redeem(&db, &local).unwrap().is_some());
+}

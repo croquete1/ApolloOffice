@@ -21,6 +21,9 @@ mod quality;
 mod repository;
 mod resources;
 mod routing;
+#[cfg(unix)]
+mod service_file;
+mod session;
 mod sh;
 mod star;
 mod steward;
@@ -32,6 +35,7 @@ mod sys;
 mod test_support;
 mod upd;
 mod vault;
+mod vpn;
 mod web;
 mod wk;
 
@@ -61,6 +65,11 @@ struct A {
 enum C {
     #[command(about = "Print a one-time login link (10 minutes)")]
     LoginLink,
+    #[command(about = "Issue a single-use login code for an authorized VPN device")]
+    VpnLogin {
+        #[arg(long)]
+        peer: std::net::Ipv4Addr,
+    },
     #[command(about = "Start ApolloOffice when you log in (on|off)")]
     Autostart { on: String },
     #[command(about = "Short status")]
@@ -248,9 +257,8 @@ async fn start_checked(
     me: &std::path::Path,
     port: u16,
     pending: bool,
-) -> anyhow::Result<(Ax, tokio::net::TcpListener)> {
+) -> anyhow::Result<(Ax, tokio::net::TcpListener, Option<vpn::Server>)> {
     let d = open(dd)?;
-    d.try_ks("port", &serde_json::json!(port))?;
     let l = tokio::net::TcpListener::bind(("127.0.0.1", port))
         .await
         .map_err(|e| {
@@ -259,11 +267,9 @@ async fn start_checked(
             )
         })?;
     let mut app = App::new(d, dd.to_path_buf(), port, me.to_path_buf());
-    app.coordinator = coordination::Coordinator::configure(&app.db)
-        .await
-        .map_err(|_| {
-            anyhow::anyhow!("private installation or coordination credential unavailable")
-        })?;
+    app.coordinator = coordination::Coordinator::load().await.map_err(|_| {
+        anyhow::anyhow!("private installation or coordination credential unavailable")
+    })?;
     // Local operator policy only. A restored backup cannot open report intake.
     app.inbound_reports = std::env::var("APOLLO_OFFICE_INBOUND_REPORTS").as_deref() == Ok("1");
     app.actions_poll = match std::env::var("APOLLO_OFFICE_ACTIONS_POLL") {
@@ -273,6 +279,11 @@ async fn start_checked(
         _ => anyhow::bail!("invalid Actions polling setting or inbound reports enabled"),
     };
     let ax: Ax = Arc::new(app);
+    let tunnel = vpn::prepare(&ax).await?;
+    coordination::Coordinator::bind(&ax.db, ax.coordinator.as_ref()).map_err(|_| {
+        anyhow::anyhow!("could not confirm private installation and session policy")
+    })?;
+    ax.db.try_ks("port", &serde_json::json!(port))?;
     repository::secure_start(&ax.db)?;
     pipe::recover(&ax)
         .map_err(|e| anyhow::anyhow!("job recovery failed; workers not started: {e}"))?;
@@ -281,7 +292,7 @@ async fn start_checked(
             .map_err(|e| anyhow::anyhow!("update health confirmation failed: {e}"))?;
         eprintln!("update {} confirmed healthy", app::V);
     }
-    Ok((ax, l))
+    Ok((ax, l, tunnel))
 }
 
 fn install_after_runtime_shutdown(
@@ -316,6 +327,15 @@ async fn run() -> anyhow::Result<Exit> {
     };
     let me = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("apollo-office"));
     match a.c {
+        Some(C::VpnLogin { peer }) => {
+            let _transition = lock_update_transition(&dd)?;
+            upd::ensure_no_pending_install(&dd)?;
+            let (endpoint, code) = vpn::login(&open(&dd)?, peer)?;
+            println!(
+                "Open https://{endpoint}/auth/vpn from {peer}\nOne-time code (5 minutes)\n{code}"
+            );
+            return Ok(Exit::Done);
+        }
         Some(C::LoginLink) => {
             let _transition = lock_update_transition(&dd)?;
             upd::ensure_no_pending_install(&dd)?;
@@ -375,7 +395,7 @@ async fn run() -> anyhow::Result<Exit> {
             });
         }
     };
-    let (ax, l) = match start_checked(&dd, &me, a.port, pending).await {
+    let (ax, l, tunnel) = match start_checked(&dd, &me, a.port, pending).await {
         Ok(started) => started,
         Err(e) if pending => {
             eprintln!("{e}; rolling back the update in place");
@@ -392,6 +412,9 @@ async fn run() -> anyhow::Result<Exit> {
         Err(e) => return Err(e),
     };
     drop(transition);
+    if let Some(server) = tunnel {
+        tokio::spawn(server.serve(ax.clone()));
+    }
     tokio::spawn(net::watch(ax.clone()));
     tokio::spawn(pipe::lanes(ax.clone()));
     tokio::spawn(pipe::guard(ax.clone()));
@@ -404,7 +427,11 @@ async fn run() -> anyhow::Result<Exit> {
     tokio::spawn(steward::run(ax.clone()));
     tokio::spawn(steward::run_open_reviews(ax.clone()));
     tokio::spawn(codex_usage::watch(ax.clone()));
-    if !a.quiet {
+    if !a.quiet && ax.coordinator.is_some() {
+        println!(
+            "Private office started. Use login-link locally or vpn-login for a configured peer."
+        );
+    } else if !a.quiet {
         println!(
             "\n  ApolloOffice {}\n\n  Open {}\n\n  Data: {}\n  Stop with Ctrl+C\n",
             app::V,
@@ -415,7 +442,9 @@ async fn run() -> anyhow::Result<Exit> {
         );
     }
     upd::spawn(ax.clone());
-    star::spawn(ax.clone());
+    if ax.coordinator.is_none() {
+        star::spawn(ax.clone());
+    }
     let r = axum::Router::new().fallback(web::h).with_state(ax.clone());
     let q = ax.clone();
     let q2 = ax.clone();

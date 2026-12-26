@@ -834,20 +834,35 @@ def private_profile_scenario(source_binary):
         fixture = "github_" + "pat_" + secrets.token_hex(20)
         service.write_text(fixture + "\n", encoding="ascii")
         service.chmod(0o400)
+        google = secrets.token_hex(24)
+        quota = root / "fixture-codex"
+        quota.write_text("#!/bin/sh\n"
+                         'echo invoked >> "$HOME/quota-invocations"\n'
+                         'test "$*" = app-server || exit 2\n'
+                         'test -z "$APOLLO_OFFICE_COORDINATION_TOKEN_FILE$APOLLO_OFFICE_PRIVATE_INSTALLATION" || echo leak > "$HOME/quota-leak"\n'
+                         'test -z "$APOLLO_OFFICE_GOOGLE_ID$APOLLO_OFFICE_GOOGLE_SECRET$GH_TOKEN" || echo leak > "$HOME/quota-leak"\n'
+                         'echo isolated >> "$HOME/quota-checked"\n'
+                         'exit 1\n', encoding="ascii")
+        quota.chmod(0o700)
         gh = root / "fixture-gh"
         gh.write_text("#!/bin/sh\n"
+                      'echo invoked >> "$HOME/gh-invocations"\n'
+                      'test -z "$APOLLO_OFFICE_GOOGLE_ID$APOLLO_OFFICE_GOOGLE_SECRET" || echo leak > "$HOME/gh-leak"\n'
                       'test -z "$APOLLO_OFFICE_COORDINATION_TOKEN_FILE" || exit 11\n'
                       'test -z "$APOLLO_OFFICE_PRIVATE_INSTALLATION" || exit 12\n'
+                      'test -z "$APOLLO_OFFICE_VPN_KEY_FILE$APOLLO_OFFICE_VPN_ADDR" || exit 14\n'
                       'test "$*" = "auth token --hostname github.com" || exit 13\n'
                       'echo "fixture-operator-for-loopback-only"\n', encoding="ascii")
         gh.chmod(0o700)
         base = {"PATH": "/usr/bin:/bin", "HOME": str(root / "home"),
                 "APOLLO_OFFICE_FAST": "1", "APOLLO_OFFICE_GH": str(gh),
-                "APOLLO_OFFICE_CLAUDE": "/bin/false", "APOLLO_OFFICE_CODEX": "/bin/false",
+                "APOLLO_OFFICE_CLAUDE": "/bin/false", "APOLLO_OFFICE_CODEX": str(quota),
                 "APOLLO_OFFICE_OPENCODE": "/bin/false"}
         instance = secrets.token_hex(16)
         private = {**base, "APOLLO_OFFICE_COORDINATION_TOKEN_FILE": str(service),
-                   "APOLLO_OFFICE_PRIVATE_INSTALLATION": instance}
+                   "APOLLO_OFFICE_PRIVATE_INSTALLATION": instance,
+                   "APOLLO_OFFICE_GOOGLE_ID": "loopback.invalid", "APOLLO_OFFICE_GOOGLE_SECRET": google,
+                   "GH_TOKEN": secrets.token_hex(24)}
         command = [str(binary), "--data", str(root / "data")]
         subprocess.run([*command, "status"], env=base, cwd=root, check=True,
                        capture_output=True, timeout=20)
@@ -873,6 +888,13 @@ def private_profile_scenario(source_binary):
 
         reject({**private, "APOLLO_OFFICE_INBOUND_REPORTS": "1"})
         reject({**private, "APOLLO_OFFICE_ACTIONS_POLL": "0"})
+        reject({**private, "APOLLO_OFFICE_VPN_ADDR": "0.0.0.0:8443"})
+        reject({**private, "APOLLO_OFFICE_VPN_ADDR": "10.1.1.1:8443",
+                "APOLLO_OFFICE_VPN_INTERFACE": "wg0", "APOLLO_OFFICE_VPN_PEERS": "10.1.1.2",
+                "APOLLO_OFFICE_VPN_CERT_FILE": str(root / "absent.crt"),
+                "APOLLO_OFFICE_VPN_CA_FILE": str(root / "absent-ca.crt"),
+                "APOLLO_OFFICE_VPN_KEY_FILE": str(root / "absent.key")})
+        assert not bound(), "invalid tunnel enrolled the service"
         service.chmod(0o644)
         reject(private)
         assert not bound(), "invalid startup persisted the installation"
@@ -898,12 +920,72 @@ def private_profile_scenario(source_binary):
             except OSError:
                 return False
 
+        def dashboard():
+            from urllib.parse import parse_qs, urlsplit
+
+            origin = f"http://127.0.0.1:{port}"
+
+            def post(path, cookie=None, **data):
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                try:
+                    headers = {"Origin": origin, "Sec-Fetch-Site": "same-origin"}
+                    if cookie:
+                        headers.update({"Cookie": cookie, "X-AO": "1", "Content-Type": "application/json"})
+                    conn.request("POST", path, json.dumps(data) if cookie else "", headers)
+                    result = conn.getresponse()
+                    return result.status, result.headers, result.read()
+                finally:
+                    conn.close()
+
+            output = subprocess.run([*command, "login-link"], env=private, cwd=root,
+                                    capture_output=True, check=True, timeout=20).stdout.decode("ascii")
+            link = output.splitlines()[-1]
+            assert link.startswith(origin + "/auth/link?c=")
+            path = link[len(origin):]
+            assert not post(path + "&c=other")[1].get("Set-Cookie")
+            status, headers, _ = post(path)
+            assert status == 303 and headers["location"] == "/"
+            session = headers["Set-Cookie"].split(";", 1)[0]
+            assert session.startswith("ao=") and not post(path)[1].get("Set-Cookie")
+            status, headers, body = post("/api/google", session, op="link")
+            assert status == 200 and google.encode("ascii") not in body
+            challenge = urlsplit(json.loads(body)["url"])
+            assert (challenge.scheme, challenge.netloc) == ("https", "accounts.google.com")
+            values = parse_qs(challenge.query)
+            assert values["code_challenge_method"] == ["S256"]
+            assert values["redirect_uri"] == [origin + "/auth/google/cb"]
+            assert len(values["state"]) == 1 and len(values["state"][0]) == 32
+            assert "client_secret" not in values and "code_verifier" not in values
+            temporary = headers["Set-Cookie"]
+            assert temporary.startswith(f"ao-oidc-{port}=")
+            assert "; HttpOnly; SameSite=Lax; Path=/auth/google/cb; Max-Age=600" in temporary
+            assert post("/api/danger", session, op="logout")[0] == 200
+            assert post("/api/google", session, op="link")[0] == 401
+            with closing(db_connection(root)) as db:
+                assert not db.execute("select 1 from ses").fetchall()
+                assert not db.execute("select 1 from lnk").fetchall()
+                assert not db.execute("select 1 from kv where k='google'").fetchall()
+            log = (root / "process.log").read_bytes()
+            for value in (link, session, temporary.split(";", 1)[0], values["state"][0]):
+                assert value.encode("ascii") not in log
+
+        def count(name):
+            path = root / "home" / name
+            return len(path.read_text(encoding="ascii").splitlines()) if path.exists() else 0
+
         def verify():
+            before = count("quota-invocations")
             with running(binary, root, private, port) as process:
                 wait_for(root, process, ready, "private daemon readiness")
+                wait_for(root, process, lambda: count("quota-checked") > before, "isolated Codex quota request")
+                assert count("quota-invocations") == count("quota-checked")
+                assert count("gh-invocations") > 0
+                exposed = [name for name in ("gh-leak", "quota-leak") if count(name)]
+                assert not exposed, f"service settings inherited by {exposed}"
                 assert bound() == [(instance,)]
                 assert request("/v1/report", "POST") == 403
                 assert request("/v1/hook", "POST") == 403
+                dashboard()
                 with closing(db_connection(root)) as db:
                     assert db.execute("select on_ from rp where full='fixture/r'").fetchall() == [(0,)]
                     assert not db.execute("select 1 from jobs").fetchall()
@@ -914,7 +996,7 @@ def private_profile_scenario(source_binary):
         assert bound() == [(instance,)]
         verify()
         log = (root / "process.log").read_bytes()
-        assert all(value.encode("ascii") not in log for value in (fixture, access))
+        assert all(value.encode("ascii") not in log for value in (fixture, access, google, private["GH_TOKEN"]))
         print("Private profile: credential permissions, pinned identity, intake and SIGKILL recovery passed", flush=True)
 
 

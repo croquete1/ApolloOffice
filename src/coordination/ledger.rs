@@ -58,6 +58,10 @@ pub(super) fn bind(db: &Db, configured: Option<&str>) -> Result<()> {
             }
         }
     }
+    if saved.as_deref().is_some_and(|id| Some(id) != configured) {
+        return Err(Error::Revoked);
+    }
+    crate::session::revoke_tx(&tx, saved.is_none() && configured.is_some())?;
     if instance(&tx)?.as_deref() != configured {
         return Err(Error::Revoked);
     }
