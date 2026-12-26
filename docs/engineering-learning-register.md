@@ -1716,8 +1716,30 @@ Para CVE-2026-76642, usar uma fstab root-owned com `user,noauto` e `X-mount.owne
 
 ### KB-056 — backports de segurança CPython numa fonte Debian alterada
 
-Fixar commits e hashes dos patches upstream do CPython e validar cada hunk contra a versão exata da fonte Debian antes de compilar. Um patch upstream integrado pode falhar porque Debian alterou um contexto adjacente; não ativar fuzz nem substituir ficheiros inteiros. Aplicar os hunks compatíveis de código e testes upstream, adaptar divergências com contagens exatas do texto antigo e falhar fechado perante drift. Acrescentar campos ao C API apenas na posição final exigida pela ABI. Para CVE-2026-7210, um interposer do carregador verifica se os caminhos pyexpat e ElementTree chamam `XML_SetHashSalt16Bytes` com buffer não-zero de 16 bytes; compilar e exercitar o probe num contentor sem rede. Aplicar patches e observar o probe contra Expat isolado não prova que o pacote CPython reconstruído usa a correção. Registar separadamente build do pacote, regressões, digest da imagem final, timestamps DB Trivy e CI no SHA exato. Um contador agregado pode esconder um consumidor que não chama a API: usar processos e marcadores separados, exigir o retorno de sucesso e escrever a evidência apenas depois da configuração aceite. A candidata de 26/12/2026 ainda está em build; aceitação integral pendente.
+Fixar commits e hashes dos patches upstream do CPython e validar cada hunk contra a versão exata da fonte Debian antes de compilar. Um patch upstream integrado pode falhar porque Debian alterou um contexto adjacente; não ativar fuzz nem substituir ficheiros inteiros. Aplicar os hunks compatíveis de código e testes upstream, adaptar divergências com contagens exatas do texto antigo e falhar fechado perante drift. Acrescentar campos ao C API apenas na posição final exigida pela ABI. Para CVE-2026-7210, um interposer do carregador verifica se os caminhos pyexpat e ElementTree chamam `XML_SetHashSalt16Bytes` com buffer não-zero de 16 bytes; compilar e exercitar o probe num contentor sem rede. Aplicar patches e observar o probe contra Expat isolado não prova que o pacote CPython reconstruído usa a correção. Registar separadamente build do pacote, regressões, digest da imagem final, timestamps DB Trivy e CI no SHA exato. Um contador agregado pode esconder um consumidor que não chama a API: usar processos e marcadores separados, exigir o retorno de sucesso e escrever a evidência apenas depois da configuração aceite. O build completo local da candidata terminou; a aceitação integral continua pendente do CI no SHA exato `e9983c8`.
 
 ### KB-057 — timeout deve cobrir o trabalho válido medido
 
 Quando um teste de lifecycle termina em `timeout after 3600 s`, separar o limite externo do job do timeout do comando dentro da aplicação. Confirmar processo ainda ativo e medir o percurso completo antes de alterar o teto; não cortar suites para fazer CI passar. Aqui o worker CPython executa duas suites Debian e um build completo anterior levou 98m07s. O timeout de configuração passou de uma para duas horas; a etapa CI permanece limitada a quatro horas. Validar o limite no consumidor real e manter o resultado pendente até concluir o build/aceitação no novo SHA.
+
+### KB-058 — validar avisos de símbolos com a ABI efetivamente exportada
+
+Um aviso `dpkg-gensymbols` não demonstra por si só incompatibilidade binária, mas também não deve ser ignorado. Comparar a tabela dinâmica real (`nm -D --defined-only`, preservando tipo e nome/versionamento) entre o pacote de distribuição e o candidato; registar símbolos adicionados/removidos e versões dos pacotes. Em #689, os dois pacotes CPython produziram 1710 símbolos exportados idênticos entre `3.13.5-2+deb13u5` e `3.13.5-2+deb13u5+apollo1`; o aviso permanece visível e não foi usado para suprimir findings Trivy.
+
+### KB-059 — orçamento de tempo para scan integral de imagem
+
+Quando o Trivy termina em `context deadline exceeded` ao analisar um tar de imagem grande, repetir o mesmo scanner, DB, alvo e escopo com um limite de análise explícito; não remover scanners, pacotes ou findings. Confirmar que o JSON completo terminou e reconciliar o `ImageID`, timestamps da DB e hash do relatório. Em #689, o limite predefinido de 5 minutos expirou durante a análise Python do tar de 902 MB; a repetição com `--timeout 30m` concluiu sem alterar o escopo.
+
+
+### KB-060 — rejeitar bases candidatas pelos trackers antes de portar o worker
+
+Verificar nos trackers oficiais os CVEs críticos exatos e a release candidata antes de investir numa portagem completa. Uma base que mantém vulnerabilidades críticas no pacote kernel falha o critério mesmo quando a imagem contém apenas headers; não inferir segurança do host a partir do container. Em #689, Ubuntu 24.04 LTS foi rejeitado antes do build porque Noble permanece vulnerável aos quatro CVEs críticos Linux observados.
+
+
+### KB-061 — confirmar atualização nos repositórios da própria imagem
+
+Antes de assumir que uma CVE tem patch disponível, atualizar índices dentro de um contentor descartável com as suites que o Dockerfile realmente usa, simular apt-get upgrade e inspecionar versões instaladas/candidatas dos pacotes afetados. 0 upgraded é evidência de ausência de atualização nesses repositórios no momento, não prova de ausência de vulnerabilidade. Em #689, Trixie, updates e security não ofereceram candidato novo para os pacotes observados.
+
+### KB-062 — identidade antes da cache
+
+Comparar full_name com o repositório solicitado antes de guardar metadados. Testar mudança de proprietário e de nome, ausência de entrada após rejeição e recuperação com capitalização canónica. A comparação textual não comprova o ID imutável.

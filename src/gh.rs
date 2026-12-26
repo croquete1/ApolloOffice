@@ -443,7 +443,14 @@ where
 {
     let k = format!("meta:{r}");
     cached_metadata_with(a, &k, 600_000, || async {
-        normalize_repository_metadata(&fetch(format!("repos/{r}")).await?)
+        let metadata = normalize_repository_metadata(&fetch(format!("repos/{r}")).await?)?;
+        if !metadata["full"]
+            .as_str()
+            .is_some_and(|full| full.eq_ignore_ascii_case(r))
+        {
+            return Err("Repository identity changed".into());
+        }
+        Ok(metadata)
     })
     .await
 }
@@ -893,6 +900,18 @@ mod issue_listing_tests {
             .await
             .is_err());
         assert!(cg(&a, "meta:Owner/Repo", 600_000).is_none());
+        for other in ["Other/Repo", "Owner/Other"] {
+            let mut redirected = repository_metadata();
+            redirected["full_name"] = json!(other);
+            assert!(meta_with(&a, "Owner/Repo", |_| async { Ok(redirected) })
+                .await
+                .is_err());
+            assert!(cg(&a, "meta:Owner/Repo", 600_000).is_none());
+        }
+        let canonical = meta_with(&a, "owner/repo", |_| async { Ok(repository_metadata()) })
+            .await
+            .unwrap();
+        assert_eq!(canonical["full"], "Owner/Repo");
         let good = meta_with(&a, "Owner/Repo", |endpoint| async move {
             assert_eq!(endpoint, "repos/Owner/Repo");
             Ok(repository_metadata())

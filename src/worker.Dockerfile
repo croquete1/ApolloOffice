@@ -1097,11 +1097,19 @@ done
 test "$(stat -c '%a:%u:%g' /usr/bin/mount)" = 4755:0:0
 mount --version >/dev/null
 UTIL_INSTALL
-RUN --network=none --mount=type=bind,from=pythonbuild,source=/tmp/python-build,target=/tmp/python-build <<'PYTHON_INSTALL'
+RUN --network=none --mount=type=tmpfs,target=/tmp/python-check --mount=type=bind,from=pythonbuild,source=/tmp/python-build,target=/tmp/python-build <<'PYTHON_INSTALL'
 set -eu
+cd /tmp/python-check
 source_version=3.13.5-2+deb13u5
-dpkg-query -W -f='${binary:Package} ${source:Package} ${db:Status-Abbrev}\n' \
-    | awk '$2 == "python3.13" && $3 ~ /^ii/ { print $1 }' > installed-packages
+python_exports() {
+    nm -D --defined-only "/usr/lib/$(dpkg-architecture -qDEB_HOST_MULTIARCH)/libpython3.13.so.1.0" > exports
+    test -s exports
+    awk 'NF != 3 { exit 1 } { print $2, $3 }' exports > names
+    LC_ALL=C sort names > "$1"
+}
+python_exports before
+dpkg-query -W -f='${binary:Package} ${source:Package} ${db:Status-Abbrev}\n' > inventory
+awk '$2 == "python3.13" && $3 == "ii" { print $1 }' inventory > installed-packages
 test -s installed-packages
 set --
 while IFS= read -r package; do
@@ -1113,12 +1121,17 @@ while IFS= read -r package; do
     test -f "$file"
     test "$(dpkg-deb -f "$file" Package)" = "$package_name"
     test "$(dpkg-deb -f "$file" Version)" = "${source_version}+apollo1"
+    test "$(dpkg-deb -f "$file" Architecture)" = "$package_arch"
     set -- "$@" "$file"
 done < installed-packages
 test "$#" -gt 0
 dpkg -i "$@"
 apt-get check
-test "$(dpkg-query -W -f='${Version}' libpython3.13-minimal)" = "${source_version}+apollo1"
+while IFS= read -r package; do
+    test "$(dpkg-query -W -f='${Status} ${Version}' "$package")" = "install ok installed ${source_version}+apollo1"
+done < installed-packages
+python_exports after
+diff -u before after
 test "$(python3.13 --version)" = 'Python 3.13.5'
 PYTHON_INSTALL
 RUN --network=none --mount=type=tmpfs,target=/tmp/graphics --mount=type=bind,from=xbuild,source=/tmp/x-build,target=/tmp/xlibs --mount=type=bind,from=xvfbbuild,source=/tmp/xserver,target=/tmp/xserver <<'XLIBS'
