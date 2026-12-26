@@ -25,6 +25,7 @@ pub(in crate::pipe) fn request(private: bool, t: u64, env: Vec<(String, String)>
     let mut request = Rq {
         t,
         env,
+        private_helper: private,
         ..Default::default()
     };
     if private {

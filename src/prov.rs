@@ -2,6 +2,8 @@ use crate::app::{Ax, R, X};
 use serde_json::{json, Value};
 use std::time::Duration;
 
+pub(crate) mod transport;
+
 pub struct Pv {
     pub id: &'static str,
     pub nm: &'static str,
@@ -192,6 +194,14 @@ pub fn base(a: &Ax, id: &str) -> String {
     }
 }
 
+pub(crate) fn endpoint(a: &Ax, p: &Pv) -> String {
+    if a.coordinator.is_some() || crate::routing::enabled(a) {
+        p.base.to_owned()
+    } else {
+        base(a, p.id)
+    }
+}
+
 pub fn name(md: &str) -> String {
     let (p, m) = parse(md);
     match p {
@@ -254,25 +264,31 @@ pub(crate) fn known_authorship(message: &str) -> bool {
 }
 
 pub fn status(a: &Ax) -> Value {
+    let private = a.coordinator.is_some();
+    let catalogue = private.then(|| crate::routing::policy::catalogue(a));
     PV.iter()
-        .map(|p| json!({"id": p.id, "nm": p.nm, "key": p.key, "has": !p.key || crate::vault::has(a, p.id), "tok": p.id == "cc" && crate::vault::has(a, "cc"), "base": base(a, p.id), "dbase": p.base, "ms": p.ms, "cli": p.fmt == "cli"}))
+        .filter(|p| !private || p.id != "ollama")
+        .map(|p| {
+            let (base,models) = if let Some(list)=&catalogue {
+                (p.base.to_string(),json!(list.get(p.id).cloned().unwrap_or_default()))
+            } else {
+                (base(a,p.id),json!(p.ms))
+            };
+            json!({"id": p.id, "nm": p.nm, "key": p.key, "has": !p.key || crate::vault::has(a, p.id), "tok": p.id == "cc" && crate::vault::has(a, "cc"), "base": base, "dbase": p.base, "ms": models, "cli": p.fmt == "cli"})
+        })
         .collect()
 }
 
 async fn hget(a: &Ax, u: &str, h: Vec<(&str, String)>) -> Result<Value, String> {
-    let mut q = a.hc.get(u).timeout(Duration::from_secs(20));
-    for (k, v) in h {
-        if !v.is_empty() {
-            q = q.header(k, v);
-        }
-    }
-    let r = q.send().await.map_err(|e| e.to_string())?;
-    let st = r.status().as_u16();
-    let t = r.text().await.unwrap_or_default();
-    if st >= 400 {
-        return Err(format!("HTTP {st}: {}", crate::sh::head(&t, 200)));
-    }
-    serde_json::from_str(&t).map_err(|e| e.to_string())
+    let request = a.hc.get(u).timeout(Duration::from_secs(20));
+    let response = transport::headers(request, &h)
+        .map_err(|_| "invalid provider request".to_owned())?
+        .send()
+        .await
+        .map_err(|_| "provider unavailable".to_owned())?;
+    transport::document(response, transport::CATALOGUE)
+        .await
+        .map_err(|e| e.to_string())
 }
 
 pub fn hdr(a: &Ax, id: &str) -> Result<Vec<(&'static str, String)>, String> {
@@ -305,6 +321,9 @@ pub async fn models(a: &Ax, id: &str) -> Result<Vec<String>, String> {
     let Some(p) = pv(id) else {
         return Err("unknown provider".into());
     };
+    if a.coordinator.is_some() {
+        return Ok(crate::routing::policy::models(a, id));
+    }
     if id == "opencode" {
         return Ok(p.ms.iter().map(|m| m.to_string()).collect());
     }
@@ -429,3 +448,6 @@ mod ui_sync_tests {
         assert_eq!(ids, pv);
     }
 }
+
+#[cfg(test)]
+mod transport_tests;

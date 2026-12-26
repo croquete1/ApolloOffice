@@ -872,6 +872,7 @@ def private_profile_scenario(source_binary):
         service.write_text(fixture + "\n", encoding="ascii")
         service.chmod(0o400)
         google = secrets.token_hex(24)
+        approvals = root / "providers.json"
         quota = root / "fixture-codex"
         quota.write_text("#!/bin/sh\n"
                          'echo invoked >> "$HOME/quota-invocations"\n'
@@ -880,6 +881,8 @@ def private_profile_scenario(source_binary):
                          'test -z "$APOLLO_OFFICE_VAULT_KEY_FILE" || echo leak > "$HOME/quota-leak"\n'
                          'test -z "$APOLLO_OFFICE_WORKER_IMAGE_ID$APOLLO_OFFICE_UPDATE_PUBKEY$APOLLO_OFFICE_UPDATE_DIR$APOLLO_SIGNING_KEY_FILE" || echo leak > "$HOME/quota-leak"\n'
                          'test -z "$APOLLO_OFFICE_GOOGLE_ID$APOLLO_OFFICE_GOOGLE_SECRET$GH_TOKEN" || echo leak > "$HOME/quota-leak"\n'
+                         'test -z "$APOLLO_OFFICE_PROVIDER_APPROVALS$APOLLO_OFFICE_FREE_APPROVALS" || echo leak > "$HOME/quota-leak"\n'
+                         'test -z "$OPENAI_BASE_URL$ANTHROPIC_BASE_URL$CLAUDE_CODE_OAUTH_TOKEN$APOLLO_UNRELATED" || echo leak > "$HOME/quota-leak"\n'
                          'echo isolated >> "$HOME/quota-checked"\n'
                          'exit 1\n', encoding="ascii")
         quota.chmod(0o700)
@@ -888,13 +891,38 @@ def private_profile_scenario(source_binary):
                       'echo invoked >> "$HOME/gh-invocations"\n'
                       'test -z "$APOLLO_OFFICE_GOOGLE_ID$APOLLO_OFFICE_GOOGLE_SECRET" || echo leak > "$HOME/gh-leak"\n'
                       'test -z "$APOLLO_OFFICE_COORDINATION_TOKEN_FILE" || exit 11\n'
+                      'test -z "$OPENAI_BASE_URL$ANTHROPIC_BASE_URL$CLAUDE_CODE_OAUTH_TOKEN$APOLLO_UNRELATED" || echo leak > "$HOME/gh-leak"\n'
+                      'test -z "$APOLLO_OFFICE_PROVIDER_APPROVALS$APOLLO_OFFICE_FREE_APPROVALS" || echo leak > "$HOME/gh-leak"\n'
+                      'test "$GH_HOST" = github.com && test -n "$GH_TOKEN" || exit 17\n'
                       'test -z "$APOLLO_OFFICE_VAULT_KEY_FILE" || exit 14\n'
                       'test -z "$APOLLO_OFFICE_PRIVATE_INSTALLATION" || exit 12\n'
                       'test -z "$APOLLO_OFFICE_WORKER_IMAGE_ID" || exit 15\n'
                       'test -z "$APOLLO_OFFICE_VPN_KEY_FILE$APOLLO_OFFICE_VPN_ADDR$APOLLO_OFFICE_UPDATE_PUBKEY$APOLLO_OFFICE_UPDATE_DIR$APOLLO_SIGNING_KEY_FILE" || exit 14\n'
+                      'if test "$*" = "api user"; then\n'
+                      '  echo invoked >> "$HOME/gh-identity"\n'
+                      '  id=16768315; test ! -f "$HOME/wrong-id" || id=16768316\n'
+                      '  printf \'{"login":"croquete1","id":%s,"type":"User"}\\n\' "$id"\n'
+                      '  exit 0\n'
+                      'fi\n'
                       'test "$*" = "auth token --hostname github.com" || exit 13\n'
                       'echo "fixture-operator-for-loopback-only"\n', encoding="ascii")
         gh.chmod(0o700)
+        diagnostic = root / "fixture-diagnostic"
+        diagnostic.write_text(
+            "#!/bin/sh\n"
+            'test -z "$APOLLO_OFFICE_PROVIDER_APPROVALS$APOLLO_UNRELATED$OPENAI_BASE_URL" || echo leak > "$HOME/diagnostic-leak"\n'
+            'test -z "$GH_TOKEN$GITHUB_TOKEN$CLAUDE_CODE_OAUTH_TOKEN$APOLLO_OFFICE_GOOGLE_SECRET" || echo leak > "$HOME/diagnostic-leak"\n'
+            'test -z "$APOLLO_OFFICE_VAULT_KEY_FILE$APOLLO_OFFICE_PRIVATE_INSTALLATION$APOLLO_OFFICE_COORDINATION_TOKEN_FILE" || echo leak > "$HOME/diagnostic-leak"\n'
+            'case "$1" in\n'
+            '  --version) echo invoked >> "$HOME/git-diagnostic"; echo "git version 2.45.0";;\n'
+            '  --host=unix:///var/run/docker.sock)\n'
+            '    case "$2" in --config=*/ao-docker-*) ;; *) exit 15 ;; esac\n'
+            '    shift 2; test "$*" = "info --format {{.OSType}}" || exit 16\n'
+            '    echo invoked >> "$HOME/docker-diagnostic"; echo linux;;\n'
+            '  -c) test "$2" = "echo ok" || exit 17; echo invoked >> "$HOME/bash-diagnostic"; echo ok;;\n'
+            '  *) exit 18;;\n'
+            'esac\n', encoding="ascii")
+        diagnostic.chmod(0o700)
         base = {"PATH": "/usr/bin:/bin", "HOME": str(root / "home"),
                 "APOLLO_OFFICE_FAST": "1", "APOLLO_OFFICE_GH": str(gh),
                 "APOLLO_OFFICE_CLAUDE": "/bin/false", "APOLLO_OFFICE_CODEX": str(quota),
@@ -903,6 +931,13 @@ def private_profile_scenario(source_binary):
         private = {**base, "APOLLO_OFFICE_COORDINATION_TOKEN_FILE": str(service),
                    "APOLLO_OFFICE_VAULT_KEY_FILE": str(vault),
                    "APOLLO_OFFICE_PRIVATE_INSTALLATION": instance,
+                   "APOLLO_OFFICE_PROVIDER_APPROVALS": str(approvals),
+                   "APOLLO_OFFICE_FREE_APPROVALS": str(root / "absent-free.json"),
+                   "APOLLO_UNRELATED": secrets.token_hex(16),
+                   "APOLLO_OFFICE_DOCKER": str(diagnostic), "APOLLO_OFFICE_BASH": str(diagnostic),
+                   "APOLLO_OFFICE_GIT": str(diagnostic),
+                   "OPENAI_BASE_URL": "https://local.invalid", "ANTHROPIC_BASE_URL": "https://local.invalid",
+                   "CLAUDE_CODE_OAUTH_TOKEN": secrets.token_hex(16),
                    "APOLLO_OFFICE_WORKER_IMAGE_ID": "sha256:" + secrets.token_hex(32),
                    "APOLLO_OFFICE_GOOGLE_ID": "loopback.invalid", "APOLLO_OFFICE_GOOGLE_SECRET": google,
                    "GH_TOKEN": secrets.token_hex(24)}
@@ -957,6 +992,7 @@ def private_profile_scenario(source_binary):
         assert not bound(), "invalid vault enrolled the service"
         assert not (root / "home" / "gh-invocations").exists(), "credential read before vault validation"
         reject({**private, "APOLLO_OFFICE_INBOUND_REPORTS": "1"})
+        reject({**private, "GH_HOST": "wrong.invalid"})
         reject({**private, "APOLLO_OFFICE_ACTIONS_POLL": "0"})
         reject({**private, "APOLLO_OFFICE_WORKER_IMAGE_ID": "worker:latest"})
         reject({**private, "APOLLO_OFFICE_WORKER_IMAGE_ID": "sha256:" + "0" * 64})
@@ -993,7 +1029,14 @@ def private_profile_scenario(source_binary):
             except OSError:
                 return False
 
-        def dashboard():
+        policy = {"version": 1, "instance": instance, "expires_at": int(time.time()) + 3600,
+                  "providers": [{"provider": "codex", "model": "unit-approved", "access": "subscription"}]}
+
+        def write_approval(value):
+            approvals.write_text(json.dumps(value), encoding="utf-8")
+            approvals.chmod(0o600)
+
+        def dashboard(process, approved):
             from urllib.parse import parse_qs, urlsplit
 
             origin = f"http://127.0.0.1:{port}"
@@ -1020,6 +1063,123 @@ def private_profile_scenario(source_binary):
             assert status == 303 and headers["location"] == "/"
             session = headers["Set-Cookie"].split(";", 1)[0]
             assert session.startswith("ao=") and not post(path)[1].get("Set-Cookie")
+            def get(path):
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                try:
+                    conn.request("GET", path, headers={"Cookie": session, "Origin": origin})
+                    reply = conn.getresponse()
+                    assert reply.status == 200, (path, reply.status)
+                    return json.loads(reply.read())
+                finally:
+                    conn.close()
+
+            def verify_sink():
+                # Bind only in the isolated loopback namespace. Record the arrival
+                # of the HTTP request before interpreting credentials or payloads.
+                from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+                from threading import Thread
+
+                observed = []
+
+                class Probe(BaseHTTPRequestHandler):
+                    def log_message(self, *_):
+                        pass
+
+                    def do_GET(self):
+                        observed.append((self.path, "x-api-key" in self.headers))
+                        self.send_response(200)
+                        self.end_headers()
+                        self.wfile.write(b'{"data":[{"id":"unapproved"}]}')
+
+                    def do_POST(self):
+                        observed.append((self.path, "authorization" in self.headers))
+                        self.send_response(200)
+                        self.end_headers()
+
+                with ThreadingHTTPServer(("127.0.0.1", 0), Probe) as sink:
+                    thread = Thread(target=sink.serve_forever, kwargs={"poll_interval": 0.02})
+                    thread.start()
+                    target = f"http://127.0.0.1:{sink.server_port}"
+                    original = ...
+                    try:
+                        with closing(db_connection(root)) as db, db:
+                            original = db.execute("select v from kv where k='set'").fetchone()
+                            settings = json.loads(original[0]) if original else {}
+                            settings.update({"prov": {"anthropic": {"base": target}},
+                                             "ntfy": target + "/notice", "discord": target + "/channel"})
+                            db.execute("insert or replace into kv(k,v) values('set',?)", (json.dumps(settings),))
+                        key = "test-" + secrets.token_hex(16)
+                        saved = post("/api/prov", session, id="anthropic", key=key)
+                        assert saved[0] == 200 and key.encode() not in saved[2]
+                        assert get("/api/models?p=anthropic")["ms"] == []
+                        assert not observed, "catalogue used a restored endpoint"
+                        cfg = get("/api/cfg")
+                        assert cfg["private_installation"] is True
+                        assert cfg["api"]["inbound_reports"] is False
+                        assert post("/api/hooktok", session, op="new")[0] == 403
+                        assert get("/api/cfg")["hook"]["on"] is False
+                        assert target not in json.dumps(cfg)
+                        for field in ("ntfy", "discord", "cckc", "ollama"):
+                            assert post("/api/set", session, **{field: target})[0] == 409
+                        assert post("/api/set", session, test=True)[0] == 409
+                        assert post("/api/set", session, md={"guard": "codex:other"})[0] == 409
+                        assert post("/api/set", session, md={"guard": "codex:unit-approved"})[0] == 200
+                        assert post("/api/prov", session, id="anthropic", key="")[0] == 200
+                        assert not observed, "private settings dispatched an external notification"
+                        conn = http.client.HTTPConnection("127.0.0.1", sink.server_port, timeout=5)
+                        try:
+                            conn.request("GET", "/positive")
+                            assert conn.getresponse().status == 200
+                        finally:
+                            conn.close()
+                        assert observed == [("/positive", False)]
+                    finally:
+                        sink.shutdown()
+                        thread.join()
+                        if original is not ...:
+                            with closing(db_connection(root)) as db, db:
+                                if original:
+                                    db.execute("update kv set v=? where k='set'", original)
+                                else:
+                                    db.execute("delete from kv where k='set'")
+
+            # An absent approval is observable even when the quota helper never starts.
+            if not approved:
+                wait_for(root, process, lambda: get("/api/state")["codex_usage"]["status"] == "disabled"
+                         or count("quota-invocations") > 0, "private provider authorization")
+                assert not count("quota-invocations"), "quota CLI started without provider authorization"
+            assert get("/api/models?p=codex")["ms"] == (["unit-approved"] if approved else [])
+            before = count("quota-invocations")
+            assert json.loads(post("/api/test", session, md="codex:unit-approved")[2])["ok"] is False
+            if approved:
+                verify_sink()
+                for invalid in ({**policy, "instance": secrets.token_hex(16)},
+                                {**policy, "expires_at": int(time.time()) - 1}):
+                    write_approval(invalid)
+                    assert get("/api/models?p=codex")["ms"] == []
+                write_approval(policy)
+                approvals.chmod(0o644)
+                assert get("/api/models?p=codex")["ms"] == []
+                approvals.chmod(0o600)
+                assert get("/api/models?p=codex")["ms"] == ["unit-approved"]
+                approvals.unlink()
+                assert get("/api/models?p=codex")["ms"] == []
+            probes = ("gh-identity", "docker-diagnostic", "git-diagnostic", "bash-diagnostic")
+            initial_probes = [count(name) for name in probes]
+            checked = get("/api/check")
+            assert checked["codex"]["ok"] is False
+            assert all(checked[tool]["ok"] is True for tool in ("git", "gh", "docker", "bash"))
+            assert [count(name) for name in probes] == [n + 1 for n in initial_probes]
+            invalid = root / "home" / "wrong-id"
+            invalid.touch()
+            try:
+                assert get("/api/check")["gh"]["ok"] is False
+            finally:
+                invalid.unlink()
+            assert get("/api/check")["gh"]["ok"] is True
+            assert count("quota-invocations") == before
+            if approved:
+                write_approval(policy)
             status, headers, body = post("/api/google", session, op="link")
             assert status == 200 and google.encode("ascii") not in body
             challenge = urlsplit(json.loads(body)["url"])
@@ -1046,23 +1206,30 @@ def private_profile_scenario(source_binary):
             path = root / "home" / name
             return len(path.read_text(encoding="ascii").splitlines()) if path.exists() else 0
 
-        def verify():
+        def assert_isolated():
+            exposed = [name for name in ("gh-leak", "quota-leak", "diagnostic-leak") if count(name)]
+            assert not exposed, f"service settings inherited by {exposed}"
+
+        def verify(approved=True):
             before = count("quota-invocations")
             with running(binary, root, private, port) as process:
                 wait_for(root, process, ready, "private daemon readiness")
-                wait_for(root, process, lambda: count("quota-checked") > before, "isolated Codex quota request")
+                if approved:
+                    wait_for(root, process, lambda: count("quota-checked") > before, "isolated Codex quota request")
                 assert count("quota-invocations") == count("quota-checked")
                 assert count("gh-invocations") > 0
-                exposed = [name for name in ("gh-leak", "quota-leak") if count(name)]
-                assert not exposed, f"service settings inherited by {exposed}"
+                assert_isolated()
                 assert bound() == [(instance,)]
                 assert request("/v1/report", "POST") == 403
                 assert request("/v1/hook", "POST") == 403
-                dashboard()
+                dashboard(process, approved)
+                assert_isolated()
                 with closing(db_connection(root)) as db:
                     assert db.execute("select on_ from rp where full='fixture/r'").fetchall() == [(0,)]
                     assert not db.execute("select 1 from jobs").fetchall()
 
+        verify(approved=False)
+        write_approval(policy)
         verify()
         reject(base)
         reject({**private, "APOLLO_OFFICE_PRIVATE_INSTALLATION": secrets.token_hex(16)})

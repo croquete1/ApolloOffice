@@ -51,13 +51,15 @@ pub(crate) fn eligible(a: &App, h: &Ho) -> bool {
     a.coordinator.is_none() || (a.private_image.is_some() && h.dk && h.ssh.is_empty())
 }
 
+fn local_endpoint() -> bool {
+    std::env::var_os("DOCKER_HOST").is_none_or(|v| v == std::ffi::OsStr::new(&engine::endpoint()))
+}
+
 fn pinned<'a>(a: &'a App, h: &Ho) -> Result<&'a Image, String> {
     if !h.dk || !h.on || !h.ssh.is_empty() || a.coordinator.is_none() {
         return Err(REFUSED.into());
     }
-    if std::env::var_os("DOCKER_HOST")
-        .is_some_and(|v| v != std::ffi::OsStr::new(&engine::endpoint()))
-    {
+    if !local_endpoint() {
         return Err(REFUSED.into());
     }
     a.private_image
@@ -70,6 +72,14 @@ pub(crate) async fn check_host(a: &App, h: &Ho) -> Result<i64, String> {
     let capacity = engine::capacity(h).await?;
     engine::image(h, image).await?;
     Ok(super::cap_docker_cpu(capacity, Some(capacity), h.cpu))
+}
+
+/// Dashboard connectivity probe. Job admission still requires check_host.
+pub(crate) async fn local_engine() -> bool {
+    local_endpoint()
+        && engine::docker(&["info", "--format", "{{.OSType}}"])
+            .await
+            .is_ok_and(|value| value == "linux")
 }
 
 pub(crate) struct Request<'a> {

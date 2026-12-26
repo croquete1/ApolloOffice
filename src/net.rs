@@ -226,6 +226,7 @@ async fn ck(a: &Ax, k: &str) -> (bool, Option<serde_json::Value>) {
                 .is_ok_and(|output| valid_github_rate_response(&output)),
             None,
         ),
+        "an" if !probe_anthropic(a) => (false, None),
         "an" if crate::routing::enabled(a) => (true, None),
         "an" => (
             a.hc.get("https://api.anthropic.com/")
@@ -429,8 +430,15 @@ pub fn down(a: &Ax, k: &str) {
     l.o.net.insert(k.to_string(), false);
 }
 
+fn probe_anthropic(a: &Ax) -> bool {
+    a.coordinator.is_none() || crate::routing::policy::enabled(a, "anthropic")
+}
+
 fn all_keys(a: &Ax) -> Vec<String> {
-    let mut ks: Vec<String> = vec!["gh".into(), "an".into()];
+    let mut ks: Vec<String> = vec!["gh".into()];
+    if probe_anthropic(a) {
+        ks.push("an".into());
+    }
     ks.extend(
         hosts(a)
             .into_iter()

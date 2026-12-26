@@ -364,6 +364,14 @@ pub async fn me(a: &App) -> Result<Value, String> {
     me_with(a, || async { ghj(&["api", "user"], 60).await }).await
 }
 
+pub(crate) async fn authenticated_owner() -> bool {
+    ghj(&["api", "user"], 30).await.is_ok_and(|user| {
+        user["id"] == crate::coordination::OWNER
+            && user["type"] == "User"
+            && normalize_user_identity(&user).is_ok()
+    })
+}
+
 async fn me_with<F, Fut>(a: &App, fetch: F) -> Result<Value, String>
 where
     F: FnOnce() -> Fut,

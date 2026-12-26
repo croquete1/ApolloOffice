@@ -55,7 +55,7 @@ pub fn slug(r: &str) -> String {
     r.replace('/', "__")
 }
 
-fn dir(a: &Ax, j: &Job) -> String {
+pub(crate) fn dir(a: &Ax, j: &Job) -> String {
     if a.coordinator.is_some() {
         return format!("{}/private-{}-{}-{}", hbid(a, &j.h()), slug(&j.repo), j.id, j.t0);
     }

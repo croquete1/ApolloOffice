@@ -1,3 +1,4 @@
+mod access;
 mod auth;
 mod google;
 use crate::app::{Ax, WS};
@@ -2330,8 +2331,36 @@ fn try_state(a: &Ax) -> rusqlite::Result<Value> {
 fn state(a: &Ax) -> Value {
     try_state(a).expect("state fixtures read successfully")
 }
+async fn provider_version(a: &Ax, id: &str) -> crate::sh::Out {
+    let Ok(program) = crate::routing::policy::cli(a, id) else {
+        return crate::sh::Out {
+            c: -1,
+            ..Default::default()
+        };
+    };
+    let private = a.coordinator.is_some();
+    let mut result = crate::sh::run(
+        &program,
+        &["--version".into()],
+        crate::sh::Rq {
+            t: 30,
+            private_helper: private,
+            ..Default::default()
+        },
+    )
+    .await;
+    if private {
+        if !crate::routing::policy::enabled(a, id) {
+            result.c = -1;
+        }
+        result.o = "Authorized CLI is available".into();
+    }
+    result
+}
+
 async fn checks(a: &Ax) -> Value {
     use crate::sh::{run, tool, Rq};
+    let private = a.coordinator.is_some();
     let v = |p: &str, x: &[&str]| {
         let p = p.to_string();
         let x: Vec<String> = x.iter().map(|s| s.to_string()).collect();
@@ -2341,27 +2370,45 @@ async fn checks(a: &Ax) -> Value {
                 &x,
                 Rq {
                     t: 30,
+                    private_helper: private,
                     ..Default::default()
                 },
             )
             .await
         }
     };
+    let github = async {
+        if private {
+            let ok = crate::gh::authenticated_owner().await;
+            json!({"ok":ok,"m":if ok { "GitHub owner authenticated" } else { "GitHub owner unavailable" }})
+        } else {
+            let h = v(&tool("gh"), &["api", "user", "--jq", ".login"]).await;
+            json!({"ok":h.c == 0,"m":if h.c == 0 { format!("logged in as {}",h.o.trim()) } else { "Install the GitHub CLI and run: gh auth login".into() }})
+        }
+    };
+    let docker = async {
+        if private {
+            let ok = crate::sh::private::local_engine().await;
+            json!({"ok":ok,"m":if ok { "Local Linux engine available" } else { "Local Linux engine required for private jobs" }})
+        } else {
+            let d = v(&tool("docker"), &["info", "--format", "{{.ServerVersion}}"]).await;
+            json!({"ok":d.c == 0,"m":if d.c == 0 {format!("Docker {}",d.o.trim())} else { "Docker is not running (optional, recommended)".into() }})
+        }
+    };
     let (g, h, c, d, b, codex) = tokio::join!(
         v(&tool("git"), &["--version"]),
-        v(&tool("gh"), &["api", "user", "--jq", ".login"]),
-        v(&tool("claude"), &["--version"]),
-        v(&tool("docker"), &["info", "--format", "{{.ServerVersion}}"]),
+        github,
+        provider_version(a, "cc"),
+        docker,
         v(&crate::sh::bash(), &["-c", "echo ok"]),
-        v(&tool("codex"), &["--version"])
+        provider_version(a, "codex")
     );
-    let _ = a;
     json!({
-        "git": {"ok": g.c == 0, "m": if g.c == 0 { g.o.trim().to_string() } else { "Install git: https://git-scm.com".into() }},
-        "gh": {"ok": h.c == 0, "m": if h.c == 0 { format!("logged in as {}", h.o.trim()) } else { "Install the GitHub CLI and run: gh auth login".into() }},
-        "claude": {"ok": c.c == 0, "m": if c.c == 0 { c.o.trim().to_string() } else { "Install Claude Code and log in: https://claude.com/claude-code".into() }},
-        "codex": {"ok": codex.c == 0, "m": if codex.c == 0 { codex.o.trim().to_string() } else { "Install the Codex CLI and log in with codex login".into() }},
-        "docker": {"ok": d.c == 0, "m": if d.c == 0 { format!("Docker {}", d.o.trim()) } else { "Docker is not running (optional, recommended)".into() }},
+        "git": {"ok": g.c == 0, "m": if g.c != 0 { "Install git: https://git-scm.com".into() } else if private { "Git available".into() } else { g.o.trim().to_string() }},
+        "gh": h,
+        "claude": {"ok": c.c == 0, "m": if c.c == 0 { c.o.trim().to_string() } else if private { "CLI unavailable or not authorized".into() } else { "Install Claude Code and log in: https://claude.com/claude-code".into() }},
+        "codex": {"ok": codex.c == 0, "m": if codex.c == 0 { codex.o.trim().to_string() } else if private { "CLI unavailable or not authorized".into() } else { "Install the Codex CLI and log in with codex login".into() }},
+        "docker": d,
         "bash": {"ok": b.c == 0, "m": if b.c == 0 { "bash ok".to_string() } else { "bash not found (on Windows it comes with Git for Windows)".to_string() }},
     })
 }
@@ -2398,14 +2445,15 @@ fn try_cfg(a: &Ax) -> rusqlite::Result<Value> {
     Ok(json!({
         "repos": rs,
         "hosts": hosts,
-        "set": a.set(),
+        "set": public_settings(a,a.set()),
+        "private_installation": a.coordinator.is_some(),
         "data": a.dd.display().to_string(),
         "auto": crate::sys::autostart_on(&a.dd),
         "prov": crate::prov::status(a),
         "google": crate::goog::linked(a)["email"],
         "upd": crate::upd::info(a),
         "asset": crate::upd::asset(),
-        "api": {"on": api["h"].is_string(), "t0": api["t0"], "last": api["last"], "port": a.port, "inbound_reports": a.inbound_reports, "actions_poll":a.actions_poll},
+        "api": {"on": api["h"].is_string(), "t0": api["t0"], "last": api["last"], "port": a.port, "inbound_reports": access::inbound(a), "actions_poll":a.actions_poll},
         "hook": {"on": hook["h"].is_string(), "t0": hook["t0"]}
     }))
 }
@@ -2900,7 +2948,45 @@ fn save_settings(tx: &rusqlite::Transaction<'_>, b: &Value) -> rusqlite::Result<
     Ok(())
 }
 
+fn public_settings(a: &Ax, mut settings: Value) -> Value {
+    if a.coordinator.is_some() {
+        if let Some(fields) = settings.as_object_mut() {
+            for name in ["ntfy", "discord", "prov"] {
+                fields.remove(name);
+            }
+        }
+    }
+    settings
+}
+
+fn private_settings(a: &Ax, b: &Value) -> rusqlite::Result<()> {
+    if a.coordinator.is_none() {
+        return Ok(());
+    }
+    if ["ntfy", "discord", "ollama", "cckc", "octx", "prov", "auto"]
+        .iter()
+        .any(|key| b.get(*key).is_some())
+        || b.get("test").is_some_and(|v| v != false)
+    {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
+    if let Some(md) = b.get("md") {
+        let defaults = crate::app::dset();
+        for (role, value) in md.as_object().ok_or(rusqlite::Error::InvalidQuery)? {
+            let model = value.as_str().ok_or(rusqlite::Error::InvalidQuery)?;
+            if defaults["md"].get(role).is_none()
+                || model.len() > 120
+                || crate::routing::validate(a, model).is_err()
+            {
+                return Err(rusqlite::Error::InvalidQuery);
+            }
+        }
+    }
+    Ok(())
+}
+
 fn sets(a: &Ax, b: &Value) -> rusqlite::Result<()> {
+    private_settings(a, b)?;
     {
         let _transition = a.update_transition.lock().unwrap();
         if a.drain.load(std::sync::atomic::Ordering::SeqCst) {
@@ -2952,7 +3038,7 @@ const HSF: &[&str] = &[
 ];
 
 fn export(a: &Ax) -> Value {
-    let mut s = a.db.kg("set");
+    let mut s = public_settings(a, a.db.kg("set"));
     if let Some(o) = s.as_object_mut() {
         o.remove("ntfy");
         o.remove("discord");
@@ -2998,6 +3084,7 @@ fn import(a: &Ax, b: &Value) -> Result<String, String> {
 }
 
 fn import_config(a: &Ax, b: &Value, x: &Value) -> rusqlite::Result<(usize, usize)> {
+    private_settings(a, x)?;
     let _transition = a.update_transition.lock().unwrap();
     if a.drain.load(std::sync::atomic::Ordering::SeqCst) || !a.host_setup.lock().unwrap().is_empty()
     {
@@ -3147,7 +3234,7 @@ fn import_config(a: &Ax, b: &Value, x: &Value) -> rusqlite::Result<(usize, usize
 }
 
 async fn health(a: &Ax, f: bool) -> Value {
-    if let Some(v) = crate::gh::cg(a, "health", 300_000).filter(|_| !f) {
+    if let Some(v) = crate::gh::cg(a, "health", 300_000).filter(|_| !f && a.coordinator.is_none()) {
         return v;
     }
     let ck = checks(a).await;
@@ -3170,7 +3257,18 @@ async fn health(a: &Ax, f: bool) -> Value {
             .cloned()
             .unwrap_or(json!({}));
         let nm = st["nm"].as_str().unwrap_or(p).to_string();
+        let authorized = a.coordinator.is_none()
+            || s["md"].as_object().is_some_and(|rows| {
+                rows.values()
+                    .filter_map(Value::as_str)
+                    .filter(|md| crate::prov::parse(md).0 == *p)
+                    .all(|md| crate::routing::validate(a, md).is_ok())
+            });
         let (ok, m) = match *p {
+            _ if !authorized => (
+                false,
+                "Model not authorized for this installation".to_owned(),
+            ),
             "cc" => (
                 ck["claude"]["ok"].as_bool().unwrap_or(false),
                 if ck["claude"]["ok"] == true {
@@ -3179,26 +3277,14 @@ async fn health(a: &Ax, f: bool) -> Value {
                     "Claude Code is not installed or not on PATH. Install it and log in with claude.".to_string()
                 },
             ),
-            "codex" => {
-                let r = crate::sh::run(
-                    &crate::sh::tool("codex"),
-                    &["--version".to_string()],
-                    crate::sh::Rq {
-                        t: 20,
-                        ..Default::default()
-                    },
-                )
-                .await;
-                (
-                    r.c == 0,
-                    if r.c == 0 {
-                        "Codex CLI found".to_string()
-                    } else {
-                        "Codex CLI is not installed. Install it and log in with codex login."
-                            .to_string()
-                    },
-                )
-            }
+            "codex" => (
+                ck["codex"]["ok"] == true,
+                if ck["codex"]["ok"] == true {
+                    "Codex CLI found".to_owned()
+                } else {
+                    "Codex CLI unavailable or not authorized".to_owned()
+                },
+            ),
             "ollama" => (true, "local, checked when used".to_string()),
             _ => (
                 st["has"] == true,
@@ -3231,29 +3317,6 @@ fn th(t: &str) -> String {
     hex::encode(Sha256::digest(t.as_bytes()))
 }
 
-fn tok_ok(a: &Ax, h: &HeaderMap) -> bool {
-    let t = h
-        .get("authorization")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.strip_prefix("Bearer "))
-        .unwrap_or("")
-        .trim()
-        .to_string();
-    if t.len() < 20 {
-        return false;
-    }
-    // Match and update the current token in a single statement. An old
-    // request must never recreate a revoked token or overwrite a rotation.
-    let c = a.db.0.lock().unwrap();
-    matches!(
-        c.execute(
-            "update kv set v=json_set(v,'$.last',?) where k='api' and json_extract(v,'$.h')=?",
-            rusqlite::params![now(), th(&t)],
-        ),
-        Ok(1)
-    )
-}
-
 fn cut(s: &str, n: usize) -> String {
     if s.len() <= n {
         return s.to_string();
@@ -3269,6 +3332,7 @@ fn cut(s: &str, n: usize) -> String {
 // Serialize report admission, including deduplication and the global cap.
 fn admit_report(
     db: &crate::db::Db,
+    proof: &access::Proof,
     repo: &str,
     issue: i64,
     title: &str,
@@ -3289,6 +3353,9 @@ fn admit_report(
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .map_err(storage)?;
     let enabled = || {
+        if !proof.current(&tx) {
+            return Err((StatusCode::UNAUTHORIZED, "report credential changed".into()));
+        }
         tx.query_row(
             "select exists(select 1 from rp where full=? and on_=1)",
             [repo],
@@ -3331,7 +3398,7 @@ fn admit_report(
         None
     };
     if let Some((id, raw, state, created, pr)) = duplicate {
-        let mut current: Value = serde_json::from_str(&raw).map_err(|_| conflict())?;
+        let mut current = crate::codex_usage::unique_json(&raw).map_err(|_| conflict())?;
         // A report token cannot obtain the identity of an unrelated internal job.
         if current["api"] != 1 {
             return Err(conflict());
@@ -3404,7 +3471,7 @@ fn admit_report(
     Ok((id, true))
 }
 
-fn rep(a: &Ax, b: &Value) -> Result<Value, (StatusCode, String)> {
+fn rep(a: &Ax, proof: &access::Proof, b: &Value) -> Result<Value, (StatusCode, String)> {
     let bad = |m: &str| Err((StatusCode::BAD_REQUEST, m.to_string()));
     let Some(r) = rid(b["repo"].as_str().unwrap_or("")) else {
         return bad("repo must be owner/name");
@@ -3432,6 +3499,7 @@ fn rep(a: &Ax, b: &Value) -> Result<Value, (StatusCode, String)> {
         );
         let (id, new) = admit_report(
             &a.db,
+            proof,
             &r,
             n,
             &format!("Issue #{n}"),
@@ -3493,7 +3561,7 @@ fn rep(a: &Ax, b: &Value) -> Result<Value, (StatusCode, String)> {
         }
     );
     let data = json!({"api":1,"ext":{"src":if src.is_empty() {"an external tool".to_string()} else {src.clone()},"where":wh,"fp":fp},"title":ti,"body":body});
-    let (id, new) = admit_report(&a.db, &r, 0, &ti, &why, &data)?;
+    let (id, new) = admit_report(&a.db, proof, &r, 0, &ti, &why, &data)?;
     if !new {
         return Ok(json!({"id":id,"new":false}));
     }
@@ -3690,31 +3758,23 @@ pub fn trk(v: &Value) -> Option<Value> {
 }
 
 async fn hook(a: &Ax, q: &str, hd: &HeaderMap, b: Body) -> Response<Body> {
-    let qv = |k: &str| {
-        q.split('&')
-            .find_map(|x| x.strip_prefix(&format!("{k}=")))
-            .unwrap_or("")
-            .to_string()
-    };
-    let k = a.db.kg("hook");
-    let hk = hd
-        .get("x-hook-key")
-        .or(hd.get("authorization"))
-        .and_then(|v| v.to_str().ok())
-        .map(|s| s.trim_start_matches("Bearer ").trim().to_string())
-        .unwrap_or_default();
-    let t = if hk.is_empty() { qv("key") } else { hk };
-    if t.len() < 20 || k["h"].as_str() != Some(&th(&t)) {
+    let Some(proof) = access::hook(&a.db, hd, q) else {
         return er(
             StatusCode::UNAUTHORIZED,
             "missing or wrong key (Settings → Error trackers)",
         );
-    }
+    };
+    let Ok(Some(repo)) = access::parameter(q, "repo") else {
+        return er(StatusCode::BAD_REQUEST, "expected one repository");
+    };
     let Ok(by) = to_bytes(b, 1 << 20).await else {
         return er(StatusCode::PAYLOAD_TOO_LARGE, "body larger than 1 MB");
     };
-    let Ok(v) = serde_json::from_slice::<Value>(&by) else {
-        return er(StatusCode::BAD_REQUEST, "body must be JSON");
+    let Some(v) = access::report(&by) else {
+        return er(
+            StatusCode::BAD_REQUEST,
+            "body must be an unambiguous JSON object",
+        );
     };
     if v["action"]
         .as_str()
@@ -3725,49 +3785,48 @@ async fn hook(a: &Ax, q: &str, hd: &HeaderMap, b: Body) -> Response<Body> {
     let Some(mut r) = trk(&v) else {
         return js(json!({"ok": true, "skip": "no error in payload"}));
     };
-    r["repo"] = json!(qv("repo").replace("%2F", "/").replace("%2f", "/"));
-    match rep(a, &r) {
+    r["repo"] = json!(repo.replace("%2F", "/").replace("%2f", "/"));
+    match rep(a, &proof, &r) {
         Ok(x) => js(x),
         Err((c, e)) => er(c, &e),
     }
 }
 
 async fn v1(a: &Ax, m: &Method, p: &str, q: &str, hd: &HeaderMap, b: Body) -> Response<Body> {
-    if (!a.inbound_reports || a.actions_poll || a.coordinator.is_some())
-        && m == Method::POST
-        && matches!(p, "/v1/report" | "/v1/hook")
-    {
+    if !access::inbound(a) && m == Method::POST && matches!(p, "/v1/report" | "/v1/hook") {
         return er(StatusCode::FORBIDDEN, "inbound reports disabled");
     }
     if m == Method::POST && p == "/v1/hook" {
         return hook(a, q, hd, b).await;
     }
-    if !tok_ok(a, hd) {
+    let Some(proof) = access::api(&a.db, hd) else {
         return er(
             StatusCode::UNAUTHORIZED,
             "missing or wrong API token (Settings → API)",
         );
-    }
-    let qv = |k: &str| {
-        q.split('&')
-            .find_map(|x| x.strip_prefix(&format!("{k}=")))
-            .unwrap_or("")
-            .to_string()
     };
     match (m.as_str(), p) {
         ("POST", "/v1/report") => {
             let Ok(by) = to_bytes(b, 1 << 20).await else {
                 return er(StatusCode::PAYLOAD_TOO_LARGE, "body larger than 1 MB");
             };
-            let Ok(v) = serde_json::from_slice::<Value>(&by) else {
-                return er(StatusCode::BAD_REQUEST, "body must be JSON");
+            let Some(v) = access::report(&by) else {
+                return er(
+                    StatusCode::BAD_REQUEST,
+                    "body must be an unambiguous JSON object",
+                );
             };
-            match rep(a, &v) {
+            match rep(a, &proof, &v) {
                 Ok(r) => js(r),
                 Err((c, e)) => er(c, &e),
             }
         }
-        ("GET", "/v1/report") => match repst(a, qv("id").parse().unwrap_or(0)) {
+        ("GET", "/v1/report") => match access::parameter(q, "id")
+            .ok()
+            .flatten()
+            .and_then(|id| id.parse().ok())
+            .and_then(|id| repst(a, id))
+        {
             Some(v) => js(v),
             None => er(StatusCode::NOT_FOUND, "no report with this id"),
         },
@@ -4865,49 +4924,8 @@ async fn api(a: &Ax, m: &Method, p: &str, q: &str, b: Value) -> Response<Body> {
             }
             js(json!({"ok": true}))
         }
-        ("POST", "/api/hooktok") => match b["op"].as_str().unwrap_or("") {
-            "new" => {
-                let t = hex::encode(rand::random::<[u8; 24]>());
-                if a.db.run(
-                    "insert into kv(k,v) values('hook',?) on conflict(k) do update set v=excluded.v",
-                    pa![json!({"h": th(&t), "t0": now()}).to_string()],
-                ) < 0 {
-                    return er(StatusCode::CONFLICT, "token was not saved");
-                }
-                a.say("scout", "new error tracker link created", None);
-                js(json!({"ok": true, "tok": t}))
-            }
-            "off" => {
-                if a.db.run("delete from kv where k='hook'", pa![]) < 0 {
-                    return er(StatusCode::CONFLICT, "token was not revoked");
-                }
-                a.say("scout", "error tracker link revoked", None);
-                js(json!({"ok": true}))
-            }
-            _ => er(StatusCode::BAD_REQUEST, "op"),
-        },
-        ("POST", "/api/apitok") => match b["op"].as_str().unwrap_or("") {
-            "new" => {
-                let t = format!("ao_{}", hex::encode(rand::random::<[u8; 24]>()));
-                if a.db.run(
-                    "insert into kv(k,v) values('api',?) on conflict(k) do update set v=excluded.v",
-                    pa![json!({"h": th(&t), "t0": now()}).to_string()],
-                ) < 0
-                {
-                    return er(StatusCode::CONFLICT, "token was not saved");
-                }
-                a.say("scout", "new API token created", None);
-                js(json!({"ok": true, "tok": t}))
-            }
-            "off" => {
-                if a.db.run("delete from kv where k='api'", pa![]) < 0 {
-                    return er(StatusCode::CONFLICT, "token was not revoked");
-                }
-                a.say("scout", "API token revoked", None);
-                js(json!({"ok": true}))
-            }
-            _ => er(StatusCode::BAD_REQUEST, "op"),
-        },
+        ("POST", "/api/hooktok") => access::Purpose::Hook.manage(a, &b),
+        ("POST", "/api/apitok") => access::Purpose::Api.manage(a, &b),
         ("POST", "/api/star") => match b["op"].as_str().unwrap_or("") {
             "star" => match crate::star::star(a).await {
                 Ok(()) => state_response(a),
@@ -8785,10 +8803,19 @@ mod t {
         .is_empty());
     }
 
+    fn report_proof(db: &crate::db::Db) -> access::Proof {
+        let token = "fixture_report_admission";
+        db.try_ks("api", &json!({"h":th(token),"t0":1})).unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert("authorization", format!("Bearer {token}").parse().unwrap());
+        access::api(db, &headers).unwrap()
+    }
+
     #[test]
     fn report_admission_rolls_back_silent_writes_and_enforces_cap() {
         let db = crate::db::Db::mem();
         db.run("insert into rp(full,on_) values('o/r',1)", pa![]);
+        let proof = report_proof(&db);
         let data = json!({"api":1,"ext":{"fp":"event"}});
         for trigger in [
             "create trigger fault before insert on jobs begin select raise(ignore); end",
@@ -8796,34 +8823,42 @@ mod t {
             "create trigger fault after insert on jobs begin update rp set on_=0 where full='o/r'; end",
         ] {
             db.0.lock().unwrap().execute_batch(trigger).unwrap();
-            assert!(admit_report(&db,"o/r",0,"t","reported",&data).is_err());
+            assert!(admit_report(&db, &proof,"o/r",0,"t","reported",&data).is_err());
             assert_eq!(db.n("select count(*) from jobs",pa![]),0);
             assert_eq!(db.n("select on_ from rp where full='o/r'",pa![]),1);
             db.run("drop trigger fault",pa![]);
         }
-        let (id, new) = admit_report(&db, "o/r", 0, "t", "reported", &data).unwrap();
+        let (id, new) = admit_report(&db, &proof, "o/r", 0, "t", "reported", &data).unwrap();
         assert!(new);
         db.0.lock().unwrap().execute_batch(
             "create trigger fault after update on jobs begin update jobs set d=old.d where id=new.id; end"
         ).unwrap();
-        assert!(admit_report(&db, "o/r", 0, "t", "reported", &data).is_err());
+        assert!(admit_report(&db, &proof, "o/r", 0, "t", "reported", &data).is_err());
         assert_eq!(db.jg(id).unwrap().d, data);
         db.run("drop trigger fault", pa![]);
         for issue in 1..20 {
             assert!(
-                admit_report(&db, "o/r", issue, "t", "reported", &json!({"api":1}))
-                    .unwrap()
-                    .1
+                admit_report(
+                    &db,
+                    &proof,
+                    "o/r",
+                    issue,
+                    "t",
+                    "reported",
+                    &json!({"api":1})
+                )
+                .unwrap()
+                .1
             );
         }
         assert_eq!(
-            admit_report(&db, "o/r", 20, "t", "reported", &json!({"api":1}))
+            admit_report(&db, &proof, "o/r", 20, "t", "reported", &json!({"api":1}))
                 .unwrap_err()
                 .0,
             StatusCode::TOO_MANY_REQUESTS
         );
         assert_eq!(
-            admit_report(&db, "o/r", 0, "t", "reported", &data).unwrap(),
+            admit_report(&db, &proof, "o/r", 0, "t", "reported", &data).unwrap(),
             (id, false)
         );
         assert_eq!(db.jg(id).unwrap().d["ext"]["n"], 2);
@@ -8834,8 +8869,9 @@ mod t {
     fn report_dedup_rejects_mutated_identity_and_invalid_counters() {
         let db = crate::db::Db::mem();
         db.run("insert into rp(full,on_) values('o/r',1)", pa![]);
+        let proof = report_proof(&db);
         let data = json!({"api":1,"ext":{"fp":"event"}});
-        let (id, _) = admit_report(&db, "o/r", 0, "t", "reported", &data).unwrap();
+        let (id, _) = admit_report(&db, &proof, "o/r", 0, "t", "reported", &data).unwrap();
         for trigger in [
             "create trigger fault after update on jobs begin update jobs set st='review' where id=new.id; end",
             "create trigger fault after update on jobs begin update jobs set t1=-1 where id=new.id; end",
@@ -8847,7 +8883,7 @@ mod t {
             db.0.lock().unwrap().execute_batch(trigger).unwrap();
             let before = db.one("select * from jobs where id=?", pa![id]).unwrap();
             assert_eq!(
-                admit_report(&db, "o/r", 0, "t", "reported", &data).unwrap_err().0,
+                admit_report(&db, &proof, "o/r", 0, "t", "reported", &data).unwrap_err().0,
                 StatusCode::CONFLICT
             );
             assert_eq!(db.one("select * from jobs where id=?", pa![id]).unwrap(), before);
@@ -8866,7 +8902,7 @@ mod t {
                 pa![malformed.to_string(), id],
             );
             assert_eq!(
-                admit_report(&db, "o/r", 0, "t", "reported", &data)
+                admit_report(&db, &proof, "o/r", 0, "t", "reported", &data)
                     .unwrap_err()
                     .0,
                 StatusCode::CONFLICT
@@ -8875,7 +8911,7 @@ mod t {
         }
         db.run("update jobs set d=? where id=?", pa![data.to_string(), id]);
         assert_eq!(
-            admit_report(&db, "o/r", 0, "t", "reported", &data).unwrap(),
+            admit_report(&db, &proof, "o/r", 0, "t", "reported", &data).unwrap(),
             (id, false)
         );
         assert_eq!(db.jg(id).unwrap().d["ext"]["n"], 2);
@@ -8889,9 +8925,10 @@ mod t {
         let file = path.join("state.db");
         let db = crate::db::Db::open(&file).unwrap();
         db.run("insert into rp(full,on_) values('o/r',1)", pa![]);
+        let proof = report_proof(&db);
         let data = json!({"api":1});
         for issue in 1..20 {
-            admit_report(&db, "o/r", issue, "t", "reported", &data).unwrap();
+            admit_report(&db, &proof, "o/r", issue, "t", "reported", &data).unwrap();
         }
         let left = crate::db::Db::open(&file).unwrap();
         let right = crate::db::Db::open(&file).unwrap();
@@ -8907,7 +8944,7 @@ mod t {
                 .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
                 .unwrap();
             assert_eq!(
-                admit_report(&right, "o/r", 20, "t", "reported", &data)
+                admit_report(&right, &proof, "o/r", 20, "t", "reported", &data)
                     .unwrap_err()
                     .0,
                 StatusCode::SERVICE_UNAVAILABLE
@@ -8925,11 +8962,11 @@ mod t {
         let (a, b) = std::thread::scope(|scope| {
             let first = scope.spawn(|| {
                 barrier.wait();
-                admit_report(&left, "o/r", 20, "t", "reported", &data)
+                admit_report(&left, &proof, "o/r", 20, "t", "reported", &data)
             });
             let second = scope.spawn(|| {
                 barrier.wait();
-                admit_report(&right, "o/r", 21, "t", "reported", &data)
+                admit_report(&right, &proof, "o/r", 21, "t", "reported", &data)
             });
             (first.join().unwrap(), second.join().unwrap())
         });
@@ -8952,6 +8989,7 @@ mod t {
     fn dedup() {
         let db = crate::db::Db::mem();
         db.run("insert into rp(full,on_) values('o/r',1)", pa![]);
+        let proof = report_proof(&db);
         let a = std::sync::Arc::new(crate::app::App::new(
             db,
             std::env::temp_dir(),
@@ -8959,13 +8997,14 @@ mod t {
             "x".into(),
         ));
         let b = json!({"repo": "o/r", "title": "t", "body": "b", "fp": "sentry:1"});
-        let x = rep(&a, &b).unwrap();
-        let y = rep(&a, &b).unwrap();
+        let x = rep(&a, &proof, &b).unwrap();
+        let y = rep(&a, &proof, &b).unwrap();
         assert_eq!(x["id"], y["id"]);
         assert_eq!(y["new"], false);
         assert_eq!(a.db.jg(x["id"].as_i64().unwrap()).unwrap().d["ext"]["n"], 2);
         let z = rep(
             &a,
+            &proof,
             &json!({"repo": "o/r", "title": "t", "body": "b", "fp": "sentry:2"}),
         )
         .unwrap();
@@ -9370,6 +9409,293 @@ mod t {
         );
     }
 
+    fn reports_enabled() -> Ax {
+        let mut a = crate::app::App::new(
+            crate::db::Db::mem(),
+            std::env::temp_dir(),
+            47302,
+            "test".into(),
+        );
+        a.inbound_reports = true;
+        a.db.run("insert into rp(full,on_) values('o/r',1)", pa![]);
+        std::sync::Arc::new(a)
+    }
+
+    #[tokio::test]
+    async fn report_token_management_requires_exact_storage() {
+        let a = reports_enabled();
+        for (route, key) in [("/api/apitok", "api"), ("/api/hooktok", "hook")] {
+            let change = |op: &str| api(&a, &Method::POST, route, "", json!({"op":op}));
+            let seed = json!({"h":th("old_fixture_only_for_test"),"t0":1});
+            for (fault, op, existing) in [
+                (
+                    "before insert on kv begin select raise(ignore); end",
+                    "new",
+                    false,
+                ),
+                (
+                    "before update on kv begin select raise(ignore); end",
+                    "new",
+                    true,
+                ),
+                (
+                    "after update on kv begin update kv set v=old.v where k=old.k; end",
+                    "new",
+                    true,
+                ),
+                (
+                    "before delete on kv begin select raise(ignore); end",
+                    "off",
+                    true,
+                ),
+                (
+                    "after delete on kv begin insert into kv(k,v) values(old.k,old.v); end",
+                    "off",
+                    true,
+                ),
+            ] {
+                if existing {
+                    a.db.try_ks(key, &seed).unwrap();
+                }
+                a.db.0
+                    .lock()
+                    .unwrap()
+                    .execute_batch(&format!("create trigger fault {fault}"))
+                    .unwrap();
+                let result = change(op).await;
+                assert_eq!(result.status(), StatusCode::CONFLICT, "{route} {fault}");
+                assert!(!String::from_utf8_lossy(
+                    &to_bytes(result.into_body(), 1024).await.unwrap()
+                )
+                .contains("\"tok\""));
+                assert_eq!(
+                    a.db.try_kg_strict(key).unwrap(),
+                    existing.then(|| seed.clone())
+                );
+                a.db.0
+                    .lock()
+                    .unwrap()
+                    .execute_batch("drop trigger fault")
+                    .unwrap();
+            }
+            let response = change("new").await;
+            assert_eq!(response.status(), StatusCode::OK);
+            let payload: Value =
+                serde_json::from_slice(&to_bytes(response.into_body(), 1024).await.unwrap())
+                    .unwrap();
+            assert_eq!(a.db.kg(key)["h"], th(payload["tok"].as_str().unwrap()));
+            assert_eq!(change("off").await.status(), StatusCode::OK);
+            assert!(a.db.try_kg_strict(key).unwrap().is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn report_token_revoked_while_reading_body_prevents_admission() {
+        for (route, key, query, body) in [
+            ("/v1/report", "api", "", r#"{"repo":"o/r","issue":41}"#),
+            (
+                "/v1/hook",
+                "hook",
+                "repo=o%2Fr",
+                r#"{"data":{"event":{"title":"oops"}}}"#,
+            ),
+        ] {
+            let a = reports_enabled();
+            let token = "test_fixture_inflight_report";
+            let seed = json!({"h":th(token),"t0":1});
+            let mut headers = HeaderMap::new();
+            headers.insert("authorization", format!("Bearer {token}").parse().unwrap());
+            for rotate in [false, true] {
+                a.db.try_ks(key, &seed).unwrap();
+                let app = a.clone();
+                let pending = Body::from_stream(futures::stream::once(async move {
+                    if rotate {
+                        app.db.try_ks(key, &json!({"h":th(token),"t0":2})).unwrap();
+                    } else {
+                        app.db.try_kd(key).unwrap();
+                    }
+                    Ok::<_, std::convert::Infallible>(body)
+                }));
+                assert_eq!(
+                    v1(&a, &Method::POST, route, query, &headers, pending)
+                        .await
+                        .status(),
+                    StatusCode::UNAUTHORIZED
+                );
+                assert_eq!(
+                    a.db.kg(key)["t0"],
+                    if rotate { json!(2) } else { Value::Null }
+                );
+                assert_eq!(a.db.n("select count(*) from jobs", pa![]), 0);
+            }
+            a.db.try_ks(key, &seed).unwrap();
+            a.db.0.lock().unwrap().execute_batch("create trigger revoke after insert on jobs begin delete from kv where k in ('api','hook'); end").unwrap();
+            assert_eq!(
+                v1(&a, &Method::POST, route, query, &headers, Body::from(body))
+                    .await
+                    .status(),
+                StatusCode::UNAUTHORIZED
+            );
+            assert_eq!(a.db.n("select count(*) from jobs", pa![]), 0);
+            assert_eq!(a.db.kg(key)["t0"], 1);
+            a.db.0
+                .lock()
+                .unwrap()
+                .execute_batch("drop trigger revoke")
+                .unwrap();
+            assert_eq!(
+                v1(&a, &Method::POST, route, query, &headers, Body::from(body))
+                    .await
+                    .status(),
+                StatusCode::OK
+            );
+            assert_eq!(a.db.n("select count(*) from jobs", pa![]), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn report_token_rejects_ambiguous_receipts_and_inputs() {
+        let a = reports_enabled();
+        let token = "test_fixture_only_ambiguous";
+        let hash = th(token);
+        let seed = json!({"h":hash,"t0":1});
+        let mut headers = HeaderMap::new();
+        headers.insert("authorization", format!("Bearer {token}").parse().unwrap());
+        for malformed in [
+            format!(r#"{{"h":"{hash}","t0":2,"t0":1}}"#),
+            json!({"h":hash}).to_string(),
+            json!({"h":hash,"t0":true}).to_string(),
+            json!({"h":hash,"t0":now()+3600000}).to_string(),
+            json!({"h":hash,"t0":1,"last":null}).to_string(),
+            json!({"h":hash,"t0":1,"other":"x"}).to_string(),
+        ] {
+            a.db.run(
+                "insert or replace into kv(k,v) values('api',?)",
+                pa![malformed.clone()],
+            );
+            assert_eq!(
+                v1(&a, &Method::GET, "/v1/repos", "", &headers, Body::empty())
+                    .await
+                    .status(),
+                StatusCode::UNAUTHORIZED
+            );
+            assert_eq!(
+                a.db.one("select v from kv where k='api'", pa![]).unwrap()["v"],
+                malformed
+            );
+        }
+        a.db.try_ks("api", &seed).unwrap();
+        a.db.try_ks("hook", &seed).unwrap();
+        a.db.0.lock().unwrap().execute_batch("create trigger replace_last after update on kv when old.k='api' begin update kv set v=old.v where k='api'; end").unwrap();
+        assert_eq!(
+            v1(&a, &Method::GET, "/v1/repos", "", &headers, Body::empty())
+                .await
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(a.db.kg("api"), seed);
+        a.db.0
+            .lock()
+            .unwrap()
+            .execute_batch("drop trigger replace_last")
+            .unwrap();
+        let mut duplicate = headers.clone();
+        duplicate.append("authorization", "Bearer another".parse().unwrap());
+        let mut mixed = headers.clone();
+        mixed.insert("x-hook-key", token.parse().unwrap());
+        assert!(access::api(&a.db, &mixed).is_none());
+        assert!(access::hook(&a.db, &mixed, "repo=o/r").is_none());
+        assert_eq!(
+            v1(&a, &Method::GET, "/v1/repos", "", &duplicate, Body::empty())
+                .await
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(a.db.kg("api"), seed);
+        let body = r#"{"data":{"event":{"title":"fault"}}}"#;
+        for (query, hd) in [
+            (
+                format!("repo=o/r&key={token}&key={token}"),
+                HeaderMap::new(),
+            ),
+            (format!("repo=o/r&key={token}"), headers.clone()),
+            ("repo=o/r".to_owned(), duplicate),
+        ] {
+            assert_eq!(
+                v1(&a, &Method::POST, "/v1/hook", &query, &hd, Body::from(body))
+                    .await
+                    .status(),
+                StatusCode::UNAUTHORIZED
+            );
+        }
+        assert_eq!(
+            v1(
+                &a,
+                &Method::POST,
+                "/v1/hook",
+                "repo=o/r&repo=x/y",
+                &headers,
+                Body::from(body)
+            )
+            .await
+            .status(),
+            StatusCode::BAD_REQUEST
+        );
+        for route in ["/v1/report", "/v1/hook"] {
+            for raw in [r#"{"repo":"a/b","repo":"o/r","issue":2}"#, "[]"] {
+                assert_eq!(
+                    v1(
+                        &a,
+                        &Method::POST,
+                        route,
+                        "repo=o/r",
+                        &headers,
+                        Body::from(raw)
+                    )
+                    .await
+                    .status(),
+                    StatusCode::BAD_REQUEST
+                );
+            }
+        }
+        assert_eq!(a.db.n("select count(*) from jobs", pa![]), 0);
+        let mut hook = HeaderMap::new();
+        hook.insert("x-hook-key", token.parse().unwrap());
+        assert_eq!(
+            v1(
+                &a,
+                &Method::POST,
+                "/v1/hook",
+                "repo=o/r",
+                &hook,
+                Body::from(body)
+            )
+            .await
+            .status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            v1(
+                &a,
+                &Method::POST,
+                "/v1/hook",
+                &format!("repo=o/r&key={token}"),
+                &HeaderMap::new(),
+                Body::from(body)
+            )
+            .await
+            .status(),
+            StatusCode::OK
+        );
+        assert_eq!(a.db.n("select count(*) from jobs", pa![]), 1);
+        assert_eq!(
+            v1(&a, &Method::GET, "/v1/repos", "", &headers, Body::empty())
+                .await
+                .status(),
+            StatusCode::OK
+        );
+    }
+
     #[tokio::test]
     async fn token_rotation_and_revocation_fail_closed() {
         let a = std::sync::Arc::new(crate::app::App::new(
@@ -9383,17 +9709,17 @@ mod t {
         let mut headers = HeaderMap::new();
         headers.insert("authorization", format!("Bearer {old}").parse().unwrap());
         a.db.ks("api", &json!({"h":th(old),"t0":1}));
-        assert!(tok_ok(&a, &headers));
+        assert!(access::api(&a.db, &headers).is_some());
         assert!(a.db.kg("api")["last"].is_i64());
         a.db.ks("api", &json!({"h":th(new),"t0":2}));
-        assert!(!tok_ok(&a, &headers));
+        assert!(access::api(&a.db, &headers).is_none());
         assert_eq!(a.db.kg("api")["h"], th(new));
         headers.insert("authorization", format!("Bearer {new}").parse().unwrap());
         a.db.0.lock().unwrap().execute_batch(
             "create trigger fail_token_update before update on kv when old.k='api' begin select raise(abort,'injected'); end;
              create trigger fail_token_delete before delete on kv when old.k='api' begin select raise(abort,'injected'); end;",
         ).unwrap();
-        assert!(!tok_ok(&a, &headers));
+        assert!(access::api(&a.db, &headers).is_none());
         assert_eq!(
             api(&a, &Method::POST, "/api/apitok", "", json!({"op":"new"}))
                 .await
@@ -9412,14 +9738,14 @@ mod t {
             .unwrap()
             .execute_batch("drop trigger fail_token_update; drop trigger fail_token_delete;")
             .unwrap();
-        assert!(tok_ok(&a, &headers));
+        assert!(access::api(&a.db, &headers).is_some());
         assert_eq!(
             api(&a, &Method::POST, "/api/apitok", "", json!({"op":"off"}))
                 .await
                 .status(),
             StatusCode::OK
         );
-        assert!(!tok_ok(&a, &headers));
+        assert!(access::api(&a.db, &headers).is_none());
         assert!(a.db.kg("api").is_null());
     }
 

@@ -79,6 +79,7 @@ pub struct App {
     pub inbound_reports: bool,
     pub actions_poll: bool,
     pub(crate) coordinator: Option<crate::coordination::Coordinator>,
+    pub(crate) provider_files: crate::routing::policy::Files,
     pub(crate) private_image: Option<crate::sh::private::Image>,
     pub me: PathBuf,
     pub lv: Mutex<Lv>,
@@ -365,6 +366,7 @@ impl App {
             inbound_reports: false,
             actions_poll: false,
             coordinator: None,
+            provider_files: crate::routing::policy::Files::configured(),
             private_image: None,
             me,
             lv: Mutex::new(lv),
@@ -372,6 +374,9 @@ impl App {
             probe_failures: Default::default(),
             dashboard_stream: crate::web::DashboardStream::default(),
             hc: reqwest::Client::builder()
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
+                .retry(reqwest::retry::never())
                 .user_agent(concat!("ApolloOffice/", env!("CARGO_PKG_VERSION")))
                 .timeout(std::time::Duration::from_secs(30))
                 .build()

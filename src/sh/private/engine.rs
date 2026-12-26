@@ -56,6 +56,7 @@ async fn run(args: &[String]) -> Result<String, String> {
         Rq {
             t: 30,
             keep: true,
+            private_helper: true,
             strip_provider_secrets: true,
             strip_worker_secrets: true,
             rm: remove_overrides(),

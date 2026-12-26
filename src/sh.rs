@@ -7,6 +7,7 @@ use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
 pub(crate) mod private;
+mod provider_stream;
 
 #[derive(Debug, Clone, Default)]
 pub struct Out {
@@ -140,6 +141,8 @@ pub struct Rq<'a> {
     pub cwd: Option<PathBuf>,
     pub ln: Option<&'a (dyn Fn(&str) + Send + Sync)>,
     pub keep: bool,
+    pub private_helper: bool,
+    pub provider_events: bool,
     pub strip_provider_secrets: bool,
     pub strip_worker_secrets: bool,
     /// Keep stdin open after the input until the command ends, so that a
@@ -157,6 +160,8 @@ impl<'a> Default for Rq<'a> {
             cwd: None,
             ln: None,
             keep: false,
+            private_helper: false,
+            provider_events: false,
             strip_provider_secrets: false,
             strip_worker_secrets: false,
             hold_stdin: false,
@@ -165,6 +170,8 @@ impl<'a> Default for Rq<'a> {
 }
 
 const SERVICE_SETTINGS: &[&str] = &[
+    "APOLLO_OFFICE_PROVIDER_APPROVALS",
+    "APOLLO_OFFICE_FREE_APPROVALS",
     "APOLLO_OFFICE_GOOGLE_ID",
     "APOLLO_OFFICE_GOOGLE_SECRET",
     "APOLLO_OFFICE_PRIVATE_INSTALLATION",
@@ -179,6 +186,36 @@ const SERVICE_SETTINGS: &[&str] = &[
     "APOLLO_OFFICE_BUILD_COMMIT",
     "APOLLO_SIGNING_KEY_FILE",
 ];
+
+/// Keep only OS paths and locale for an authorized CLI. Pass the selected
+/// account token explicitly afterwards. Never inherit provider routing,
+/// proxy, plugin, development, Git or cloud credentials from the controller.
+pub(crate) fn private_helper_env(command: &mut std::process::Command) {
+    command.env_clear();
+    for key in [
+        "PATH",
+        "HOME",
+        "USERPROFILE",
+        "HOMEDRIVE",
+        "HOMEPATH",
+        "APPDATA",
+        "LOCALAPPDATA",
+        "SYSTEMROOT",
+        "WINDIR",
+        "PROGRAMDATA",
+        "PROGRAMFILES",
+        "TEMP",
+        "TMP",
+        "TMPDIR",
+        "LANG",
+        "LC_ALL",
+        "LC_CTYPE",
+    ] {
+        if let Some(value) = std::env::var_os(key) {
+            command.env(key, value);
+        }
+    }
+}
 
 fn remove_service_settings(command: &mut std::process::Command) {
     for key in SERVICE_SETTINGS.iter().chain(crate::vpn::SETTINGS) {
@@ -209,6 +246,9 @@ pub(crate) fn worker_secret(name: &str) -> bool {
     matches!(
         name.as_str(),
         "GH_TOKEN"
+            | "CLAUDE_CODE_OAUTH_TOKEN"
+            | "OPENAI_BASE_URL"
+            | "ANTHROPIC_BASE_URL"
             | "GITHUB_TOKEN"
             | "GH_ENTERPRISE_TOKEN"
             | "GITHUB_ENTERPRISE_TOKEN"
@@ -497,7 +537,9 @@ async fn run_with_spawn_priority(
     .stderr(Stdio::piped())
     .kill_on_drop(true);
     // Worker code and subscription-only calls must not inherit provider secrets.
-    if r.strip_provider_secrets {
+    if r.private_helper {
+        private_helper_env(c.as_std_mut());
+    } else if r.strip_provider_secrets {
         for (k, _) in std::env::vars_os() {
             let name = k.to_string_lossy();
             if name.ends_with("_API_KEY")
@@ -601,7 +643,13 @@ async fn run_with_spawn_priority(
     let kp = r.keep;
     // These futures are nested through several scheduler and web paths.
     // Box at the shared boundary to avoid amplifying their state sizes.
-    let rd = Box::pin(read_stdout(so, ln, kp, strict_stdout));
+    let restricted = r.provider_events;
+    let rd = Box::pin(async move {
+        if let Some(callback) = ln.filter(|_| restricted) {
+            return provider_stream::events(so, callback).await;
+        }
+        read_stdout(so, ln, kp, strict_stdout).await
+    });
     let re = Box::pin(read_stderr_tail(se));
     let w = async {
         let (o, e) = tokio::join!(rd, re);
@@ -1325,8 +1373,19 @@ pub async fn hx_repo<'a>(
     s: &str,
     t: u64,
 ) -> Out {
+    hx_repo_output(a, id, repo, s, t, false).await
+}
+
+pub(crate) async fn hx_repo_output<'a>(
+    a: &App,
+    id: &str,
+    repo: impl Into<private::Request<'a>>,
+    s: &str,
+    t: u64,
+    keep: bool,
+) -> Out {
     let repo = Some(repo.into()).filter(|r| !r.repo.is_empty());
-    hxr(a, id, repo, s, t, None, false, true).await
+    hxr(a, id, repo, s, t, None, keep, true).await
 }
 
 pub async fn hxl_repo(
@@ -1453,6 +1512,7 @@ async fn hxr(
             t,
             ln,
             keep,
+            private_helper: a.coordinator.is_some(),
             strip_provider_secrets: true,
             strip_worker_secrets: h.ssh.is_empty(),
             rm: if a.coordinator.is_some() {
@@ -1881,16 +1941,38 @@ pub async fn gh_input_with_spawn(
         .unwrap_or_else(|e| e.into_inner())
         .begin(a);
     let v: Vec<String> = a.iter().map(|x| x.to_string()).collect();
+    let private = std::env::var_os("APOLLO_OFFICE_PRIVATE_INSTALLATION").is_some();
+    let mut env = vec![
+        ("GH_PROMPT_DISABLED".into(), "1".into()),
+        ("NO_COLOR".into(), "1".into()),
+    ];
+    if private {
+        env.push(("GH_HOST".into(), "github.com".into()));
+        for key in [
+            "GH_TOKEN",
+            "GITHUB_TOKEN",
+            "GH_CONFIG_DIR",
+            "XDG_CONFIG_HOME",
+        ] {
+            if let Some(value) = std::env::var_os(key) {
+                env.push((
+                    key.into(),
+                    value
+                        .into_string()
+                        .map_err(|_| ("invalid GitHub CLI configuration".to_string(), false))?,
+                ));
+            }
+        }
+    }
     let (r, started) = run_with_spawn_priority(
         &tool("gh"),
         &v,
         Rq {
             i: input,
             t,
-            env: vec![
-                ("GH_PROMPT_DISABLED".into(), "1".into()),
-                ("NO_COLOR".into(), "1".into()),
-            ],
+            private_helper: private,
+            strip_provider_secrets: true,
+            env,
             keep: true,
             ..Default::default()
         },

@@ -1,7 +1,7 @@
 #[cfg(all(test, unix))]
 pub static CLI_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 use crate::app::{Ax, Rn, R, X};
-use crate::sh::{run, tool, Rq};
+use crate::sh::{run, Rq};
 use rust_embed::RustEmbed;
 use serde_json::{json, Value};
 use std::sync::Mutex;
@@ -35,7 +35,7 @@ pub fn pj(t: &str) -> Value {
     if b < a {
         return Value::Null;
     }
-    serde_json::from_str(&s[a..=b]).unwrap_or(Value::Null)
+    crate::codex_usage::unique_json(&s[a..=b]).unwrap_or(Value::Null)
 }
 
 pub fn by_id(js: &Value, ids: &[String]) -> Option<Value> {
@@ -632,14 +632,25 @@ async fn start_dispatch(
     a: &Ax,
     request: &Ask,
     class: Option<bool>,
+    fresh: impl Fn() -> R<()>,
 ) -> R<(
     crate::db::ProviderUsageReceipt,
     Option<crate::coordination::Effect>,
 )> {
+    let authorize = || {
+        crate::routing::validate(a, &request.md)?;
+        fresh()
+    };
+    authorize()?;
     verify_dispatch(a, request).await?;
-    let reserve = || match class {
-        Some(_) => reserve_cost_with_class(a, request, class),
-        None => reserve_cost(a, request),
+    let reserve = || {
+        // Coordination and GitHub authorization can perform network I/O.
+        // Do not admit a stale endpoint, account or local policy afterwards.
+        authorize()?;
+        match class {
+            Some(_) => reserve_cost_with_class(a, request, class),
+            None => reserve_cost(a, request),
+        }
     };
     if a.coordinator.is_none() {
         return Ok((reserve()?, None));
@@ -682,6 +693,9 @@ async fn start_dispatch(
 async fn ask1(a: &Ax, mut o: Ask) -> R<(String, Value)> {
     owner_admission(a, o.job, o.repo.as_deref())?;
     crate::routing::validate(a, &o.md)?;
+    if a.coordinator.is_some() && o.grant.is_none() {
+        return Err(X::Defer("Private provider calls need a repository".into()));
+    }
     if let Some(reason) = a.provider_limit(&o.md) {
         return Err(X::Lim(reason));
     }
@@ -755,11 +769,15 @@ async fn ask1(a: &Ax, mut o: Ask) -> R<(String, Value)> {
 }
 
 mod session;
+mod tool_batch;
 
 pub async fn cctok(a: &Ax) -> R<Option<String>> {
     let t = crate::vault::get(a, "cc").map_err(X::E)?;
     if !t.is_empty() {
         return Ok(Some(t));
+    }
+    if a.coordinator.is_some() || !cfg!(target_os = "macos") {
+        return Ok(None);
     }
     let kc = a.set()["prov"]["cc"]["kc"]
         .as_str()
@@ -807,14 +825,13 @@ fn claude_result(
 ) -> R<(String, Value)> {
     if terminal != Some(true) || exit != 0 || txt.trim().is_empty() {
         if regex::Regex::new(LIM).unwrap().is_match(error) {
-            return Err(X::Lim(crate::sh::head(error.trim(), 200)));
+            return Err(X::Lim("provider usage limit".into()));
         }
         if crate::app::netish(error) {
-            return Err(X::Net(crate::sh::head(error.trim(), 200)));
+            return Err(X::Net("provider network error".into()));
         }
         return Err(X::E(format!(
-            "claude did not complete successfully (exit {exit}, terminal {terminal:?}): {}",
-            crate::sh::head(error.trim(), 300)
+            "claude did not complete successfully (exit {exit}, terminal {terminal:?})"
         )));
     }
     let js = pj(&txt);
@@ -822,6 +839,7 @@ fn claude_result(
 }
 
 async fn cc(a: &Ax, o: Ask, dispatched: &mut bool) -> R<(String, Value)> {
+    let program = crate::routing::policy::cli(a, "cc")?;
     let scratch = session::Scratch::create(a, "cc")?;
     let e0 = scratch.empty()?;
     let sf = scratch.path().join("system.md");
@@ -927,7 +945,7 @@ async fn cc(a: &Ax, o: Ask, dispatched: &mut bool) -> R<(String, Value)> {
     .into_iter()
     .map(String::from)
     .collect();
-    let mut env = vec![
+    let mut env: Vec<(String, String)> = vec![
         ("CLAUDE_CODE_DISABLE_AUTO_MEMORY".into(), "1".into()),
         ("MCP_TOOL_TIMEOUT".into(), "3600000".into()),
         ("DISABLE_AUTOUPDATER".into(), "1".into()),
@@ -957,10 +975,24 @@ async fn cc(a: &Ax, o: Ask, dispatched: &mut bool) -> R<(String, Value)> {
         av.extend(["--tools".into(), "".into()]);
         None
     };
-    let (receipt, effect) = start_dispatch(a, &o, None).await?;
+    let (receipt, effect) = start_dispatch(a, &o, None, || {
+        if a.coordinator.is_some() {
+            let expected = env
+                .iter()
+                .find(|(k, _)| k == "CLAUDE_CODE_OAUTH_TOKEN")
+                .map_or("", |(_, v)| v.as_str());
+            if program != crate::routing::policy::cli(a, "cc")?
+                || crate::vault::get(a, "cc").map_err(X::E)? != expected
+            {
+                return Err(X::Defer("Claude account or executable changed".into()));
+            }
+        }
+        Ok(())
+    })
+    .await?;
     let active = session.as_ref().map(|current| current.activate(a));
     let (r, spawned) = crate::sh::run_with_spawn(
-        &tool("claude"),
+        &program,
         &av,
         Rq {
             i: Some(o.p.clone()),
@@ -970,6 +1002,8 @@ async fn cc(a: &Ax, o: Ask, dispatched: &mut bool) -> R<(String, Value)> {
             cwd: Some(e0),
             ln: Some(&ln),
             keep: false,
+            private_helper: a.coordinator.is_some(),
+            provider_events: a.coordinator.is_some(),
             strip_provider_secrets: crate::routing::enabled(a),
             strip_worker_secrets: false,
             hold_stdin: false,
@@ -978,7 +1012,11 @@ async fn cc(a: &Ax, o: Ask, dispatched: &mut bool) -> R<(String, Value)> {
     .await;
     *dispatched = spawned;
     drop(active);
-    let usage = *us.lock().unwrap();
+    let usage = if r.c == -1 && a.coordinator.is_some() {
+        observed_usage(None)
+    } else {
+        *us.lock().unwrap()
+    };
     let reported_usd = *reported_usd.lock().unwrap();
     let txt = txt.into_inner().unwrap();
     let er = format!(
@@ -989,10 +1027,7 @@ async fn cc(a: &Ax, o: Ask, dispatched: &mut bool) -> R<(String, Value)> {
     let result = if spawned {
         claude_result(txt, &er, terminal.into_inner().unwrap(), r.c)
     } else {
-        Err(X::E(format!(
-            "claude process could not start: {}",
-            crate::sh::head(er.trim(), 300)
-        )))
+        Err(X::E("claude process could not start".into()))
     };
     if spawned {
         if !usage.complete {
@@ -1024,14 +1059,13 @@ fn record_codex_terminal(terminal: &mut Option<bool>, event: &Value) {
 fn codex_result(txt: String, error: &str, terminal: Option<bool>, exit: i32) -> R<(String, Value)> {
     if terminal != Some(true) || exit != 0 || txt.trim().is_empty() {
         if txt.trim().is_empty() && regex::Regex::new(LIM).unwrap().is_match(error) {
-            return Err(X::Lim(crate::sh::head(error.trim(), 200)));
+            return Err(X::Lim("provider usage limit".into()));
         }
         if crate::app::netish(error) {
-            return Err(X::Net(crate::sh::head(error.trim(), 200)));
+            return Err(X::Net("provider network error".into()));
         }
         return Err(X::E(format!(
-            "codex did not complete successfully (exit {exit}, terminal {terminal:?}): {}",
-            crate::sh::last(error.trim(), 300)
+            "codex did not complete successfully (exit {exit}, terminal {terminal:?})"
         )));
     }
     let js = pj(&txt);
@@ -1040,6 +1074,7 @@ fn codex_result(txt: String, error: &str, terminal: Option<bool>, exit: i32) -> 
 
 async fn codex(a: &Ax, o: Ask, dispatched: &mut bool, class: Option<bool>) -> R<(String, Value)> {
     let md = crate::prov::parse(&o.md).1;
+    let program = crate::routing::policy::cli(a, "codex")?;
     let scratch = session::Scratch::create(a, "cx")?;
     let rd = scratch.path().to_owned();
     let mut av: Vec<String> = [
@@ -1163,14 +1198,22 @@ async fn codex(a: &Ax, o: Ask, dispatched: &mut bool, class: Option<bool>) -> R<
         }
     }
     av.push("-".into());
-    let (receipt, effect) = start_dispatch(a, &o, class).await?;
+    let (receipt, effect) = start_dispatch(a, &o, class, || {
+        if a.coordinator.is_some() && program != crate::routing::policy::cli(a, "codex")? {
+            return Err(X::Defer("Codex executable changed".into()));
+        }
+        Ok(())
+    })
+    .await?;
     let active = session.as_ref().map(|current| current.activate(a));
     let (r, spawned) = crate::sh::run_with_spawn(
-        &tool("codex"),
+        &program,
         &av,
         Rq {
             i: Some(format!("{}\n\n---\n\n{}", o.sys, o.p)),
             t: o.t,
+            private_helper: a.coordinator.is_some(),
+            provider_events: a.coordinator.is_some(),
             strip_provider_secrets: crate::routing::enabled(a),
             cwd: Some(rd.clone()),
             ln: Some(&ln),
@@ -1182,9 +1225,18 @@ async fn codex(a: &Ax, o: Ask, dispatched: &mut bool, class: Option<bool>) -> R<
     drop(active);
     let mut txt = txt.into_inner().unwrap();
     if txt.trim().is_empty() {
-        txt = std::fs::read_to_string(&lf).unwrap_or_default();
+        txt = if a.coordinator.is_some() {
+            crate::service_file::private_text(&lf, 1, crate::mcp::REQUEST_LIMIT as u64)
+                .unwrap_or_default()
+        } else {
+            std::fs::read_to_string(&lf).unwrap_or_default()
+        };
     }
-    let usage = *us.lock().unwrap();
+    let usage = if r.c == -1 && a.coordinator.is_some() {
+        observed_usage(None)
+    } else {
+        *us.lock().unwrap()
+    };
     let er = format!(
         "{} {}",
         err.into_inner().unwrap(),
@@ -1193,10 +1245,7 @@ async fn codex(a: &Ax, o: Ask, dispatched: &mut bool, class: Option<bool>) -> R<
     let result = if spawned {
         codex_result(txt, &er, terminal.into_inner().unwrap(), r.c)
     } else {
-        Err(X::E(format!(
-            "codex process could not start: {}",
-            crate::sh::head(er.trim(), 300)
-        )))
+        Err(X::E("codex process could not start".into()))
     };
     if spawned {
         if !usage.complete {
@@ -1224,17 +1273,12 @@ fn prepare_post(
     #[cfg(unix)]
     let bridge_client = if u == "unix://apollo-opencode/chat/completions" {
         // A private local socket avoids exposing an inference server over TCP.
-        let default = std::env::var_os("HOME")
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(std::env::temp_dir)
-            .join(".local/state/apollo-opencode/bridge.sock");
-        let socket = std::env::var_os("APOLLO_OFFICE_OPENCODE_SOCKET")
-            .map(std::path::PathBuf::from)
-            .unwrap_or(default);
+        let socket = crate::routing::policy::bridge_path();
         Some(
             reqwest::Client::builder()
                 .no_proxy()
                 .redirect(reqwest::redirect::Policy::none())
+                .retry(reqwest::retry::never())
                 .unix_socket(socket)
                 .build()
                 .map_err(|e| X::E(e.to_string()))?,
@@ -1253,12 +1297,7 @@ fn prepare_post(
     if bridge_client.is_some() {
         payload["timeout_seconds"] = json!(t.as_secs().clamp(1, 120));
     }
-    let mut q = client.post(url).timeout(t).json(&payload);
-    for (k, v) in h {
-        if !v.is_empty() {
-            q = q.header(*k, v);
-        }
-    }
+    let q = crate::prov::transport::headers(client.post(url).timeout(t).json(&payload), h)?;
     let request = q
         .build()
         .map_err(|_| X::E("could not construct provider request".into()))?;
@@ -1279,35 +1318,10 @@ async fn post(
         if e.is_timeout() {
             X::E(format!("request timed out after {} s", t.as_secs()))
         } else {
-            X::Net(crate::sh::head(&e.to_string(), 200))
+            X::Net("provider unavailable".into())
         }
     })?;
-    let st = r.status().as_u16();
-    let tx = r.text().await.unwrap_or_default();
-    let m = serde_json::from_str::<Value>(&tx)
-        .ok()
-        .and_then(|v| {
-            v["error"]["message"]
-                .as_str()
-                .or(v[0]["error"]["message"].as_str())
-                .map(String::from)
-        })
-        .unwrap_or_else(|| crate::sh::head(&tx, 300));
-    if st == 429
-        || st == 529
-        || st == 402
-        || m.to_lowercase().contains("quota")
-        || m.to_lowercase().contains("credit balance")
-    {
-        return Err(X::Lim(format!("{st} {}", crate::sh::head(&m, 200))));
-    }
-    if st >= 500 {
-        return Err(X::Net(format!("HTTP {st}: {}", crate::sh::head(&m, 200))));
-    }
-    if st >= 400 {
-        return Err(X::E(format!("HTTP {st}: {m}")));
-    }
-    serde_json::from_str(&tx).map_err(|e| X::E(format!("unreadable answer: {e}")))
+    crate::prov::transport::document(r, crate::prov::transport::INFERENCE).await
 }
 
 struct AccountedPost<'a> {
@@ -1317,6 +1331,32 @@ struct AccountedPost<'a> {
     headers: &'a [(&'static str, String)],
     body: &'a Value,
     timeout: Duration,
+}
+
+impl AccountedPost<'_> {
+    fn verify(&self, a: &Ax, request: &Ask) -> R<()> {
+        let (id, model) = crate::prov::parse(&request.md);
+        let provider = crate::prov::pv(id).ok_or_else(|| X::E("invalid provider".into()))?;
+        let base = crate::prov::endpoint(a, provider);
+        let url = inference_url(&base, provider.fmt);
+        if self.provider != id
+            || self.format != provider.fmt
+            || self.body["model"] != model
+            || self.url != url
+            || self.headers != crate::prov::hdr(a, id).map_err(X::E)?
+        {
+            return Err(X::Defer("Provider request authorization changed".into()));
+        }
+        Ok(())
+    }
+}
+
+fn inference_url(base: &str, fmt: &str) -> String {
+    match fmt {
+        "anthropic" => format!("{base}/v1/messages"),
+        "ollama" => format!("{base}/api/chat"),
+        _ => format!("{base}/chat/completions"),
+    }
 }
 
 async fn post_accounted(
@@ -1334,7 +1374,8 @@ async fn post_accounted(
         post_request.body,
         post_request.timeout,
     )?;
-    let (receipt, effect) = start_dispatch(a, request, None).await?;
+    let (receipt, effect) =
+        start_dispatch(a, request, None, || post_request.verify(a, request)).await?;
     match post(&client, prepared, post_request.timeout, dispatched).await {
         Ok(response) => {
             if response["usage_unavailable"] == true {
@@ -1395,9 +1436,12 @@ fn compact_tool_history(messages: &mut [Value]) {
 
 async fn api(a: &Ax, o: Ask, dispatched: &mut bool) -> R<(String, Value)> {
     let (id, md) = crate::prov::parse(&o.md);
-    let fmt = crate::prov::pv(id).map(|p| p.fmt).unwrap_or("openai");
+    crate::routing::validate(a, &o.md)?;
+    let provider = crate::prov::pv(id).ok_or_else(|| X::E("invalid provider".into()))?;
+    let fmt = provider.fmt;
+    let base = crate::prov::endpoint(a, provider);
+    let url = inference_url(&base, fmt);
     let h = crate::prov::hdr(a, id).map_err(X::E)?;
-    let base = crate::prov::base(a, id);
     if md.is_empty() {
         return Err(X::E(format!("no model set for {}", o.w)));
     }
@@ -1409,7 +1453,7 @@ async fn api(a: &Ax, o: Ask, dispatched: &mut bool) -> R<(String, Value)> {
     let defs = if o.rn.is_some() {
         crate::mcp::defs()
     } else {
-        vec![]
+        &[]
     };
     let mx = if defs.is_empty() { 1 } else { o.turns.max(1) };
     let dl = std::time::Instant::now() + Duration::from_secs(o.t);
@@ -1483,7 +1527,6 @@ async fn api(a: &Ax, o: Ask, dispatched: &mut bool) -> R<(String, Value)> {
                 if !tools.is_empty() {
                     b["tools"] = json!(tools);
                 }
-                let url = format!("{base}/v1/messages");
                 let r = post_accounted(
                     a,
                     &o,
@@ -1506,16 +1549,18 @@ async fn api(a: &Ax, o: Ask, dispatched: &mut bool) -> R<(String, Value)> {
                 }
                 let uses: Vec<Value> = ct.iter().filter(|c| c["type"] == "tool_use").cloned().collect();
                 if uses.is_empty() {
+                    if r["stop_reason"]=="tool_use" {return Err(X::E("missing tool calls".into()));}
                     return Ok(txt);
                 }
+                let batch=tool_batch::decode(&uses,fmt)?;
                 ms.push(json!({"role": "assistant", "content": ct}));
                 let mut rs = vec![];
-                for x in uses {
-                    let (t, e) = match tool(x["name"].as_str().unwrap_or("").to_string(), x["input"].clone()).await {
+                for x in batch {
+                    let (t, e) = match tool(x.name, x.arguments).await {
                         Ok(t) => (t, false),
                         Err(e) => (format!("error: {e}"), true),
                     };
-                    rs.push(json!({"type": "tool_result", "tool_use_id": x["id"], "content": crate::sh::clip(&t, result_limit), "is_error": e}));
+                    rs.push(json!({"type": "tool_result", "tool_use_id": x.id, "content": crate::sh::clip(&t, result_limit), "is_error": e}));
                 }
                 ms.push(json!({"role": "user", "content": rs}));
             }
@@ -1553,11 +1598,6 @@ async fn api(a: &Ax, o: Ask, dispatched: &mut bool) -> R<(String, Value)> {
                     b["stream"] = json!(false);
                     b["options"] = json!({"num_ctx": a.set()["prov"]["ollama"]["ctx"].as_i64().unwrap_or(32768)});
                 }
-                let url = if ol {
-                    format!("{base}/api/chat")
-                } else {
-                    format!("{base}/chat/completions")
-                };
                 let r = post_accounted(
                     a,
                     &o,
@@ -1578,24 +1618,24 @@ async fn api(a: &Ax, o: Ask, dispatched: &mut bool) -> R<(String, Value)> {
                 if r["choices"][0]["finish_reason"] == "length" || r["done_reason"] == "length" {
                     return Err(X::E("answer was cut off (length)".into()));
                 }
-                let calls = m["tool_calls"].as_array().cloned().unwrap_or_default();
+                let calls=match &m["tool_calls"]{
+                    Value::Null=>vec![],
+                    Value::Array(items)=>items.clone(),
+                    _=>return Err(X::E("invalid tool calls".into())),
+                };
                 if calls.is_empty() {
+                    if r["choices"][0]["finish_reason"]=="tool_calls" {return Err(X::E("missing tool calls".into()));}
                     return Ok(unthink(&txt));
                 }
+                let batch=tool_batch::decode(&calls,fmt)?;
                 let mut am = json!({"role": "assistant", "content": txt, "tool_calls": calls});
                 if let Some(rc) = m.get("reasoning_content") {
                     am["reasoning_content"] = rc.clone();
                 }
                 ms.push(am);
-                for c in calls {
-                    let g: Value = match &c["function"]["arguments"] {
-                        Value::String(s) => serde_json::from_str(s).unwrap_or(json!({})),
-                        v if v.is_object() => v.clone(),
-                        _ => json!({}),
-                    };
-                    let n = c["function"]["name"].as_str().unwrap_or("").to_string();
+                for tool_batch::Invocation{id,name:n,arguments:g} in batch {
                     let t = tool(n.clone(), g).await.unwrap_or_else(|e| format!("error: {e}"));
-                    ms.push(if ol { json!({"role": "tool", "tool_name": n, "content": crate::sh::clip(&t, result_limit)}) } else { json!({"role": "tool", "tool_call_id": c["id"], "content": crate::sh::clip(&t, result_limit)}) });
+                    ms.push(if ol { json!({"role": "tool", "tool_name": n, "content": crate::sh::clip(&t, result_limit)}) } else { json!({"role": "tool", "tool_call_id": id, "content": crate::sh::clip(&t, result_limit)}) });
                 }
             }
         }
@@ -2763,6 +2803,29 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":10,"output_token
     }
 
     #[test]
+    fn cli_failures_keep_classification_without_echoing_provider_data() {
+        for reason in [
+            "usage limit reached",
+            "connection reset",
+            "invalid cli result",
+        ] {
+            let detail = format!("{reason} private-provider-marker");
+            for result in [
+                claude_result(detail.clone(), &detail, Some(false), 2),
+                codex_result(String::new(), &detail, Some(false), 2),
+            ] {
+                let error = result.unwrap_err();
+                assert!(!error.to_string().contains("private-provider-marker"));
+                match reason {
+                    "usage limit reached" => assert!(matches!(error, X::Lim(_))),
+                    "connection reset" => assert!(matches!(error, X::Net(_))),
+                    _ => assert!(matches!(error, X::E(_))),
+                }
+            }
+        }
+    }
+
+    #[test]
     fn codex_requires_single_successful_terminal_and_zero_exit() {
         let text = r#"{"act":true,"change":"fixture"}"#;
         let completed = json!({"type":"turn.completed","usage":{
@@ -3414,3 +3477,6 @@ print('7 frozen independent cases PASS')
         let _ = std::fs::remove_dir_all(&dd);
     }
 }
+
+#[cfg(test)]
+mod transport_tests;

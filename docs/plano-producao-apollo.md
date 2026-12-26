@@ -20,6 +20,8 @@ Preparar o Apollo Office para executar trabalhos em produção com segurança e 
 
 O [worker privado](instalacoes-privadas.md#worker-privado-por-autorização) exige Docker local e imagem fixada, com volume independente por autorização, validação do kernel do contentor e rede desligada. Cada repositório pode definir o seu comando de CI. O [worker atual](../src/worker.Dockerfile) inclui compiladores e ferramentas gráficas. Separar imagens exige verificar os comandos reais e impedir que a [cache de resultados](../src/pipe_impl.rs) reutilize provas de outra imagem. Todas as imagens usadas terão de cumprir os mesmos critérios Trivy.
 
+A [política de fornecedores](instalacoes-privadas.md#autorizar-modelos) exige autorização por instalação, modelo, tipo de acesso e prazo. As ferramentas MCP verificam o lote antes do primeiro efeito e a autorização durante o trabalho. A validação com contas, custos, prazos e destinos reais continua pendente.
+
 ## Adaptações aprovadas
 
 - O [painel](../src/web.rs) verifica o Host e a origem. O [acesso remoto](../src/vpn.rs) é opcional, exige instalação privada e usa HTTPS com endereço, interface WireGuard e clientes individuais definidos pelo proprietário. Confirmar no navegador real o funcionamento com sessão válida e a recusa após expiração, revogação, origem indevida e perda da VPN.

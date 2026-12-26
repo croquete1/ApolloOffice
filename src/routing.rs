@@ -16,9 +16,13 @@ pub fn is_opencode(md: &str) -> bool {
     OPENCODE.contains(&md)
 }
 pub const REVIEWERS: [&str; 2] = ["codex:", "cc:sonnet"];
-pub fn enabled(a: &App) -> bool {
+pub(crate) mod policy;
+fn free_first(settings: &Value) -> bool {
     std::env::var("APOLLO_OFFICE_FREE_FIRST").as_deref() == Ok("1")
-        || a.set()["free_first"].as_bool() == Some(true)
+        || settings["free_first"].as_bool() == Some(true)
+}
+pub fn enabled(a: &App) -> bool {
+    free_first(&a.set())
 }
 pub fn is_free(md: &str) -> bool {
     FREE.contains(&md) || is_opencode(md) || md == "groq:openai/gpt-oss-120b"
@@ -63,50 +67,7 @@ pub fn plan_for(a: &Ax, role: &str) -> Vec<String> {
 }
 
 pub fn validate(a: &Ax, md: &str) -> R<()> {
-    if !enabled(a) {
-        return Ok(());
-    }
-    if !is_free(md) && !REVIEWERS.contains(&md) {
-        return Err(X::E("route denied by free-first policy".into()));
-    }
-    if is_free(md) {
-        let (id, model) = crate::prov::parse(md);
-        if matches!(id, "nvidia" | "mistral" | "groq") {
-            if let Ok(path) = std::env::var("APOLLO_OFFICE_FREE_APPROVALS") {
-                let data = std::fs::read_to_string(path)
-                    .map_err(|_| X::E("free-tier approval missing".into()))?;
-                let approvals: Value = serde_json::from_str(&data)
-                    .map_err(|_| X::E("free-tier approval malformed".into()))?;
-                let approved = approvals["providers"]
-                    .as_array()
-                    .map(|rows| {
-                        rows.iter().any(|r| {
-                            r["provider"] == id
-                                && r["model"] == model
-                                && r["base_url"] == crate::prov::base(a, id)
-                                && r["user_approved_free_only"] == true
-                                && r["billing_disabled_verified"] == true
-                                && r["tool_calling_verified"] == true
-                                && r["expires_at"].as_f64().unwrap_or(0.0)
-                                    > crate::db::now() as f64 / 1000.0
-                        })
-                    })
-                    .unwrap_or(false);
-                if !approved {
-                    return Err(X::E(
-                        "free-tier approval expired or route not approved; paid inference denied"
-                            .into(),
-                    ));
-                }
-            } else if !cfg!(test) {
-                return Err(X::E("free-tier approval path missing".into()));
-            }
-        }
-        if crate::prov::pv(id).map(|p| p.base) != Some(crate::prov::base(a, id).as_str()) {
-            return Err(X::E("free route endpoint override denied".into()));
-        }
-    }
-    Ok(())
+    policy::validate(a, md)
 }
 
 // Adaptive routing is deliberately limited to the ordinary Fixer. The staged
@@ -794,7 +755,9 @@ mod tests {
 
     #[test]
     fn author_free_even_for_complex_work_and_paid_config() {
-        let a = app();
+        let mut a = app();
+        let fixture = policy::tests::Fixture::new(&mut a);
+        fixture.write("free.json", &policy::tests::Fixture::free_rows());
         assert_eq!(a.md("fixer"), FREE[0]);
         assert_eq!(a.md("big"), FREE[0]);
         let p = plan(&a);

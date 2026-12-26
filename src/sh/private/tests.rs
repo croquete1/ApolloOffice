@@ -272,6 +272,86 @@ async fn clean_probe(plan: &Plan) {
     assert!(engine::lookup(plan).await.unwrap().is_none());
 }
 
+async fn file_operations(a: &Ax, j: &Job) {
+    use crate::mcp::call;
+    let session = crate::app::Rn {
+        repo: j.repo.clone(),
+        worker: Some((j.id, j.s("private_worker"))),
+        h: j.h(),
+        dir: crate::pipe::dir(a, j),
+        w: "fixer".into(),
+        md: "cc:sonnet".into(),
+        staged: true,
+    };
+    let dir = &session.dir;
+    execute(
+        a,
+        j,
+        &format!(
+            r#"set -eu
+mkdir -p "{dir}"
+cd "{dir}"
+printf original > source
+ln source alias
+ln -s source shortcut
+ln -s . folder
+printf '#!/bin/sh\nexit 1\n' > executable
+chmod 700 executable
+"#
+        ),
+    )
+    .await;
+    for name in ["alias", "shortcut", "folder/source"] {
+        let reply = call(a, &session, "write", &json!({"path":name,"text":"changed"})).await;
+        assert!(reply.is_err(), "write accepted {name}");
+        assert!(call(a, &session, "read", &json!({"path":name}))
+            .await
+            .is_err());
+    }
+    assert_eq!(
+        execute(a, j, &format!("cat \"{dir}/source\"")).await,
+        "original"
+    );
+    assert_eq!(
+        call(
+            a,
+            &session,
+            "write",
+            &json!({"path":"fresh/file","text":"abc"})
+        )
+        .await
+        .unwrap(),
+        "ok"
+    );
+    let edit = call(
+        a,
+        &session,
+        "edit",
+        &json!({"path":"executable","old":"exit 1","new":"exit 0"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(edit, "replaced 1");
+    assert!(call(a, &session, "read", &json!({"path":"fresh/file"}))
+        .await
+        .unwrap()
+        .contains("abc"));
+    assert_eq!(execute(a,j,&format!(r#"cd "{dir}" && test -x executable && grep "exit 0" executable && test "$(cat fresh/file)" = abc"#)).await,"exit 0");
+    std::fs::remove_file(a.provider_files.providers.as_ref().unwrap()).unwrap();
+    assert!(call(
+        a,
+        &session,
+        "write",
+        &json!({"path":"fresh/file","text":"changed"})
+    )
+    .await
+    .is_err());
+    assert_eq!(
+        execute(a, j, &format!("cat \"{dir}/fresh/file\"")).await,
+        "abc"
+    );
+}
+
 async fn exercise(a: Ax, h: Ho, first: Job, second: Job) {
     let output=execute(&a,&first,r#"set -e
 test "$(id -u)" = 65532
@@ -300,6 +380,7 @@ printf '#include <xdo.h>\nint main(){xdo_t *x=xdo_new(0);if(!x)return 1;xdo_free
 xvfb-run -a "$TMPDIR/gui"
 echo isolated"#).await;
     assert_eq!(output, "isolated");
+    file_operations(&a, &first).await;
     assert_eq!(
         execute(
             &a,
@@ -398,6 +479,15 @@ pub(crate) async fn real_docker_private_workers() {
     let pin = actual_pin().await;
     let ((mut a, g), _) = two_installations();
     configure(&mut a, "local", Some(pin));
+    let approvals = crate::routing::policy::tests::Fixture::new(&mut a);
+    approvals.write(
+        "policy.json",
+        &json!({
+            "version":1,"instance":a.coordinator.as_ref().unwrap().instance(),
+            "expires_at":crate::db::now()/1000+3600,
+            "providers":[{"provider":"cc","model":"sonnet","access":"subscription"}]
+        }),
+    );
     a.db.run("update rp set trust='trusted'", pa![]);
     let g = Grant::read(&a.db, &g.full, None).unwrap();
     a.db.run(

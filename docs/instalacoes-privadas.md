@@ -30,6 +30,38 @@ Cada instalação tem uma chave própria. Os novos registos vinculam o fornecedo
 - Em Linux, para guardar chaves de API no perfil privado, definir `APOLLO_OFFICE_VAULT_KEY_FILE` com um caminho absoluto externo ao diretório de dados e aos projetos. Provisionar 32 bytes aleatórios independentes em Base64 normal, numa linha, ficheiro regular da conta do serviço, modo 0400 ou 0600, sem ligações adicionais ou simbólicas. Garantir que o diretório pai também é privado. É possível arrancar sem este ficheiro quando não são usadas credenciais do cofre.
 - Remover a variável `APOLLO_OFFICE_VAULT_RESET`. O perfil privado recusa `APOLLO_OFFICE_VAULT=file` e a presença de `vault.key` na raiz de dados. Se existir uma chave anterior, preservá-la na cópia protegida e retirar apenas a cópia da nova instalação. Fora do perfil privado, ficheiros antigos de Windows precisam de seleção explícita com `APOLLO_OFFICE_VAULT=file`. Nunca reinicializar o cofre após uma falha de leitura. Restaurar o segredo correto ou, após confirmar que as credenciais foram guardadas separadamente, remover cada entrada pelo painel autenticado antes de voltar a introduzi-la.
 
+## Autorizar modelos
+
+Uma credencial ou uma lista de modelos guardada no painel não concede permissão para enviar dados. Sem autorização válida, o painel privado continua disponível e o serviço recusa invocações e consultas de quota aos fornecedores. Preparar um ficheiro próprio em cada instalação antes de desbloquear a fila.
+
+1. Definir `APOLLO_OFFICE_PROVIDER_APPROVALS` com um caminho absoluto externo aos dados e aos projetos. Usar um ficheiro regular sem ligações e um diretório privado. Em Linux usar o proprietário do serviço e modo 0400 ou 0600. Em Windows aplicar a proteção NTFS da [conta do serviço](#armazenamento-e-migração).
+2. Criar um objeto JSON UTF-8 de até 64 KiB. O exemplo está fechado. Substituir `instance` pelo identificador local e `expires_at` por uma data futura em segundos Unix inteiros. Um prazo em milissegundos é inválido. Incluir em `providers` apenas pares autorizados individualmente, até 128. Campos desconhecidos, chaves repetidas ou pares duplicados invalidam a política.
+
+```json
+{
+  "version": 1,
+  "instance": "SUBSTITUIR_PELO_IDENTIFICADOR_LOCAL",
+  "expires_at": 0,
+  "providers": []
+}
+```
+
+3. Cada entrada exige os três campos `provider`, `model` e `access`. Por exemplo, `{"provider":"cc","model":"sonnet","access":"subscription"}` só se aplica com autorização explícita para esse modelo e conta. O identificador de modelo é o valor depois do primeiro separador do fornecedor. Um nome vazio só é válido para o modelo predefinido de Codex e requer autorização expressa desse valor. Preferir o nome exato quando o modelo tem de ficar fixo.
+4. Substituir o ficheiro de forma atómica no mesmo volume e conferir o catálogo no painel. Iniciar o serviço com os caminhos corretos. Alterações dos caminhos exigem reinício. O serviço relê as autorizações antes do despacho e das operações MCP. Remover o par impede novas operações. Uma chamada já enviada pode concluir e consumir quota. Para rodar contas, suspender admissões, terminar os trabalhos em curso e confirmar os recibos antes da substituição.
+
+| Fornecedor | Valor de `access` | Requisitos adicionais |
+| --- | --- | --- |
+| `cc`, `codex` | `subscription` | Conta de serviço autenticada. Definir respetivamente `APOLLO_OFFICE_CLAUDE` ou `APOLLO_OFFICE_CODEX` com o caminho absoluto do executável de confiança. Em Windows usar um ficheiro local `.exe`. Em Linux usar o caminho real sem ligações, executável da conta ou de root, sem escrita de grupo ou pública nem bits setuid ou setgid. |
+| `nvidia`, `mistral`, `groq` | `free` | Modelo gratuito suportado e [prova específica da conta](free-first.md) em `APOLLO_OFFICE_FREE_APPROVALS`, protegida como a política. Os dois ficheiros são obrigatórios mesmo fora do modo de prioridade gratuita. |
+| `opencode` | `free` | Só no Linux, com [adaptador privado](free-first.md#opencode-acp-adapter-linux-optional) configurado de forma independente e socket da conta em diretório privado. |
+| `anthropic`, `openai`, `gemini` | `api` | Autorização explícita de custo, credencial válida e orçamento. O modo de prioridade gratuita recusa estas rotas. |
+
+Os limites de utilização, as pausas, a revisão independente e as regras de seleção continuam a aplicar-se. A API usa apenas destinos internos ao programa, sem redirecionamentos nem proxy automático. Retirar configurações antigas de destino antes de reativar a conta. Confirmar também as configurações próprias de cada CLI e restringir as saídas na firewall. O serviço não controla os destinos que um executável de terceiros contacta por conta própria.
+
+A edição de ficheiros por MCP exige um caminho relativo ao checkout do trabalho privado. Não aceita ligações simbólicas, ficheiros com ligações rígidas adicionais nem metadados Git. O limite de edição é 16 MiB. Operações inválidas num lote impedem o seu início quando a validação de estrutura falha. Uma falha de execução a meio do lote não desfaz operações que já terminaram.
+
+O perfil privado desativa notificações externas e a criação de chaves de receção. A chave antiga pode ser revogada localmente. Os tokens de API são de leitura local, geridos no computador do serviço. Evitar credenciais em URLs. Uma credencial de relatórios de uma instalação antiga com registo ambíguo exige revogação e nova emissão.
+
 ## Identidade e credenciais
 
 1. Usar contas locais de serviço distintas em Windows e Linux. Cada sistema mantém o seu diretório de dados, SQLite, chaveiro, fila, cache e motor Linux. Nunca copiar a base entre instalações ativas. Verificar a conta autenticada em `gh` para github.com e limitar o seu acesso aos projetos aprovados. A autorização individual no Apollo Office continua obrigatória.

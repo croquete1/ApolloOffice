@@ -88,13 +88,13 @@ O ensaio usa uma pasta descartável, um serviço local sem credenciais, uma fila
 
 ## Evidência local de 26/12/2026
 
-Executados os percursos manual e automático com dois pacotes de ensaio. Usaram versões e identificadores de compilação sintéticos diferentes. O candidato inclui a correção da porta local e o ensaio de saúde revisto. Em Windows, uma credencial de ensaio foi criada com persistência local, verificada e removida. A chave Ed25519 foi criada apenas para o ensaio num ambiente Linux sem rede. O signatário recusou uma chave pública divergente e um ficheiro de chave acessível ao grupo. Nenhum pacote foi publicado.
+Executados os percursos manual e automático com dois pacotes de ensaio. Usaram versões e identificadores de compilação sintéticos diferentes. O candidato inclui a política de fornecedores, a proteção dos pedidos de ferramentas e o isolamento do diagnóstico. Em Windows, uma credencial de ensaio foi criada com persistência local, verificada e removida. A chave Ed25519 foi criada apenas para o ensaio num ambiente Linux sem rede. O signatário recusou uma chave pública divergente e um ficheiro de chave acessível ao grupo. Nenhum pacote foi publicado.
 
 | Artefacto | SHA-256 do ensaio anterior | SHA-256 do ensaio candidato |
 | --- | --- | --- |
-| Windows x64 | `03ce127fda63abb20d1a675e14a03add4836edc77b8ef9faacff20cd2c23f44c` | `4f66a5e8dfeab03b116557dd3ba084fb3dc7a621e0c1e52b2f12a158bdc3c0a4` |
-| Linux x64 | `d9bdede19fb59d1f09f6ff846a546f58da78eda032851b14caf66469e60ea576` | `5a7c6522c1fb871014a10333e536a143fb02c2913f96de83768a869dbe50ef85` |
-| Manifesto | `91ca4bd39ab91e4279a0abfc375d90deebfb4a2ab276264a143be284352a8a62` | `c95a79efe8aec3295d09567f8efd24c28c5eafba8b59f8b1ab3f35b1442c54f7` |
-| Assinatura | `317724069b1f78e96bb7606d2cfaee744350fcedff5f42e608517b8ef4d3aa42` | `c2fef4ec3a3b750f4f0a74ec555649d350c844b47d334f75763d52999c407129` |
+| Windows x64 | `03ce127fda63abb20d1a675e14a03add4836edc77b8ef9faacff20cd2c23f44c` | `0dbf376454c3e24f897a20bde82a5d95690e73ccfb579f037e3c4852d02eeddb` |
+| Linux x64 | `d9bdede19fb59d1f09f6ff846a546f58da78eda032851b14caf66469e60ea576` | `9ccea47e7b1cc7b0a0ad90006e7d4cf4d7d0f16871e2d0f6e96bfeaeb929982e` |
+| Manifesto | `91ca4bd39ab91e4279a0abfc375d90deebfb4a2ab276264a143be284352a8a62` | `58b3d729b46963d2a2a2dc03d53324dc396a5fcebcd11a0e08f115360126a968` |
+| Assinatura | `317724069b1f78e96bb7606d2cfaee744350fcedff5f42e608517b8ef4d3aa42` | `32caf4255061f06fa2f7c0d5935acc436ac63e7642d0f8e75827ff653db42e55` |
 
 Nos dois sistemas o serviço recusou a aplicação manual sem pausa, detetou a alteração do executável preparado e confirmou a versão instalada após reinício. O percurso automático partiu de uma instalação ativa. Ambos preservaram a fila e o recibo em SQLite e recuperaram a cópia anterior em pausa após simular o arranque interrompido. Em Windows o ensaio correu fora de um serviço registado. Em Linux correu num contentor isolado. Estes hashes servem apenas para identificar o ensaio.

@@ -18,6 +18,10 @@ where
 }
 
 pub async fn send(a: &Ax, ti: &str, m: &str, p: u8) {
+    // A restored webhook is not a private installation's outbound policy.
+    if a.coordinator.is_some() {
+        return;
+    }
     let s = a.set();
     let n = s["ntfy"].as_str().unwrap_or("").trim();
     let d = s["discord"].as_str().unwrap_or("").trim();

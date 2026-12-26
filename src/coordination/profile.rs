@@ -31,7 +31,11 @@ fn credential(_: &str) -> Result<Zeroizing<String>> {
 pub(super) async fn load() -> Result<Option<Coordinator>> {
     let path = std::env::var_os("APOLLO_OFFICE_COORDINATION_TOKEN_FILE");
     let instance = match std::env::var("APOLLO_OFFICE_PRIVATE_INSTALLATION") {
-        Err(std::env::VarError::NotPresent) if path.is_none() => return Ok(None),
+        Err(std::env::VarError::NotPresent)
+            if path.is_none() && std::env::var_os("APOLLO_OFFICE_PROVIDER_APPROVALS").is_none() =>
+        {
+            return Ok(None)
+        }
         Ok(id) if identifier(&id, 32) => id,
         _ => return Err(Error::Invalid),
     };
