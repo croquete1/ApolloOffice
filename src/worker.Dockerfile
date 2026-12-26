@@ -37,7 +37,202 @@ cargo fmt --version
 cargo clippy --version
 rustup target list --installed | grep -Fx wasm32-unknown-unknown
 XDO_ABI
-RUN set -eux; \
+FROM worker AS backports
+RUN apk add --no-cache tcl-dev readline-dev autoconf meson ninja dbus-dev font-util-dev freetype-dev \
+    libdrm-dev libepoxy-dev libfontenc-dev libpciaccess-dev libxau-dev libxcvt-dev libxdmcp-dev \
+    libxext-dev libxfixes-dev libxfont-dev libxkbfile-dev libxshmfence-dev libxxf86vm-dev \
+    mesa-gbm mesa-glx pixman-dev systemd-dev xtrans-dev zlib-dev
+RUN install -d -o 65534 -g 65534 /tmp/backport
+USER 65534:65534
+WORKDIR /tmp/backport
+FROM backports AS sqlbuild
+RUN <<'SQL_SOURCE'
+set -eu
+fetch() {
+    curl --proto '=https' --proto-redir '=https' -fsSL --retry 3 "$1" -o "$2"
+    echo "$3  $2" | sha256sum -c -
+}
+fetch https://www.sqlite.org/2026/sqlite-src-3550000.zip sql.zip 253298b330bb5c78035db3334610b7aad3f03f92f6079a667ab22d58e3c91a8f
+fetch https://github.com/sqlite/sqlite/commit/3504ed01978e059f6cdc1610d91e6ce77b59cd2b.patch 152923.patch 4830e2ce627094be922e9f6ecb76eebd2bfa0cd7b380bb9082512959c3e95cce
+fetch https://github.com/sqlite/sqlite/commit/028c36f0c9d947aae67fe00aa37b7464c6596d7a.patch 154741.patch e3b32a94be1f904b073bf45bd0dbac19dab23658bd010dc464d67e19dced9efb
+fetch https://github.com/sqlite/sqlite/commit/2e21a28e8d6f579abceae3e995797a866e83356e.patch 154740.patch 104d79ae121b5c9736413ecf684a8fbcd7ac81f7969617983434aeb9f69cc1c0
+fetch https://github.com/sqlite/sqlite/commit/2f98790dd224128726c92a5771334d50fbab5f3a.patch 154739.patch 0a0e696633ed80f934a94b218636d4f70d02eb590c64a2601f0621007e4aa126
+fetch https://github.com/sqlite/sqlite/commit/152da2a6123ffc311ffdf24a843fe0f3360a43c0.patch sql-152da2a6.patch 5d829aa64862b16cd30631b2ecae5243515742ee7491af423df654412dc89dc3
+fetch https://github.com/sqlite/sqlite/commit/16f67c7617d001c700c2d21720dd835aeca9239c.patch sql-16f67c76.patch 48ae7003a9165176f90a968be0ac385c9d143d5117a3415f5871e4b757eec44a
+fetch https://github.com/sqlite/sqlite/commit/64d79a5962b8ab0dbc77526a41efdc3002c740b6.patch sql-64d79a59.patch 2a4dbe9a39435fb23400dbd83fb1e37953dfe7287452bbde452c293968fcfddb
+fetch https://github.com/sqlite/sqlite/commit/723151117e7e5a70bdfdcf39fa69b738d90d78dc.patch sql-72315111.patch 490b401dda1724f10636362c06f1b2a18e763804e3050849ef0818fc12190129
+fetch https://github.com/sqlite/sqlite/commit/7e4e637d658a814dd8d5f3d0aa7a52d422428d45.patch sql-7e4e637d.patch eac72644223dd407b8610862cb7d45a7bd66fd1809762e040a968009d80ee149
+fetch https://github.com/sqlite/sqlite/commit/9191c5ff8636ffec6551f95038c2975f102153c0.patch sql-9191c5ff.patch 2b8a416fb8b7161e41a938ca06d777fa08f6764fcfc0a9cc56fb8b762ae3ee68
+fetch https://github.com/sqlite/sqlite/commit/a15b130777d681d6c5c4667282cc16cc1190ae36.patch sql-a15b1307.patch 71c0fb95364b6d4105da06a99e634e9077233d4828e9fe224ce7fa5a3453b1e5
+fetch https://github.com/sqlite/sqlite/commit/ba0c2b9d4a8f3a74f72b5b6ba05bfc3b711740ed.patch sql-ba0c2b9d.patch 8c8d21165c63f22890c2c5e54907fd8d9f1fffbea5da35777948ca2069b5b639
+fetch https://github.com/sqlite/sqlite/commit/e11b6757431909b93c13ba7b7787669251cf0a35.patch sql-e11b6757.patch 9c812337be3f1064434fa410d861e87d78ce400a34472aebd883b3a41eaa1a8f
+fetch https://github.com/sqlite/sqlite/commit/ef6e3bae4ef5aa837eb6a0eee60c2a570c1bfe78.patch sql-ef6e3bae.patch 6943d501ffd58b7ba814f1eb0fc9d2ed1bfe6c6ff6e138620499473d6246441c
+fetch https://github.com/sqlite/sqlite/commit/f9cbbafe7690782bd10369169e0576fbdc771180.patch sql-f9cbbafe.patch 67590ed435cbaa0acc49bc6c4543d0e26af18e646a6e7b1eaa53417e8e270dd7
+SQL_SOURCE
+RUN --network=none <<'SQL_BUILD'
+set -eu
+export HOME=/tmp
+export CFLAGS='-O2 -D_FORTIFY_SOURCE=3 -fstack-protector-strong -fstack-clash-protection -fPIC'
+export CXXFLAGS="$CFLAGS -fno-semantic-interposition"
+export LDFLAGS='-Wl,-z,now,-z,relro'
+export TCL_LIBRARY=/usr/library
+unzip -q sql.zip
+cd sqlite-src-3550000
+# Keep the release manifest. Patched builds carry SQLite's "alt" marker.
+# Take the complete dependent FTS5 series and the Unix lock fix. Exclude
+# Fossil metadata and the general fuzzer's unrelated rolling corpus.
+for id in sql-f9cbbafe 152923 sql-ef6e3bae sql-64d79a59 154741 154740 154739 sql-16f67c76 sql-a15b1307 sql-ba0c2b9d sql-152da2a6 sql-9191c5ff sql-e11b6757 sql-7e4e637d sql-72315111; do
+    git apply --include='ext/fts5/**' --include='ext/rtree/**' --include='src/**' --include='test/c/**' "../$id.patch"
+done
+echo "7747fe90398bf6c472e45df6d20eacd50cb6826540a37dc1cc2c12ba07c28639  ext/fts5/fts5_main.c" | sha256sum -c -
+echo "2c566521279609d97eebff23d386eee4b422253d5a1451a30535488bd216405c  src/os_unix.c" | sha256sum -c -
+echo "e00aed442fa8977bae5706fdc1e824d7e81c5e2d257e1f41da515a35bbed1140  src/vdbeapi.c" | sha256sum -c -
+export CFLAGS="$CFLAGS -DSQLITE_ENABLE_FTS4 -DSQLITE_ENABLE_FTS3_PARENTHESIS \
+    -DSQLITE_ENABLE_FTS3 -DSQLITE_ENABLE_FTS5 -DSQLITE_ENABLE_COLUMN_METADATA \
+    -DSQLITE_SECURE_DELETE -DSQLITE_ENABLE_UNLOCK_NOTIFY -DSQLITE_ENABLE_RTREE \
+    -DSQLITE_ENABLE_GEOPOLY -DSQLITE_USE_URI -DSQLITE_ENABLE_DBSTAT_VTAB \
+    -DSQLITE_MAX_VARIABLE_NUMBER=250000 -DSQLITE_ENABLE_SESSION -DSQLITE_ENABLE_PREUPDATE_HOOK"
+./configure --prefix=/usr --soname=legacy --enable-threadsafe --enable-readline --enable-static --enable-load-extension --enable-fts3
+make -j 3
+SQL_BUILD
+RUN --network=none <<'SQL_INSTALL'
+set -eu
+export HOME=/tmp TCL_LIBRARY=/usr/library
+cd sqlite-src-3550000
+mkdir -p /tmp/backport/out/usr/library
+make tclextension-install DESTDIR=/tmp/backport/out
+make install DESTDIR=/tmp/backport/out
+SQL_INSTALL
+FROM backports AS nodebuild
+RUN <<'NODE_SOURCE'
+set -eu
+fetch() {
+    curl --proto '=https' --proto-redir '=https' -fsSL --retry 3 "$1" -o "$2"
+    echo "$3  $2" | sha256sum -c -
+}
+fetch https://nodejs.org/dist/v24.24.0/node-v24.24.0.tar.xz node.tar.xz 8ee4652b61182ed3770d20d2d2e3ac9cdab571328ebd3f0289359ae2392fbbdd
+fetch https://github.com/unicode-org/icu/commit/589ae9b8ee24409c0658d46c892830c5c2c89c52.patch icu.patch f153e471e602d51a67d622d7c3622be4de8ee9c7d00da66327f818268e82f56a
+NODE_SOURCE
+RUN --network=none --mount=type=bind,from=sqlbuild,source=/tmp/backport/sqlite-src-3550000,target=/inputs/sqlite <<'NODE_CONFIGURE'
+set -eu
+export HOME=/tmp
+tar -xJf node.tar.xz
+cd node-v24.24.0
+for f in sqlite3.c sqlite3.h sqlite3ext.h; do test -f "/inputs/sqlite/$f"; cp "/inputs/sqlite/$f" "deps/sqlite/$f"; done
+echo "977bb7892e0505259c3b74e79f8c4a5c5509a509fbdda431f5366cb9b268f486  deps/sqlite/sqlite3.c" | sha256sum -c -
+echo "b00b82e9c27064a210be321f4660ed9ed24d9833839186c41dc2454414a77b4e  deps/sqlite/sqlite3.h" | sha256sum -c -
+echo "48963abfefb41ac329ef9d706acb5eadba952a99a748285c9ded6b5e0942721b  deps/sqlite/sqlite3ext.h" | sha256sum -c -
+sed '/^diff --git a\/icu4c\/source\/test\//,$d' ../icu.patch > icu-common.patch
+cd deps/icu-small
+patch --dry-run --fuzz=0 --forward --batch -p2 < ../../icu-common.patch
+patch --fuzz=0 --forward --batch -p2 < ../../icu-common.patch
+echo "6b104956d0fa7e12a0e61214a6d0f1cde0599b35e4e79dbba432f3c055d969ae  source/common/ucnv.cpp" | sha256sum -c -
+echo "ebe01b04add610f4a429b8444d8ad98904f280e2070e591fb739b246a3f99df6  source/common/ucnv_cnv.h" | sha256sum -c -
+echo "503f922c39f37560f6f4768ab42689f3e78602734136322a050681deca368ac8  source/common/ucnv_ct.cpp" | sha256sum -c -
+cd ../..
+export CC=clang CXX=clang++
+export CFLAGS='-O2 -D_FORTIFY_SOURCE=3 -fstack-protector-strong -fstack-clash-protection -fPIC'
+export CXXFLAGS="$CFLAGS"
+export LDFLAGS='-Wl,-z,now,-z,relro'
+./configure --ninja --with-intl=full-icu --prefix=/usr/local
+test -s out/Release/build.ninja
+NODE_CONFIGURE
+RUN --network=none <<'NODE_COMPILE'
+set -eu
+export HOME=/tmp CC=clang CXX=clang++
+cd node-v24.24.0
+ninja -C out/Release -j 4 node
+test "$(out/Release/node --version)" = v24.24.0
+NODE_COMPILE
+
+# Build the two native command-line tools from verified source. Both embed
+# their dependency inventory. Build scripts and tests run only without network.
+FROM backports AS rusttools
+ENV HOME=/tmp/backport CARGO_HOME=/tmp/backport/cargo RUSTUP_TOOLCHAIN=1.100.1 \
+    CARGO_INCREMENTAL=0 CARGO_PROFILE_TEST_DEBUG=0 GIT_CONFIG_NOSYSTEM=1 GIT_TERMINAL_PROMPT=0
+# Pinned fnm source. Only a temporary 618 response permits one cache refresh.
+RUN set -eu; \
+    asset=d2555b46362ad8888213b76822631561371ce199; \
+    checksum=d0ba7699d80ae7c8cb61815e9d5501a5a8a92642f1d6b7be4e853b7f01787da6; \
+    url="https://codeload.github.com/Schniz/fnm/tar.gz/$asset"; \
+    if http=$(curl --fail --proto '=https' --max-filesize 8388608 --retry 3 --retry-max-time 120 --connect-timeout 10 --max-time 60 --silent --show-error --write-out '%{http_code}' "$url" -o /tmp/fnm.part); then :; \
+    else rc=$?; \
+      if [ "$rc" = 22 ] && [ "$http" = 618 ]; then \
+        rm -f /tmp/fnm.part; \
+        echo 'APOLLO_FNM_REFRESH_618' >&2; \
+        if http=$(curl --fail --proto '=https' --max-filesize 8388608 --silent --show-error --connect-timeout 10 --max-time 60 --header 'Cache-Control: no-cache' --write-out '%{http_code}' "$url?apollo_refresh=$(date +%s%N)" -o /tmp/fnm.part); then rc=0; else rc=$?; fi; \
+      fi; \
+      if [ "$rc" != 0 ]; then printf 'APOLLO_FNM_DOWNLOAD_FAILED curl=%s http=%s\n' "$rc" "$http" >&2; exit "$rc"; fi; \
+    fi; \
+    if ! echo "$checksum  /tmp/fnm.part" | sha256sum --check --status; then echo 'APOLLO_FNM_CHECKSUM_FAILED' >&2; exit 1; fi; \
+    mv /tmp/fnm.part /tmp/fnm-source.tgz
+# End of fnm download.
+RUN <<'RUST_SOURCES'
+set -eu
+fetch() {
+    curl --proto '=https' -fsS --connect-timeout 15 --max-time 180 --retry 3 --max-filesize 67108864 "$1" -o "$2"
+    echo "$3  $2" | sha256sum -c -
+}
+fetch https://static.crates.io/crates/cargo-auditable/cargo-auditable-0.7.8.crate auditable.tgz fb53604bb3adb21bf08e2ba8277a9b6aa33e3d67345adf53f9889a71b3978cf2
+fetch https://codeload.github.com/pnpm/pnpm/tar.gz/ba4752a02a0f2d7a7f28dc3faa09b410ba2706ad pnpm.tgz 2f9bfbc6bf1c8379ea2dd1e5c3f55fc5846bb7e94af0a06c12ed42027b9f2d13
+fetch https://codeload.github.com/cloudflare/azul/tar.gz/94329fb93ca7cee167a7e58d067b634b764b7269 azul.tgz dd390ca08cb030872a732475ac1441d95ce6e95244f1a16e5c2c81fef1824c6d
+RUST_SOURCES
+COPY --chown=65534:65534 auditable.lock ./auditable.lock
+COPY --chown=65534:65534 fnm.lock ./fnm.lock
+COPY --chown=65534:65534 fnm.patch ./fnm.patch
+COPY --chown=65534:65534 pnpm.patch ./pnpm.patch
+RUN --network=none <<'RUST_PREPARE'
+set -eu
+echo '61b66cc0ade031493d3253ffa9254956e02baf3c42a35633fbdbc5ad233343c2  auditable.lock' | sha256sum -c -
+echo 'f5f65f6b0ff4032c64950e1bbacfbd208af50a809b024efa76d2c16002ccb8af  fnm.lock' | sha256sum -c -
+echo '60a6e703b4932536961ba0ffac159b477215ebee2c3c737dbfd539cc2886d811  fnm.patch' | sha256sum -c -
+echo 'ce9fe31bd9aa762864427a8332cf22cda1e98b2e6abaaae90981dc6bbe3eca09  pnpm.patch' | sha256sum -c -
+for file in /tmp/fnm-source.tgz auditable.tgz pnpm.tgz azul.tgz; do
+    tar -xzf "$file" --no-same-owner
+done
+mv pnpm-ba4752a02a0f2d7a7f28dc3faa09b410ba2706ad pnpm
+echo '3fafff1fea6ad1a3edea935a053f4da04c77b45febeb7bbe148665361ed7ef66  pnpm/Cargo.lock' | sha256sum -c -
+echo 'adb00a7fd90d1c83a6f89fff250ab28c364d4af2bcaf0e2e612587c64d1d3eda  fnm-d2555b46362ad8888213b76822631561371ce199/Cargo.lock' | sha256sum -c -
+echo '4c0bc0d769e2cf1adc3b4abc038cbb2bb2e732e071ed3ab3778af559ff7911c0  cargo-auditable-0.7.8/Cargo.lock' | sha256sum -c -
+patch --dry-run --fuzz=0 --forward --batch -p1 < fnm.patch
+patch --fuzz=0 --forward --batch -p1 < fnm.patch
+mv fnm-d2555b46362ad8888213b76822631561371ce199 fnm
+cp fnm.lock fnm/Cargo.lock
+cp auditable.lock cargo-auditable-0.7.8/Cargo.lock
+RUST_PREPARE
+RUN <<'RUST_FETCH'
+set -eu
+target=$(rustc --print host-tuple)
+for dir in cargo-auditable-0.7.8 fnm pnpm; do
+    cargo fetch --target "$target" --manifest-path "$dir/Cargo.toml" --locked
+done
+RUST_FETCH
+RUN --network=none <<'RUST_COMPILE'
+set -eu
+patch --dry-run --fuzz=0 --forward --batch -p1 < pnpm.patch
+patch --fuzz=0 --forward --batch -p1 < pnpm.patch
+export CARGO_TARGET_DIR=/tmp/backport/build
+(cd pnpm && cargo tree --offline -p pnpm-cli -e normal,build --target "$(rustc --print host-tuple)" >/dev/null)
+echo 'eacc3b32b822aaecf8574ffa3fa3bb127ffb43ae33050355cc396f1b7aaade2b  pnpm/Cargo.lock' | sha256sum -c -
+cargo build --manifest-path cargo-auditable-0.7.8/Cargo.toml --release --frozen -j 2
+export PATH="$CARGO_TARGET_DIR/release:$PATH"
+export LIBSQLITE3_SYS_USE_PKG_CONFIG=1 CARGO_PROFILE_RELEASE_LTO=off CARGO_PROFILE_RELEASE_CODEGEN_UNITS=8
+cargo auditable build --frozen --release --manifest-path fnm/Cargo.toml --bin fnm -j 2
+cd pnpm
+cargo test --frozen -j 2 -p pnpm-release-record -p pnpm-transparency-log
+cargo auditable build --frozen --release -p pnpm-cli --bin pnpm -j 2
+cd ..
+for exe in fnm pnpm; do
+    install -m 755 "$CARGO_TARGET_DIR/release/$exe" "./$exe-built"
+    readelf -SW "$exe-built" | grep -F '.dep-v0 '
+done
+readelf -d pnpm-built | grep -F 'Shared library: [libsqlite3.so.0]'
+test "$(./fnm-built --version)" = 'fnm 1.39.0'
+test "$(./pnpm-built --version)" = 12.31.0
+rm -rf /tmp/backport/build
+RUST_COMPILE
+FROM worker AS tools
+RUN --mount=type=bind,from=nodebuild,source=/tmp/backport/node-v24.24.0/out/Release/node,target=/tmp/verified-node set -eux; \
     case "$(apk --print-arch)" in \
         x86_64|amd64) node_arch=x64; node_sha256=e18f625c59096773a08eabc889e41a9b44a265478ca3ad36441b66f8216dde17 ;; \
         aarch64|arm64) node_arch=arm64; node_sha256=1d72b6c0f94bed300f455af7a57c373b1b899cf6768c51176b336a200db5de31 ;; \
@@ -48,6 +243,8 @@ RUN set -eux; \
     curl --proto '=https' --proto-redir '=https' -fsSL "https://nodejs.org/dist/v24.24.0/node-v24.24.0-linux-${node_arch}.tar.xz" -o /tmp/node.tar.xz; \
     printf '%s  %s\n' "$node_sha256" /tmp/node.tar.xz | sha256sum -c -; \
     tar -xJf /tmp/node.tar.xz --strip-components=1 -C /usr/local; \
+    install -m 755 /tmp/verified-node /usr/local/bin/node; \
+    cmp /tmp/verified-node /usr/local/bin/node; \
     rm -f /tmp/node.tar.xz; \
     test "$(node --version)" = v24.24.0; \
     curl --proto '=https' --proto-redir '=https' -fsSL "https://registry.npmjs.org/npm/-/npm-12.2.3.tgz" -o /tmp/npm.tgz; \
@@ -298,9 +495,35 @@ patch --batch --forward --fuzz=0 -p1 <<'DIFF'
                  strip: 1,
 DIFF
 MIGRATE
+RUN --network=none <<'NODE_CHECK'
+set -eu
+readelf -lW /usr/local/bin/node | grep GNU_RELRO
+readelf -dW /usr/local/bin/node | grep BIND_NOW
+readelf -h /usr/local/bin/node | grep -E 'Type: +DYN'
+node - <<'JS'
+'use strict'
+const assert = require('node:assert/strict')
+const { DatabaseSync } = require('node:sqlite')
+assert.equal(process.versions.node, '24.24.0')
+assert.equal(process.versions.icu, '78.3')
+assert.equal(process.versions.sqlite, '3.55.0')
+const db = new DatabaseSync(':memory:')
+assert.equal(db.prepare('select sqlite_source_id() id').get().id,
+    '2026-12-07 14:18:39 c63252be05c68d554991a6c822b67595ea358916c16f2c27d1c611000e56alt1')
+const options = new Set(db.prepare('pragma compile_options').all().map(row => row.compile_options))
+for (const name of ['COLUMN_METADATA', 'DBSTAT_VTAB', 'FTS3', 'FTS3_PARENTHESIS',
+    'FTS5', 'GEOPOLY', 'MATH_FUNCTIONS', 'PERCENTILE', 'PREUPDATE_HOOK', 'RBU',
+    'RTREE', 'SESSION']) assert(options.has('ENABLE_' + name), name)
+db.exec("create virtual table docs using fts5(title); insert into docs values ('amanhã')")
+assert.equal(db.prepare('select count(*) n from docs where docs match ?').get('amanha').n, 1)
+db.close()
+assert.equal(new Intl.DateTimeFormat('pt-PT', {month:'long', timeZone:'UTC'}).format(0), 'janeiro')
+assert.equal([...new Intl.Segmenter('pt-PT').segment('a\u0303')].length, 1)
+JS
+NODE_CHECK
 # npm 12.2.3 still bundles vulnerable glob, minimatch and PostCSS parser.
 # Verify the complete consumer set before porting the two major upgrades.
-RUN --mount=type=tmpfs,target=/tmp/updates <<'MODULES'
+RUN --mount=type=tmpfs,target=/tmp/updates --mount=type=bind,from=rusttools,source=/tmp/backport,target=/tmp/cli <<'MODULES'
 set -eu
 cd /tmp/updates
 fetch() {
@@ -314,14 +537,14 @@ fetch path-scurry 3.0.3 21eddcdc5fbb5893940abd2bf15f2e12e9d8e528f83c6143a0166f17
 fetch @isaacs/nonrecursive-glob-match 1.1.13 6a9d877456111953adbe5116728e14eabae8286f1e1488d50993e081b081cdcb4643f6ff53a005a5f62241acc4929a3b687c5fe9eeeb2638ee46db5b7200b295
 fetch brace-expansion 5.1.6 e6510543e974c9cc329d191cedff429f2df63dedad981bc4d86eeab655d1f9b168dbbd23f4dd2fe69503b89403cdbcc53f05631048a3b3bd0531e027bf86ec4b
 fetch postcss-selector-parser 7.1.8 e02ac3d5274a571ddb58e5c6e8c879608f6cfcd4c480cab84fe3b44f8c23d89a868716e2f0100f73c04960356b54ea9705b5865fb60c3b77f795d392b1c7427b
-fetch pnpm 12.30.1 d097715d3b7b03933428fe0674dbcebd8feba73d08a05d9e0280138846b4aefecf56d8bf809fca0cd7e7362f28e16cb5fdd5fcd9effd5b44269da9895d4ac7a9
+fetch pnpm 12.31.0 90cdfee8c65ef9820815252693b0ca14d16bb15283fb5729d82b37dc33c46f69a0dc2539c0cca8a7f737a5a1e20a351d630611ce0809504f824daa7e36f4b9d0
 fetch yarn 1.22.22 a6b2f7906b721bba3d67d4aff083df04dad64c399707841b7acf00f6b133b7ac24255f2652fa22ae3534329dc6180534e98d17432037ff6fd140556e2bb3137e
 case "$(apk --print-arch)" in
-    x86_64) arch=x64; hash=58c3f0230b0a7b1eddd721dc26df9c6da0d5ddc82a1b6ea455fdfed03e2593451b8dd3f08b63a94e1da58fb5da782f722ef718e329b0c0368ae8ff932eb3f969 ;;
-    aarch64) arch=arm64; hash=dd28802b2e83e3e16cee3cb7c4d21d2f56edd4083d0c3f0ae45181844579a2e3195c9f1705c04476a66b772a70a14debe7c9bf9ddf6acbda5191a3309daa5e46 ;;
+    x86_64) arch=x64; hash=15b5e3cc5c56c51c66360783e8cebf6081d0b80fb3dff872be53ea0afadf7bc68dd2f7a4bfe414a7b16bbad230a9dda2aa1392b995901c24ee95174257f433ea ;;
+    aarch64) arch=arm64; hash=cec1d7bec4ea30373274e63a0c60f825e36a5890fbe0818f93e5287687d7080a814336b504a9dab66249828af2a8fe8cb299dce3e7087465d2972901e26c1b1e ;;
     *) echo 'No verified pnpm binary for this architecture' >&2; exit 1 ;;
 esac
-fetch "@pnpm/exe.linux-$arch" 12.30.1 "$hash"
+fetch "@pnpm/exe.linux-$arch" 12.31.0 "$hash"
 dest=/usr/local/lib/node_modules/npm/node_modules
 for pkg in glob minimatch path-scurry @isaacs/nonrecursive-glob-match brace-expansion postcss-selector-parser; do
     mkdir -p "$pkg"
@@ -384,12 +607,52 @@ native="/usr/local/lib/node_modules/pnpm/node_modules/@pnpm/exe.linux-$arch"
 test ! -e "$native"
 mkdir -p "$native"
 tar -xzf "/tmp/updates/exe.linux-$arch.tgz" --strip-components=1 -C "$native"
+# Install the locally rebuilt commands. Keep the upstream npm wrapper and
+# platform metadata, replacing the native payload in the extraction layer.
+install -m 755 /tmp/cli/pnpm-built "$native/pnpm"
+cmp /tmp/cli/pnpm-built "$native/pnpm"
 test -x "$native/pnpm"
+# The four package placeholders have no shebang until install.js runs.
+# Keep lifecycle scripts disabled and make execve reach the one audited ELF.
+wrapper=/usr/local/lib/node_modules/pnpm
+for command in pnpm pn pnpx pnx; do
+    test "$(readlink -f "/usr/local/bin/$command")" = "$wrapper/$command"
+    test -f "$wrapper/$command"
+    test ! -L "$wrapper/$command"
+    ln -sfT "node_modules/@pnpm/exe.linux-$arch/pnpm" "$wrapper/$command"
+    test "$(readlink -f "/usr/local/bin/$command")" = "$native/pnpm"
+done
+install -m 755 /tmp/cli/fnm-built /usr/local/bin/fnm
+cmp /tmp/cli/fnm-built /usr/local/bin/fnm
+test "$(fnm --version)" = 'fnm 1.39.0'
+test "$(pnpm --version)" = 12.31.0
 MODULES
 RUN --network=none --mount=type=tmpfs,target=/tmp/pattern-check <<'PATTERNS'
 set -eu
-test "$(pnpm --version)" = 12.30.1
+test "$(pnpm --version)" = 12.31.0
 test "$(yarn --version)" = 1.22.22
+su-exec nobody /usr/bin/python3 -I -S - <<'PY'
+import subprocess
+env = {"PATH": "/usr/local/bin:/usr/bin:/bin", "HOME": "/nonexistent",
+       "pnpm_config_pm_on_fail": "error", "pnpm_config_offline": "true"}
+for tool, version in (("pnpm", "12.31.0"), ("npm", "12.2.3"), ("yarn", "1.22.22")):
+    actual = subprocess.check_output(["/usr/local/bin/" + tool, "--version"], env=env, cwd="/", timeout=15)
+    if actual != (version + "\n").encode("ascii"):
+        raise SystemExit("wrong installed tool")
+PY
+(
+    cd /tmp/pattern-check
+    export HOME="$PWD" pnpm_config_pm_on_fail=error pnpm_config_offline=true
+    mkdir manager
+    cd manager
+    printf '%s\n' '{"name":"example","version":"1.0.0","packageManager":"pnpm@12.30.1"}' > package.json
+    if pnpm --version >out 2>&1; then exit 1; fi
+    grep -F ERR_PNPM_BAD_PM_VERSION out
+    printf '%s\n' '{"name":"example","version":"1.0.0","private":true}' >package.json
+    pnpm install --offline --ignore-scripts
+    test -s pnpm-lock.yaml
+    pnpm install --offline --ignore-scripts --frozen-lockfile
+)
 cd /usr/local/lib/node_modules/npm
 node - <<'JS'
 const assert = require('node:assert/strict')
@@ -648,35 +911,13 @@ RUN --network=none --mount=type=tmpfs,target=/tmp/npm-check set -eu; \
     npm install --no-audit --ignore-scripts ../pkg/pkg-1.0.0.tgz; \
     npm ci --no-audit --ignore-scripts; \
     test "$(node -p 'require("./node_modules/pkg/package.json").version')" = 1.0.0
-# Pin and verify fnm without changing the existing pinned Node/npm toolchain.
-RUN set -eu; \
-    case "$(apk --print-arch)" in \
-      x86_64) asset=fnm-linux.zip; checksum=7807664f39d39fc518da1c35ba0181e4b3267603c4b1dedeb4b5fc6ae440a224 ;; \
-      aarch64) asset=fnm-arm64.zip; checksum=4eaff58b2c5bf30d0934027572dd0b5bbb60d2a1af309230b53662d4b1d45599 ;; \
-      *) echo "fnm unavailable on this architecture; retaining pinned system Node"; exit 0 ;; \
-    esac; \
-    url="https://github.com/Schniz/fnm/releases/download/v1.39.0/$asset"; \
-    if http=$(curl --fail --location --retry 3 --retry-max-time 120 --connect-timeout 10 --max-time 60 --silent --show-error --write-out '%{http_code}' "$url" -o /tmp/fnm.zip); then :; \
-    else rc=$?; \
-      if [ "$rc" = 22 ] && [ "$http" = 618 ]; then \
-        rm -f /tmp/fnm.zip; \
-        echo 'APOLLO_FNM_REFRESH_618' >&2; \
-        if http=$(curl --fail --location --silent --show-error --connect-timeout 10 --max-time 60 --header 'Cache-Control: no-cache' --write-out '%{http_code}' "$url?apollo_refresh=$(date +%s%N)" -o /tmp/fnm.zip); then rc=0; else rc=$?; fi; \
-      fi; \
-      if [ "$rc" != 0 ]; then printf 'APOLLO_FNM_DOWNLOAD_FAILED curl=%s http=%s\n' "$rc" "$http" >&2; exit "$rc"; fi; \
-    fi; \
-    if ! echo "$checksum  /tmp/fnm.zip" | sha256sum --check --status; then echo 'APOLLO_FNM_CHECKSUM_FAILED' >&2; exit 1; fi; \
-    unzip -j /tmp/fnm.zip fnm -d /usr/local/bin; \
-    chmod 755 /usr/local/bin/fnm; \
-    rm /tmp/fnm.zip; \
-    fnm --version
 ENV FNM_DIR=/opt/apollo-fnm APOLLO_OFFICE_FNM=1
 COPY --from=golang:1.27.5-trixie@sha256:9e90ede802d84ae4c908cea5ebd9751386bd5c925d94e51c45b38844341e4e50 /usr/local/go/ /usr/local/go/
 RUN ln -s /usr/local/go/bin/go /usr/bin/go && ln -s /usr/local/go/bin/gofmt /usr/bin/gofmt \
     && test "$(go env GOVERSION)" = go1.27.5 && printf "package main\n" | gofmt >/dev/null
 ENV CARGO_TERM_COLOR=never CARGO_INCREMENTAL=0 PIP_BREAK_SYSTEM_PACKAGES=1
 WORKDIR /work
-FROM worker AS expatbuild
+FROM tools AS expatbuild
 WORKDIR /tmp/expat
 RUN <<'EXPAT_SOURCES'
 set -eu
@@ -746,14 +987,6 @@ for file in expat_config.h expat_external.h; do
     cmp "/usr/include/$file" "/tmp/expat/char/usr/include/$file"
 done
 EXPAT_BUILD
-FROM worker AS backports
-RUN apk add --no-cache tcl-dev readline-dev autoconf meson ninja dbus-dev font-util-dev freetype-dev \
-    libdrm-dev libepoxy-dev libfontenc-dev libpciaccess-dev libxau-dev libxcvt-dev libxdmcp-dev \
-    libxext-dev libxfixes-dev libxfont-dev libxkbfile-dev libxshmfence-dev libxxf86vm-dev \
-    mesa-gbm mesa-glx pixman-dev systemd-dev xtrans-dev zlib-dev
-RUN install -d -o 65534 -g 65534 /tmp/backport
-USER 65534:65534
-WORKDIR /tmp/backport
 FROM backports AS icubuild
 RUN <<'ICU_SOURCE'
 set -eu
@@ -837,64 +1070,6 @@ meson setup build --buildtype=plain --prefix=/usr --wrap-mode=nodownload \
 meson compile -C build -j 3 Xvfb
 test -x build/hw/vfb/Xvfb
 X_BUILD
-FROM backports AS sqlbuild
-RUN <<'SQL_SOURCE'
-set -eu
-fetch() {
-    curl --proto '=https' --proto-redir '=https' -fsSL --retry 3 "$1" -o "$2"
-    echo "$3  $2" | sha256sum -c -
-}
-fetch https://www.sqlite.org/2026/sqlite-src-3550000.zip sql.zip 253298b330bb5c78035db3334610b7aad3f03f92f6079a667ab22d58e3c91a8f
-fetch https://github.com/sqlite/sqlite/commit/3504ed01978e059f6cdc1610d91e6ce77b59cd2b.patch 152923.patch 4830e2ce627094be922e9f6ecb76eebd2bfa0cd7b380bb9082512959c3e95cce
-fetch https://github.com/sqlite/sqlite/commit/028c36f0c9d947aae67fe00aa37b7464c6596d7a.patch 154741.patch e3b32a94be1f904b073bf45bd0dbac19dab23658bd010dc464d67e19dced9efb
-fetch https://github.com/sqlite/sqlite/commit/2e21a28e8d6f579abceae3e995797a866e83356e.patch 154740.patch 104d79ae121b5c9736413ecf684a8fbcd7ac81f7969617983434aeb9f69cc1c0
-fetch https://github.com/sqlite/sqlite/commit/2f98790dd224128726c92a5771334d50fbab5f3a.patch 154739.patch 0a0e696633ed80f934a94b218636d4f70d02eb590c64a2601f0621007e4aa126
-fetch https://github.com/sqlite/sqlite/commit/152da2a6123ffc311ffdf24a843fe0f3360a43c0.patch sql-152da2a6.patch 5d829aa64862b16cd30631b2ecae5243515742ee7491af423df654412dc89dc3
-fetch https://github.com/sqlite/sqlite/commit/16f67c7617d001c700c2d21720dd835aeca9239c.patch sql-16f67c76.patch 48ae7003a9165176f90a968be0ac385c9d143d5117a3415f5871e4b757eec44a
-fetch https://github.com/sqlite/sqlite/commit/64d79a5962b8ab0dbc77526a41efdc3002c740b6.patch sql-64d79a59.patch 2a4dbe9a39435fb23400dbd83fb1e37953dfe7287452bbde452c293968fcfddb
-fetch https://github.com/sqlite/sqlite/commit/723151117e7e5a70bdfdcf39fa69b738d90d78dc.patch sql-72315111.patch 490b401dda1724f10636362c06f1b2a18e763804e3050849ef0818fc12190129
-fetch https://github.com/sqlite/sqlite/commit/7e4e637d658a814dd8d5f3d0aa7a52d422428d45.patch sql-7e4e637d.patch eac72644223dd407b8610862cb7d45a7bd66fd1809762e040a968009d80ee149
-fetch https://github.com/sqlite/sqlite/commit/9191c5ff8636ffec6551f95038c2975f102153c0.patch sql-9191c5ff.patch 2b8a416fb8b7161e41a938ca06d777fa08f6764fcfc0a9cc56fb8b762ae3ee68
-fetch https://github.com/sqlite/sqlite/commit/a15b130777d681d6c5c4667282cc16cc1190ae36.patch sql-a15b1307.patch 71c0fb95364b6d4105da06a99e634e9077233d4828e9fe224ce7fa5a3453b1e5
-fetch https://github.com/sqlite/sqlite/commit/ba0c2b9d4a8f3a74f72b5b6ba05bfc3b711740ed.patch sql-ba0c2b9d.patch 8c8d21165c63f22890c2c5e54907fd8d9f1fffbea5da35777948ca2069b5b639
-fetch https://github.com/sqlite/sqlite/commit/e11b6757431909b93c13ba7b7787669251cf0a35.patch sql-e11b6757.patch 9c812337be3f1064434fa410d861e87d78ce400a34472aebd883b3a41eaa1a8f
-fetch https://github.com/sqlite/sqlite/commit/ef6e3bae4ef5aa837eb6a0eee60c2a570c1bfe78.patch sql-ef6e3bae.patch 6943d501ffd58b7ba814f1eb0fc9d2ed1bfe6c6ff6e138620499473d6246441c
-fetch https://github.com/sqlite/sqlite/commit/f9cbbafe7690782bd10369169e0576fbdc771180.patch sql-f9cbbafe.patch 67590ed435cbaa0acc49bc6c4543d0e26af18e646a6e7b1eaa53417e8e270dd7
-SQL_SOURCE
-RUN --network=none <<'SQL_BUILD'
-set -eu
-export HOME=/tmp
-export CFLAGS='-O2 -D_FORTIFY_SOURCE=3 -fstack-protector-strong -fstack-clash-protection -fPIC'
-export CXXFLAGS="$CFLAGS -fno-semantic-interposition"
-export LDFLAGS='-Wl,-z,now,-z,relro'
-export TCL_LIBRARY=/usr/library
-unzip -q sql.zip
-cd sqlite-src-3550000
-# Keep the release manifest. Patched builds carry SQLite's "alt" marker.
-# Take the complete dependent FTS5 series and the Unix lock fix. Exclude
-# Fossil metadata and the general fuzzer's unrelated rolling corpus.
-for id in sql-f9cbbafe 152923 sql-ef6e3bae sql-64d79a59 154741 154740 154739 sql-16f67c76 sql-a15b1307 sql-ba0c2b9d sql-152da2a6 sql-9191c5ff sql-e11b6757 sql-7e4e637d sql-72315111; do
-    git apply --include='ext/fts5/**' --include='ext/rtree/**' --include='src/**' --include='test/c/**' "../$id.patch"
-done
-echo "7747fe90398bf6c472e45df6d20eacd50cb6826540a37dc1cc2c12ba07c28639  ext/fts5/fts5_main.c" | sha256sum -c -
-echo "2c566521279609d97eebff23d386eee4b422253d5a1451a30535488bd216405c  src/os_unix.c" | sha256sum -c -
-echo "e00aed442fa8977bae5706fdc1e824d7e81c5e2d257e1f41da515a35bbed1140  src/vdbeapi.c" | sha256sum -c -
-export CFLAGS="$CFLAGS -DSQLITE_ENABLE_FTS4 -DSQLITE_ENABLE_FTS3_PARENTHESIS \
-    -DSQLITE_ENABLE_FTS3 -DSQLITE_ENABLE_FTS5 -DSQLITE_ENABLE_COLUMN_METADATA \
-    -DSQLITE_SECURE_DELETE -DSQLITE_ENABLE_UNLOCK_NOTIFY -DSQLITE_ENABLE_RTREE \
-    -DSQLITE_ENABLE_GEOPOLY -DSQLITE_USE_URI -DSQLITE_ENABLE_DBSTAT_VTAB \
-    -DSQLITE_MAX_VARIABLE_NUMBER=250000 -DSQLITE_ENABLE_SESSION -DSQLITE_ENABLE_PREUPDATE_HOOK"
-./configure --prefix=/usr --soname=legacy --enable-threadsafe --enable-readline --enable-static --enable-load-extension --enable-fts3
-make -j 3
-SQL_BUILD
-RUN --network=none <<'SQL_INSTALL'
-set -eu
-export HOME=/tmp TCL_LIBRARY=/usr/library
-cd sqlite-src-3550000
-mkdir -p /tmp/backport/out/usr/library
-make tclextension-install DESTDIR=/tmp/backport/out
-make install DESTDIR=/tmp/backport/out
-SQL_INSTALL
 FROM backports AS gccbuild
 RUN <<'HEADER'
 set -eu
@@ -914,7 +1089,7 @@ echo "52a802ad368e284630bd7612898e9750862fcc2f4ee0e042657820f8b1826e50  libstdc+
 g++ -Ilibstdc++-v3/include -O2 -Werror -Wall libstdc++-v3/testsuite/ext/pb_ds/regression/priority_queues_erase_if.cc -o test
 ./test
 GCC_TEST
-FROM worker AS payload
+FROM tools AS payload
 RUN --network=none --mount=type=bind,from=expatbuild,source=/tmp/expat,target=/inputs/expat \
     --mount=type=bind,from=icubuild,source=/tmp/backport/icu4c/source/lib,target=/inputs/icu \
     --mount=type=bind,from=xbuild,source=/tmp/backport/build/hw/vfb,target=/inputs/vfb \
@@ -1124,7 +1299,7 @@ cc -O2 -I../out/usr/include test/c/unix-closerace1.c ../out/usr/lib/libsqlite3.a
 timeout 45 ./closerace
 printf '%s\n' verified > ../verified
 SQL_REGRESSIONS
-FROM worker AS patched
+FROM tools AS patched
 RUN --network=none --mount=type=bind,from=packages,source=/home/builder/output,target=/tmp/keys --mount=type=tmpfs,target=/tmp/expat-check <<'INSTALL'
 set -eu
 cd /tmp/expat-check
@@ -1306,6 +1481,7 @@ grep -Fx 1 tcl-report
 printf '%s\n' verified > /tmp/xml-build/result
 SQLCVE
 FROM patched
+LABEL io.apollo-office.worker-tools="2026.12.26.2"
 RUN --network=none --mount=type=bind,from=sqltests,source=/tmp/backport/verified,target=/tmp/sql set -eu; grep -Fx verified /tmp/sql
 RUN --network=none --mount=type=bind,from=audit,source=/tmp/xml-build/result,target=/tmp/verified set -eu; grep -Fx verified /tmp/verified
 RUN --network=none --mount=type=tmpfs,target=/tmp <<'XSMOKE'

@@ -1,7 +1,7 @@
 """Cross-check open Wolfi advisories. This inventory never certifies a release.
 
-Read the full OSV archive without extracting files. Use local CVE v5 records
-when available. Only public CVE IDs are used to fetch missing records.
+Read the full OSV archive without extracting files. Only offline review can
+reuse existing CVE v5 records. Network requests contain only public CVE IDs.
 """
 import argparse
 from collections import defaultdict
@@ -19,7 +19,9 @@ from urllib.parse import parse_qs, urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, build_opener
 from zipfile import ZipFile
 
-from worker_security_gate import ci_target, decode, require, sha256, write_json
+from worker_evidence import decode, read_evidence, require
+from worker_security_gate import REPORT_LIMIT, ci_target, replay, sha256, write_json
+from worker_rust_binaries import verified_counts, verify_trivy
 
 CVE_ID = re.compile(r"CVE-[0-9]{4}-[0-9]{4,12}")
 WOLFI = "https://osv-vulnerabilities.storage.googleapis.com/Wolfi/all.zip"
@@ -107,7 +109,8 @@ def download_archive(path):
 def read_cve(root, cve, offline):
     require(bool(CVE_ID.fullmatch(cve)), "invalid CVE ID")
     file = root / (cve + ".json")
-    if not file.exists() and not offline:
+    if not offline:
+        require(not file.exists() and not file.is_symlink(), "existing CVE in online capture")
         _, year, number = cve.split("-")
         url = (f"https://raw.githubusercontent.com/CVEProject/cvelistV5/main/cves/{year}/"
                f"{number[:-3]}xxx/{cve}.json")
@@ -122,12 +125,8 @@ def read_cve(root, cve, offline):
             require(target.write(data) == len(data), "incomplete CVE write")
     else:
         data = None
-    require(file.is_file() and not file.is_symlink() and file.stat().st_size <= RECORD_LIMIT,
-            "missing or invalid CVE file")
-    with file.open("rb") as stream:
-        payload = stream.read(RECORD_LIMIT + 1)
-    require(len(payload) <= RECORD_LIMIT and (data is None or data == payload),
-            "CVE cache size or contents changed")
+    payload = read_evidence(file, RECORD_LIMIT)
+    require(data is None or data == payload, "CVE contents changed")
     return cve_metadata(payload, cve)
 
 
@@ -216,31 +215,61 @@ def collect(archive, packages, architecture):
 
 
 def review(evidence, archive, records, output, offline, modified=None, expected_id=None):
-    scan = decode((evidence / "result.json").read_bytes())
-    for name in ("source.json", "image.json", "xdo.json"):
-        require(sha256(evidence / name) == scan["sha256"][name], "scan evidence changed")
-    source = decode((evidence / "source.json").read_bytes())
-    image = decode((evidence / "image.json").read_bytes())
+    result = read_evidence(evidence / "result.json", REPORT_LIMIT)
+    scan = decode(result)
+
+    def checked_report(name):
+        data = read_evidence(evidence / name, REPORT_LIMIT)
+        require(hashlib.sha256(data).hexdigest() == scan["sha256"][name], "scan evidence changed")
+        return decode(data)
+
+    source = checked_report("source.json")
+    image = checked_report("image.json")
+    checked_report("xdo.json")
+    rust = evidence / "rust.json"
+    present = "rust" in scan or "rust.json" in scan["sha256"] or rust.exists()
+    historical = offline and expected_id is None and not any(
+        row["Type"] == "rustbinary" for row in image["Results"])
+    require(present or historical, "Rust audit required")
+    if present:
+        audit = checked_report("rust.json")
+        counts = verified_counts(audit, source)
+        verify_trivy(audit, image)
+        require(scan["rust"] == counts
+                and all(type(n) is int for n in scan["rust"].values()), "Rust count mismatch")
     require((expected_id is None or expected_id == source["image_id"])
             and image["Metadata"]["ImageID"] == source["config"]
             and scan["image_id"] == source["image_id"], "scan identity changed")
     [wolfi] = [row for row in image["Results"] if row["Type"] == "wolfi"]
     require(len(wolfi["Packages"]) == scan["wolfi"] > 0, "missing OS packages")
-    require(0 < archive.stat().st_size <= ARCHIVE_LIMIT, "unsupported OSV archive size")
+    require(archive.is_file() and not archive.is_symlink() and archive.stat().st_nlink == 1
+            and 0 < archive.stat().st_size <= ARCHIVE_LIMIT, "unsupported OSV archive")
+    archive_hash = sha256(archive)
     total, rows = collect(archive, wolfi["Packages"], ARCH[source["architecture"]])
     index = defaultdict(set)
     for row in rows:
         for cve in row["cves"]:
             index[cve].add(row["package"])
-    records.mkdir(parents=True, exist_ok=True)
+    records.mkdir(mode=0o700, parents=True, exist_ok=modified is None)
+    require(not records.is_symlink(), "unsafe CVE directory")
     cves = {cve: {**read_cve(records, cve, offline), "packages": sorted(index[cve])}
             for cve in sorted(index)}
     unknown = [row["advisory"] for row in rows if not row["cves"]]
     attention = [key for key, value in cves.items()
                  if value["max_base_score"] is None or value["max_base_score"] >= 7]
-    write_json(output, {"image_id": source["image_id"], "osv_sha256": sha256(archive),
-                        "osv_last_modified": modified, "trivy_result_sha256": sha256(evidence / "result.json"),
+    if modified is not None:
+        require(not offline and expected_id is not None, "fresh capture requires an expected image")
+        replay(evidence, expected_id, live=True)
+    require(read_evidence(evidence / "result.json", REPORT_LIMIT) == result and sha256(archive) == archive_hash,
+            "scan or archive changed during review")
+    for cve, value in cves.items():
+        require(read_cve(records, cve, True)["record_sha256"] == value["record_sha256"],
+                "CVE changed during review")
+    write_json(output, {"image_id": source["image_id"], "osv_sha256": archive_hash,
+                        "osv_last_modified": modified, "trivy_result_sha256": hashlib.sha256(result).hexdigest(),
+                        "capture": "fresh" if modified is not None else "offline" if offline else "local_archive",
                         "osv_records": total, "generated_at": datetime.now(timezone.utc).isoformat(),
+                        "rust_verified": present,
                         "unclassified": unknown, "review_required": attention, "entries": rows,
                         "cves": cves})
     print(f"{total} records, {len(rows)} open matches, {len(cves)} CVEs, "
@@ -248,13 +277,22 @@ def review(evidence, archive, records, output, offline, modified=None, expected_
     print("Manual review is required. This is not a release verdict.")
 
 
+def review_live(image_id, evidence, archive, records, output):
+    replay(evidence, image_id, live=True)
+    result = read_evidence(evidence / "result.json", REPORT_LIMIT)
+    require(all(not path.exists() and not path.is_symlink() for path in (archive, records, output)),
+            "fresh capture requires new archive, records and output paths")
+    modified = download_archive(archive)
+    require(read_evidence(evidence / "result.json", REPORT_LIMIT) == result, "scan changed during download")
+    replay(evidence, image_id, live=True)
+    review(evidence, archive, records, output, offline=False, modified=modified, expected_id=image_id)
+
+
 def review_ci():
     image_id, evidence = ci_target()
     with tempfile.TemporaryDirectory() as work:
-        archive = Path(work) / "wolfi.zip"
-        modified = download_archive(archive)
-        review(evidence, archive, evidence / "cves", evidence / "independent.json",
-               offline=False, modified=modified, expected_id=image_id)
+        review_live(image_id, evidence, Path(work) / "wolfi.zip",
+                    evidence / "cves", evidence / "independent.json")
 
 
 if __name__ == "__main__" and len(sys.argv) == 1:
@@ -265,5 +303,17 @@ elif __name__ == "__main__":
     parser.add_argument("archive", type=Path)
     parser.add_argument("records", type=Path)
     parser.add_argument("output", type=Path)
-    parser.add_argument("--offline", action="store_true")
-    review(**vars(parser.parse_args()))
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--offline", action="store_true")
+    mode.add_argument("--fresh", metavar="IMAGE_ID",
+                      help="verify the live scan, download OSV and collect new CVE records")
+    options = parser.parse_args()
+    image_id = vars(options).pop("fresh")
+    if image_id is not None:
+        review_live(image_id, options.evidence, options.archive, options.records, options.output)
+        sys.exit(0)
+    source = decode(read_evidence(options.evidence / "source.json", REPORT_LIMIT))
+    if not options.offline or any((options.evidence / name).exists()
+                                  for name in ("inventory.json", "rust.json")):
+        replay(options.evidence, source["image_id"], live=not options.offline)
+    review(**vars(options))

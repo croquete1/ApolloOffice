@@ -93,14 +93,17 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          cargo install cargo-audit --version 0.23.0 --locked
+          cargo install cargo-audit --version 0.23.0 --locked --features binary-scanning
           # Query the installed executable's top-level version, not the
           # cargo subcommand parser. Print it even when validation fails.
           audit_bin="$CARGO_HOME/bin/cargo-audit"
           audit_version="$("$audit_bin" --version)"
           printf '%s\n' "$audit_version"
           [[ "$audit_version" == 'cargo-audit 0.23.0' ]]
+          "$audit_bin" audit bin --help >/dev/null
           cargo audit --deny warnings
+          cargo audit --deny warnings --file src/worker/auditable.lock
+          cargo audit --deny warnings --file src/worker/fnm.lock
       - name: Clippy
         if: runner.os == 'Linux'
         timeout-minutes: 20
@@ -190,6 +193,10 @@ jobs:
           python3 quality/ci_docker_cleanup.py --preflight
           export APOLLO_OFFICE_CI_DOCKER_PREFLIGHT="$name"
           preflight_ok=1
+          # Compile Node and its embedded SQLite/ICU from the same recipe
+          # before the parallel worker stages. Do not tag or import a worker.
+          DOCKER_BUILDKIT=1 docker build --progress plain --target nodebuild \
+            --output type=cacheonly --file src/worker.Dockerfile src/worker
           bash quality/run_required_rust_test.sh sh::t::real_docker_worker_lifecycle
           bash quality/run_required_rust_test.sh sh::t::real_docker_untrusted_repositories_are_isolated
           bash quality/run_required_rust_test.sh sh::t::real_docker_private_workers

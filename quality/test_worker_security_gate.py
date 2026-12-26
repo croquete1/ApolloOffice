@@ -14,6 +14,7 @@ import unittest
 from unittest.mock import patch
 
 import worker_security_gate as gate
+from test_worker_rust_binaries import evidence as rust_evidence, trivy_tools
 
 
 class PrivateScanner(unittest.TestCase):
@@ -75,6 +76,7 @@ class SecurityGateTests(unittest.TestCase):
         packages = [package(name, origin="expat" if name == "libexpat1" else name)
                     for name in sorted(gate.REQUIRED_OS)]
         raw = "".join(f"P:{pkg['Name']}\no:{pkg['SrcName']}\nV:1\n\n" for pkg in packages)
+        self.installed = raw
         self.apk = gate.parse_apk(raw.encode())
         self.native = report("wolfi", "20230201", packages)
         self.native["ArtifactType"] = "container_image"
@@ -94,6 +96,74 @@ class SecurityGateTests(unittest.TestCase):
     def verify(self):
         return gate.verify_reports(self.native, self.xdo, self.config, self.layers,
                                    self.apk, "amd64")
+
+    def snapshot(self):
+        image_id = "sha256:" + "d" * 64
+        rust = {**rust_evidence(), "config": self.config, "image_id": image_id}
+        now = datetime.fromisoformat(rust["checked_at"])
+        source = {
+            "image_id": image_id, "config": self.config, "architecture": "amd64",
+            "scanner": gate.TRIVY, "version": "Version: " + gate.TRIVY_VERSION,
+            "database": {"Version": 2, "UpdatedAt": (now - timedelta(hours=2)).isoformat(),
+                         "DownloadedAt": (now - timedelta(hours=1)).isoformat(),
+                         "NextUpdate": (now + timedelta(hours=10)).isoformat()},
+            "archive_sha256": "c" * 64,
+            "apk_sha256": hashlib.sha256(self.installed.encode()).hexdigest(),
+        }
+        native = copy.deepcopy(self.native)
+        native["Results"].extend(trivy_tools())
+        data = {"source.json": source, "rust.json": rust, "image.json": native,
+                "inventory.json": {"layers": self.layers, "installed": self.installed},
+                "xdo.json": self.xdo}
+        files = {name: json.dumps(value).encode() for name, value in data.items()}
+        scan = {**self.verify(), "image_id": image_id, "rust": {"fnm": 4, "pnpm": 10},
+                "sha256": {name: hashlib.sha256(value).hexdigest() for name, value in files.items()}}
+        files["result.json"] = json.dumps(scan).encode()
+        return image_id, files
+
+    def test_replay_checks_typed_verdict_and_independently_recorded_inventory(self):
+        image_id, files = self.snapshot()
+        self.assertTrue(gate.replay_snapshot(files, image_id, live=True)["passed"])
+        with self.assertRaises(ValueError):
+            gate.replay_snapshot(files, self.config, live=False)
+        for field in ("passed", "wolfi", "rust", "sha256"):
+            result = json.loads(files["result.json"])
+            result[field] = 1
+            with self.assertRaisesRegex(ValueError, "recorded result"):
+                gate.replay_snapshot({**files, "result.json": json.dumps(result).encode()},
+                                     image_id, live=False)
+        with self.assertRaises(ValueError):
+            gate.replay_snapshot({**files, "xdo.json": files["xdo.json"] + b" "}, image_id, live=True)
+        for name, key, wrong in (
+                ("inventory.json", "installed", self.installed.replace("V:1", "V:2")),
+                ("inventory.json", "layers", [image_id]),
+                ("source.json", "archive_sha256", "invalid"),
+                ("source.json", "scanner", "trivy:latest"),
+                ("source.json", "version", "Version: 0.1.0"),
+                ("rust.json", "image_id", self.config)):
+            changed = files.copy()
+            payload = json.loads(files[name])
+            payload[key] = wrong
+            changed[name] = json.dumps(payload).encode()
+            result = json.loads(files["result.json"])
+            result["sha256"][name] = hashlib.sha256(changed[name]).hexdigest()
+            changed["result.json"] = json.dumps(result).encode()
+            with self.subTest(name=name, key=key), self.assertRaises(ValueError):
+                gate.replay_snapshot(changed, image_id, live=True)
+
+    def test_replay_requires_bounded_single_files(self):
+        image_id, files = self.snapshot()
+        with tempfile.TemporaryDirectory() as work:
+            path = Path(work)
+            for name, data in files.items():
+                (path / name).write_bytes(data)
+            self.assertTrue(gate.replay(path, image_id, live=False)["passed"])
+            with patch.object(gate, "REPORT_LIMIT", sum(map(len, files.values())) - 1), \
+                    self.assertRaisesRegex(ValueError, "bounded"):
+                gate.replay(path, image_id, live=False)
+            (path / "hardlink").hardlink_to(path / "source.json")
+            with self.assertRaisesRegex(ValueError, "bounded"):
+                gate.replay(path, image_id, live=False)
 
     def test_exact_snapshot_and_all_severities_counted_including_duplicates(self):
         self.assertTrue(self.verify()["passed"])
@@ -145,8 +215,28 @@ class SecurityGateTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     self.verify()
 
+    def test_identical_replacement_between_stat_and_open_cannot_supply_a_report(self):
+        with tempfile.TemporaryDirectory() as work:
+            path = Path(work) / "one.json"
+            second = Path(work) / "two.json"
+            for entry in (path, second):
+                entry.write_bytes(b"{}")
+            original = os.open
+
+            def replace_before_open(requested, flags):
+                self.assertEqual(requested, path)
+                second.replace(path)
+                return original(requested, flags)
+
+            with patch("worker_evidence.os.open", side_effect=replace_before_open):
+                with self.assertRaisesRegex(ValueError, "changed before read"):
+                    gate.read_evidence(path, 2)
+            self.assertEqual(gate.read_evidence(path, 2), b"{}")
+            with self.assertRaisesRegex(ValueError, "bounded"):
+                gate.read_evidence(path, 1)
+
     def test_no_duplicate_keys_or_incomplete_apk_records(self):
-        for data in ('{"Results":[],"Results":[]}', '{"x":NaN}'):
+        for data in ('{"Results":[],"Results":[]}', '{"x":NaN}', '{"x":1e999}', '{"x":-1e999}'):
             with self.assertRaises(ValueError):
                 gate.decode(data)
         record = b"P:x\nV:1\no:x\n"

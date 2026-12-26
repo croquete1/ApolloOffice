@@ -910,7 +910,7 @@ pub fn im() -> String {
     use sha2::{Digest, Sha256};
     format!(
         "apollo-office-build:{}",
-        &hex::encode(Sha256::digest(DF.as_bytes()))[..10]
+        &hex::encode(Sha256::digest(worker_recipe().as_bytes()))[..10]
     )
 }
 
@@ -1567,6 +1567,30 @@ pub async fn hx_maintenance(a: &App, id: &str, s: &str, t: u64) -> Out {
 
 pub const DF: &str = include_str!("worker.Dockerfile");
 
+// The daemon sends the entire build over stdin, including over SSH. Use
+// literal BuildKit heredocs for the same audited inputs as a checkout build.
+const WORKER_INPUTS: &[(&str, &str)] = &[
+    ("auditable.lock", include_str!("worker/auditable.lock")),
+    ("fnm.lock", include_str!("worker/fnm.lock")),
+    ("fnm.patch", include_str!("worker/fnm.patch")),
+    ("pnpm.patch", include_str!("worker/pnpm.patch")),
+];
+
+fn worker_recipe() -> &'static str {
+    static RECIPE: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+        let mut recipe = DF.to_owned();
+        for &(name, source) in WORKER_INPUTS {
+            let copy = format!("COPY --chown=65534:65534 {name} ./{name}\n");
+            let inline = format!(
+                "COPY --chown=65534:65534 <<'APOLLO_WORKER_INPUT' ./{name}\n{source}APOLLO_WORKER_INPUT\n"
+            );
+            recipe = recipe.replacen(&copy, &inline, 1);
+        }
+        recipe
+    });
+    &RECIPE
+}
+
 /// Only verified npm download blobs persist in this new named volume.
 /// The old volume may contain _npx executables and is deliberately not reused.
 pub const NPM_DOWNLOAD_CACHE_DIR: &str = "/var/cache/apollo-npm";
@@ -1681,6 +1705,7 @@ echo ok {}"#,
         work = work,
         cargo = cargo,
         npm = npm,
+        DF = worker_recipe(),
         im = im()
     )
 }
@@ -2275,6 +2300,52 @@ mod t {
     }
 
     #[test]
+    fn streamed_build_has_all_checked_inputs_and_an_image_specific_identity() {
+        use sha2::{Digest, Sha256};
+        let recipe = worker_recipe();
+        assert_eq!(
+            recipe.matches("<<'APOLLO_WORKER_INPUT'").count(),
+            WORKER_INPUTS.len()
+        );
+        assert!(!recipe.lines().any(|line| line == "DOCKERFILE"));
+        for &(name, source) in WORKER_INPUTS {
+            assert!(!source.contains('\r') && source.ends_with('\n'));
+            assert!(!source.lines().any(|line| line == "APOLLO_WORKER_INPUT"));
+            let digest = hex::encode(Sha256::digest(source.as_bytes()));
+            let check = format!("echo '{digest}  {name}' | sha256sum -c -");
+            assert_eq!(recipe.matches(&check).count(), 1);
+            assert_eq!(
+                recipe
+                    .matches(&format!(" ./{name}\n{source}APOLLO_WORKER_INPUT\n"))
+                    .count(),
+                1
+            );
+            assert!(!recipe.contains(&format!("COPY --chown=65534:65534 {name} ")));
+        }
+        assert_eq!(
+            im(),
+            format!(
+                "apollo-office-build:{}",
+                &hex::encode(Sha256::digest(recipe.as_bytes()))[..10]
+            )
+        );
+        for marker in [
+            "cargo auditable build --frozen --release --manifest-path fnm/Cargo.toml",
+            "cargo auditable build --frozen --release -p pnpm-cli",
+            "LIBSQLITE3_SYS_USE_PKG_CONFIG=1",
+            "readelf -d pnpm-built | grep -F 'Shared library: [libsqlite3.so.0]'",
+            "install -m 755 /tmp/verified-node /usr/local/bin/node",
+            "install -m 755 /tmp/cli/pnpm-built",
+            "install -m 755 /tmp/cli/fnm-built",
+            "ninja -C out/Release -j 4 node",
+            "RUN --network=none <<'NODE_CHECK'",
+            "RUN --network=none <<'RUST_COMPILE'",
+        ] {
+            assert!(recipe.contains(marker), "missing worker gate {marker}");
+        }
+    }
+
+    #[test]
     fn worker_image_pins_all_bases_and_requires_complete_updates() {
         let base = DF.lines().next().unwrap().strip_suffix(" AS sdk").unwrap();
         let digest = base
@@ -2387,13 +2458,19 @@ mod t {
 
     #[test]
     fn worker_checks_both_expat_abis_and_installed_security_fixes() {
-        let (build, install) = DF.split_once("\nFROM worker AS patched\n").unwrap();
-        assert!(build.contains("FROM worker AS expatbuild"));
-        assert!(build.contains("USER 65534:65534\nRUN --network=none"));
-        assert!(build.contains("patch --fuzz=0 --batch --forward -p1"));
-        assert!(build.contains("build-char/tests/runtests --verbose"));
-        assert!(build.contains("ctest --test-dir build-char --output-on-failure --no-tests=error"));
-        assert!(build.contains("for id in 1537 1535 1538 1542 1545"));
+        let (build, install) = DF.split_once("\nFROM tools AS patched\n").unwrap();
+        let (bases, tools) = build.split_once("\nFROM worker AS tools\n").unwrap();
+        assert!(bases.contains(" AS worker\n"));
+        assert!(tools.contains("from=rusttools,source=/tmp/backport"));
+        assert!(tools.contains("from=nodebuild,source=/tmp/backport/"));
+        let (_, expat) = tools.split_once("\nFROM tools AS expatbuild\n").unwrap();
+        let (expat, rest) = expat.split_once("\nFROM ").unwrap();
+        assert!(rest.contains("FROM tools AS payload\n"));
+        assert!(expat.contains("USER 65534:65534\nRUN --network=none"));
+        assert!(expat.contains("patch --fuzz=0 --batch --forward -p1"));
+        assert!(expat.contains("build-char/tests/runtests --verbose"));
+        assert!(expat.contains("ctest --test-dir build-char --output-on-failure --no-tests=error"));
+        assert!(expat.contains("for id in 1537 1535 1538 1542 1545"));
         for id in [
             "1537",
             "1535",
@@ -2423,7 +2500,7 @@ mod t {
             assert_eq!(hash.len(), 64);
             assert!(hash.bytes().all(|b| b.is_ascii_hexdigit()));
         }
-        assert!(build.contains("lib/xmlparse.c\" | sha256sum -c -"));
+        assert!(expat.contains("lib/xmlparse.c\" | sha256sum -c -"));
         assert!(build.contains("abuild-keygen -an"));
         assert!(build.contains("type=tmpfs,target=/home/builder/.abuild"));
         let (_, regression) = build.split_once("FROM sqlbuild AS sqltests").unwrap();
@@ -3965,6 +4042,37 @@ mod t {
         assert!(!script.contains("-v apollo-office-npm-downloads:/root/.npm"));
     }
 
+    #[cfg(unix)]
+    fn docker_fixture(dir: &std::path::Path) -> std::process::Command {
+        let host = Ho {
+            id: "local".into(),
+            ssh: String::new(),
+            dk: true,
+            ln: 1,
+            ci: 1,
+            gb: 5,
+            on: true,
+            no: vec![],
+            cpu: 0,
+            trust: "any".into(),
+        };
+        let mut paths = vec![dir.to_owned()];
+        paths.extend(std::env::split_paths(
+            &std::env::var_os("PATH").unwrap_or_default(),
+        ));
+        // Match hraw's bash -s transport. The verified source locks and
+        // patches exceed Linux's per-argument limit for bash -c.
+        let script = dir.join("configure.sh");
+        std::fs::write(&script, format!("{PRE}{}", dkup(&host, 1))).unwrap();
+        let mut command = std::process::Command::new("bash");
+        command
+            .env_clear()
+            .env("PATH", std::env::join_paths(paths).unwrap())
+            .arg("-s")
+            .stdin(std::fs::File::open(script).unwrap());
+        command
+    }
+
     /// Simulates a Docker image build failure without accessing real Docker.
     /// A failed build must never reach docker rm for the existing worker.
     #[cfg(unix)]
@@ -3982,35 +4090,17 @@ mod t {
         let trace = dir.join("calls.txt");
         std::fs::write(
             &docker,
-            "#!/bin/sh\nprintf '%s\\n' \"$1\" >> \"$APOLLO_DOCKER_TRACE\"\ncase \"$1\" in\n  info) exit 0 ;;\n  image) exit 1 ;;\n  build) exit 17 ;;\n  rm) exit 90 ;;\n  *) exit 0 ;;\nesac\n",
+            "#!/bin/sh\nprintf '%s\\n' \"$1\" >> \"$APOLLO_DOCKER_TRACE\"\ncase \"$1\" in\n  info) exit 0 ;;\n  image) exit 1 ;;\n  build) cat >\"$APOLLO_DOCKER_TRACE.body\" || exit 89; exit 17 ;;\n  rm) exit 90 ;;\n  *) exit 0 ;;\nesac\n",
         )
         .unwrap();
         std::fs::set_permissions(&docker, std::fs::Permissions::from_mode(0o700)).unwrap();
 
-        let host = Ho {
-            id: "local".into(),
-            ssh: String::new(),
-            dk: true,
-            ln: 1,
-            ci: 1,
-            gb: 5,
-            on: true,
-            no: vec![],
-            cpu: 0,
-            trust: "any".into(),
-        };
-        let mut paths = vec![dir.clone()];
-        paths.extend(std::env::split_paths(
-            &std::env::var_os("PATH").unwrap_or_default(),
-        ));
-        let output = std::process::Command::new("bash")
-            .arg("-c")
-            .arg(dkup(&host, 1))
-            .env("PATH", std::env::join_paths(paths).unwrap())
+        let output = docker_fixture(&dir)
             .env("APOLLO_DOCKER_TRACE", &trace)
             .output()
             .unwrap();
         let calls = std::fs::read_to_string(&trace).unwrap();
+        let recipe = std::fs::read(dir.join("calls.txt.body")).unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
 
         assert_eq!(
@@ -4019,7 +4109,11 @@ mod t {
             "unexpected shell status: {}",
             String::from_utf8_lossy(&output.stderr)
         );
-        assert!(calls.lines().any(|line| line == "build"));
+        assert!(
+            recipe == worker_recipe().as_bytes(),
+            "incomplete build input"
+        );
+        assert_eq!(calls.lines().filter(|line| *line == "build").count(), 1);
         assert!(!calls.lines().any(|line| line == "rm"));
     }
 
@@ -4041,28 +4135,7 @@ mod t {
         )
         .unwrap();
         std::fs::set_permissions(&docker, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let host = Ho {
-            id: "local".into(),
-            ssh: String::new(),
-            dk: true,
-            ln: 1,
-            ci: 1,
-            gb: 5,
-            on: true,
-            no: vec![],
-            cpu: 0,
-            trust: "any".into(),
-        };
-        let mut paths = vec![dir.clone()];
-        paths.extend(std::env::split_paths(
-            &std::env::var_os("PATH").unwrap_or_default(),
-        ));
-        let output = std::process::Command::new("bash")
-            .arg("-c")
-            .arg(dkup(&host, 1))
-            .env("PATH", std::env::join_paths(paths).unwrap())
-            .output()
-            .unwrap();
+        let output = docker_fixture(&dir).output().unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
 
         assert_eq!(output.status.code(), Some(7), "{output:?}");

@@ -3,11 +3,12 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import time
 
 ROOT = Path(__file__).resolve().parents[1]
-FNM_URL = 'https://github.com/Schniz/fnm/releases/download/v1.39.0/$asset'
+FNM_URL = 'https://codeload.github.com/Schniz/fnm/tar.gz/$asset'
 
 
 def docker(*args, check=True):
@@ -20,6 +21,20 @@ def worker_state(name):
     return (value['Id'], value['Image'], value['State']['Running'])
 
 
+def build_script(script):
+    bash = 'bash'
+    if os.name == 'nt':
+        git = shutil.which('git.exe')
+        if not git:
+            raise RuntimeError('Git for Windows is required to exercise the shell wrapper')
+        bash = str(Path(git).resolve(strict=True).parents[1] / 'bin' / 'bash.exe')
+    # Text mode on Windows would send CRLF into the production bash -s path.
+    result = subprocess.run([bash, '-s'], input=script.encode('utf-8'), capture_output=True,
+                            timeout=90)
+    return subprocess.CompletedProcess(result.args, result.returncode,
+                                       result.stdout.decode('utf-8'), result.stderr.decode('utf-8'))
+
+
 def production_fragments():
     source = (ROOT / 'src/sh.rs').read_text(encoding='utf-8')
     dockerfiles = re.findall(r'pub const DF: &str = include_str!\("(worker\.Dockerfile)"\);', source)
@@ -28,33 +43,41 @@ def production_fragments():
     if len(dockerfiles) != 1 or len(wrappers) != 1:
         raise RuntimeError('Expected exactly one production Dockerfile and wrapper')
     dockerfile = (ROOT / 'src' / dockerfiles[0]).read_bytes().decode('utf-8')
-    fragment = dockerfile.split('# Pin and verify fnm without changing the existing pinned Node/npm toolchain.\n', 1)[1]
-    fragment = fragment.split('\nENV FNM_DIR=', 1)[0]
+    fragment = dockerfile.split('# Pinned fnm source. Only a temporary 618 response permits one cache refresh.\n', 1)[1]
+    fragment = fragment.split('\n# End of fnm download.', 1)[0]
     if not fragment.startswith('RUN ') or fragment.count(FNM_URL) != 1:
         raise RuntimeError('Unexpected fnm production block')
-    return fragment.removeprefix('RUN '), wrappers[0]
+    start = 'install -m 755 /tmp/cli/fnm-built /usr/local/bin/fnm'
+    end = 'test "$(fnm --version)" = \'fnm 1.39.0\''
+    if dockerfile.count(start) != 1 or dockerfile.count(end) != 1:
+        raise RuntimeError('Expected exactly one fnm installation block')
+    install = dockerfile[dockerfile.index(start):dockerfile.index(end) + len(end)]
+    return fragment.removeprefix('RUN ') + '\n# INSTALL\n' + install, wrappers[0]
 
 
 def fault_dockerfile(image, fragment, statuses, valid_archive=False):
     # Run the production shell block in an isolated RUN. Negative cases keep
     # the production pins. The positive control uses a fixture-only checksum
-    # for a fresh ZIP made from the already installed, verified fnm binary.
-    program = """import hashlib, http.server, io, os, re, subprocess, sys, threading, urllib.parse, zipfile
+    # for a tarball made from the installed fnm. The full build separately
+    # verifies the source, compiler, unit tests and executable inventory.
+    program = """import hashlib, http.server, io, os, re, subprocess, sys, tarfile, threading, urllib.parse
 requests = []
 paths = []
 body = b'not the pinned fnm archive'
-shell = FRAGMENT
+shell, install = FRAGMENT.split('\\n# INSTALL\\n')
 if __FIXTURE_VALID_ARCHIVE__:
     path = '/usr/local/bin/fnm'
     with open(path, 'rb') as binary:
         verified_binary = binary.read()
     buffer = io.BytesIO()
-    with zipfile.ZipFile(buffer, 'w', compression=zipfile.ZIP_DEFLATED) as archive:
-        archive.writestr('fnm', verified_binary)
+    with tarfile.open(fileobj=buffer, mode='w:gz') as archive:
+        entry = tarfile.TarInfo('fnm-built')
+        entry.size = len(verified_binary)
+        archive.addfile(entry, io.BytesIO(verified_binary))
     body = buffer.getvalue()
     digest = hashlib.sha256(body).hexdigest()
     shell, count = re.subn(r'checksum=[0-9a-f]{64}', 'checksum=' + digest, shell)
-    if count != 2:
+    if count != 1:
         sys.exit(96)
     os.unlink(path)
 class Handler(http.server.BaseHTTPRequestHandler):
@@ -68,7 +91,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.wfile.write(body)
 server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Handler)
 threading.Thread(target=server.serve_forever, daemon=True).start()
+if shell.count("--proto '=https'") != 2:
+    sys.exit(93)
 shell = shell.replace(URL, 'http://127.0.0.1:%d/$asset' % server.server_port)
+shell = shell.replace("--proto '=https'", "--proto '=http'")
 try:
     result = subprocess.run(['/bin/sh', '-c', shell], timeout=30)
 finally:
@@ -77,19 +103,30 @@ finally:
 print('APOLLO_FNM_FIXTURE_REQUESTS ' + repr(requests), flush=True)
 if requests != ([None, 'no-cache'] if len(STATUSES) == 2 else [None]):
     sys.exit(97)
-if paths[0].query or paths[0].path not in ('/fnm-linux.zip', '/fnm-arm64.zip'):
+if paths[0].query or paths[0].path != '/d2555b46362ad8888213b76822631561371ce199':
     sys.exit(95)
 if len(STATUSES) == 2:
     if paths[1].path != paths[0].path or not re.fullmatch(r'apollo_refresh=[0-9]+', paths[1].query):
         sys.exit(94)
     print('APOLLO_FNM_FIXTURE_FRESH_URL', flush=True)
 if __FIXTURE_VALID_ARCHIVE__ and result.returncode == 0:
+    with open('/tmp/fnm-source.tgz', 'rb') as downloaded:
+        if downloaded.read() != body:
+            sys.exit(91)
+    os.mkdir('/tmp/cli')
+    with tarfile.open('/tmp/fnm-source.tgz', 'r:gz') as archive:
+        with open('/tmp/cli/fnm-built', 'xb') as payload:
+            payload.write(archive.extractfile('fnm-built').read())
+    os.unlink('/tmp/fnm-source.tgz')
+    subprocess.run(['/bin/sh', '-ec', install], check=True, timeout=30)
     with open(path, 'rb') as binary:
         if binary.read() != verified_binary:
             sys.exit(98)
-    if not os.access(path, os.X_OK) or os.path.exists('/tmp/fnm.zip'):
+    if not os.access(path, os.X_OK) or os.path.exists('/tmp/fnm.part'):
         sys.exit(99)
     print('APOLLO_FNM_VALID_ARCHIVE_INSTALLED', flush=True)
+if result.returncode and os.path.exists('/tmp/fnm-source.tgz'):
+    sys.exit(92)
 sys.exit(result.returncode)
 """
     # Bind fixture inputs as Python literals instead of replacing arbitrary
@@ -120,16 +157,22 @@ def run_acceptance():
     fixture = name + '-build-failure'
     tags = [f'apollo-office-ci-failure:{name}-{label}'
             for label in ('404', '200', '618-618', '618-200', '618-valid')]
-    if docker('inspect', fixture, check=False).returncode == 0:
+    if docker('ps', '--all', '--quiet', '--filter', f'name=^/{fixture}$').stdout.strip():
         raise RuntimeError('Fixture container already exists')
+    volumes = [fixture + suffix for suffix in ('-work', '-cargo', '-npm-downloads')]
+    if set(volumes).intersection(docker('volume', 'ls', '-q').stdout.splitlines()):
+        raise RuntimeError('Fixture volume already exists')
     for tag in tags:
-        if docker('image', 'inspect', tag, check=False).returncode == 0:
+        if docker('image', 'ls', '-q', tag).stdout.strip():
             raise RuntimeError('Fixture image already exists')
+    disposable = docker('run', '-d', '--init', '--network', 'none', '--name', fixture,
+                        '--pull=never', '--cap-drop=ALL', '--security-opt=no-new-privileges',
+                        original[1], 'sleep', 'infinity').stdout.strip()
+    if not re.fullmatch(r'[0-9a-f]{64}', disposable):
+        raise RuntimeError('No verified disposable worker ID')
     try:
-        docker('run', '-d', '--init', '--network', 'none', '--name', fixture,
-               image, 'sleep', 'infinity')
         before = worker_state(fixture)
-        assert before[2]
+        assert before == (disposable, original[1], True)
         for statuses, tag, marker in (
                 ([404], tags[0], 'APOLLO_FNM_DOWNLOAD_FAILED curl=22 http=404'),
                 ([200], tags[1], 'APOLLO_FNM_CHECKSUM_FAILED'),
@@ -143,8 +186,7 @@ def run_acceptance():
             assert shell.count(command) == 1
             shell = shell.replace(command, 'BUILDKIT_PROGRESS=plain docker build --network=none -t ', 1)
             started = time.monotonic()
-            result = subprocess.run(['bash', '-s'], input=shell, text=True,
-                                    capture_output=True, timeout=90)
+            result = build_script(shell)
             assert result.returncode == 4, (result.returncode, result.stdout, result.stderr)
             # A real output line must end with the diagnostic; the echoed RUN
             # instruction itself is not evidence that the branch was executed.
@@ -184,11 +226,12 @@ def run_acceptance():
         print(f'F16 Docker recovery: HTTP [618, 200], valid fixture archive installed, '
               f'{time.monotonic()-started:.3f}s', flush=True)
     finally:
-        docker('rm', '-f', fixture, check=False)
-        docker('volume', 'rm', fixture+'-work', fixture+'-cargo',
-               fixture+'-npm-downloads', check=False)
+        docker('rm', '-f', disposable)
+        if set(volumes).intersection(docker('volume', 'ls', '-q').stdout.splitlines()):
+            raise RuntimeError('Unexpected fixture volumes after a failed build')
         for tag in tags:
-            docker('image', 'rm', tag, check=False)
+            if docker('image', 'ls', '-q', tag).stdout.strip():
+                docker('image', 'rm', tag)
 
 
 if __name__ == '__main__':

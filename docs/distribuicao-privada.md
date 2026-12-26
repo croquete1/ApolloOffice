@@ -88,13 +88,15 @@ O ensaio usa uma pasta descartável, um serviço local sem credenciais, uma fila
 
 ## Evidência local de 26/12/2026
 
-Executados os percursos manual e automático com dois pacotes de ensaio. Usaram versões e identificadores de compilação sintéticos diferentes. O candidato inclui a política de fornecedores, a proteção dos pedidos de ferramentas e o isolamento do diagnóstico. Em Windows, uma credencial de ensaio foi criada com persistência local, verificada e removida. A chave Ed25519 foi criada apenas para o ensaio num ambiente Linux sem rede. O signatário recusou uma chave pública divergente e um ficheiro de chave acessível ao grupo. Nenhum pacote foi publicado.
+Executados os percursos manual e automático com dois pacotes de ensaio. Usaram versões e identificadores de compilação sintéticos diferentes. O candidato inclui a política de fornecedores, a proteção dos pedidos de ferramentas o isolamento do diagnóstico e a verificação do worker no primeiro arranque. Em Windows, uma credencial de ensaio foi criada com persistência local, verificada e removida. A chave Ed25519 foi criada apenas para o ensaio num ambiente Linux sem rede. O signatário recusou uma chave pública divergente e um ficheiro de chave acessível ao grupo. Nenhum pacote foi publicado.
 
 | Artefacto | SHA-256 do ensaio anterior | SHA-256 do ensaio candidato |
 | --- | --- | --- |
-| Windows x64 | `03ce127fda63abb20d1a675e14a03add4836edc77b8ef9faacff20cd2c23f44c` | `0dbf376454c3e24f897a20bde82a5d95690e73ccfb579f037e3c4852d02eeddb` |
-| Linux x64 | `d9bdede19fb59d1f09f6ff846a546f58da78eda032851b14caf66469e60ea576` | `9ccea47e7b1cc7b0a0ad90006e7d4cf4d7d0f16871e2d0f6e96bfeaeb929982e` |
-| Manifesto | `91ca4bd39ab91e4279a0abfc375d90deebfb4a2ab276264a143be284352a8a62` | `58b3d729b46963d2a2a2dc03d53324dc396a5fcebcd11a0e08f115360126a968` |
-| Assinatura | `317724069b1f78e96bb7606d2cfaee744350fcedff5f42e608517b8ef4d3aa42` | `32caf4255061f06fa2f7c0d5935acc436ac63e7642d0f8e75827ff653db42e55` |
+| Windows x64 | `03ce127fda63abb20d1a675e14a03add4836edc77b8ef9faacff20cd2c23f44c` | `5782ef41908924f51b4a9a21e7e5c320c001e5a7fe89332cd70318686b3c1eba` |
+| Linux x64 | `d9bdede19fb59d1f09f6ff846a546f58da78eda032851b14caf66469e60ea576` | `bd5dd660d9e6038a395080cd6d9be27bb7a7697117506a4c66097e4fedba2a70` |
+| Manifesto | `91ca4bd39ab91e4279a0abfc375d90deebfb4a2ab276264a143be284352a8a62` | `b194983453bff169440f9a03abc3aa7d4dc896ab295d484ca248c61906b464d1` |
+| Assinatura | `317724069b1f78e96bb7606d2cfaee744350fcedff5f42e608517b8ef4d3aa42` | `a7b73f5e92bf90e4825a9dd00927fa0164a0f9f7b14e4b0d0696b90347148b56` |
 
 Nos dois sistemas o serviço recusou a aplicação manual sem pausa, detetou a alteração do executável preparado e confirmou a versão instalada após reinício. O percurso automático partiu de uma instalação ativa. Ambos preservaram a fila e o recibo em SQLite e recuperaram a cópia anterior em pausa após simular o arranque interrompido. Em Windows o ensaio correu fora de um serviço registado. Em Linux correu num contentor isolado. Estes hashes servem apenas para identificar o ensaio.
+
+No percurso manual foi ainda simulado um primeiro arranque privado sem Docker disponível, com dados deliberadamente incompatíveis com SQLite. A cópia com ACL herdada em Windows ou modo 0750 em Linux foi recusada. O executável e os dados permaneceram intactos. Repetido o cenário com a exportação protegida de `recover-update` e a prova do candidato, o processo detetou a indisponibilidade do worker antes de abrir a base, guardou os bytes da base falhada e restaurou a versão anterior e a fila. A configuração impediu o acesso a credenciais do operador neste cenário. O ensaio de arranque interrompido confirmou à parte a retoma autenticada em pausa e a recusa de nova tentativa.

@@ -20,6 +20,13 @@ const UNAVAILABLE: &str = "Private Docker worker unavailable";
 const MEMORY: i64 = 4096 * 1024 * 1024;
 const MAX_PIDS: i64 = 512;
 
+pub(crate) fn toolchain_preflight() -> String {
+    format!(
+        "command -v git >/dev/null 2>&1 || exit 1\n/usr/bin/python3 -I -S -c {}",
+        super::q(include_str!("private/toolchain.py"))
+    )
+}
+
 fn identifier(s: &str) -> bool {
     s.len() == 64
         && s.bytes()
@@ -69,9 +76,25 @@ fn pinned<'a>(a: &'a App, h: &Ho) -> Result<&'a Image, String> {
 
 pub(crate) async fn check_host(a: &App, h: &Ho) -> Result<i64, String> {
     let image = pinned(a, h)?;
-    let capacity = engine::capacity(h).await?;
-    engine::image(h, image).await?;
+    let capacity = engine::verified(image).await?.cpus;
     Ok(super::cap_docker_cpu(capacity, Some(capacity), h.cpu))
+}
+
+/// Read-only check shared by the operator CLI and update health gate.
+/// A matching tool revision is a compatibility check, not a scan verdict.
+pub(crate) async fn verify_image(image: &Image) -> Result<Value, String> {
+    let info = engine::verified(image).await?;
+    Ok(json!({
+        "image_id": image.0,
+        "worker_tools": inspect::REVISION,
+        "docker_server": info.version,
+        "linux_kernel": info.kernel,
+        "architecture": info.architecture,
+        "cpus": info.cpus,
+        "memory_bytes": info.memory,
+        "cgroup_version": 2,
+        "seccomp": "builtin",
+    }))
 }
 
 /// Dashboard connectivity probe. Job admission still requires check_host.
@@ -209,11 +232,14 @@ impl Plan {
         }
         Ok(())
     }
-    fn settings() -> [&'static str; 5] {
+    fn settings() -> [&'static str; 8] {
         [
             "HOME=/home/nonroot",
             "CARGO_HOME=/home/nonroot/.cargo",
             "FNM_DIR=/home/nonroot/.fnm",
+            "APOLLO_OFFICE_FNM=0",
+            "pnpm_config_pm_on_fail=error",
+            "pnpm_config_offline=true",
             "TMPDIR=/home/nonroot/tmp",
             "GIT_CONFIG_NOSYSTEM=1",
         ]

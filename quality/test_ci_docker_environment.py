@@ -41,6 +41,12 @@ if args == ["quality/ci_docker_cleanup.py", "--preflight"]:
 elif args == ["quality/ci_docker_cleanup.py"]:
     assert env["APOLLO_OFFICE_CI_DOCKER_PREFLIGHT"] == env["APOLLO_OFFICE_CONTAINER"]
     stage = "cleanup"
+elif Path(sys.argv[0]).name == "docker":
+    assert env["APOLLO_OFFICE_CI_DOCKER_PREFLIGHT"] == env["APOLLO_OFFICE_CONTAINER"]
+    assert env["DOCKER_BUILDKIT"] == "1"
+    assert args == ["build", "--progress", "plain", "--target", "nodebuild",
+                    "--output", "type=cacheonly", "--file", "src/worker.Dockerfile", "src/worker"]
+    stage = "nodebuild"
 else:
     assert env["APOLLO_OFFICE_CI_DOCKER_PREFLIGHT"] == env["APOLLO_OFFICE_CONTAINER"]
     stage = args[-1]
@@ -69,7 +75,7 @@ class DockerEnvironmentTests(unittest.TestCase):
             inherited.mkdir()
             original = inherited / "config.json"
             original.write_text('{"credsStore":"fixture-never-use"}')
-            for command in ("python3", "bash"):
+            for command in ("python3", "bash", "docker"):
                 stub = bin_dir / command
                 stub.write_text("#!" + sys.executable + "\n" + FAKE)
                 stub.chmod(0o700)
@@ -96,7 +102,7 @@ class DockerEnvironmentTests(unittest.TestCase):
         status, stages = self.run_gate()
         self.assertEqual(status, 0)
         self.assertEqual(stages, [
-            "preflight", "sh::t::real_docker_worker_lifecycle",
+            "preflight", "nodebuild", "sh::t::real_docker_worker_lifecycle",
             "sh::t::real_docker_untrusted_repositories_are_isolated",
             "sh::t::real_docker_private_workers",
             "quality/worker_node_acceptance.py",
@@ -111,6 +117,9 @@ class DockerEnvironmentTests(unittest.TestCase):
     def test_preflight_failure_never_arms_daemon_cleanup(self):
         self.assertEqual(self.run_gate("preflight"), (7, ["preflight"]))
 
+    def test_node_build_failure_never_attempts_the_worker(self):
+        self.assertEqual(self.run_gate("nodebuild"), (7, ["preflight", "nodebuild", "cleanup"]))
+
     def test_security_gate_failure_stops_worker_replacement_and_runs_cleanup(self):
         stage = "quality/worker_security_gate.py"
         status, stages = self.run_gate(stage)
@@ -124,7 +133,7 @@ class DockerEnvironmentTests(unittest.TestCase):
     def test_gate_failure_preserves_status_even_if_cleanup_fails(self):
         gate = "sh::t::real_docker_worker_lifecycle"
         self.assertEqual(self.run_gate(gate, cleanup_failure=True),
-                         (7, ["preflight", gate, "cleanup"]))
+                         (7, ["preflight", "nodebuild", gate, "cleanup"]))
 
     def test_cleanup_failure_cannot_report_success(self):
         status, stages = self.run_gate(cleanup_failure=True)

@@ -342,6 +342,81 @@ def apply(binary, root, env, port, new, automatic):
     return record
 
 
+def pending_marker(old, record, starts):
+    return {"format": 1, "from": old["v"], "recovery": record["recovery"],
+            "starts": starts, "executable_sha256": record["executable_sha256"]}
+
+
+def reject_inherited_backup(candidate, fixture, env, port, record, untouched):
+    # A plain file copy loses the protected Windows DACL. On POSIX, model
+    # the corresponding mistake with a group-readable recovery directory.
+    data = fixture / "data"
+    backup = data / record["recovery"]
+    if os.name != "nt":
+        backup.chmod(0o750)
+    rejected = subprocess.run([candidate, "--data", data, "--port", str(port), "--quiet"],
+                              cwd=fixture, env=env, stdin=subprocess.DEVNULL,
+                              capture_output=True, timeout=40)
+    require(rejected.returncode != 0 and b"Private Docker worker unavailable" in rejected.stderr
+            and b"update rollback failed: unsafe" in rejected.stderr,
+            "expected rejection of unsafe recovery storage")
+    require(checksum(candidate) == record["executable_sha256"]
+            and (data / "office.db").read_bytes() == untouched
+            and not list(data.glob("update-failed-*"))
+            and not listening(port), "unsafe recovery changed the installation")
+    marker = json.loads((data / "update-pending.json").read_bytes())
+    require(marker["starts"] == 1, "missing first-start reservation")
+    backup.rename(fixture / "rejected-backup")
+
+
+def worker_recovery(binary, root, env, port, old, record):
+    # Keep the original interrupted-start drill independent. Seed a first boot
+    # from its real signed backup with Docker unavailable and an unreadable DB.
+    # Only worker validation *before* opening SQLite can produce this reason.
+    fixture = root / "worker-unavailable"
+    for path in (fixture, fixture / "installed", fixture / "data"):
+        subprocess.run([binary, "--data", path, "init-storage"], env=env, cwd=root,
+                       capture_output=True, timeout=40, stdin=subprocess.DEVNULL, check=True)
+    candidate = fixture / "installed" / binary.name
+    shutil.copy(binary, candidate)
+    data = fixture / "data"
+    backup = root / "data" / record["recovery"]
+    shutil.copytree(backup, data / backup.name)
+    shutil.copy(backup / "installed-release.json", data / "installed-release.json")
+    untouched = b"sentinel: incompatible SQLite data"
+    (data / "office.db").write_bytes(untouched)
+    pending = data / "update-pending.json"
+    first = json.dumps(pending_marker(old, record, 0))
+    pending.write_text(first, encoding="ascii")
+    if os.name != "nt":
+        (data / "office.db").chmod(0o600)
+        pending.chmod(0o600)
+    # Prevent even the restored service from looking up operator credentials.
+    isolated_env = {**env, "APOLLO_OFFICE_PRIVATE_INSTALLATION": os.urandom(16).hex(),
+                    "APOLLO_OFFICE_WORKER_IMAGE_ID": "sha256:" + "a" * 64,
+                    "APOLLO_OFFICE_ACTIONS_POLL": "0"}
+    reject_inherited_backup(candidate, fixture, isolated_env, port, record, untouched)
+    # Re-seed a first boot from a real protected export. The recovery CLI
+    # exports the previous release, so restore the candidate proof as well.
+    protected = data / backup.name
+    invoke(binary, root, env, "recover-update", "--backup", backup, "--destination", protected)
+    shutil.copy(backup / "next-release.json", protected / "next-release.json")
+    pending.write_text(first, encoding="ascii")
+    with service(candidate, fixture, isolated_env, port) as log:
+        wait_until(lambda: b"rolled back in place" in log.read_bytes(), "unavailable worker rollback")
+        trace = log.read_bytes()
+        require(b"Private Docker worker unavailable" in trace and b"confirmed healthy" not in trace,
+                "candidate did not reject the unavailable engine before database access")
+        require(checksum(candidate) == old["files"][ASSET], "worker failure did not restore executable")
+    require(not listening(port) and not (data / "update-pending.json").exists(), "unexpected service state")
+    failed, = data.glob("update-failed-*")
+    require((failed / "office.db").read_bytes() == untouched, "failed database was changed")
+    with closing(sqlite3.connect(data / "office.db")) as db:
+        check_queue(db)
+        require(db.execute("select v from kv where k='acceptance_sentinel'").fetchone() == ("17",),
+                "worker failure did not restore the queue")
+
+
 def recovery(binary, root, env, port, old, record):
     data = root / "data"
     snapshot = data / record["recovery"]
@@ -351,8 +426,7 @@ def recovery(binary, root, env, port, old, record):
     # Seed only the interrupted-start condition, after a real update/backup.
     with closing(sqlite3.connect(data / "office.db")) as db, db:
         db.execute("update kv set v='42' where k='acceptance_sentinel'")
-    pending = {"format": 1, "from": old["v"], "recovery": record["recovery"],
-               "starts": 1, "executable_sha256": record["executable_sha256"]}
+    pending = pending_marker(old, record, 1)
     (data / "update-pending.json").write_text(json.dumps(pending), encoding="ascii")
     receipt = snapshot / "installed-release.json"
     saved = receipt.read_bytes()
@@ -430,6 +504,9 @@ def main():
         record = apply(binary, root, env, port, candidate, args.automatic)
         mode = "automatic watcher" if args.automatic else "manual pause and tampered stage denial"
         print(ASSET, mode, "backup, queue, receipt, relaunch and confirmation passed", flush=True)
+        if not args.automatic:
+            worker_recovery(binary, root, env, port, previous, record)
+            print(ASSET, "seeded first boot with unavailable Docker rolled back before SQLite access", flush=True)
         recovery(binary, root, env, port, previous, record)
         print(ASSET, "seeded unconfirmed start, signed restore, failed-state retention and retry denial passed", flush=True)
 

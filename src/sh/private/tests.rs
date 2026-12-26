@@ -40,6 +40,63 @@ fn claimed(a: &Ax, grant: &Grant) -> Job {
 }
 
 #[test]
+fn docker_info_requires_native_capacity_and_unambiguous_kernel_controls() {
+    let gib: i64 = 1024 * 1024 * 1024;
+    let mut valid = json!([
+        "linux",
+        "x86_64",
+        1,
+        7 * gib,
+        "2",
+        ["name=seccomp,profile=builtin", "name=cgroupns"],
+        "6.18.58.1-microsoft-standard-WSL2",
+        "29.10.2"
+    ]);
+    for (name, expected) in [
+        ("amd64", "amd64"),
+        ("x86_64", "amd64"),
+        ("arm64", "arm64"),
+        ("aarch64", "arm64"),
+    ] {
+        valid[1] = json!(name);
+        let info = engine::host_info(&valid.to_string()).unwrap();
+        assert_eq!(info.architecture, expected);
+        assert_eq!((info.cpus, info.memory), (1, 7 * gib));
+    }
+    for (position, wrong) in [
+        (0, json!("windows")),
+        (1, json!("i386")),
+        (2, json!("1")),
+        (2, json!(0)),
+        (2, json!(4097)),
+        (3, json!(7 * gib - 1)),
+        (3, json!(true)),
+        (4, json!(2)),
+        (4, json!("1")),
+        (5, json!([])),
+        (5, json!(["name=seccomp,profile=unconfined"])),
+        (
+            5,
+            json!([
+                "name=seccomp,profile=builtin",
+                "name=seccomp,profile=unconfined"
+            ]),
+        ),
+        (6, json!("")),
+        (6, json!("kernel")),
+        (6, json!("6.12.0\ninjected")),
+        (7, json!("1".repeat(129))),
+        (7, Value::Null),
+    ] {
+        let mut bad = valid.clone();
+        bad[position] = wrong;
+        assert!(engine::host_info(&bad.to_string()).is_err(), "{bad}");
+    }
+    valid.as_array_mut().unwrap().push(json!("extra"));
+    assert!(engine::host_info(&valid.to_string()).is_err());
+}
+
+#[test]
 fn pin_requires_exact_content_id() {
     let pin = format!("sha256:{}", "d".repeat(64));
     assert!(Image::parse(pin.clone()).is_ok());
@@ -190,6 +247,19 @@ async fn execute(a: &Ax, j: &Job, script: &str) -> String {
 }
 
 async fn inspect_mutations(plan: &Plan) -> String {
+    let mut image = engine::object("image", &plan.image.0).await.unwrap();
+    let report = verify_image(&plan.image).await.unwrap();
+    let arch = report["architecture"].as_str().unwrap();
+    assert_eq!(report["image_id"], plan.image.0);
+    inspect::image(&image, &plan.image, arch).unwrap();
+    let other = if arch == "amd64" { "arm64" } else { "amd64" };
+    assert!(inspect::image(&image, &plan.image, other).is_err());
+    image["Config"]["Labels"]
+        .as_object_mut()
+        .unwrap()
+        .remove("io.apollo-office.worker-tools")
+        .unwrap();
+    assert!(inspect::image(&image, &plan.image, arch).is_err());
     let id = engine::lookup(plan).await.unwrap().unwrap();
     let data = engine::object("container", &id).await.unwrap();
     assert_eq!(
@@ -199,6 +269,10 @@ async fn inspect_mutations(plan: &Plan) -> String {
     for (field, wrong) in [
         ("/Id", json!("a".repeat(64))),
         ("/Config/Image", json!("latest")),
+        (
+            "/Config/Labels/io.apollo-office.worker-tools",
+            json!("stale"),
+        ),
         ("/Config/User", json!("0")),
         ("/HostConfig/Privileged", json!(true)),
         ("/HostConfig/CapAdd", json!(["SYS_ADMIN"])),
@@ -352,6 +426,46 @@ chmod 700 executable
     );
 }
 
+async fn project_versions(a: &Ax, j: &Job) {
+    let script = r#"set -eu
+cd "$HOME/work"
+mkdir project-versions
+cd project-versions
+check_versions() {
+_PREFLIGHT_
+}
+accept() { check_versions && touch setup; }
+reject() {
+    if accept >log 2>&1; then exit 1; fi
+    test ! -e setup
+    grep -q '^Private worker requires compatible' log
+}
+printf '{"engines":{"node":">=24 <25"},"packageManager":"pnpm@12.31.0"}\n' > package.json
+printf 'v24\n' > .nvmrc
+printf 'raise Exception("project import")\n' > json.py
+mkdir -p node_modules/semver
+printf 'process.exit(1)\n' > node_modules/semver/index.js
+check_versions
+printf '20.19.0\n' > .node-version
+reject
+rm .node-version
+ln -s .nvmrc .node-version
+reject
+rm .node-version
+printf '{"packageManager":"pnpm@12.30.1"}\n' > package.json
+reject
+printf '{"engines":{"node":">=25","node":"24"}}\n' > package.json
+reject
+printf '{"devEngines":{"runtime":{"name":"node","version":"^23"}}}\n' > package.json
+reject
+printf '{"engines":{"pnpm":"12.31.0","node":"^24.21.1"}}\n' > package.json
+accept
+test -f setup
+echo verified"#
+        .replace("_PREFLIGHT_", &toolchain_preflight());
+    assert_eq!(execute(a, j, &script).await, "verified");
+}
+
 async fn exercise(a: Ax, h: Ho, first: Job, second: Job) {
     let output=execute(&a,&first,r#"set -e
 test "$(id -u)" = 65532
@@ -373,13 +487,18 @@ mkdir -p "$HOME/npm-downloads/_npx"
 dd if=/dev/zero of="$HOME/npm-downloads/_npx/payload" bs=1024 count=512 2>/dev/null
 test "$(node --version)" = v24.24.0
 test "$(npm --version)" = 12.2.3
-test "$(pnpm --version)" = 12.30.1
+test "$(pnpm --version)" = 12.31.0
+test "$APOLLO_OFFICE_FNM" = 0
+test -z "$FNM_MULTISHELL_PATH"
+test "$pnpm_config_pm_on_fail" = error
+test "$pnpm_config_offline" = true
 echo 'fn main(){}' > main.rs
 rustc main.rs && ./main || exit 1
 printf '#include <xdo.h>\nint main(){xdo_t *x=xdo_new(0);if(!x)return 1;xdo_free(x);return 0;}\n'| cc -x c - -o "$TMPDIR/gui" -lxdo
 xvfb-run -a "$TMPDIR/gui"
 echo isolated"#).await;
     assert_eq!(output, "isolated");
+    project_versions(&a, &first).await;
     file_operations(&a, &first).await;
     assert_eq!(
         execute(

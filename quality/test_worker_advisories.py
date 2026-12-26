@@ -13,6 +13,7 @@ from urllib.error import HTTPError, URLError
 from zipfile import ZipFile
 
 import worker_advisories as advisories
+from test_worker_rust_binaries import evidence as rust_evidence, trivy_tools
 
 
 CVE = "CVE-2026-1234"
@@ -54,6 +55,47 @@ class WorkerAdvisories(unittest.TestCase):
         if retry is not None:
             headers["Retry-After"] = retry
         return HTTPError(url, status, "unavailable", headers, BytesIO(b"untrusted response"))
+
+    def test_online_request_never_uses_an_existing_cve_even_if_well_formed(self):
+        stored = self.root / (CVE + ".json")
+        previous = self.reply().read().replace(b"8.7", b"2.3")
+        stored.write_bytes(previous)
+        with patch("worker_advisories.open_advisory") as request:
+            with self.assertRaisesRegex(ValueError, "existing CVE"):
+                advisories.read_cve(self.root, CVE, False)
+            self.assertEqual(advisories.read_cve(self.root, CVE, True)["max_base_score"], 2.3)
+            request.assert_not_called()
+        self.assertEqual(stored.read_bytes(), previous)
+
+    def test_fresh_advisory_capture_binds_live_scan_before_and_after_download(self):
+        result = self.root / "result.json"
+        result.write_bytes(b"{}")
+        records, output = self.root / "cves", self.root / "new.json"
+        args = ("worker", self.root, self.archive, records, output)
+        with (patch("worker_advisories.replay") as replay,
+              patch("worker_advisories.download_archive") as download,
+              patch("worker_advisories.review") as review):
+            replay.side_effect = ValueError("stale")
+            with self.assertRaisesRegex(ValueError, "stale"):
+                advisories.review_live(*args)
+            replay.assert_called_once_with(self.root, "worker", live=True)
+            download.assert_not_called()
+            replay.side_effect = None
+            records.mkdir()
+            with self.assertRaisesRegex(ValueError, "new"):
+                advisories.review_live(*args)
+            download.assert_not_called()
+            records.rmdir()
+            download.side_effect = lambda _: result.write_bytes(b'{"changed":true}')
+            with self.assertRaisesRegex(ValueError, "scan changed"):
+                advisories.review_live(*args)
+            review.assert_not_called()
+            download.side_effect = None
+            download.return_value = "2026-12-26T12:00:00+00:00"
+            advisories.review_live(*args)
+            review.assert_called_once_with(*args[1:], offline=False,
+                                           modified=download.return_value, expected_id="worker")
+            self.assertEqual(replay.call_args, call(self.root, "worker", live=True))
 
     def test_gateway_outage_retries_only_the_same_read(self):
         failed = [self.failure(503), self.failure(502, retry="3")]
@@ -144,14 +186,15 @@ class WorkerAdvisories(unittest.TestCase):
 
     def test_complete_review_is_required_after_temporary_outage(self):
         image = {"Metadata": {"ImageID": "config"}, "Results": [
-            {"Type": "wolfi", "Packages": self.packages}]}
+            {"Type": "wolfi", "Packages": self.packages}, *trivy_tools()]}
         source = {"image_id": "worker", "config": "config", "architecture": "amd64"}
         hashes = {}
-        for name, value in (("image.json", image), ("source.json", source), ("xdo.json", {})):
+        for name, value in (("image.json", image), ("source.json", source), ("xdo.json", {}),
+                            ("rust.json", rust_evidence())):
             advisories.write_json(self.root / name, value)
             hashes[name] = advisories.sha256(self.root / name)
         advisories.write_json(self.root / "result.json", {
-            "image_id": "worker", "wolfi": 1, "sha256": hashes})
+            "image_id": "worker", "wolfi": 1, "sha256": hashes, "rust": {"fnm": 4, "pnpm": 10}})
         with ZipFile(self.archive, "w") as archive:
             archive.writestr("a.json", json.dumps({
                 "id": "a", "affected": [affected()], "aliases": [CVE]}))
@@ -172,6 +215,59 @@ class WorkerAdvisories(unittest.TestCase):
         self.assertEqual(result["cves"][CVE]["packages"], ["expat"])
         self.assertEqual(result["cves"][CVE]["record_sha256"],
                          advisories.sha256(records / (CVE + ".json")))
+        self.assertTrue(result["rust_verified"])
+        self.assertEqual(result["capture"], "local_archive")
+        output.unlink()
+        stored = records / (CVE + ".json")
+        previous = stored.read_bytes()
+        read = advisories.read_cve
+
+        def mutate_after_read(*input_args):
+            fact = read(*input_args)
+            stored.write_bytes(previous.replace(b"8.7", b"2.3"))
+            return fact
+
+        with patch("worker_advisories.read_cve", side_effect=mutate_after_read), \
+                self.assertRaisesRegex(ValueError, "CVE changed"):
+            advisories.review(*args, offline=True, expected_id="worker")
+        self.assertFalse(output.exists())
+        stored.write_bytes(previous)
+        rust = self.root / "rust.json"
+        report = json.loads(rust.read_bytes())
+        report["image_id"] = "other"
+        rust.write_text(json.dumps(report), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "evidence changed"):
+            advisories.review(*args, offline=True, expected_id="worker")
+        manifest = self.root / "result.json"
+        scan = json.loads(manifest.read_bytes())
+        scan["sha256"]["rust.json"] = advisories.sha256(rust)
+        manifest.write_text(json.dumps(scan), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "identity"):
+            advisories.review(*args, offline=True, expected_id="worker")
+        report["image_id"] = "worker"
+        rust.write_text(json.dumps(report), encoding="utf-8")
+        scan["rust"]["pnpm"] = 9
+        scan["sha256"]["rust.json"] = advisories.sha256(rust)
+        manifest.write_text(json.dumps(scan), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "count"):
+            advisories.review(*args, offline=True, expected_id="worker")
+        del scan["rust"], scan["sha256"]["rust.json"]
+        manifest.write_text(json.dumps(scan), encoding="utf-8")
+        rust.unlink()
+        with self.assertRaisesRegex(ValueError, "Rust"):
+            advisories.review(*args, offline=False, expected_id="worker")
+        with self.assertRaisesRegex(ValueError, "Rust"):
+            advisories.review(*args, offline=True)
+        self.assertFalse(output.exists())
+        image["Results"] = image["Results"][:1]
+        source_image = self.root / "image.json"
+        source_image.write_text(json.dumps(image), encoding="utf-8")
+        scan["sha256"]["image.json"] = advisories.sha256(source_image)
+        manifest.write_text(json.dumps(scan), encoding="utf-8")
+        advisories.review(*args, offline=True)
+        result = json.loads(output.read_bytes())
+        self.assertFalse(result["rust_verified"])
+        self.assertEqual(result["capture"], "offline")
 
     def test_require_complete_fresh_download(self):
         now = datetime.now(timezone.utc)

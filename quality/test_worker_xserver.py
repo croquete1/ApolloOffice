@@ -3,7 +3,9 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -44,11 +46,24 @@ class XServerArchive(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             curl = root / "curl"
-            curl.write_text(CURL)
+            shell = "sh"
+            env = {"REPLIES": json.dumps(replies)}
+            if os.name == "nt":
+                # Git for Windows is also the shell used by the desktop service.
+                git = Path(shutil.which("git.exe")).resolve(strict=True)
+                shell = str((git.parent.parent / "usr/bin/sh.exe").resolve(strict=True))
+                env.update({"SystemRoot": os.environ["SystemRoot"], "PYTHON": sys.executable,
+                            "MSYS2_ARG_CONV_EXCL": "*"})
+                (root / "fixture.py").write_text(CURL, encoding="utf-8")
+                curl.write_text('#!/bin/sh\nexec "$PYTHON" -I -S fixture.py "$@"\n', newline="\n")
+                # Resolve only the test double and Git's bundled command-line tools.
+                script = 'export PATH="$PWD:/usr/bin"\n' + script
+            else:
+                curl.write_text(CURL, newline="\n")
+                env["PATH"] = directory + os.pathsep + os.defpath
             curl.chmod(0o700)
             result = subprocess.run(
-                ["sh", "-c", script], cwd=root, timeout=10,
-                env={"PATH": directory + os.pathsep + os.defpath, "REPLIES": json.dumps(replies)},
+                [shell, "-c", script], cwd=root, timeout=10, env=env,
                 text=True, capture_output=True, check=False,
             )
             calls = [json.loads(row) for row in (root / "requests").read_text().splitlines()]

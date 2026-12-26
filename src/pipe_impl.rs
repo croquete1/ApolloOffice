@@ -1566,13 +1566,17 @@ async fn prep(a: &Ax, j: &mut Job) -> R<()> {
         check_review_checkout(j,&actual)?;
         next["old"]=json!(actual);
     }
-    let selection = x(a, j, &format!("bash -c {} 2>&1", q(NODE_VERSION_SELECTION)), 360).await;
-    if selection.c != 0 {
-        a.say("repro", &format!("[{}] optional Node selection failed; setup will continue: {}", j.h(), crate::hunt_health::safe_tail(&selection.all())), Some(j.id));
-    }
+    let mut preflight = if a.coordinator.is_some() {
+        crate::sh::private::toolchain_preflight()
+    } else {
+        let selection = x(a, j, &format!("bash -c {} 2>&1", q(NODE_VERSION_SELECTION)), 360).await;
+        if selection.c != 0 {
+            a.say("repro", &format!("[{}] optional Node selection failed; setup will continue: {}", j.h(), crate::hunt_health::safe_tail(&selection.all())), Some(j.id));
+        }
+        format!("bash -c {}", q(ENV_PREFLIGHT))
+    };
     // With no setup command there is no intervening write. Read HEAD in
     // the same worker session, only after preflight has succeeded.
-    let mut preflight = format!("bash -c {}", q(ENV_PREFLIGHT));
     if su.is_empty() {
         preflight.push_str(" >&2 && git rev-parse --verify HEAD");
     }

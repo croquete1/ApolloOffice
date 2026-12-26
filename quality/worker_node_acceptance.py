@@ -4,6 +4,9 @@ from pathlib import Path
 import re
 import shlex
 import subprocess
+import tempfile
+
+from worker_evidence import decode, require
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -351,6 +354,81 @@ print("CVE-2026-82049: symlink escape blocked; regular hard link preserved")
     print(result.stdout.strip(), flush=True)
 
 
+def verify_worker_cli(image_id):
+    binary = ROOT / "target/release" / ("apollo-office.exe" if os.name == "nt" else "apollo-office")
+    keys = ("SYSTEMROOT", "WINDIR", "PATH", "USERPROFILE", "HOME", "DOCKER_HOST",
+            "TMP", "TEMP", "TMPDIR", "PROGRAMDATA", "PROGRAMFILES", "APPDATA", "LOCALAPPDATA")
+    env = {key: os.environ[key] for key in keys if key in os.environ}
+    env["APOLLO_OFFICE_WORKER_IMAGE_ID"] = image_id
+    with tempfile.TemporaryDirectory() as work:
+        data = Path(work) / "unused"
+        result = subprocess.run([binary, "--data", data, "verify-worker"], cwd=work, env=env,
+                                capture_output=True, timeout=90, check=True)
+        require(not data.exists() and not result.stderr, "unexpected worker inspection side effect")
+    report = decode(result.stdout)
+    require(report["image_id"] == image_id and report["worker_tools"] == "2026.12.26.2"
+            and report["architecture"] == docker_inspect("image", "inspect", "-f", "{{.Architecture}}", image_id)
+            and report["linux_kernel"] == docker_inspect("info", "--format", "{{.KernelVersion}}")
+            and report["docker_server"] == docker_inspect("info", "--format", "{{.ServerVersion}}")
+            and report["cgroup_version"] == 2 and report["seccomp"] == "builtin"
+            and type(report["cpus"]) is int and report["cpus"] > 0
+            and type(report["memory_bytes"]) is int and report["memory_bytes"] >= 7 * 1024**3,
+            "inconsistent Docker worker preflight")
+
+
+def private_project_checks():
+    # Exercise the actual embedded script separately from optional legacy fnm.
+    script = (ROOT / "src/sh/private/toolchain.py").read_text(encoding="utf-8")
+    return r"""set -eu
+check_versions() {
+    /usr/bin/python3 -I -S -c SCRIPT
+}
+reject() {
+    if check_versions >out 2>&1; then exit 1; fi
+    grep -q '^Private worker requires compatible' out
+}
+mkdir private-project
+cd private-project
+check_versions
+printf 'v24.24.0\n' >.node-version
+printf '24\n' >.nvmrc
+printf '{"engines":{"node":">=24 <25","npm":"12","pnpm":"12.31.0","yarn":"1"}}\n' >package.json
+check_versions
+ln package.json alias
+reject
+rm alias
+mv package.json manifest
+ln -s manifest package.json
+reject
+rm package.json
+mkfifo package.json
+reject
+rm package.json
+mkdir package.json
+reject
+rmdir package.json
+mv manifest package.json
+truncate -s 1025 .nvmrc
+reject
+printf '24\n' >.nvmrc
+printf '\377\n' >.node-version
+reject
+rm .node-version
+printf '{"engines":{"node":">=25"}}\n' >package.json
+reject
+printf '{"engines":{"npm":"<12"}}\n' >package.json
+reject
+printf '{"devEngines":{"packageManager":{"name":"pnpm","version":"^11"}}}\n' >package.json
+reject
+printf '{}%*s' 1048574 '' >package.json
+check_versions
+printf ' ' >>package.json
+reject
+printf '{"packageManager":"pnpm@12.31.0"}\n' >package.json
+check_versions
+""".replace("SCRIPT", shlex.quote(script))
+
+
 def run_acceptance():
     name = os.environ.get("APOLLO_OFFICE_CONTAINER", "")
     if os.environ.get("APOLLO_OFFICE_REAL_DOCKER") != "1" or not re.fullmatch(r"apollo-ci-[0-9]+-[0-9]+", name):
@@ -374,6 +452,7 @@ def run_acceptance():
             'python3 -m pytest --version\n')
     print(f"CI Docker worker image size_bytes={worker_image_size(name)}", flush=True)
     image_id = worker_image_id(name)
+    verify_worker_cli(image_id)
     mount_posthook_acceptance(name, image_id)
     python_security_acceptance(image_id)
     root = execute("set -eu; mktemp -d /work/apollo-f01-node.XXXXXXXX\n").strip()
@@ -381,6 +460,7 @@ def run_acceptance():
         raise RuntimeError("Unexpected fixture directory")
     fixture = shlex.quote(root)
     try:
+        execute(f"cd {fixture} || exit 1\n" + private_project_checks())
         execute(f"set -eu\ncd {fixture}\nmkdir versioned invalid default\nprintf '20.19.0\\n' > versioned/.node-version\nprintf 'invalid version!\\n' > invalid/.node-version\n")
         # The real lifecycle step has already installed Node 20. Do not install
         # another version or mutate fnm's shared default in this acceptance test.

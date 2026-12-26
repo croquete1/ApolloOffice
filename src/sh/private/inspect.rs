@@ -4,11 +4,12 @@ use serde_json::{json, Value};
 
 pub(super) const PATH: &str =
     "PATH=/usr/local/cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+const TOOLS: &str = "io.apollo-office.worker-tools";
+pub(super) const REVISION: &str = "2026.12.26.2";
 const ENV: &[&str] = &[
     PATH,
     "SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt",
     "RUSTUP_HOME=/usr/local/rustup",
-    "APOLLO_OFFICE_FNM=1",
     "CARGO_TERM_COLOR=never",
     "CARGO_INCREMENTAL=0",
     "PIP_BREAK_SYSTEM_PACKAGES=1",
@@ -42,20 +43,26 @@ fn require(ok: bool) -> Result<(), String> {
     }
 }
 
-pub(super) fn image(v: &Value, pin: &Image) -> Result<(), String> {
+pub(super) fn image(v: &Value, pin: &Image, arch: &str) -> Result<(), String> {
     let c = &v["Config"];
     require(
         v["Id"] == pin.0
             && v["Os"] == "linux"
-            && matches!(v["Architecture"].as_str(), Some("amd64" | "arm64"))
+            && matches!(arch, "amd64" | "arm64")
+            && v["Architecture"] == arch
             && empty(&c["Entrypoint"])
             && empty(&c["Volumes"])
             && empty(&c["OnBuild"])
             && empty(&c["ExposedPorts"])
             && c["Labels"].get(SCOPE).is_none()
+            && c["Labels"][TOOLS] == REVISION
             && exact_env(
                 &c["Env"],
-                &["CARGO_HOME=/usr/local/cargo", "FNM_DIR=/opt/apollo-fnm"],
+                &[
+                    "CARGO_HOME=/usr/local/cargo",
+                    "FNM_DIR=/opt/apollo-fnm",
+                    "APOLLO_OFFICE_FNM=1",
+                ],
             ),
     )
 }
@@ -189,6 +196,7 @@ pub(super) fn container(v: &Value, plan: &Plan, id: &str) -> Result<State, Strin
             && v["Image"] == plan.image.0
             && c["Image"] == plan.image.0
             && c["Labels"][SCOPE] == plan.scope
+            && c["Labels"][TOOLS] == REVISION
             && c["User"] == USER
             && c["WorkingDir"] == HOME
             && empty(&c["Volumes"])

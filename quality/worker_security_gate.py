@@ -1,7 +1,7 @@
 """Verify the complete saved worker plus its isolated Debian XDo payload.
 
 Requires a local Linux Docker daemon and a new directory for the evidence.
-The candidate itself is never started. Only the pinned scanner may fetch a DB.
+The candidate itself is never started. Pinned scanners update their advisory data.
 """
 import argparse
 from collections import Counter
@@ -18,6 +18,9 @@ import subprocess
 import tarfile
 import tempfile
 import uuid
+
+from worker_evidence import decode, read_evidence, require
+from worker_rust_binaries import inspect_rust_tools, verified_counts, verify_trivy
 
 
 TRIVY = "aquasec/trivy@sha256:6c905f47039ccead7e05e9c452b9a880e02d5a410d7eb6b70fa71fd9f7f54a36"
@@ -37,29 +40,13 @@ REQUIRED_NODE = frozenset({
 })
 XDO = {"libxdo-dev", "libxdo3"}
 SEVERITIES = {"CRITICAL", "HIGH", "MEDIUM", "LOW"}
+REPORTS = ("source.json", "inventory.json", "image.json", "xdo.json", "rust.json")
+REPORT_LIMIT = 128 * 1024 * 1024
 SCAN = [
     "--offline-scan", "--skip-db-update", "--skip-java-db-update", "--scanners", "vuln",
     "--list-all-pkgs", "--ignorefile", "/dev/null", "--no-progress", "--format", "json",
     "--parallel", "3", "--timeout", "25m",
 ]
-
-
-def require(condition, reason):
-    if not condition:
-        raise ValueError(reason)
-
-
-def no_duplicates(pairs):
-    result = {}
-    for key, value in pairs:
-        require(key not in result, "duplicate JSON property")
-        result[key] = value
-    return result
-
-
-def decode(raw):
-    return json.loads(raw, object_pairs_hook=no_duplicates,
-                      parse_constant=lambda value: require(False, "invalid JSON constant"))
 
 
 def docker(*args, timeout=180):
@@ -221,6 +208,49 @@ def verify_reports(native, xdo, config, layers, apk, architecture):
             "passed": counts["CRITICAL"] == counts["HIGH"] == 0}
 
 
+def replay_snapshot(files, image_id, *, live):
+    """Recompute the original result using the independent APK and layer observations."""
+    require(set(files) == {*REPORTS, "result.json"} and sum(map(len, files.values())) <= REPORT_LIMIT,
+            "incomplete or oversized scan")
+    source, inventory, image, xdo, rust = (decode(files[name]) for name in REPORTS)
+    observed = datetime.fromisoformat(rust["checked_at"].replace("Z", "+00:00"))
+    require(DIGEST.fullmatch(image_id) and source["image_id"] == image_id
+            and DIGEST.fullmatch(source["config"]) and source["scanner"] == TRIVY
+            and source["version"].splitlines()[0] == f"Version: {TRIVY_VERSION}"
+            and re.fullmatch(r"[a-f0-9]{64}", source["archive_sha256"]),
+            "unverified scan identity")
+    verify_db(source["database"], observed)
+    if live:
+        verify_db(source["database"], datetime.now(timezone.utc))
+    layers = inventory["layers"]
+    installed = inventory["installed"].encode("utf-8")
+    require(isinstance(layers, list) and layers and all(DIGEST.fullmatch(item) for item in layers)
+            and hashlib.sha256(installed).hexdigest() == source["apk_sha256"],
+            "invalid installed inventory")
+    calculated = verify_reports(image, xdo, source["config"], layers, parse_apk(installed),
+                                source["architecture"])
+    calculated["rust"] = verified_counts(rust, source)
+    verify_trivy(rust, image)
+    calculated["image_id"] = image_id
+    calculated["sha256"] = {name: hashlib.sha256(files[name]).hexdigest() for name in REPORTS}
+    # Compare JSON types too. Python otherwise treats true and 1 as equal.
+    result = decode(files["result.json"])
+    require(json.dumps(calculated, sort_keys=True) == json.dumps(result, sort_keys=True),
+            "recorded result does not match the scan")
+    require(calculated["passed"], "production blocked by HIGH or CRITICAL findings")
+    return calculated
+
+
+def replay(evidence, image_id, *, live):
+    files = {}
+    remaining = REPORT_LIMIT
+    for name in (*REPORTS, "result.json"):
+        data = read_evidence(evidence / name, remaining)
+        files[name] = data
+        remaining -= len(data)
+    return replay_snapshot(files, image_id, live=live)
+
+
 def scanner_container(archive, volume):
     # docker save -o belongs to the invoking user. A root process without
     # DAC_OVERRIDE cannot read a different user's private archive.
@@ -270,8 +300,8 @@ def run(image_id, evidence):
         stack.callback(docker, "container", "rm", "-v", cid)
         installed = temp / "installed"
         docker("cp", cid + ":/lib/apk/db/installed", str(installed))
-        require(installed.is_file() and not installed.is_symlink(), "invalid APK database")
-        apk = parse_apk(installed.read_bytes())
+        installed_bytes = read_evidence(installed, REPORT_LIMIT)
+        apk = parse_apk(installed_bytes)
         archive = temp / "worker.tar"
         docker("image", "save", "-o", str(archive), image_id, timeout=1800)
         container = scanner_container(archive, volume)
@@ -287,10 +317,13 @@ def run(image_id, evidence):
 
         initial_db = database()
         version = docker(*isolated, TRIVY, "--version").decode().strip()
+        write_json(evidence / "inventory.json", {
+            "layers": inspect["RootFS"]["Layers"], "installed": installed_bytes.decode("utf-8"),
+        })
         write_json(evidence / "source.json", {
             "scanner": TRIVY, "version": version, "database": initial_db,
             "image_id": image_id, "config": config, "architecture": inspect["Architecture"],
-            "archive_sha256": sha256(archive), "apk_sha256": sha256(installed),
+            "archive_sha256": sha256(archive), "apk_sha256": hashlib.sha256(installed_bytes).hexdigest(),
         })
         # Avoid a second archive on disk in CI. On Docker Desktop a sequential
         # copy avoids repeated random reads across the Windows/Linux mount.
@@ -301,19 +334,27 @@ def run(image_id, evidence):
                        "scan", *SCAN]
         native = docker(*isolated, "--mount", f"type=bind,source={archive},target=/input,readonly",
                         *scanner, timeout=1800)
-        (evidence / "image.json").write_bytes(native)
+        with (evidence / "image.json").open("xb") as report:
+            require(report.write(native) == len(native), "short image report")
         xdo = docker(*isolated, "--mount", f"type=volume,source={xdo_volume},target=/xdo,readonly",
                      TRIVY, "rootfs", *SCAN, "/xdo", timeout=1800)
-        (evidence / "xdo.json").write_bytes(xdo)
+        with (evidence / "xdo.json").open("xb") as report:
+            require(report.write(xdo) == len(xdo), "short XDo report")
         require(database() == initial_db, "database changed during scan")
-        result = verify_reports(decode(native), decode(xdo), config, inspect["RootFS"]["Layers"],
+        image = decode(native)
+        result = verify_reports(image, decode(xdo), config, inspect["RootFS"]["Layers"],
                                 apk, inspect["Architecture"])
+        rust = inspect_rust_tools(docker, cid, temp, inspect["Architecture"])
+        rust["image_id"] = image_id
+        rust["config"] = config
+        write_json(evidence / "rust.json", rust)
+        result["rust"] = verified_counts(rust, decode(read_evidence(evidence / "source.json", REPORT_LIMIT)))
+        verify_trivy(rust, image)
         result["image_id"] = image_id
-        result["sha256"] = {name: sha256(evidence / name)
-                            for name in ("source.json", "image.json", "xdo.json")}
+        result["sha256"] = {name: sha256(evidence / name) for name in REPORTS}
     write_json(evidence / "result.json", result)
     print(json.dumps(result, sort_keys=True))
-    require(result["passed"], "production blocked by HIGH or CRITICAL findings")
+    replay(evidence, image_id, live=True)
 
 
 def ci_target():
@@ -329,10 +370,17 @@ def ci_target():
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--replay", action="store_true",
+                        help="check the captured scan at its original time, without contacting Docker")
     parser.add_argument("image_id", nargs="?")
     parser.add_argument("evidence", nargs="?", type=Path)
     options = parser.parse_args()
-    if options.image_id is None:
+    if options.replay:
+        if options.image_id is None or options.evidence is None:
+            parser.error("replay requires an expected image ID and the captured directory")
+        result = replay(options.evidence, options.image_id, live=False)
+        print(json.dumps({"historical_scan": result}, sort_keys=True))
+    elif options.image_id is None:
         run(*ci_target())
     elif options.evidence is None:
         parser.error("provide both an immutable image ID and a new evidence directory")

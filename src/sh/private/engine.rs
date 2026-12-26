@@ -89,37 +89,75 @@ pub(super) async fn object(kind: &str, key: &str) -> Result<Value, String> {
     crate::codex_usage::unique_json(&raw).map_err(|_| REFUSED.into())
 }
 
-pub(super) async fn capacity(h: &Ho) -> Result<i64, String> {
-    if !h.ssh.is_empty() || !h.dk || !h.on {
-        return Err(REFUSED.into());
-    }
-    let raw = docker(&[
-        "info",
-        "--format",
-        "{{.OSType}} {{.NCPU}} {{.MemTotal}} {{.CgroupVersion}} {{json .SecurityOptions}}",
-    ])
-    .await?;
-    let fields = raw.splitn(5, ' ').collect::<Vec<_>>();
-    let ["linux", cpus, mem, "2", options] = fields.as_slice() else {
-        return Err(REFUSED.into());
+pub(super) struct Engine {
+    pub(super) cpus: i64,
+    pub(super) memory: i64,
+    pub(super) architecture: &'static str,
+    pub(super) kernel: String,
+    pub(super) version: String,
+}
+
+fn version_label(value: &str) -> bool {
+    value.len() <= 128
+        && value.starts_with(|c: char| c.is_ascii_digit())
+        && value
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b".-+_".contains(&c))
+}
+
+pub(super) fn host_info(raw: &str) -> Result<Engine, String> {
+    let (os, arch, cpus, memory, cgroup, security, kernel, version): (
+        String,
+        String,
+        i64,
+        i64,
+        String,
+        Vec<String>,
+        String,
+        String,
+    ) = serde_json::from_str(raw).map_err(|_| REFUSED)?;
+    let architecture = match arch.as_str() {
+        "x86_64" | "amd64" => "amd64",
+        "aarch64" | "arm64" => "arm64",
+        _ => return Err(REFUSED.into()),
     };
-    let security: Vec<String> = serde_json::from_str(options).map_err(|_| REFUSED)?;
-    if !security.iter().any(|s| s == "name=seccomp,profile=builtin")
-        || mem.parse::<i64>().map_err(|_| REFUSED)? < MEMORY + 3 * 1024 * 1024 * 1024
+    let mut seccomp = security.iter().filter(|s| s.starts_with("name=seccomp"));
+    if os != "linux"
+        || cgroup != "2"
+        || !(1..=4096).contains(&cpus)
+        || memory < MEMORY + 3 * 1024 * 1024 * 1024
+        || !version_label(&kernel)
+        || !version_label(&version)
+        || seccomp.next().map(String::as_str) != Some("name=seccomp,profile=builtin")
+        || seccomp.next().is_some()
     {
         return Err(REFUSED.into());
     }
-    cpus.parse::<i64>()
-        .ok()
-        .filter(|v| (1..=4096).contains(v))
-        .ok_or_else(|| REFUSED.into())
+    Ok(Engine {
+        cpus,
+        memory,
+        architecture,
+        kernel,
+        version,
+    })
 }
 
-pub(super) async fn image(h: &Ho, pin: &Image) -> Result<(), String> {
-    if !h.ssh.is_empty() || !h.dk || !h.on {
+// Do not request the complete daemon info object. It can contain private
+// registry settings, proxy credentials and identifying labels.
+const INFO: &str = concat!(
+    "[{{json .OSType}},{{json .Architecture}},{{json .NCPU}},{{json .MemTotal}},",
+    "{{json .CgroupVersion}},{{json .SecurityOptions}},{{json .KernelVersion}},",
+    "{{json .ServerVersion}}]",
+);
+
+pub(super) async fn verified(pin: &Image) -> Result<Engine, String> {
+    if !super::local_endpoint() {
         return Err(REFUSED.into());
     }
-    inspect::image(&object("image", &pin.0).await?, pin)
+    let engine = host_info(&docker(&["info", "--format", INFO]).await?)?;
+    let image = object("image", &pin.0).await?;
+    inspect::image(&image, pin, engine.architecture)?;
+    Ok(engine)
 }
 
 pub(super) async fn lookup(plan: &Plan) -> Result<Option<String>, String> {
@@ -158,7 +196,6 @@ async fn state(plan: &Plan, id: &str) -> Result<inspect::State, String> {
 }
 
 async fn create(a: &App, h: &Ho, plan: &Plan) -> Result<String, String> {
-    image(h, &plan.image).await?;
     plan.current(a, h)?;
     let name = docker(&[
         "volume",
@@ -234,7 +271,7 @@ pub(super) async fn existing(plan: &Plan) -> Result<Option<String>, String> {
 }
 
 pub(super) async fn prepare(a: &App, h: &Ho, plan: &Plan) -> Result<String, String> {
-    if capacity(h).await? < plan.cpu {
+    if !h.ssh.is_empty() || !h.dk || !h.on || verified(&plan.image).await?.cpus < plan.cpu {
         return Err(UNAVAILABLE.into());
     }
     let id = match lookup(plan).await? {

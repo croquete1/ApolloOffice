@@ -119,6 +119,10 @@ enum C {
     )]
     VerifyRelease(ReleaseArgs),
     #[command(
+        about = "Inspect the pinned private worker and local Docker engine without starting a container"
+    )]
+    VerifyWorker,
+    #[command(
         about = "Register this installed executable against a verified private package while stopped"
     )]
     RegisterRelease(ReleaseArgs),
@@ -302,6 +306,16 @@ async fn start_checked(
     pending: bool,
 ) -> anyhow::Result<(Ax, tokio::net::TcpListener, Option<vpn::Server>)> {
     upd::boot(dd, me, pending)?;
+    let private = std::env::var_os("APOLLO_OFFICE_PRIVATE_INSTALLATION").is_some();
+    let worker = sh::private::Image::configured(private)
+        .map_err(|_| anyhow::anyhow!("invalid private worker image configuration"))?;
+    // A configured but incompatible worker must fail update health before
+    // the candidate can migrate SQLite, load credentials or open a listener.
+    if let (true, Some(image)) = (pending, &worker) {
+        sh::private::verify_image(image)
+            .await
+            .map_err(anyhow::Error::msg)?;
+    }
     let d = open(dd)?;
     upd::hold_recovered_office(dd, &d)?;
     let l = tokio::net::TcpListener::bind(("127.0.0.1", port))
@@ -315,16 +329,12 @@ async fn start_checked(
     // origin checks, maintenance links and local MCP, including on restart.
     let port = l.local_addr()?.port();
     let mut app = App::new(d, dd.to_path_buf(), port, me.to_path_buf());
-    vault::prepare(
-        dd,
-        std::env::var_os("APOLLO_OFFICE_PRIVATE_INSTALLATION").is_some(),
-    )
-    .map_err(|_| anyhow::anyhow!("invalid vault configuration or unsafe service key file"))?;
+    vault::prepare(dd, private)
+        .map_err(|_| anyhow::anyhow!("invalid vault configuration or unsafe service key file"))?;
     app.coordinator = coordination::Coordinator::load().await.map_err(|_| {
         anyhow::anyhow!("private installation or coordination credential unavailable")
     })?;
-    app.private_image = sh::private::Image::configured(app.coordinator.is_some())
-        .map_err(|_| anyhow::anyhow!("invalid private worker image configuration"))?;
+    app.private_image = worker;
     // Local operator policy only. A restored backup cannot open report intake.
     app.inbound_reports = std::env::var("APOLLO_OFFICE_INBOUND_REPORTS").as_deref() == Ok("1");
     app.actions_poll = match std::env::var("APOLLO_OFFICE_ACTIONS_POLL") {
@@ -369,6 +379,16 @@ fn install_after_runtime_shutdown(
 
 async fn run() -> anyhow::Result<Exit> {
     let a = A::parse();
+    if matches!(a.c, Some(C::VerifyWorker)) {
+        let image = sh::private::Image::configured(true)
+            .map_err(anyhow::Error::msg)?
+            .ok_or_else(|| anyhow::anyhow!("APOLLO_OFFICE_WORKER_IMAGE_ID is required"))?;
+        let report = sh::private::verify_image(&image)
+            .await
+            .map_err(anyhow::Error::msg)?;
+        println!("{report}");
+        return Ok(Exit::Done);
+    }
     if let Some(C::Mcp { port, token }) = &a.c {
         mcp::bridge(*port, token.clone()).await;
         return Ok(Exit::Done);
