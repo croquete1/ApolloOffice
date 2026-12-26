@@ -1,5 +1,7 @@
 # Atualizações do fork Apollo Office (CachyOS)
 
+Este documento descreve o canal Linux anterior. Para o perfil privado Windows e Linux x64, seguir a [distribuição assinada de duas plataformas](distribuicao-privada.md). O pacote Linux isolado não satisfaz esse perfil.
+
 O executável personalizado é instalado em `~/.local/bin/apollo-office`, os dados em
 `~/.local/share/apollo-office` e o serviço mantém o nome `apollo-office.service`.
 **Nunca substituir pelo binário de Silvertree2010/ApolloOffice.**

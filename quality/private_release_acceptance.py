@@ -1,0 +1,365 @@
+"""Run a signed upgrade and a crash recovery in a disposable local office.
+
+Supply two previously verified, operator-approved test packages. The release
+key is independent. No account, repository, provider or real office is used.
+"""
+import argparse
+from contextlib import contextmanager, closing
+import ctypes
+import hashlib
+import http.client
+import json
+import os
+from pathlib import Path
+import shutil
+import signal
+import socket
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import time
+
+from operational_json import loads
+from check_release_identity import WINDOWS, LINUX
+from scripts.private_release import digest, validate
+
+ASSET = WINDOWS if sys.platform == "win32" else LINUX
+OTHER = LINUX if ASSET == WINDOWS else WINDOWS
+
+
+def require(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+
+def checksum(path):
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def isolated(root, public, package):
+    home = root / "home"
+    home.mkdir(mode=0o700)
+    env = {"HOME": str(home), "USERPROFILE": str(home), "TEMP": str(root), "TMP": str(root),
+           "APPDATA": str(home), "LOCALAPPDATA": str(home), "GH_CONFIG_DIR": str(home / "gh"),
+           "GIT_CONFIG_NOSYSTEM": "1", "PATH": str(home), "APOLLO_OFFICE_FAST": "1",
+           "APOLLO_OFFICE_UPDATE_PUBKEY": public, "APOLLO_OFFICE_UPDATE_DIR": str(package)}
+    for name in ("SystemRoot", "WINDIR", "ComSpec"):
+        if name in os.environ:
+            env[name] = os.environ[name]
+    for tool in ("GH", "CLAUDE", "CODEX", "OPENCODE", "DOCKER", "GIT", "SSH"):
+        env["APOLLO_OFFICE_" + tool] = str(home / "disabled")
+    return env
+
+
+def invoke(binary, root, env, *args, success=True):
+    proc = subprocess.run([binary, "--data", root / "data", *args], env=env, cwd=root,
+                          capture_output=True, timeout=40, stdin=subprocess.DEVNULL)
+    require((proc.returncode == 0) == success, f"unexpected result for {args[0]} ({proc.returncode})")
+    return proc.stdout
+
+
+def flags(package, version, commit):
+    return ["--directory", package, "--version", version, "--source-commit", commit]
+
+
+def verify_package(tool, root, env, package, version, commit):
+    options = flags(package, version, commit)
+    result = loads(invoke(tool, root, env, "verify-release", *options).decode("utf-8"))
+    validate(result, version, commit)
+    for name in (ASSET, OTHER):
+        require(checksum(package / name) == result["files"][name], "asset checksum mismatch")
+    invoke(tool, root, {**env, "APOLLO_OFFICE_UPDATE_PUBKEY": "0" * 64}, "verify-release", *options, success=False)
+    wrong = "1" * 40 if commit != "1" * 40 else "2" * 40
+    invoke(tool, root, env, "verify-release", *flags(package, version, wrong), success=False)
+    return result
+
+
+def negative_cases(tool, root, env, package, version, commit):
+    location = root / "rejected"
+    shutil.copytree(package, location)
+    options = flags(location, version, commit)
+    extra = location / "extra"
+    extra.write_bytes(b"additional executable")
+    invoke(tool, root, env, "verify-release", *options, success=False)
+    extra.unlink()
+    for name in [ASSET, OTHER, "latest.json", "latest.json.sig"]:
+        path = location / name
+        original = path.read_bytes()
+        path.write_bytes(original[:-1] + bytes([original[-1] ^ 1]))
+        invoke(tool, root, env, "verify-release", *options, success=False)
+        path.write_bytes(original)
+    invoke(tool, root, env, "verify-release", *options)
+    (location / "latest.json").unlink()
+    (location / "latest.json.sig").unlink()
+    invoke(tool, root, env, "release-manifest", *options)
+    for name in [WINDOWS, LINUX]:
+        path = location / name
+        saved = path.read_bytes()
+        wrong = bytearray(saved)
+        machine = int.from_bytes(saved[60:64], "little") + 4 if name == WINDOWS else 18
+        wrong[machine:machine + 2] = (0xaa64 if name == WINDOWS else 183).to_bytes(2, "little")
+        path.write_bytes(wrong)
+        invoke(tool, root, env, "release-manifest", *options, success=False)
+        path.write_bytes(saved)
+        link = root / "other-link"
+        os.link(path, link)
+        invoke(tool, root, env, "release-manifest", *options, success=False)
+        link.unlink()
+    invoke(tool, root, env, "release-manifest", *options)
+
+
+def windows_job(child):
+    from ctypes import wintypes
+    dll = ctypes.WinDLL("kernel32", use_last_error=True)
+    handle = wintypes.HANDLE
+    dll.CreateJobObjectW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR]
+    dll.CreateJobObjectW.restype = handle
+    dll.OpenProcess.restype = handle
+    dll.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    dll.CloseHandle.argtypes = [handle]
+    dll.AssignProcessToJobObject.argtypes = [handle, handle]
+    dll.TerminateJobObject.argtypes = [handle, wintypes.UINT]
+    job = dll.CreateJobObjectW(None, None)
+    if not job:
+        raise ctypes.WinError(ctypes.get_last_error())
+    process = dll.OpenProcess(0x100 | 0x1, False, child.pid)  # SET_QUOTA | TERMINATE
+    try:
+        if not process or not dll.AssignProcessToJobObject(job, process):
+            error = ctypes.get_last_error()
+            dll.CloseHandle(job)
+            raise ctypes.WinError(error)
+    finally:
+        if process:
+            dll.CloseHandle(process)
+
+    def stop():
+        try:
+            if not dll.TerminateJobObject(job, 0):
+                raise ctypes.WinError(ctypes.get_last_error())
+        finally:
+            dll.CloseHandle(job)
+
+    return stop
+
+
+@contextmanager
+def service(binary, root, env, port):
+    log = root / "daemon.log"
+    with log.open("wb") as stream:
+        child = subprocess.Popen([binary, "--data", root / "data", "--port", str(port), "--quiet"],
+                                 stdin=subprocess.DEVNULL, stdout=stream, stderr=stream, cwd=root, env=env,
+                                 start_new_session=os.name != "nt")
+        stop = None
+        try:
+            if os.name == "nt":
+                stop = windows_job(child)
+            yield log
+        finally:
+            if stop:
+                stop()
+            elif os.name == "nt":
+                child.kill()
+            else:
+                try:
+                    os.killpg(child.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+            child.wait(timeout=15)
+
+
+def request(port, path, cookie=None, data=None):
+    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=20)
+    try:
+        headers = {"Origin": f"http://127.0.0.1:{port}", "Sec-Fetch-Site": "same-origin"}
+        if cookie:
+            headers.update({"Cookie": cookie, "X-AO": "1", "Content-Type": "application/json"})
+        connection.request("POST", path, "" if data is None else json.dumps(data), headers)
+        response = connection.getresponse()
+        return response.status, response.headers, response.read()
+    finally:
+        connection.close()
+
+
+def wait_until(predicate, label, timeout=40):
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        if predicate():
+            return
+        time.sleep(0.05)
+    raise RuntimeError(f"unconfirmed {label}")
+
+
+def listening(port):
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=1):
+            return True
+    except OSError:
+        return False
+
+
+def login(binary, root, env, port):
+    result = invoke(binary, root, env, "login-link").decode("ascii").splitlines()[-1]
+    origin = f"http://127.0.0.1:{port}"
+    require(result.startswith(origin + "/auth/link?c="), "unexpected login origin")
+    status, headers, _ = request(port, result[len(origin):])
+    require(status == 303 and headers.get("Set-Cookie"), "login not confirmed")
+    return headers["Set-Cookie"].split(";", 1)[0]
+
+
+def update(port, cookie, operation, status=200):
+    code, _, raw = request(port, "/api/update", cookie, {"op": operation})
+    require(code == status, f"update {operation} returned {code} instead of {status}")
+    return loads(raw)
+
+
+def check_queue(db):
+    job = db.execute("select id, repo, st, d from jobs order by id").fetchall()
+    require(job == [(51, "fixture/suspended", "approve", "{}")], "queue changed")
+    receipt = db.execute("select repo_id, run, attempt, payload, job from actions_failures").fetchall()
+    require(receipt == [(101, 202, 2, '{"fixture":true}', 51)], "run receipt lost or duplicated")
+    require(db.execute("pragma quick_check").fetchall() == [("ok",)], "database validation failed")
+
+
+def signed_startup(binary, root, env, package, version, commit, automatic):
+    command = ["register-release", *flags(package, version, commit)]
+    invoke(binary, root, env, *command)
+    invoke(binary, root, env, *command)
+    data = root / "data"
+    receipt = data / "installed-release.json"
+    old = receipt.read_bytes()
+    invoke(binary, root, {**env, "APOLLO_SIGNING_KEY_FILE": "forbidden"}, "status", success=False)
+    require(not (data / "office.db").exists(), "service accepted signing credentials")
+    receipt.write_bytes(b"{}")
+    invoke(binary, root, env, "status", success=False)
+    require(not (data / "office.db").exists(), "database opened before release verification")
+    receipt.write_bytes(old)
+    invoke(binary, root, env, "status")
+    with closing(sqlite3.connect(data / "office.db")) as db, db:
+        db.execute("update hs set on_=0")
+        db.execute("insert into rp(full,on_,hunt,auto_merge) values('fixture/suspended',0,0,0)")
+        db.execute("insert into jobs(id,repo,kind,st,t0,t1) values(51,'fixture/suspended','fix','approve',1,1)")
+        db.execute("insert into actions_failures(repo_id,owner_id,full,run,attempt,payload,batch,job) "
+                   "values(101,77,'fixture/suspended',202,2,?,'fixture',51)", ('{"fixture":true}',))
+        if automatic:
+            db.execute("insert into kv(k,v) values('set',?) on conflict(k) do update set v=excluded.v",
+                       (json.dumps({"updates": True}),))
+            db.execute("insert into kv(k,v) values('man','false') on conflict(k) do update set v='false'")
+        check_queue(db)
+        db.execute("insert into kv(k,v) values('acceptance_sentinel','17')")
+
+
+def apply(binary, root, env, port, new, automatic):
+    data = root / "data"
+    staged = data / ("update.exe" if os.name == "nt" else "update.bin")
+    expected = new["files"][ASSET]
+    with service(binary, root, env, port) as log:
+        wait_until(lambda: listening(port), "initial startup")
+        cookie = login(binary, root, env, port)
+        if automatic:
+            # Exercise the production six-hour watcher at its first two actual
+            # 60-second ticks. Do not fast-forward or call a helper to install.
+            with closing(sqlite3.connect(data / "office.db")) as db:
+                require(db.execute("select v from kv where k='man'").fetchone() == ("false",), "office paused")
+            wait_until(lambda: staged.exists(), "watcher download", 100)
+            require(checksum(staged) == expected, "automatic stage checksum")
+            update(port, cookie, "apply", 409)
+        else:
+            require(update(port, cookie, "check")["ok"] is True, "download rejected")
+            require(checksum(staged) == expected, "wrong local stage")
+            update(port, cookie, "apply", 409)
+            code, _, _ = request(port, "/api/act", cookie, {"a": "pause", "on": True})
+            require(code == 200, "manual pause failed")
+            staged.write_bytes(b"not the authorized candidate")
+            update(port, cookie, "apply", 409)
+            require(not list(data.glob("update-backup-*")), "premature backup")
+            require(update(port, cookie, "check")["ok"] is True, "restaging failed")
+            require(update(port, cookie, "apply")["ok"] is True, "restart refused")
+        wait_until(lambda: b"confirmed healthy" in log.read_bytes() and listening(port), "updated process", 100 if automatic else 40)
+        require(checksum(binary) == expected and not staged.exists(), "incorrect installed executable")
+        require(not (data / "update-pending.json").exists(), "installation still pending")
+        login(binary, root, env, port)
+        require(cookie.encode() not in log.read_bytes(), "session exposed")
+    wait_until(lambda: not listening(port), "process termination")
+    with closing(sqlite3.connect(data / "office.db")) as db:
+        check_queue(db)
+        record = loads(db.execute("select v from kv where k='upd_confirmed'").fetchone()[0])
+        require(record["version"] == new["v"] and record["executable_sha256"] == expected, "incorrect installation receipt")
+        require(db.execute("select v from kv where k='acceptance_sentinel'").fetchone() == ("17",), "lost data")
+    return record
+
+
+def recovery(binary, root, env, port, old, record):
+    data = root / "data"
+    snapshot = data / record["recovery"]
+    require(snapshot in list(data.glob("update-backup-*")), "missing retained recovery pair")
+    invoke(binary, root, env, "recover-update", "--backup", snapshot, "--destination", root / "export")
+    require((root / "export" / "installed-release.json").is_file(), "missing signed recovery evidence")
+    # Seed only the interrupted-start condition, after a real update/backup.
+    with closing(sqlite3.connect(data / "office.db")) as db, db:
+        db.execute("update kv set v='42' where k='acceptance_sentinel'")
+    pending = {"format": 1, "from": old["v"], "recovery": record["recovery"],
+               "starts": 1, "executable_sha256": record["executable_sha256"]}
+    (data / "update-pending.json").write_text(json.dumps(pending), encoding="ascii")
+    receipt = snapshot / "installed-release.json"
+    saved = receipt.read_bytes()
+    receipt.write_bytes(b"{}")
+    invoke(binary, root, env, "--quiet", "--port", str(port), success=False)
+    require(not list(data.glob("update-failed-*")), "untrusted rollback modified the database")
+    require(checksum(binary) == record["executable_sha256"], "untrusted rollback replaced the executable")
+    receipt.write_bytes(saved)
+    with service(binary, root, env, port) as log:
+        wait_until(lambda: b"rolled back in place" in log.read_bytes() and listening(port), "rollback")
+        require(checksum(binary) == old["files"][ASSET], "wrong rollback executable")
+        cookie = login(binary, root, env, port)
+        require(update(port, cookie, "check")["ok"] is False, "failed candidate accepted again")
+        update(port, cookie, "apply", 409)
+    wait_until(lambda: not listening(port), "restored process termination")
+    with closing(sqlite3.connect(data / "office.db")) as db:
+        require(db.execute("select v from kv where k='acceptance_sentinel'").fetchone() == ("17",), "wrong restored data")
+        require(db.execute("select v from kv where k='man'").fetchone() == ("true",), "rollback admitted work")
+        check_queue(db)
+    failed, = data.glob("update-failed-*")
+    with closing(sqlite3.connect(failed / "office.db")) as db:
+        require(db.execute("select v from kv where k='acceptance_sentinel'").fetchone() == ("42",), "failed data not retained")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--verifier", type=Path, required=True)
+    parser.add_argument("--automatic", action="store_true", help="use the real automatic watcher instead of the manual update")
+    parser.add_argument("--verifier-sha256", required=True)
+    for name in ["previous", "candidate"]:
+        parser.add_argument("--" + name, type=Path, required=True)
+        parser.add_argument("--" + name + "-version", required=True)
+        parser.add_argument("--" + name + "-commit", required=True)
+    args = parser.parse_args()
+    tool = args.verifier.resolve(strict=True)
+    require(digest(args.verifier_sha256) and checksum(tool) == args.verifier_sha256, "unexpected verifier")
+    public = os.environ.get("APOLLO_OFFICE_UPDATE_PUBKEY")
+    require(digest(public), "independent public key required")
+    with tempfile.TemporaryDirectory(prefix="apollo-update-drill-") as directory:
+        root = Path(directory).resolve()
+        env = isolated(root, public, args.candidate)
+        previous = verify_package(tool, root, env, args.previous, args.previous_version, args.previous_commit)
+        candidate = verify_package(tool, root, env, args.candidate, args.candidate_version, args.candidate_commit)
+        negative_cases(tool, root, env, args.candidate, args.candidate_version, args.candidate_commit)
+        print(ASSET, "verified pair, rejected incorrect key, commit, extra files, mutations, architecture and links", flush=True)
+        binary = root / ("office.exe" if os.name == "nt" else "office")
+        shutil.copyfile(args.previous / ASSET, binary)
+        binary.chmod(0o700)
+        require(checksum(binary) == previous["files"][ASSET], "incorrect initial executable")
+        signed_startup(binary, root, env, args.previous, args.previous_version, args.previous_commit, args.automatic)
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            port = sock.getsockname()[1]
+        record = apply(binary, root, env, port, candidate, args.automatic)
+        mode = "automatic watcher" if args.automatic else "manual pause and tampered stage denial"
+        print(ASSET, mode, "backup, queue, receipt, relaunch and confirmation passed", flush=True)
+        recovery(binary, root, env, port, previous, record)
+        print(ASSET, "seeded unconfirmed start, signed restore, failed-state retention and retry denial passed", flush=True)
+
+
+if __name__ == "__main__":
+    main()

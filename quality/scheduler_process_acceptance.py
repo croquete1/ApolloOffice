@@ -819,6 +819,38 @@ print(json.dumps({"id":2,"result":json.loads(Path(sys.argv[0]).with_name("quota.
         print("F07: actual daemon quota RPC, owner opt-in, restart/reset and measured reserve; no inference or jobs", flush=True)
 
 
+def private_profile_proof(root, binary, env):
+    """Sign synthetic metadata for the staged Linux process only.
+
+    These bytes exercise startup receipt validation. There is deliberately no
+    Windows package, installer or signing key in the process environment.
+    """
+    import base64
+    import tempfile
+    from check_release_identity import verify
+    from scripts.private_release import LINUX, WINDOWS
+
+    claim = verify(binary, env=env)
+    manifest = {"format": "apollo-office.private/v1", "repository": "croquete1/ApolloOffice",
+                "v": claim["v"], "source_commit": claim["source_commit"],
+                "files": {LINUX: claim["sha256"], WINDOWS: "e" * 64},
+                "sizes": {LINUX: claim["size"], WINDOWS: 1}}
+    body = json.dumps(manifest, separators=(",", ":")).encode("ascii")
+    with tempfile.TemporaryDirectory(dir=root) as tmp:
+        def openssl(*args):
+            return subprocess.run(["/usr/bin/openssl", *args], cwd=tmp, env=env, input=b"",
+                                  capture_output=True, check=True, timeout=15).stdout
+
+        (Path(tmp) / "manifest").write_bytes(body)
+        openssl("genpkey", "-algorithm", "ED25519", "-out", "ephemeral.pem")
+        der = openssl("pkey", "-in", "ephemeral.pem", "-pubout", "-outform", "DER")
+        assert len(der) == 44 and der[:12].hex() == "302a300506032b6570032100"
+        signature = openssl("pkeyutl", "-sign", "-rawin", "-inkey", "ephemeral.pem", "-in", "manifest")
+    proof = {"manifest_body": base64.b64encode(body).decode("ascii"),
+             "manifest_sig": base64.b64encode(signature).decode("ascii")}
+    return der[-32:].hex(), proof
+
+
 def private_profile_scenario(source_binary):
     """Use a staged release process. The loopback namespace has no GitHub credentials."""
     import hashlib
@@ -840,7 +872,7 @@ def private_profile_scenario(source_binary):
                          'echo invoked >> "$HOME/quota-invocations"\n'
                          'test "$*" = app-server || exit 2\n'
                          'test -z "$APOLLO_OFFICE_COORDINATION_TOKEN_FILE$APOLLO_OFFICE_PRIVATE_INSTALLATION" || echo leak > "$HOME/quota-leak"\n'
-                         'test -z "$APOLLO_OFFICE_WORKER_IMAGE_ID" || echo leak > "$HOME/quota-leak"\n'
+                         'test -z "$APOLLO_OFFICE_WORKER_IMAGE_ID$APOLLO_OFFICE_UPDATE_PUBKEY$APOLLO_OFFICE_UPDATE_DIR$APOLLO_SIGNING_KEY_FILE" || echo leak > "$HOME/quota-leak"\n'
                          'test -z "$APOLLO_OFFICE_GOOGLE_ID$APOLLO_OFFICE_GOOGLE_SECRET$GH_TOKEN" || echo leak > "$HOME/quota-leak"\n'
                          'echo isolated >> "$HOME/quota-checked"\n'
                          'exit 1\n', encoding="ascii")
@@ -852,7 +884,7 @@ def private_profile_scenario(source_binary):
                       'test -z "$APOLLO_OFFICE_COORDINATION_TOKEN_FILE" || exit 11\n'
                       'test -z "$APOLLO_OFFICE_PRIVATE_INSTALLATION" || exit 12\n'
                       'test -z "$APOLLO_OFFICE_WORKER_IMAGE_ID" || exit 15\n'
-                      'test -z "$APOLLO_OFFICE_VPN_KEY_FILE$APOLLO_OFFICE_VPN_ADDR" || exit 14\n'
+                      'test -z "$APOLLO_OFFICE_VPN_KEY_FILE$APOLLO_OFFICE_VPN_ADDR$APOLLO_OFFICE_UPDATE_PUBKEY$APOLLO_OFFICE_UPDATE_DIR$APOLLO_SIGNING_KEY_FILE" || exit 14\n'
                       'test "$*" = "auth token --hostname github.com" || exit 13\n'
                       'echo "fixture-operator-for-loopback-only"\n', encoding="ascii")
         gh.chmod(0o700)
@@ -889,6 +921,16 @@ def private_profile_scenario(source_binary):
             with closing(db_connection(root)) as db:
                 return db.execute("select instance from private_installation").fetchall()
 
+        public, proof = private_profile_proof(root, binary, base)
+        private["APOLLO_OFFICE_UPDATE_PUBKEY"] = public
+        receipt = root / "data" / "installed-release.json"
+        reject(private)
+        receipt.write_text(json.dumps({**proof, "manifest_sig": "absent"}), encoding="ascii")
+        reject(private)
+        receipt.write_text(json.dumps(proof), encoding="ascii")
+        reject({**private, "APOLLO_OFFICE_UPDATE_PUBKEY": "0" * 64})
+        assert not bound(), "invalid release enrolled the service"
+        assert not (root / "home" / "gh-invocations").exists(), "credential read before release verification"
         reject({**private, "APOLLO_OFFICE_INBOUND_REPORTS": "1"})
         reject({**private, "APOLLO_OFFICE_ACTIONS_POLL": "0"})
         reject({**private, "APOLLO_OFFICE_WORKER_IMAGE_ID": "worker:latest"})

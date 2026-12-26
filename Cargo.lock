@@ -120,7 +120,9 @@ dependencies = [
  "jiff",
  "keyring",
  "libc",
+ "memchr",
  "mime_guess",
+ "object",
  "rand 0.8.8",
  "regex",
  "reqwest",
@@ -1168,6 +1170,15 @@ dependencies = [
  "libc",
  "wasi",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "object"
+version = "0.40.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "dd229a0361b9d0d4396176e02d65897f487eebeab7caa6d443855ee152ca0b9c"
+dependencies = [
+ "memchr",
 ]
 
 [[package]]

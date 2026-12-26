@@ -109,9 +109,21 @@ jobs:
         timeout-minutes: 20
         run: cargo test --locked
       - name: Release build
-        if: runner.os == 'Linux'
         timeout-minutes: 30
-        run: cargo build --release --locked
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$(git rev-parse --verify HEAD)" == "$GITHUB_SHA" ]]
+          git diff --exit-code HEAD --
+          # A pull request exercises its synthetic merge commit. These are
+          # validation binaries only, never signed or published here.
+          export APOLLO_OFFICE_BUILD_COMMIT="$GITHUB_SHA"
+          cargo build --release --locked
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            python quality/check_release_identity.py target/release/apollo-office.exe "$GITHUB_SHA"
+          else
+            python3 quality/check_release_identity.py target/release/apollo-office "$GITHUB_SHA"
+          fi
       - name: Process acceptance (seven isolated Linux suites)
         if: runner.os == 'Linux'
         timeout-minutes: 25

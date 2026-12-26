@@ -2,6 +2,10 @@
 
 O perfil privado exige autorização individual para cada repositório, consulta de Actions por saída e coordenação pelo GitHub. Este guia serve para ensaios isolados. A entrada em produção continua sujeita ao [plano aprovado](plano-producao-apollo.md).
 
+## Assinatura antes do arranque
+
+Usar o [guia de distribuição privada](distribuicao-privada.md) nas duas instalações x64. O perfil privado exige o comprovativo da versão instalada e a chave pública Ed25519 independente. Com o serviço parado, verificar o pacote de quatro ficheiros com um programa de confiança e usar `register-release` antes de abrir o painel. A atualização exige versão superior e mantém o comprovativo da versão anterior com a cópia da base de dados. Uma reversão pausa o escritório. Verificar os recibos antes da retoma.
+
 ## Base de dados do serviço
 
 Compilar a partir da raiz do checkout com `cargo build --release --locked` e manter [.cargo/config.toml](../.cargo/config.toml). Utilizar a mesma configuração para os testes e o executável de recuperação. Uma compilação diferente pode concluir a ligação do executável e ser recusada ao abrir a base. Confirmar com `cargo test --locked db::security`, `cargo test --locked upd::` e o teste de arranque em dados descartáveis.

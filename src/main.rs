@@ -62,6 +62,16 @@ struct A {
     c: Option<C>,
 }
 
+#[derive(clap::Args)]
+struct ReleaseArgs {
+    #[arg(long)]
+    directory: PathBuf,
+    #[arg(long)]
+    version: String,
+    #[arg(long)]
+    source_commit: String,
+}
+
 #[derive(Subcommand)]
 enum C {
     #[command(about = "Print a one-time login link (10 minutes)")]
@@ -82,6 +92,18 @@ enum C {
         #[arg(long)]
         destination: PathBuf,
     },
+    #[command(about = "Verify the embedded identity of this release build")]
+    ReleaseIdentity,
+    #[command(about = "Validate both private executables and print their unsigned manifest")]
+    ReleaseManifest(ReleaseArgs),
+    #[command(
+        about = "Verify both private executables with the independently trusted Ed25519 key"
+    )]
+    VerifyRelease(ReleaseArgs),
+    #[command(
+        about = "Register this installed executable against a verified private package while stopped"
+    )]
+    RegisterRelease(ReleaseArgs),
     #[command(hide = true)]
     Mcp { port: u16, token: String },
 }
@@ -222,7 +244,7 @@ fn main() -> anyhow::Result<()> {
             // replacing the executable. Never install on a still-running runtime.
             let _transition = lock_update_transition(&app.dd)?;
             install_after_runtime_shutdown(runtime, &app, upd::install)?;
-            upd::relaunch(&app.me);
+            upd::relaunch(&app.dd, &app.me);
         }
         Exit::RollBack {
             dd,
@@ -259,7 +281,9 @@ async fn start_checked(
     port: u16,
     pending: bool,
 ) -> anyhow::Result<(Ax, tokio::net::TcpListener, Option<vpn::Server>)> {
+    upd::boot(dd, me, pending)?;
     let d = open(dd)?;
+    upd::hold_recovered_office(dd, &d)?;
     let l = tokio::net::TcpListener::bind(("127.0.0.1", port))
         .await
         .map_err(|e| {
@@ -305,7 +329,7 @@ fn install_after_runtime_shutdown(
 ) -> anyhow::Result<()> {
     drop(runtime);
     if !app.drain.load(std::sync::atomic::Ordering::SeqCst)
-        || !*app.restart.lock().unwrap()
+        || app.restart.lock().unwrap().is_none()
         || Arc::strong_count(app) != 1
         || Arc::strong_count(&app.db.0) != 1
         || !upd::idle(app)
@@ -321,6 +345,21 @@ async fn run() -> anyhow::Result<Exit> {
         mcp::bridge(*port, token.clone()).await;
         return Ok(Exit::Done);
     }
+    let release = match &a.c {
+        Some(C::ReleaseIdentity) => Some(upd::release_identity()),
+        Some(C::ReleaseManifest(args) | C::VerifyRelease(args)) => Some(upd::release_manifest(
+            &args.directory,
+            &args.version,
+            &args.source_commit,
+            matches!(a.c, Some(C::VerifyRelease(_))),
+        )),
+        _ => None,
+    };
+    if let Some(result) = release {
+        let value = result.map_err(anyhow::Error::msg)?;
+        println!("{value}");
+        return Ok(Exit::Done);
+    }
     let dd = app::ddir(a.data.clone());
     #[cfg(unix)]
     let dd = if matches!(a.c, Some(C::RecoverUpdate { .. } | C::Autostart { .. })) {
@@ -328,11 +367,26 @@ async fn run() -> anyhow::Result<Exit> {
     } else {
         resolve_data_dir(dd)?
     };
-    let me = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("apollo-office"));
+    let me = std::env::current_exe()?;
     match a.c {
+        Some(C::RegisterRelease(args)) => {
+            let _instance = lock_data_dir(&dd)?;
+            let _transition = lock_update_transition(&dd)?;
+            upd::ensure_no_pending_install(&dd)?;
+            upd::register(
+                &dd,
+                &me,
+                &args.directory,
+                &args.version,
+                &args.source_commit,
+            )?;
+            println!("Registered signed release {}", app::V);
+            return Ok(Exit::Done);
+        }
         Some(C::VpnLogin { peer }) => {
             let _transition = lock_update_transition(&dd)?;
             upd::ensure_no_pending_install(&dd)?;
+            upd::boot(&dd, &me, false)?;
             let (endpoint, code) = vpn::login(&open(&dd)?, peer)?;
             println!(
                 "Open https://{endpoint}/auth/vpn from {peer}\nOne-time code (5 minutes)\n{code}"
@@ -342,6 +396,7 @@ async fn run() -> anyhow::Result<Exit> {
         Some(C::LoginLink) => {
             let _transition = lock_update_transition(&dd)?;
             upd::ensure_no_pending_install(&dd)?;
+            upd::boot(&dd, &me, false)?;
             let d = open(&dd)?;
             let p = d.kg("port").as_u64().unwrap_or(a.port as u64) as u16;
             println!("One-time login link (valid 10 minutes):\n{}", url(&d, p)?);
@@ -365,6 +420,7 @@ async fn run() -> anyhow::Result<Exit> {
         Some(C::Status) => {
             let _transition = lock_update_transition(&dd)?;
             upd::ensure_no_pending_install(&dd)?;
+            upd::boot(&dd, &me, false)?;
             let d = open(&dd)?;
             println!("ApolloOffice {}  Data: {}", app::V, dd.display());
             println!(
@@ -464,7 +520,7 @@ async fn run() -> anyhow::Result<Exit> {
             tokio::time::sleep(std::time::Duration::from_secs(5)).await;
         } => {}
     }
-    let restart = *ax.restart.lock().unwrap();
+    let restart = ax.restart.lock().unwrap().is_some();
     Ok(if restart {
         Exit::Install(ax, _instance_lock)
     } else {
@@ -560,7 +616,7 @@ mod update_shutdown_tests {
             "fixture".into(),
         ));
         app.drain.store(true, Ordering::SeqCst);
-        *app.restart.lock().unwrap() = true;
+        *app.restart.lock().unwrap() = Some(upd::InstallRequest::fixture(true));
         let worker = app.clone();
         let (entered_tx, entered_rx) = std::sync::mpsc::channel();
         runtime.spawn(async move {

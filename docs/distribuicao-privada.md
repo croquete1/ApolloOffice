@@ -1,0 +1,98 @@
+# Instalação assinada e recuperação em Windows e Linux
+
+O perfil privado exige uma assinatura Ed25519 independente ao arrancar. O primeiro pacote suporta Windows x64 e Linux x64. As duas instalações usam o mesmo par assinado e mantêm dados e credenciais separados. Este procedimento não publica artefactos nem autoriza uma alteração em produção.
+
+## Separar a verificação, a compilação e a assinatura
+
+1. Escolher o commit integrado e a versão estável do próprio fork após revisão, CI de push e aprovação da distribuição. Verificar a árvore limpa, a versão do Cargo, as dependências bloqueadas e as ferramentas de distribuição. A versão tem de subir para cada alteração de conteúdo. O identificador incorporado declara o commit usado pelo compilador. A origem dos executáveis também exige provas independentes da compilação e dos hashes.
+2. Em cada sistema, criar o executável com a versão de Rust aprovada para distribuição. Definir `APOLLO_OFFICE_BUILD_COMMIT` apenas durante a compilação com os 40 dígitos hexadecimais minúsculos obtidos por `git rev-parse --verify HEAD`. Comparar com o commit aprovado antes de correr `cargo build --release --locked`. Em Windows executar `py -3 quality/check_release_identity.py target/release/apollo-office.exe $env:APOLLO_OFFICE_BUILD_COMMIT`. Em Linux executar `python3 quality/check_release_identity.py target/release/apollo-office "$APOLLO_OFFICE_BUILD_COMMIT"`. Guardar versão, SHA do código, plataforma, arquitetura, tamanho e SHA-256 independentemente da pasta de entrada. O CI de PR testa a combinação proposta com a base. O commit do teste pode ser sintético.
+3. Reservar um verificador Apollo Office auditado fora da pasta de distribuição. Confirmar o SHA-256 desse programa por um canal independente antes da primeira execução. Na primeira instalação, compilar o verificador a partir de código revisto, confirmar os resultados em ambiente isolado e registar o hash autorizado. Nunca executar um programa por verificar para validar a sua própria entrega.
+4. Num ambiente Linux de assinatura isolado, reunir apenas as cópias regulares `apollo-office-linux-x64` e `apollo-office-windows-x64.exe`. Exigir diretórios privados, sem links ou permissões de escrita para terceiros. A chave Ed25519 permanece no ambiente de assinatura. Definir `APOLLO_SIGNING_KEY_FILE` com um caminho absoluto externo ao projeto e ao pacote, ficheiro PEM privado do operador com modo 0400 ou 0600. A chave tem de estar acessível ao OpenSSL sem interação. Nunca colocar o seu conteúdo em variáveis, comandos, registos ou serviços. O ambiente da aplicação recebe só `APOLLO_OFFICE_UPDATE_PUBKEY`, a chave pública Ed25519 em 64 caracteres hexadecimais minúsculos, verificada por canal independente.
+
+O comando seguinte usa os valores aprovados por esse processo. O destino deve ser uma pasta nova. Requer Python 3.11 ou superior e OpenSSL com Ed25519. O signatário exige o verificador e os hashes autorizados como entradas separadas.
+
+```bash
+python3 -I scripts/sign_private_release.py \
+  --directory "$ENTRADA" --destination "$PACOTE" \
+  --version "$VERSAO" --source-commit "$COMMIT_APROVADO" \
+  --verifier "$VERIFICADOR" --verifier-sha256 "$HASH_VERIFICADOR" \
+  --linux-sha256 "$HASH_LINUX" --windows-sha256 "$HASH_WINDOWS"
+```
+
+O verificador lê os cabeçalhos PE e ELF, a máquina x86-64, as permissões dos segmentos, o ponto de entrada e a identidade única incorporada. O [formato PE](https://learn.microsoft.com/en-us/windows/win32/debug/pe-format) e o [formato ELF](https://man7.org/linux/man-pages/man5/elf.5.html) são inspecionados sem carregar o programa. O signatário assina os bytes exatos de `latest.json` com [OpenSSL](https://docs.openssl.org/3.5/man1/openssl-pkeyutl/) e exige confirmação pelo verificador. O pacote resulta em quatro ficheiros. A assinatura fica em `latest.json.sig` em Base64. O formato `apollo-office.private/v1` fixa o repositório, versão, commit, nomes, tamanhos e SHA-256. A chave pública é sempre externa.
+
+## Registar a primeira instalação
+
+Fazer primeiro em dados descartáveis. Suspender admissões, terminar o trabalho ativo e desligar o daemon anterior. Verificar a cópia consistente de dados, configuração e credenciais recuperáveis antes de migrar uma instalação existente. Usar uma conta de serviço própria e diretórios locais privados, separados para executável, dados e pacote. Em Windows confirmar as ACL da conta de serviço, Administradores e SYSTEM. Em Linux usar o proprietário do serviço e modo 0700. Evitar raízes de volumes, diretórios partilhados e sincronizados. Em ambos os sistemas, guardar a chave pública de confiança na configuração do serviço e do operador de manutenção.
+
+Verificar cada pacote com o programa de confiança. Copiar apenas o executável da plataforma para uma pasta dedicada e vazia. Antes de o executar, comparar o SHA-256 da cópia com o valor assinado devolvido pelo verificador. O registo é idempotente para o mesmo comprovativo, recusa a substituição de um registo diferente e exige o serviço parado.
+
+### Linux
+
+```bash
+set -euo pipefail
+test "$(sha256sum "$VERIFICADOR" | cut -d' ' -f1)" = "$HASH_VERIFICADOR"
+manifesto="$("$VERIFICADOR" verify-release --directory "$PACOTE" --version "$VERSAO" --source-commit "$COMMIT_APROVADO")"
+esperado="$(printf '%s' "$manifesto" | python3 -c 'import json,sys; print(json.load(sys.stdin)["files"]["apollo-office-linux-x64"])')"
+mkdir -m 0700 -- "$BINARIO_DIR"
+app="$BINARIO_DIR/apollo-office"
+install -m 0700 -- "$PACOTE/apollo-office-linux-x64" "$app"
+test "$(sha256sum "$app" | cut -d' ' -f1)" = "$esperado"
+"$app" --data "$DADOS" register-release --directory "$PACOTE" --version "$VERSAO" --source-commit "$COMMIT_APROVADO"
+"$app" --data "$DADOS" status
+```
+
+### Windows PowerShell
+
+```powershell
+$ErrorActionPreference = 'Stop'
+if ((Get-FileHash -LiteralPath $Verificador -Algorithm SHA256).Hash -ne $HashVerificador) { throw 'Verificador incorreto' }
+$opcoes = @('--directory', $Pacote, '--version', $Versao, '--source-commit', $CommitAprovado)
+$texto = & $Verificador verify-release @opcoes
+if ($LASTEXITCODE) { throw 'Pacote recusado' }
+$esperado = ($texto | ConvertFrom-Json).files.'apollo-office-windows-x64.exe'
+New-Item -ItemType Directory -Path $BinarioDir | Out-Null
+$app = Join-Path $BinarioDir 'apollo-office.exe'
+Copy-Item -LiteralPath (Join-Path $Pacote 'apollo-office-windows-x64.exe') -Destination $app
+if ((Get-FileHash -LiteralPath $app -Algorithm SHA256).Hash -ne $esperado) { throw 'Executável divergente' }
+& $app --data $Dados register-release @opcoes
+if ($LASTEXITCODE) { throw 'Registo recusado' }
+& $app --data $Dados status
+if ($LASTEXITCODE) { throw 'Verificação recusada' }
+```
+
+A instalação guarda `installed-release.json` com os bytes assinados e a assinatura. O serviço confirma a assinatura e a identidade do executável antes de abrir o SQLite. Um registo ausente no perfil privado, um ficheiro adulterado ou uma chave pública divergente bloqueia o arranque. Um serviço assinado recusa a variável reservada à chave privada. A remoção de um comprovativo válido não é um método de atualização. Uma mudança de chave ou de máquina exige uma migração aprovada e ensaiada com cópias independentes.
+
+## Atualizar e recuperar
+
+- Para o canal local, configurar `APOLLO_OFFICE_UPDATE_DIR` com um caminho absoluto para o diretório contendo só os quatro ficheiros do novo pacote. Preparar o diretório fora da vista do serviço e trocar a configuração com o serviço parado ou publicar a pasta completa atomicamente. Manter a versão anterior em separado.
+- Em alternativa, configurar `APOLLO_OFFICE_UPDATE_URL` com uma origem HTTPS aprovada. Não definir as duas variáveis. A origem personalizada tem de entregar diretamente os ficheiros. O canal de [releases do fork](fork-updates.md) permite apenas o percurso do próprio repositório, com tag `fork-vX.Y.Z` e entrega pelo serviço de ficheiros do GitHub. Não usar a distribuição Linux antiga como pacote privado. Uma instalação antiga sem perfil privado continua a poder usar o canal Linux anterior.
+- Depois de validar o pacote em ambas as plataformas, consultar atualizações no painel. Confirmar a versão e suspender o escritório antes da aplicação manual. O atualizador automático exige adesão explícita. Aguardar o fim dos trabalhos e das operações de merge. A aplicação volta a verificar a autorização, o canal, o manifesto e a cópia preparada quando já não há tarefas ativas e o SQLite está reservado.
+- Um manifesto autenticado mais recente invalida a cópia anterior mesmo que falhe a transferência. Uma alteração de conteúdo para a mesma versão é recusada. Guardar a base de dados e todos os comprovativos com as proteções do serviço. Um restauro de todo o disco também pode restaurar o histórico de versões. Comparar sempre com o registo externo aprovado.
+- A pasta `update-backup-…` conserva o par de recuperação anterior, o recibo, a assinatura anterior e a do candidato. O marcador `update-pending.json` só é retirado após confirmação de saúde ou recuperação verificada. Uma falha de integridade impede o restauro. Um primeiro arranque sem confirmação obriga à reversão antes de iniciar novos trabalhos. Preservar a pasta `update-failed-…` e o marcador `update-rejected.json` para diagnóstico. A reversão mantém o escritório em pausa e recusa o mesmo executável falhado. Corrigir a causa e publicar uma nova versão antes de tentar novamente.
+- Para ensaiar o restauro, usar o verificador de confiança com `recover-update --backup CAMINHO_DA_COPIA --destination NOVO_DIRETORIO` e a chave pública independente. Confirmar o conteúdo da pasta exportada, as permissões, a fila e os recibos antes da retoma. A exportação nunca substitui os dados ativos. As configurações externas, o cofre de credenciais e as chaves de VPN exigem salvaguarda separada sob controlo do operador.
+
+## Prova de aceitação
+
+Usar duas versões assinadas para ensaio, com instalações e chaves de teste. Em cada sistema correr o comando seguinte e repetir com `--automatic`. O segundo ensaio aguarda os dois intervalos reais de 60 segundos do serviço. O executável de verificação tem de ser independente e o serviço de teste nunca recebe a chave privada. Usar `py -3` em Windows e adaptar a sintaxe das variáveis à consola local.
+
+```bash
+python3 quality/private_release_acceptance.py \
+  --verifier "$VERIFICADOR" --verifier-sha256 "$HASH_VERIFICADOR" \
+  --previous "$PACOTE_ANTERIOR" --previous-version "$VERSAO_ANTERIOR" --previous-commit "$COMMIT_ANTERIOR" \
+  --candidate "$PACOTE" --candidate-version "$VERSAO" --candidate-commit "$COMMIT_APROVADO"
+```
+
+O ensaio usa uma pasta descartável, um serviço local sem credenciais, uma fila suspensa e um recibo de Actions sintético. Confirma a assinatura das duas versões, testa adulteração de ficheiros, arquiteturas, chaves e links, instala pelo processo real e volta a autenticar-se. Após o arranque confirmado, introduz um marcador de arranque interrompido para testar a recuperação da cópia acabada de criar. Confirma a recusa de comprovativo alterado, o executável restaurado, o estado anterior e o estado falhado retido. Esta prova é local. Repetir com os binários finais e os mecanismos de serviço, conta, sistema de ficheiros, rede e proteção do equipamento de destino antes de aprovar a produção.
+
+## Evidência local de 26/12/2026
+
+Executados os percursos manual e automático com dois pacotes de ensaio. Foram compilados a partir da mesma alteração, com duas versões e identificadores sintéticos diferentes. A chave Ed25519 foi criada apenas para o ensaio num ambiente Linux sem rede. O signatário recusou uma chave pública divergente e um ficheiro de chave acessível ao grupo. Nenhum pacote foi publicado.
+
+| Artefacto | SHA-256 do ensaio anterior | SHA-256 do ensaio candidato |
+| --- | --- | --- |
+| Windows x64 | `774671e5ba0b24718f15ae03a96ff1836a7aa29bdf3ea0a56d54f5ec31961834` | `7e32c5e26d40433290930b3e4f93aa034676d02d56a33b89dbbebe89b4c12808` |
+| Linux x64 | `c2f041e9e961a5b427e881f1aa9a8c30d597a10e96291871c901b41b70a63d8b` | `36584a182eb0541bfa9f49c5e715078a85bd26420b815f7e21a7caccf8ec2dea` |
+| Manifesto | `ba3fddf0254fafc2247836f1408ae458fd1d1b239b388b9e492b5081fd803500` | `2c92696faea6ec19f93020c08d121e11a9e2d1358dd8c85edb1246e8baa8e40b` |
+
+Nos dois sistemas o serviço recusou a aplicação manual sem pausa, detetou a alteração do executável preparado e confirmou a versão instalada após reinício. O percurso automático partiu de uma instalação ativa. Ambos preservaram a fila e o recibo em SQLite e recuperaram a cópia anterior em pausa após simular o arranque interrompido. Em Windows o ensaio correu fora de um serviço registado. Em Linux correu num contentor isolado. Estes hashes servem apenas para identificar o ensaio.

@@ -50,7 +50,7 @@ A [consulta de Actions](../src/actions.rs) inclui paginação, limites de pedido
 
 ### 4. Validar o painel e preparar a recuperação
 
-O [guia de instalações](instalacoes-privadas.md#painel-local-e-https-pela-vpn) inclui o acesso local e HTTPS pela VPN. Os testes cobrem códigos de uso único, identidade do cliente, TLS e WebSocket em loopback. Ensaiar a perda da interface e o acesso com o navegador real em Windows e Linux. Preparar cópia consistente da base de dados e configuração, restauro isolado e versão anterior assinada.
+O [guia de instalações](instalacoes-privadas.md#painel-local-e-https-pela-vpn) inclui o acesso local e HTTPS pela VPN. Os testes cobrem códigos de uso único, identidade do cliente, TLS e WebSocket em loopback. Ensaiar a perda da interface e o acesso com o navegador real em Windows e Linux. A [distribuição privada](distribuicao-privada.md) valida os executáveis e o serviço conserva uma cópia consistente da base, do executável e das provas assinadas. Ensaiar a recuperação das configurações e dos cofres externos nas instalações.
 
 **Aprovação.** Confirmar acesso autorizado e recusa fora da VPN em dispositivos remotos. Rejeitar assinaturas inválidas e artefactos alterados antes de instalar. Restaurar a cópia e comparar integridade, permissões, fila e recibos sem repetir efeitos externos.
 
@@ -62,7 +62,7 @@ Inventariar o servidor em modo de leitura. Verificar suporte da distribuição, 
 
 ## Aceitação das instalações autónomas
 
-O [workflow de distribuição](../.github/workflows/release.yml) que inclui Windows está limitado ao repositório de origem. A etapa 4 deve preparar um canal assinado do próprio projeto para o [executável Windows](../README.md), com verificação da plataforma, arquitetura e assinatura antes da instalação.
+O [workflow antigo](../.github/workflows/release.yml) continua limitado ao repositório de origem. O [canal próprio](distribuicao-privada.md) exige Windows e Linux x64 emparelhados. A prova local usa dois pacotes de ensaio. A produção depende de versões finais autorizadas, custódia independente, acesso pelas contas de serviço e recuperação em cada máquina.
 
 Na etapa 5, desligar a outra máquina e demonstrar em cada sistema instalação, autenticação, deteção de falhas, execução isolada, reinício, restauro e reversão. Depois ligar as duas máquinas e verificar que o mesmo evento não origina trabalhos ou publicações duplicadas.
 

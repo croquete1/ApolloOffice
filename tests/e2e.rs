@@ -282,6 +282,10 @@ fn fixture_environment_uses_private_git_and_provider_configuration() {
             .env("GH_TOKEN", "synthetic-token")
             .env("ANTHROPIC_API_KEY", "synthetic-key")
             .env("APOLLO_OFFICE_UPDATE_URL", "https://invalid.example")
+            .env("APOLLO_OFFICE_UPDATE_DIR", "synthetic-dir")
+            .env("APOLLO_OFFICE_UPDATE_PUBKEY", "synthetic-public")
+            .env("APOLLO_OFFICE_BUILD_COMMIT", "synthetic-commit")
+            .env("APOLLO_SIGNING_KEY_FILE", "synthetic-file")
             .env("GIT_CONFIG_COUNT", "1")
             .env("GIT_CONFIG_KEY_0", "user.email")
             .env("GIT_CONFIG_VALUE_0", "ambient@example.invalid")
@@ -345,6 +349,9 @@ fn fixture_environment_uses_private_git_and_provider_configuration() {
             "GIT_CONFIG_COUNT",
             "GIT_ASKPASS",
             "APOLLO_OFFICE_UPDATE_URL",
+            "APOLLO_OFFICE_UPDATE_DIR",
+            "APOLLO_OFFICE_BUILD_COMMIT",
+            "APOLLO_SIGNING_KEY_FILE",
             "APOLLO_OFFICE_UPDATE_PUBKEY",
             "APOLLO_OFFICE_REMOTE",
             "APOLLO_E2E_ENV_CHILD",

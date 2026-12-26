@@ -121,7 +121,7 @@ pub struct App {
     pub merge_in_progress: Mutex<HashSet<String>>,
     pub vk: Mutex<Option<[u8; 32]>>,
     pub quit: tokio::sync::Notify,
-    pub restart: Mutex<bool>,
+    pub(crate) restart: Mutex<Option<crate::upd::InstallRequest>>,
     pub drain: std::sync::atomic::AtomicBool,
     // Serializes new work/merge admission with the update shutdown decision.
     pub update_transition: Mutex<()>,
@@ -404,7 +404,7 @@ impl App {
             merge_in_progress: Mutex::new(HashSet::new()),
             vk: Mutex::new(None),
             quit: tokio::sync::Notify::new(),
-            restart: Mutex::new(false),
+            restart: Mutex::new(None),
             drain: std::sync::atomic::AtomicBool::new(false),
             update_transition: Mutex::new(()),
             oa: Mutex::new(HashMap::new()),
