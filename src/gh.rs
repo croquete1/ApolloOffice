@@ -429,6 +429,46 @@ fn normalize_repository_metadata(v: &Value) -> Result<Value, String> {
     )
 }
 
+// The coordination repository must never become an automation target, even after a rename.
+const COORDINATION_REPOSITORY_ID: i64 = 1_512_018_827;
+
+pub(crate) fn reserved_repository(repo: &str) -> bool {
+    repo.eq_ignore_ascii_case("croquete1/ApolloOffice-coordination")
+}
+
+fn owned_repository(requested: &str, user: &Value, repo: &Value) -> Result<String, String> {
+    let identity = normalize_user_identity(user)?;
+    let metadata = normalize_repository_metadata(repo)?;
+    let full = metadata["full"].as_str().ok_or("Missing repository")?;
+    let login = identity["login"].as_str().ok_or("Missing owner")?;
+    if !full.eq_ignore_ascii_case(requested)
+        || reserved_repository(full)
+        || !matches!(repo["id"].as_i64(), Some(id) if id > 0 && id != COORDINATION_REPOSITORY_ID)
+        || repo["owner"]["id"].as_i64() != user["id"].as_i64()
+        || !repo["owner"]["login"]
+            .as_str()
+            .is_some_and(|s| s.eq_ignore_ascii_case(login))
+        || !full
+            .split_once('/')
+            .is_some_and(|(owner, _)| owner.eq_ignore_ascii_case(login))
+        || metadata["arch"] != false
+        || repo["disabled"] != false
+    {
+        return Err("Repository not eligible".into());
+    }
+    Ok(full.to_owned())
+}
+
+pub(crate) async fn verify_owned_repository(repo: &str) -> Result<String, String> {
+    if reserved_repository(repo) {
+        return Err("Reserved repository".into());
+    }
+    // Admission must not use the ten-minute display cache.
+    let user = ghj(&["api", "user"], 60).await?;
+    let response = ghj(&["api", &format!("repos/{repo}")], 60).await?;
+    owned_repository(repo, &user, &response)
+}
+
 pub async fn meta(a: &App, r: &str) -> Result<Value, String> {
     meta_with(a, r, |endpoint| async move {
         ghj(&["api", &endpoint], 60).await
@@ -827,6 +867,33 @@ mod issue_listing_tests {
             .await
             .unwrap();
         assert_eq!(cached, good);
+    }
+
+    #[test]
+    fn repository_admission_requires_current_owner_and_excludes_coordinator() {
+        let user = json!({"login":"Owner","id":12});
+        let mut repo = repository_metadata();
+        repo["owner"] = user.clone();
+        repo["id"] = json!(34);
+        repo["disabled"] = json!(false);
+        assert_eq!(
+            owned_repository("owner/repo", &user, &repo).unwrap(),
+            "Owner/Repo"
+        );
+        for (key, value) in [
+            ("id", json!(COORDINATION_REPOSITORY_ID)),
+            ("id", json!(null)),
+            ("owner", json!({"id":13,"login":"Owner"})),
+            ("owner", json!({"id":12,"login":"Other"})),
+            ("full_name", json!("Other/Repo")),
+            ("archived", json!(true)),
+            ("disabled", json!(true)),
+        ] {
+            let mut invalid = repo.clone();
+            invalid[key] = value;
+            assert!(owned_repository("Owner/Repo", &user, &invalid).is_err());
+        }
+        assert!(reserved_repository("CROQUETE1/apollooffice-coordination"));
     }
 
     fn repository_metadata() -> Value {

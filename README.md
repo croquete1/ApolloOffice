@@ -182,7 +182,10 @@ o contentor deve utilizar Node `v24.24.0` e npm `12.2.3`.
 **Não reconstrua com jobs ativos.**
 
 It prints a one-time login link. Open it and follow the setup: add a machine,
-add a repository, check its test command.
+add a repository you own, then check its test and setup commands. New and
+restored repositories start paused. Select **active** and save each repository
+individually. Activation requires a live GitHub ownership check. Existing
+entries are not reauthorized by importing a backup.
 
 ```sh
 apollo-office login-link      # new login link (10 minutes)
@@ -193,6 +196,12 @@ apollo-office status
 Options: `--port` (default 47300), `--data <folder>`.
 
 ## Report failed CI runs
+
+Incoming reports are disabled by default, including for existing installations.
+Keep this default for outbound-only deployments. The legacy integration below
+requires an explicit `APOLLO_OFFICE_INBOUND_REPORTS=1` in the daemon environment
+and a restart. This enables both POST endpoints, `/v1/report` and `/v1/hook`.
+Automatic polling of failed runs on the default branch is still pending.
 
 Add a workflow that sends failed runs of your CI on the default branch to the
 office. The office has to be reachable from GitHub, for example through a

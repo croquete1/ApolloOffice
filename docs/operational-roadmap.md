@@ -1,5 +1,11 @@
 # Apollo Office — Roadmap operacional
 
+**Produção privada · PR #689 em rascunho · 26/12/2026**
+
+Em `/api/repo`, a criação, deteção e ativação consultam a identidade GitHub atual e a propriedade do repositório. A criação e a importação deixam novos registos inativos. A gravação das definições confirma a ativação dentro da transação. No Windows, o teste de processo confirmou a recusa de um repositório alheio e a ativação individual do próprio. Com token válido, GET /v1/repos devolveu 200 e os POST /v1/report e /v1/hook devolveram 403 sem criar jobs por defeito.
+
+Produção bloqueada. A prova de recuperação pública ainda usa um registo legado ativo. Falta vincular autorizações a IDs persistentes, revalidar o legado e impedir contribuições externas antes de qualquer análise ou efeito. Faltam também consulta de falhas por saída, coordenação, VPN, aceitação de instalação e reversão e resolução dos alertas da imagem. Nenhum critério novo encerrado.
+
 
 **P4.11 — readiness Docker pelo snapshot de /api/state (PR #680; CI validado; A/B sem ganho robusto)**
 

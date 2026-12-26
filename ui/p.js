@@ -202,7 +202,7 @@
       await repos();
       const n = $("am");
       n.className = "msg";
-      n.textContent = r.ci ? `Added ${r.full}. Test command detected: ${r.ci}${r.setup ? " (setup: " + r.setup + ")" : ""}. Check it below.` : `Added ${r.full}. No test command detected, please enter one below.`;
+      n.textContent = `Added ${r.full} paused. ` + (r.ci ? `Review the test command ${r.ci}${r.setup ? " (setup: " + r.setup + ")" : ""}.` : "Enter a test command.") + " Select active and save to enable this repository.";
     };
     for (const f of B.querySelectorAll("form[data-r]")) {
       f.onsubmit = (e) => e.preventDefault();
@@ -403,6 +403,7 @@
         <label>Discord webhook</label><input type="text" name="discord" value="${esc(s.discord)}" placeholder="https://discord.com/api/webhooks/…">
       </div><div class="acts"><button type="button" id="bt">Send test</button></div></div></div>
       <div data-tab="int" class="sec"><h4>API</h4><div class="box">
+        ${cfg.api.inbound_reports === true ? "" : '<p class="msg">Incoming reports and webhooks are disabled. Tokens only allow read access.</p>'}
         <div class="ck">${cfg.api.on ? `<b class="ok2">On</b> token created ${new Date(cfg.api.t0).toLocaleDateString()}${cfg.api.last ? ", last used " + new Date(cfg.api.last).toLocaleString() : ", not used yet"}` : "Off. Create a token to send bug reports from your own tools (error trackers, CI, scripts)."}</div>
         <div id="atk" hidden><input type="text" readonly id="atv" style="margin-top:8px"><div class="hint" style="margin-top:6px">Copy it now, it is shown only once.</div></div>
         <pre class="df" style="margin-top:8px;white-space:pre-wrap">curl -X POST http://127.0.0.1:${cfg.api.port}/v1/report \\

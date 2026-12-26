@@ -858,6 +858,13 @@ def report_admission_scenario(source_binary):
                 return db.execute("select id,num,st,d from jobs order by id").fetchall()
 
         with running(binary, root, env, port) as process:
+            wait_for(root, process, ready, "outbound-only API startup")
+            assert submit(1)[0] == 403
+            assert request("/v1/hook", {})[0] == 403
+            assert not rows()
+
+        env["APOLLO_OFFICE_INBOUND_REPORTS"] = "1"
+        with running(binary, root, env, port) as process:
             wait_for(root, process, ready, "report API startup")
             assert submit(1)[0] == 409
             assert rows() == []

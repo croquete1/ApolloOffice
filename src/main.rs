@@ -193,7 +193,10 @@ async fn start_checked(
                 "Port {port} is taken ({e}). Is ApolloOffice already running? Otherwise pick --port."
             )
         })?;
-    let ax: Ax = Arc::new(App::new(d, dd.to_path_buf(), port, me.to_path_buf()));
+    let mut app = App::new(d, dd.to_path_buf(), port, me.to_path_buf());
+    // Local operator policy only. A restored backup cannot open report intake.
+    app.inbound_reports = std::env::var("APOLLO_OFFICE_INBOUND_REPORTS").as_deref() == Ok("1");
+    let ax: Ax = Arc::new(app);
     pipe::recover(&ax)
         .map_err(|e| anyhow::anyhow!("job recovery failed; workers not started: {e}"))?;
     if pending {

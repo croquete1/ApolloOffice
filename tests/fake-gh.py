@@ -88,15 +88,16 @@ if a[0] == "api":
     p = [x for x in a[1:] if not x.startswith("-") and x not in ("Accept: application/vnd.github+json", "default_branch_only=true", ".rate.remaining", ".login", "{s: .sha}")]
     p = p[0] if p else ""
     if p == "user":
+        login = "o" if os.environ.get("FAKE_GH_PRIVATE") == "1" else "tester"
         if "--jq" in a:
-            print("tester")
+            print(login)
             sys.exit(0)
-        out({"login": "tester", "id": 1, "name": "Tester"})
+        out({"login": login, "id": 1, "name": "Tester"})
     if p == "rate_limit":
         print(5000)
         sys.exit(0)
     if p == f"repos/{R}":
-        out({"id": 2, "full_name": R, "default_branch": "main", "private": os.environ.get("FAKE_GH_PRIVATE") == "1", "fork": False, "archived": False, "disabled": False, "permissions": {"push": not FORK}})
+        out({"id": 2, "owner": {"login": "o", "id": 4 if FORK else 1}, "full_name": R, "default_branch": "main", "private": os.environ.get("FAKE_GH_PRIVATE") == "1", "fork": False, "archived": False, "disabled": False, "permissions": {"push": not FORK}})
     if p == f"repos/{FORK_REPO}" and FORK:
         if not os.path.isdir(os.path.join(REMOTES, FORK_REPO + ".git")):
             sys.stderr.write("gh: Not Found (HTTP 404)")

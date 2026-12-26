@@ -1,5 +1,7 @@
 # Registo de aprendizagem de engenharia
 
+**KB-REPO-ADMISSION · #689** — Confirmar o estado de ativação no fim da transação mesmo quando a edição só altera o comando CI. Um trigger AFTER pode ativar um repositório ou desfazer a desativação. A regressão `repository_settings_reject_silent_activation_changes` prova rollback nos dois casos e ativação explícita positiva. No ensaio HTTP usar o mesmo token válido para uma leitura autorizada e as recusas de entrada, conferindo também a fila.
+
 
 
 

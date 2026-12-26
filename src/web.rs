@@ -416,17 +416,45 @@ fn repository_removal_idle(a: &Ax, repo: &str) -> bool {
     })
 }
 
+fn add_inactive_repo(
+    db: &crate::db::Db,
+    repo: &str,
+    ci: &str,
+    setup: &str,
+) -> rusqlite::Result<()> {
+    let mut conn = db.0.lock().unwrap();
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let inserted = tx.execute(
+        "insert into rp(full,ci,setup,mode,t0,on_) select ?1,?2,?3,'ask',?4,0
+         where not exists(select 1 from rp where full=?1 collate nocase)",
+        rusqlite::params![repo, ci, setup, now()],
+    )?;
+    if inserted != 1
+        || !tx.query_row(
+            "select on_=0 and mode='ask' and ci=?2 and setup=?3 from rp where full=?1",
+            [repo, ci, setup],
+            |row| row.get::<_, bool>(0),
+        )?
+    {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
+    tx.commit()?;
+    crate::app::chg();
+    Ok(())
+}
+
 fn save_repo_settings(db: &crate::db::Db, repo: &str, b: &Value) -> rusqlite::Result<()> {
     let mut c = db.0.lock().unwrap();
     let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    let exists: bool = tx.query_row(
-        "select exists(select 1 from rp where full=?)",
-        [repo],
-        |row| row.get(0),
-    )?;
-    if !exists {
-        return Err(rusqlite::Error::QueryReturnedNoRows);
-    }
+    let active: i64 = tx.query_row("select on_ from rp where full=?", [repo], |row| row.get(0))?;
+    let expected = match b.get("on_") {
+        None => active,
+        Some(Value::Bool(value)) => i64::from(*value),
+        Some(value) => value
+            .as_i64()
+            .filter(|v| matches!(v, 0 | 1))
+            .ok_or(rusqlite::Error::InvalidQuery)?,
+    };
     for (k, kind) in [
         ("iss", 0),
         ("hunt", 0),
@@ -507,6 +535,12 @@ fn save_repo_settings(db: &crate::db::Db, repo: &str, b: &Value) -> rusqlite::Re
         rusqlite::params![format!("cired:{repo}"), format!("cired:{repo}@%")],
     )?;
     crate::db::sync_trust_schema_version(&tx)?;
+    if tx.query_row("select on_ from rp where full=?", [repo], |row| {
+        row.get::<_, i64>(0)
+    })? != expected
+    {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
     tx.commit()?;
     crate::app::chg();
     Ok(())
@@ -2396,7 +2430,7 @@ fn try_cfg(a: &Ax) -> rusqlite::Result<Value> {
         "google": crate::goog::linked(a)["email"],
         "upd": crate::upd::info(a),
         "asset": crate::upd::asset(),
-        "api": {"on": api["h"].is_string(), "t0": api["t0"], "last": api["last"], "port": a.port},
+        "api": {"on": api["h"].is_string(), "t0": api["t0"], "last": api["last"], "port": a.port, "inbound_reports": a.inbound_reports},
         "hook": {"on": hook["h"].is_string(), "t0": hook["t0"]}
     }))
 }
@@ -3008,20 +3042,25 @@ fn import_config(a: &Ax, b: &Value, x: &Value) -> rusqlite::Result<(usize, usize
         let Some(f) = rid(r["full"].as_str().unwrap_or("")) else {
             continue;
         };
-        if tx.query_row("select count(*) from rp where full=?", [&f], |row| {
-            row.get::<_, i64>(0)
-        })? > 0
+        if crate::gh::reserved_repository(&f) {
+            continue;
+        }
+        if tx.query_row(
+            "select count(*) from rp where full=? collate nocase",
+            [&f],
+            |row| row.get::<_, i64>(0),
+        )? > 0
         {
             continue;
         }
         tx.execute(
-            "insert into rp(full,t0) values(?,?)",
+            "insert into rp(full,t0,on_) values(?,?,0)",
             rusqlite::params![f, now()],
         )?;
         for k in RPF {
             // Automatic closing must be enabled explicitly on each
             // installation after importing a backup.
-            if *k == "steward_close" {
+            if matches!(*k, "steward_close" | "on_") {
                 continue;
             }
             let v = &r[*k];
@@ -3069,6 +3108,11 @@ fn import_config(a: &Ax, b: &Value, x: &Value) -> rusqlite::Result<(usize, usize
                 }
                 _ => {}
             }
+        }
+        if !tx.query_row("select on_=0 from rp where full=?", [&f], |row| {
+            row.get::<_, bool>(0)
+        })? {
+            return Err(rusqlite::Error::InvalidQuery);
         }
         nr += 1;
     }
@@ -3714,6 +3758,9 @@ async fn hook(a: &Ax, q: &str, hd: &HeaderMap, b: Body) -> Response<Body> {
 }
 
 async fn v1(a: &Ax, m: &Method, p: &str, q: &str, hd: &HeaderMap, b: Body) -> Response<Body> {
+    if !a.inbound_reports && m == Method::POST && matches!(p, "/v1/report" | "/v1/hook") {
+        return er(StatusCode::FORBIDDEN, "inbound reports disabled");
+    }
     if m == Method::POST && p == "/v1/hook" {
         return hook(a, q, hd, b).await;
     }
@@ -3930,7 +3977,7 @@ fn rid(s: &str) -> Option<String> {
         .trim_end_matches('/')
         .trim_end_matches(".git");
     let re = regex::Regex::new(r"^[A-Za-z0-9-]+/[A-Za-z0-9._-]+$").unwrap();
-    if re.is_match(s) {
+    if re.is_match(s) && !matches!(s.split_once('/'), Some((_, "." | ".."))) {
         Some(s.to_string())
     } else {
         None
@@ -4258,28 +4305,33 @@ async fn api(a: &Ax, m: &Method, p: &str, q: &str, b: Value) -> Response<Body> {
             };
             match op {
                 "add" => {
-                    let mt = match crate::gh::meta(a, &r).await {
-                        Ok(v) => v,
-                        Err(e) => {
-                            return er(StatusCode::BAD_REQUEST, &format!("cannot read {r}: {e}"))
-                        }
+                    let Ok(r) = crate::gh::verify_owned_repository(&r).await else {
+                        return er(StatusCode::FORBIDDEN, "repository ownership not confirmed");
                     };
-                    if mt["arch"].as_bool().unwrap_or(false) {
-                        return er(StatusCode::BAD_REQUEST, "repository is archived");
-                    }
-                    let r = mt["full"].as_str().unwrap_or(&r).to_string();
                     let (c, s) = crate::gh::detect(&r).await;
-                    if a.db.run(
-                        "insert or ignore into rp(full,ci,setup,mode,t0) values(?,?,?,?,?)",
-                        pa![r.clone(), c.clone(), s.clone(), "ask".to_string(), now()],
-                    ) < 0
-                    {
+                    if add_inactive_repo(&a.db, &r, &c, &s).is_err() {
                         return er(StatusCode::CONFLICT, "repository was not added");
                     }
                     a.sw.notify_one();
                     cfg_json_response(a, json!({"full": r, "ci": c, "setup": s}))
                 }
                 "set" => {
+                    if let Some(enabled) = b.get("on_") {
+                        match (enabled.as_bool(), enabled.as_i64()) {
+                            (Some(false), _) | (_, Some(0)) => {}
+                            (Some(true), _) | (_, Some(1)) => {
+                                if crate::gh::verify_owned_repository(&r).await.is_err() {
+                                    return er(
+                                        StatusCode::FORBIDDEN,
+                                        "repository ownership not confirmed",
+                                    );
+                                }
+                            }
+                            _ => {
+                                return er(StatusCode::BAD_REQUEST, "invalid repository activation")
+                            }
+                        }
+                    }
                     // Never move a repository between worker containers while
                     // one of its jobs is running. The check and the write share
                     // the admission mutex, so no job can be admitted in between.
@@ -4324,6 +4376,9 @@ async fn api(a: &Ax, m: &Method, p: &str, q: &str, b: Value) -> Response<Body> {
                     cfg_response(a)
                 }
                 "detect" => {
+                    let Ok(r) = crate::gh::verify_owned_repository(&r).await else {
+                        return er(StatusCode::FORBIDDEN, "repository ownership not confirmed");
+                    };
                     let (c, s) = crate::gh::detect(&r).await;
                     js(json!({"ci": c, "setup": s}))
                 }
@@ -8785,6 +8840,38 @@ mod t {
     }
 
     #[test]
+    fn repository_settings_reject_silent_activation_changes() {
+        let db = crate::db::Db::mem();
+        add_inactive_repo(&db, "o/r", "true", "").unwrap();
+        db.0.lock().unwrap().execute_batch("create trigger activate after update of ci on rp begin update rp set on_=1 where full=new.full; end;").unwrap();
+        assert!(save_repo_settings(&db, "o/r", &json!({"ci":"false"})).is_err());
+        assert_eq!(
+            db.n("select count(*) from rp where on_=0 and ci='true'", pa![]),
+            1
+        );
+        save_repo_settings(&db, "o/r", &json!({"on_":true})).unwrap();
+        assert!(save_repo_settings(&db, "o/r", &json!({"on_":false,"ci":"false"})).is_err());
+        assert_eq!(
+            db.n("select count(*) from rp where on_=1 and ci='true'", pa![]),
+            1
+        );
+    }
+
+    #[test]
+    fn repository_addition_requires_inactive_readback() {
+        let db = crate::db::Db::mem();
+        add_inactive_repo(&db, "owner/one", "true", "").unwrap();
+        assert!(add_inactive_repo(&db, "Owner/One", "false", "").is_err());
+        db.0.lock().unwrap().execute_batch("create trigger activate after insert on rp begin update rp set on_=1 where full=new.full; end;").unwrap();
+        assert!(add_inactive_repo(&db, "owner/two", "true", "").is_err());
+        assert_eq!(db.n("select count(*) from rp", pa![]), 1);
+        assert_eq!(
+            db.n("select count(*) from rp where on_=0 and ci='true'", pa![]),
+            1
+        );
+    }
+
+    #[test]
     fn configuration_import_rolls_back_settings_repositories_and_hosts() {
         let a = std::sync::Arc::new(crate::app::App::new(
             crate::db::Db::mem(),
@@ -8799,7 +8886,8 @@ mod t {
         let backup = json!({
             "apollo_office": "0.10.0",
             "set": {"hunters":4,"wh":{"on":true,"from":"08:00","to":"18:00"}},
-            "repos": [{"full":"owner/repo","coderabbit_review":1,"coderabbit_free_confirmed":1}],
+            "repos": [{"full":"owner/repo","on_":1,"coderabbit_review":1,"coderabbit_free_confirmed":1},
+                      {"full":"croquete1/ApolloOffice-coordination","on_":1}],
             "hosts": [{"id":"worker1"}]
         });
         assert!(import(&a, &backup).is_err());
@@ -8815,6 +8903,13 @@ mod t {
         assert_eq!(a.db.kg("set")["hunters"], 4);
         assert_eq!(a.db.kg("set")["wh"]["from"], "08:00");
         assert_eq!(a.db.n("select count(*) from rp", pa![]), 1);
+        assert_eq!(
+            a.db.n(
+                "select count(*) from rp where full='owner/repo' and on_=0",
+                pa![]
+            ),
+            1
+        );
         assert_eq!(a.db.n("select count(*) from hs where on_=0", pa![]), 1);
         assert_eq!(
             a.db.n(

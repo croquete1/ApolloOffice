@@ -1,5 +1,7 @@
 # Apollo Office — Roadmap de continuidade e handoff para Codex
 
+**26/12/2026 · security/debian-worker · #689** — Lote de admissão sobre `c0058d8bf6c9c59106d3a74e7da8ff3c3efaee0c`. [CI anterior](https://github.com/croquete1/ApolloOffice/actions/runs/51883216392) com Windows aprovado e Ubuntu ainda em curso na consulta. Validar o novo SHA nas duas plataformas antes de integrar. Sem aprovação ou pós-merge deste lote. Windows local com Python 3.14 no início do PATH, Rustfmt e Clippy aprovados, 896 unitários Rust aprovados e um ignorado, sete testes de integração aprovados, update_health sem casos no Windows, 164 testes Node aprovados. A prova Linux de reinício com relatórios depende do CI. Próximo passo prioritário é migrar e revalidar autorizações existentes sem perder trabalhos nem reenviar efeitos incertos. Ver bloqueios no roadmap operacional.
+
 ## Estado da auditoria
 
 **26/12/2026 · #689, base e9983c8.** Rebuild local amd64 com cache e verificação de arquitetura, instalação e símbolos de libpython. Os cinco testes CPython passaram no contentor isolado. Trivy 0.77.0 com a mesma DB de 25/12 às 19:14 UTC mantém 5 Critical e 141 High em 280 ocorrências sem versão corrigida. Produção bloqueada.

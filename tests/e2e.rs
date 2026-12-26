@@ -612,12 +612,39 @@ async fn full_run(pv: bool) {
     .await;
     assert_eq!(h["ok"], true, "{h}");
     let a = post("/api/repo", json!({"op": "add", "full": "o/r"})).await;
-    assert_eq!(a["full"], "o/r", "{a}");
-    post(
-        "/api/repo",
-        json!({"op": "set", "full": "o/r", "ci": "bash t/run.sh", "hunt": false}),
-    )
-    .await;
+    let registration = rusqlite::Connection::open(data.join("office.db")).unwrap();
+    if pv {
+        assert_eq!(a["full"], "o/r", "{a}");
+        assert_eq!(
+            registration
+                .query_row("select on_ from rp where full='o/r'", [], |row| row
+                    .get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+    } else {
+        assert_eq!(a["error"], "repository ownership not confirmed", "{a}");
+        assert_eq!(
+            registration
+                .query_row("select count(*) from rp", [], |row| row.get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+        // Preserve the fork publication/recovery scenario for pre-existing installations.
+        registration
+            .execute(
+                "insert into rp(full,ci,on_,t0) values('o/r','bash t/run.sh',1,unixepoch())",
+                [],
+            )
+            .unwrap();
+    }
+    drop(registration);
+    let mut settings = json!({"op": "set", "full": "o/r", "ci": "bash t/run.sh", "hunt": false});
+    if pv {
+        settings["on_"] = json!(true);
+    }
+    let saved = post("/api/repo", settings).await;
+    assert!(saved.get("error").is_none(), "{saved}");
     let phase = e2e_timing(case, "registration", phase);
     drop(startup_guard);
     let t0 = Instant::now();
