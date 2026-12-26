@@ -1482,6 +1482,16 @@ async fn process_open_review(
         .iter()
         .filter_map(|c| c["id"].as_str().map(String::from))
         .collect();
+    if a.coordinator.is_some() && (!received_ids.is_empty() || has_pending) {
+        let grant = Grant::read(&a.db, &r, None).map_err(X::Defer)?;
+        crate::coordination::ensure_pull(a, &grant, n, None)
+            .await
+            .map_err(X::Defer)?;
+        let current = grant.check_pr(n).await.map_err(X::Defer)?;
+        if !grant.same_pr(&current, &v) || !grant.current(&a.db, None) {
+            return Err(X::Defer("PR changed during coordination".into()));
+        }
+    }
     let source_base = v["baseRefOid"]
         .as_str()
         .ok_or_else(|| X::E("open PR base SHA unavailable".into()))?;
@@ -2043,7 +2053,7 @@ fn persist_scan_error(db: &crate::db::Db, repo: &str, error: &str) -> rusqlite::
 
 pub async fn scan(a: &Ax, repo: &str) -> Result<(), String> {
     let grant = Grant::authorized(&a.db, repo, None).await?;
-    let closure = crate::steward_close::reconcile(&a.db, &grant).await;
+    let closure = crate::steward_close::reconcile(a, &grant).await;
     let data = complete_open_prs(&grant).await?;
     grant.verify(&a.db, None).await?;
     let list = data.as_slice();

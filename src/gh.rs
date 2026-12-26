@@ -445,7 +445,7 @@ pub(crate) struct OwnedRepository {
     pub default_branch: String,
 }
 
-fn owned_repository(
+pub(crate) fn owned_repository(
     requested: &str,
     user: &Value,
     repo: &Value,

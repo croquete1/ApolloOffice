@@ -32,6 +32,22 @@ pub(super) fn epoch(db: &Db, repo: &str) -> Result<String> {
 }
 
 impl Closure {
+    pub(super) fn operation(
+        &self,
+        grant: &Grant,
+        comment: bool,
+    ) -> std::result::Result<crate::coordination::Operation, String> {
+        if self.repo != grant.full
+            || self.owner_id != grant.owner_id
+            || self.repository_id != grant.repository_id
+        {
+            return Err("Closure binding changed".into());
+        }
+        let stage = if comment { "closure-comment" } else { "close" };
+        let payload = self.payload().map_err(|_| "Invalid closure operation")?;
+        crate::coordination::Operation::pull(grant, self.number, &[stage, &payload])
+    }
+
     fn payload(&self) -> Result<String> {
         if !crate::repository::valid_name(&self.repo)
             || self.number <= 0
@@ -230,7 +246,11 @@ fn pending(db: &Db, repo: &str) -> Result<Option<(Closure, String, String)>> {
     .optional()
 }
 
-pub(crate) async fn reconcile(db: &Db, grant: &Grant) -> std::result::Result<(), String> {
+pub(crate) async fn reconcile(
+    a: &crate::app::Ax,
+    grant: &Grant,
+) -> std::result::Result<(), String> {
+    let db = &a.db;
     let Some((intent, state, at)) =
         pending(db, &grant.full).map_err(|_| "Closure inventory unavailable")?
     else {
@@ -245,6 +265,7 @@ pub(crate) async fn reconcile(db: &Db, grant: &Grant) -> std::result::Result<(),
         if !intent.confirmed(&row) {
             return Err("PR closure uncertain. Verify on GitHub before any new action.".into());
         }
+        intent.operation(grant, false)?.observed(a).await?;
         intent
             .finish(db, &row, None)
             .map_err(|_| "Closure receipt unavailable")?;
@@ -269,6 +290,7 @@ pub(crate) async fn reconcile(db: &Db, grant: &Grant) -> std::result::Result<(),
         if count != 1 {
             return Err("Closure comment uncertain. No automatic replay.".into());
         }
+        intent.operation(grant, true)?.observed(a).await?;
         intent
             .comment_recorded(db, &at)
             .map_err(|_| "Closure comment receipt unavailable")?;

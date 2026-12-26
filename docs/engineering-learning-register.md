@@ -1,5 +1,9 @@
 # Registo de aprendizagem de engenharia
 
+**KB-SHARED-REF · #689** — A [atualização de uma referência](https://docs.github.com/en/rest/git/refs) sem forçar exige avanço compatível. Usar um commit novo de pai único sobre o SHA observado e manter a autorização local, o responsável e a intenção exata até confirmar o efeito. No [ensaio concorrente](instalacoes-privadas.md) com dois sucessores do mesmo pai só um foi aceite. Esta prova não autoriza repetir um envio incerto nem recuperar uma tarefa só pelo tempo decorrido.
+
+**KB-ACTIONS-ATTEMPT · #689** — O identificador de uma execução não distingue tentativas. Confirmar também a tentativa atual, o SHA da branch predefinida, a origem e os intervenientes após a reserva. Rejeitar mudanças durante a paginação antes de avançar o cursor. Nos testes de reinício, verificar as permissões e a ausência dos segredos no primeiro processo filho, antes de qualquer filtro por subcomando.
+
 **KB-WORKER-UID · #689** — No [CI 51900146347](https://github.com/croquete1/ApolloOffice/actions/runs/51900146347), UID 0 sem capacidades não conseguiu ler o arquivo de outro utilizador. Testar com permissões Unix reais e a identidade do proprietário. Preservar isolamento do scanner, conferir proprietário e ligações antes de alterar o modo e usar uma cache nova por execução. O acesso pelo Docker Desktop a um ficheiro Windows não prova acesso num host Linux.
 
 **KB-REPO-CLOSE · #689** — Cruzar o [ID global de cada objeto REST e GraphQL](https://docs.github.com/en/graphql/guides/using-global-node-ids) quando a decisão depende do evento que fechou uma issue. Confirmar separadamente reservas e recibos do fecho e do comentário. A fixture de transporte lê a reserva numa ligação SQLite independente antes da resposta e conta todas as mutações após reabertura. Um evento de outro objeto com o mesmo número não origina efeitos.

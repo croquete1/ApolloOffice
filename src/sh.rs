@@ -162,6 +162,11 @@ impl<'a> Default for Rq<'a> {
     }
 }
 
+const SERVICE_SETTINGS: &[&str] = &[
+    "APOLLO_OFFICE_PRIVATE_INSTALLATION",
+    "APOLLO_OFFICE_COORDINATION_TOKEN_FILE",
+];
+
 fn worker_secret(name: &str) -> bool {
     let name = name.to_ascii_uppercase();
     matches!(
@@ -196,7 +201,8 @@ fn worker_secret(name: &str) -> bool {
             | "CLOUDSDK_AUTH_ACCESS_TOKEN"
             | "DOCKER_CONFIG"
             | "KUBECONFIG"
-    ) || name.starts_with("GIT_CONFIG_")
+    ) || SERVICE_SETTINGS.contains(&name.as_str())
+        || name.starts_with("GIT_CONFIG_")
         || name.starts_with("CARGO_REGISTRIES_") && name.ends_with("_TOKEN")
         || name.starts_with("MIGRATION_PROVIDER_")
         || name.ends_with("_API_KEY")
@@ -477,6 +483,11 @@ async fn run_with_spawn_priority(
         if !r.strip_worker_secrets || !worker_secret(k) {
             c.env(k, v);
         }
+    }
+    // Neither provider CLIs nor Git and worker transports need the daemon's
+    // coordination identity or the location of its separate credential.
+    for key in SERVICE_SETTINGS {
+        c.env_remove(key);
     }
     if let Some(d) = &r.cwd {
         c.current_dir(d);
@@ -3907,6 +3918,31 @@ mod t {
         }
         for key in ["PATH", "HOME", "CARGO_BUILD_JOBS", "RUST_TEST_THREADS"] {
             assert!(!worker_secret(key), "{key}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn private_service_settings_never_reach_cli_or_worker_children() {
+        for strip_worker_secrets in [false, true] {
+            let args=vec!["-c".into(),
+                "printf '%s:%s:%s' \"$APOLLO_OFFICE_PRIVATE_INSTALLATION\" \"$APOLLO_OFFICE_COORDINATION_TOKEN_FILE\" \"$APOLLO_FIXTURE_MODE\"".into()];
+            let mut env: Vec<(String, String)> = SERVICE_SETTINGS
+                .iter()
+                .map(|name| ((*name).into(), "private".into()))
+                .collect();
+            env.push(("APOLLO_FIXTURE_MODE".into(), "available".into()));
+            let result = run(
+                &bash(),
+                &args,
+                Rq {
+                    env,
+                    strip_worker_secrets,
+                    ..Default::default()
+                },
+            )
+            .await;
+            assert_eq!(result.o, "::available");
         }
     }
 

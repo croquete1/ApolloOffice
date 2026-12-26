@@ -1046,7 +1046,18 @@ async fn scout1_with(a: &Ax, me: &str, io: &impl ScoutIo) -> R<()> {
                 match related.remove(&n) {
                     Some(Ok(refs)) => {
                         if crate::gh::live(refs).is_empty() {
-                            batch.push(issue.clone());
+                            match crate::coordination::claim_issue(a, &r, n).await {
+                                Ok(true) => batch.push(issue.clone()),
+                                Ok(false) => continue,
+                                Err(_) => {
+                                    a.say(
+                                        "scout",
+                                        &format!("{r}#{n}: task ownership unavailable"),
+                                        None,
+                                    );
+                                    continue 'repository;
+                                }
+                            }
                         } else {
                             complete &=
                                 scout_skip(a, &r, scan_started, issue, SCOUT_RELATED_PR, true);
@@ -2326,6 +2337,9 @@ async fn vet1(a: &Ax, observed: &VetJobObservation) -> R<()> {
         .verify_job(&a.db, &observed.job)
         .await
         .map_err(X::Defer)?;
+    crate::coordination::ensure_job(a, &grant, &observed.job)
+        .await
+        .map_err(X::Defer)?;
     let j = observed.job.clone();
     let rl = rp(a, &j.repo)["rules"]
         .as_str()
@@ -3077,6 +3091,13 @@ async fn late(a: &Ax, r: &str, n: i64, me: &str, v: &Value) -> R<()> {
         a.db.ack_merged_comments(r, n, updated, &ids, complete)
             .map_err(|e| X::E(e.to_string()))?;
         return Ok(());
+    }
+    if a.coordinator.is_some() {
+        let grant = Grant::read(&a.db, r, None).map_err(X::Defer)?;
+        crate::coordination::ensure_pull(a, &grant, n, None)
+            .await
+            .map_err(X::Defer)?;
+        recheck_merged_evidence(&a.db, r, n, me, v, &observed).await?;
     }
     let g = guard_repo(
         a,
@@ -3900,6 +3921,43 @@ fn watcher_outbox_step(a: &Ax, tag: &str, operation: &str, result: rusqlite::Res
     }
 }
 
+fn watcher_operation(grant: &Grant, row: &Value) -> Result<crate::coordination::Operation, String> {
+    let number = row["num"].as_i64().ok_or("Missing reply target")?;
+    let part = |key: &str| row[key].as_str().ok_or("Incomplete reply identity");
+    if part("repo")? != grant.full {
+        return Err("Reply repository changed".into());
+    }
+    crate::coordination::Operation::pull(
+        grant,
+        number,
+        &[
+            "watcher-comment",
+            part("id")?,
+            part("author")?,
+            part("source_head")?,
+            part("body")?,
+        ],
+    )
+}
+
+pub(crate) async fn confirm_watcher_delivery(
+    a: &Ax,
+    row: &Value,
+) -> Result<Option<ReplyOrigin>, String> {
+    let Some(origin) = ReplyOrigin::reconcile(&a.db, row).await? else {
+        return Ok(None);
+    };
+    if a.coordinator.is_some() {
+        let repo = row["repo"].as_str().ok_or("Missing reply repository")?;
+        let grant = Grant::for_receipt(&a.db, repo).map_err(|_| "Reply binding unavailable")?;
+        if origin != ReplyOrigin::from(&grant) {
+            return Err("Reply binding changed".into());
+        }
+        watcher_operation(&grant, row)?.observed(a).await?;
+    }
+    Ok(Some(origin))
+}
+
 async fn deliver_watcher_outbox(a: &Ax, me: &str, cursor: &mut WatcherDeliveryCursor) -> R<()> {
     if let Err(error) = cursor.restore(&a.db, me) {
         a.say(
@@ -3954,7 +4012,7 @@ async fn deliver_watcher_outbox(a: &Ax, me: &str, cursor: &mut WatcherDeliveryCu
         }
         if state == "uncertain" {
             // Positive confirmation only: absence is not evidence that a POST failed.
-            if let Ok(Some(origin)) = ReplyOrigin::reconcile(&a.db, &row).await {
+            if let Ok(Some(origin)) = confirm_watcher_delivery(a, &row).await {
                 if watcher_outbox_step(
                     a,
                     &tag,
@@ -4045,12 +4103,39 @@ async fn deliver_watcher_outbox(a: &Ax, me: &str, cursor: &mut WatcherDeliveryCu
         if a.hold("watcher") {
             break;
         }
-        if !watcher_outbox_step(
-            a,
-            &tag,
-            "claim",
-            a.db.claim_watcher_reply_for_snapshot(&row, me, &grant),
-        ) {
+        let operation = watcher_operation(&grant, &row).map_err(X::Defer)?;
+        let effect = match operation.begin(a).await {
+            Ok(effect) => effect,
+            Err(error) => {
+                a.say("watcher", &format!("{tag}: {error}"), None);
+                continue;
+            }
+        };
+        if effect.is_some() {
+            let current = Grant::tracked_pr(&a.db, repo, number).await;
+            if !current.is_ok_and(|(active, fresh)| {
+                active == grant
+                    && fresh["state"] == "open"
+                    && fresh["head"]["sha"] == row["source_head"]
+            }) {
+                crate::coordination::finish(a, effect, false)
+                    .await
+                    .map_err(X::Defer)?;
+                continue;
+            }
+        }
+        if a.hold("watcher")
+            || !crate::coordination::dispatch_current(a, effect.as_ref())
+            || !watcher_outbox_step(
+                a,
+                &tag,
+                "claim",
+                a.db.claim_watcher_reply_for_snapshot(&row, me, &grant),
+            )
+        {
+            crate::coordination::finish(a, effect, false)
+                .await
+                .map_err(X::Defer)?;
             continue;
         }
         match gh_input(
@@ -4069,6 +4154,20 @@ async fn deliver_watcher_outbox(a: &Ax, me: &str, cursor: &mut WatcherDeliveryCu
         .await
         {
             Ok(_) => {
+                if effect.is_some() {
+                    let mut dispatched = row.clone();
+                    dispatched["state"] = json!("uncertain");
+                    if !matches!(confirm_watcher_delivery(a,&dispatched).await,
+                        Ok(Some(observed)) if observed==ReplyOrigin::from(&grant))
+                    {
+                        a.say(
+                            "watcher",
+                            &format!("{tag}: delivery not confirmed. Do not resend."),
+                            None,
+                        );
+                        continue;
+                    }
+                }
                 if watcher_outbox_step(
                     a,
                     &tag,

@@ -6718,6 +6718,28 @@ else:
     }
 
     #[test]
+    fn publication_inventory_requires_the_bound_owner_and_both_numeric_repositories() {
+        let (db,_,publication,mut remote)=submission_fixture();
+        let author=json!({"login":"o","id":11});
+        remote["user"]=author.clone();
+        for side in ["head","base"] {
+            remote[side]["repo"]=json!({"full_name":"o/r","id":22,"owner":author});
+        }
+        let inspect=|item:&Value| approved_publication_number(&db,std::slice::from_ref(item),"o/r",&publication);
+        assert!(inspect(&remote).is_err());
+        db.run("insert into repository_bindings(full,owner_id,repository_id,approved) values('o/r',11,22,1)",pa![]);
+        assert_eq!(inspect(&remote).unwrap(),Some(12));
+        for path in ["/user/id","/head/repo/id","/base/repo/id","/head/repo/owner/id","/base/repo/owner/id"] {
+            for value in [Value::Null,json!(888)] {
+                let mut untrusted=remote.clone();
+                *untrusted.pointer_mut(path).unwrap()=value;
+                assert!(inspect(&untrusted).is_err(),"{path}");
+            }
+        }
+        assert_eq!(inspect(&remote).unwrap(),Some(12));
+    }
+
+    #[test]
     fn submitted_pr_inventory_rejects_ambiguous_and_incomplete_targets() {
         let (_,_,publication,remote) = submission_fixture();
         assert_eq!(select_submit_pr(&[],"o/r",&publication).unwrap(),None);

@@ -44,7 +44,7 @@ Vincular a autorização individual aos identificadores do proprietário e do re
 
 ### 3. Consultar o GitHub apenas por saída
 
-Implementar a consulta periódica descrita acima com paginação, limites de pedidos e retoma persistente. Desativar a entrada de relatórios nesta instalação. Só avançar o cursor após guardar os resultados válidos.
+A [consulta de Actions](../src/actions.rs) inclui paginação, limites de pedidos e retoma persistente. O [perfil privado](instalacoes-privadas.md) impede a receção de relatórios e vincula a base à instalação. Só avançar o cursor após guardar os resultados válidos. Confirmar a operação nos dois equipamentos com as credenciais de serviço.
 
 **Aprovação.** Uma falha autorizada gera um único registo por tentativa. Simular páginas incompletas, limite de quota, indisponibilidade, reinício e eventos repetidos. Confirmar recuperação sem perdas nem duplicações e recusa de relatórios recebidos.
 
@@ -70,7 +70,7 @@ Na etapa 5, desligar a outra máquina e demonstrar em cada sistema instalação,
 
 **Decisão.** Usar um repositório privado dedicado no GitHub, excluído da automação. Guardar apenas identificadores, estados e referências de confirmação, sem credenciais, código dos projetos ou logs. Validar identidade, proprietário e visibilidade privada antes de confiar no registo. Usar permissões mínimas distintas por instalação.
 
-**Implementação proposta.** Os bloqueios de [processo](../src/main.rs) e [SQLite](../src/db.rs) são locais. Ensaiar a criação exclusiva de uma referência Git por tarefa e avançar o registo com commits de pai único sobre o SHA observado, sem forçar atualizações. Confirmar a reserva e o responsável por releitura. Perante conflito, reler e reavaliar. Validar a concorrência real com a [API de referências do GitHub](https://docs.github.com/en/rest/git/refs) antes de aceitar o mecanismo.
+**Implementação em validação.** Os bloqueios de [processo](../src/main.rs) e [SQLite](../src/db.rs) são locais. A [coordenação](../src/coordination.rs) usa criação exclusiva por tarefa e commits de pai único sobre o SHA observado, sem forçar atualizações. O [ensaio de concorrência](instalacoes-privadas.md) na API de referências do GitHub confirmou uma única criação e um único avanço entre pedidos concorrentes. Concluir o ensaio com as duas instalações antes de aceitar o mecanismo.
 
 Registar e confirmar a intenção antes de chamar um fornecedor ou publicar. Guardar o resultado por operação. A reserva e a publicação de uma PR são pedidos distintos. Se o resultado for incerto, bloquear a repetição até reconciliar o efeito. Não reatribuir por silêncio da máquina.
 

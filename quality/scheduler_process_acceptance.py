@@ -819,6 +819,105 @@ print(json.dumps({"id":2,"result":json.loads(Path(sys.argv[0]).with_name("quota.
         print("F07: actual daemon quota RPC, owner opt-in, restart/reset and measured reserve; no inference or jobs", flush=True)
 
 
+def private_profile_scenario(source_binary):
+    """Use a staged release process. The loopback namespace has no GitHub credentials."""
+    import hashlib
+    import secrets
+
+    isolated_network()
+    with acceptance_directory(prefix="apollo-private-profile-") as directory:
+        root = Path(directory)
+        binary = root / "apollo-office"
+        stage_binary(source_binary, binary)
+        (root / "home").mkdir()
+        service = root / "coordination"
+        fixture = "github_" + "pat_" + secrets.token_hex(20)
+        service.write_text(fixture + "\n", encoding="ascii")
+        service.chmod(0o400)
+        gh = root / "fixture-gh"
+        gh.write_text("#!/bin/sh\n"
+                      'test -z "$APOLLO_OFFICE_COORDINATION_TOKEN_FILE" || exit 11\n'
+                      'test -z "$APOLLO_OFFICE_PRIVATE_INSTALLATION" || exit 12\n'
+                      'test "$*" = "auth token --hostname github.com" || exit 13\n'
+                      'echo "fixture-operator-for-loopback-only"\n', encoding="ascii")
+        gh.chmod(0o700)
+        base = {"PATH": "/usr/bin:/bin", "HOME": str(root / "home"),
+                "APOLLO_OFFICE_FAST": "1", "APOLLO_OFFICE_GH": str(gh),
+                "APOLLO_OFFICE_CLAUDE": "/bin/false", "APOLLO_OFFICE_CODEX": "/bin/false",
+                "APOLLO_OFFICE_OPENCODE": "/bin/false"}
+        instance = secrets.token_hex(16)
+        private = {**base, "APOLLO_OFFICE_COORDINATION_TOKEN_FILE": str(service),
+                   "APOLLO_OFFICE_PRIVATE_INSTALLATION": instance}
+        command = [str(binary), "--data", str(root / "data")]
+        subprocess.run([*command, "status"], env=base, cwd=root, check=True,
+                       capture_output=True, timeout=20)
+        access = "ao_" + secrets.token_hex(24)
+        with closing(db_connection(root)) as db, db:
+            db.execute("insert into kv(k,v) values('man','true')")
+            db.execute("insert into kv(k,v) values('api',?)",
+                       (json.dumps({"h": hashlib.sha256(access.encode()).hexdigest(), "t0": 1}),))
+            db.execute("update hs set on_=0")
+            db.execute("insert into rp(full,on_,hunt,auto_merge) values('fixture/r',1,0,0)")
+            db.execute("insert into repository_bindings(full,owner_id,repository_id,approved)"
+                       " values('fixture/r',1,2,1)")
+
+        def reject(profile):
+            with running(binary, root, profile) as process:
+                assert process.wait(timeout=15) != 0, "invalid private profile started"
+            with closing(db_connection(root)) as db:
+                assert not db.execute("select 1 from jobs").fetchall()
+
+        def bound():
+            with closing(db_connection(root)) as db:
+                return db.execute("select instance from private_installation").fetchall()
+
+        reject({**private, "APOLLO_OFFICE_INBOUND_REPORTS": "1"})
+        reject({**private, "APOLLO_OFFICE_ACTIONS_POLL": "0"})
+        service.chmod(0o644)
+        reject(private)
+        assert not bound(), "invalid startup persisted the installation"
+        service.chmod(0o400)
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            port = sock.getsockname()[1]
+
+        def request(path, method="GET"):
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            try:
+                conn.request(method, path, None if method == "GET" else "{}",
+                             {"Authorization": "Bearer " + access, "Content-Type": "application/json"})
+                result = conn.getresponse()
+                result.read()
+                return result.status
+            finally:
+                conn.close()
+
+        def ready():
+            try:
+                return request("/v1/repos") == 200
+            except OSError:
+                return False
+
+        def verify():
+            with running(binary, root, private, port) as process:
+                wait_for(root, process, ready, "private daemon readiness")
+                assert bound() == [(instance,)]
+                assert request("/v1/report", "POST") == 403
+                assert request("/v1/hook", "POST") == 403
+                with closing(db_connection(root)) as db:
+                    assert db.execute("select on_ from rp where full='fixture/r'").fetchall() == [(0,)]
+                    assert not db.execute("select 1 from jobs").fetchall()
+
+        verify()
+        reject(base)
+        reject({**private, "APOLLO_OFFICE_PRIVATE_INSTALLATION": secrets.token_hex(16)})
+        assert bound() == [(instance,)]
+        verify()
+        log = (root / "process.log").read_bytes()
+        assert all(value.encode("ascii") not in log for value in (fixture, access))
+        print("Private profile: credential permissions, pinned identity, intake and SIGKILL recovery passed", flush=True)
+
+
 def report_admission_scenario(source_binary):
     """F04: exercise authenticated report admission via HTTP, not SQL alone."""
     from concurrent.futures import ThreadPoolExecutor
@@ -934,6 +1033,7 @@ if __name__ == "__main__":
     profile_scenario(binary)
     quota_policy_scenario(binary)
     report_admission_scenario(binary)
+    private_profile_scenario(binary)
 
     # Measure real HTTP paths in the same isolated acceptance infrastructure.
     # No timing threshold: correctness/coverage is mandatory, speed is reported.

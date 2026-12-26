@@ -627,6 +627,57 @@ async fn verify_dispatch(a: &Ax, request: &Ask) -> R<()> {
     Ok(())
 }
 
+async fn start_dispatch(
+    a: &Ax,
+    request: &Ask,
+    class: Option<bool>,
+) -> R<(
+    crate::db::ProviderUsageReceipt,
+    Option<crate::coordination::Effect>,
+)> {
+    verify_dispatch(a, request).await?;
+    let reserve = || match class {
+        Some(_) => reserve_cost_with_class(a, request, class),
+        None => reserve_cost(a, request),
+    };
+    if a.coordinator.is_none() {
+        return Ok((reserve()?, None));
+    }
+    let grant = request
+        .grant
+        .as_ref()
+        .ok_or_else(|| X::Defer("Private provider calls need a repository".into()))?;
+    let task = if let Some(id) = request.job {
+        let job =
+            a.db.observe_retry(id)
+                .map_err(|_| X::Defer("Provider job unavailable".into()))?
+                .job;
+        crate::coordination::Task::job(grant, &job)
+            .map_err(|_| X::Defer("Unknown provider job origin".into()))?
+    } else {
+        crate::coordination::Task::new(grant, request.w, &request.p)
+    };
+    let nonce = format!("{:032x}", rand::random::<u128>());
+    let effect = crate::coordination::begin(a, grant, &task, &["provider", request.w, &nonce])
+        .await
+        .map_err(X::Defer)?;
+    let admitted = verify_dispatch(a, request).await.and_then(|_| {
+        if a.hold(request.w) || !crate::coordination::dispatch_current(a, effect.as_ref()) {
+            return Err(X::Defer("Provider suspended while coordinating".into()));
+        }
+        reserve()
+    });
+    match admitted {
+        Ok(receipt) => Ok((receipt, effect)),
+        Err(error) => {
+            crate::coordination::finish(a, effect, false)
+                .await
+                .map_err(X::Defer)?;
+            Err(error)
+        }
+    }
+}
+
 async fn ask1(a: &Ax, mut o: Ask) -> R<(String, Value)> {
     owner_admission(a, o.job, o.repo.as_deref())?;
     crate::routing::validate(a, &o.md)?;
@@ -895,8 +946,7 @@ async fn cc(a: &Ax, o: Ask, dispatched: &mut bool) -> R<(String, Value)> {
         Ok(None) => {}
         Err(e) => return Err(e),
     }
-    verify_dispatch(a, &o).await?;
-    let receipt = reserve_cost(a, &o)?;
+    let (receipt, effect) = start_dispatch(a, &o, None).await?;
     let _ = std::fs::create_dir_all(&e0);
     let _ = std::fs::create_dir_all(&rd);
     let _ = std::fs::write(&sf, &o.sys);
@@ -969,6 +1019,9 @@ async fn cc(a: &Ax, o: Ask, dispatched: &mut bool) -> R<(String, Value)> {
     } else {
         record_cost(a, &receipt, observed_usage(Some([0; 4])), None)?;
     }
+    crate::coordination::finish(a, effect, spawned)
+        .await
+        .map_err(X::Defer)?;
     result
 }
 
@@ -1103,8 +1156,7 @@ async fn codex(a: &Ax, o: Ask, dispatched: &mut bool, class: Option<bool>) -> R<
             _ => {}
         }
     };
-    verify_dispatch(a, &o).await?;
-    let receipt = reserve_cost_with_class(a, &o, class)?;
+    let (receipt, effect) = start_dispatch(a, &o, class).await?;
     let _ = std::fs::create_dir_all(&rd);
     if let Some(rn) = &o.rn {
         let (t, tf) = reg(a, rn);
@@ -1177,6 +1229,9 @@ async fn codex(a: &Ax, o: Ask, dispatched: &mut bool, class: Option<bool>) -> R<
     } else {
         record_cost(a, &receipt, observed_usage(Some([0; 4])), None)?;
     }
+    crate::coordination::finish(a, effect, spawned)
+        .await
+        .map_err(X::Defer)?;
     result
 }
 
@@ -1300,8 +1355,7 @@ async fn post_accounted(
         post_request.body,
         post_request.timeout,
     )?;
-    verify_dispatch(a, request).await?;
-    let receipt = reserve_cost(a, request)?;
+    let (receipt, effect) = start_dispatch(a, request, None).await?;
     match post(&client, prepared, post_request.timeout, dispatched).await {
         Ok(response) => {
             if response["usage_unavailable"] == true {
@@ -1317,6 +1371,9 @@ async fn post_accounted(
                 &response,
             ));
             record_cost(a, &receipt, usage, None)?;
+            crate::coordination::finish(a, effect, true)
+                .await
+                .map_err(X::Defer)?;
             Ok(response)
         }
         Err(error) => {

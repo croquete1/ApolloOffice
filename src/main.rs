@@ -1,11 +1,14 @@
+mod actions;
 mod ai;
 mod app;
 mod clock;
 mod codex_forecast;
 mod codex_usage;
+mod coordination;
 mod db;
 mod drop_recovery;
 mod gh;
+mod github_http;
 mod goog;
 mod hunt_health;
 mod mcp;
@@ -21,8 +24,6 @@ mod routing;
 mod sh;
 mod star;
 mod steward;
-// This opt-in cleanup implementation is retained until its Control Room toggle ships.
-#[allow(dead_code)]
 mod steward_close;
 mod steward_merge;
 mod steward_repair;
@@ -186,7 +187,6 @@ async fn start_checked(
     pending: bool,
 ) -> anyhow::Result<(Ax, tokio::net::TcpListener)> {
     let d = open(dd)?;
-    repository::secure_start(&d)?;
     d.try_ks("port", &serde_json::json!(port))?;
     let l = tokio::net::TcpListener::bind(("127.0.0.1", port))
         .await
@@ -196,9 +196,21 @@ async fn start_checked(
             )
         })?;
     let mut app = App::new(d, dd.to_path_buf(), port, me.to_path_buf());
+    app.coordinator = coordination::Coordinator::configure(&app.db)
+        .await
+        .map_err(|_| {
+            anyhow::anyhow!("private installation or coordination credential unavailable")
+        })?;
     // Local operator policy only. A restored backup cannot open report intake.
     app.inbound_reports = std::env::var("APOLLO_OFFICE_INBOUND_REPORTS").as_deref() == Ok("1");
+    app.actions_poll = match std::env::var("APOLLO_OFFICE_ACTIONS_POLL") {
+        Err(std::env::VarError::NotPresent) => app.coordinator.is_some(),
+        Ok(ref value) if value == "0" && app.coordinator.is_none() => false,
+        Ok(ref value) if value == "1" && !app.inbound_reports => true,
+        _ => anyhow::bail!("invalid Actions polling setting or inbound reports enabled"),
+    };
     let ax: Ax = Arc::new(app);
+    repository::secure_start(&ax.db)?;
     pipe::recover(&ax)
         .map_err(|e| anyhow::anyhow!("job recovery failed; workers not started: {e}"))?;
     if pending {
@@ -315,6 +327,9 @@ async fn run() -> anyhow::Result<Exit> {
     tokio::spawn(pipe::lanes(ax.clone()));
     tokio::spawn(pipe::guard(ax.clone()));
     tokio::spawn(wk::scout(ax.clone()));
+    if ax.actions_poll {
+        tokio::spawn(actions::poll(ax.clone()));
+    }
     tokio::spawn(wk::vet(ax.clone()));
     tokio::spawn(wk::watch(ax.clone()));
     tokio::spawn(steward::run(ax.clone()));

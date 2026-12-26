@@ -178,12 +178,12 @@ create table if not exists coderabbit_cycles(repo text not null, number integer 
 ";
 
 // Binaries predating durable job and reply identities must never resume this queue.
-pub(crate) const SCHEMA_VERSION: i64 = 20;
+pub(crate) const SCHEMA_VERSION: i64 = 22;
 /// F12.1 rollback guard: while any trust policy exists that binaries without
 /// trust tiers would ignore (an untrusted repository, or a machine restricted
 /// to one tier) the database is marked with this version, which those
 /// binaries refuse to open.
-pub(crate) const UNTRUSTED_SCHEMA_VERSION: i64 = 21;
+pub(crate) const UNTRUSTED_SCHEMA_VERSION: i64 = 23;
 const MAX_SCHEMA_VERSION: i64 = UNTRUSTED_SCHEMA_VERSION;
 
 /// Marks the schema version from the current trust tiers, inside the caller's
@@ -928,6 +928,8 @@ fn init(c: &mut Connection) -> anyhow::Result<()> {
         }
     }
     crate::repository::migrate(&tx, version)?;
+    crate::actions::schema(&tx)?;
+    crate::coordination::schema(&tx)?;
     tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     sync_trust_schema_version(&tx)?;
     tx.commit()?;

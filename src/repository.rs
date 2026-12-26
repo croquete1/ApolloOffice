@@ -171,12 +171,13 @@ fn snapshot(c: &Connection, repo: &str, job: Option<i64>) -> Result<Option<Grant
         from rp r join repository_bindings b on b.full=r.full
         where r.full=?1 and r.on_=1 and b.approved=1 and b.owner_id>0
           and b.repository_id>0 and b.repository_id<>?2
+          and (b.owner_id=?4 or not exists(select 1 from private_installation))
           and length(r.merge_activation)=32 and r.merge_activation not glob '*[^0-9a-f]*'
           and (select count(*) from rp where full=?1 collate nocase)=1
           and not exists(select 1 from repository_bindings where owner_id<>b.owner_id)
           and (?3 is null or exists(select 1 from repository_jobs a join jobs j on j.id=a.job
               where a.job=?3 and j.repo=r.full and a.owner_id=b.owner_id and a.repository_id=b.repository_id))",
-        params![repo,gh::COORDINATION_REPOSITORY_ID,job], |r|Ok(Grant{
+        params![repo,gh::COORDINATION_REPOSITORY_ID,job,crate::coordination::OWNER], |r|Ok(Grant{
             full:r.get(0)?,owner_id:r.get(1)?,repository_id:r.get(2)?,generation:r.get(3)?
         })).optional()
 }
@@ -305,9 +306,47 @@ pub(crate) fn recorded_pull(
 }
 
 impl Grant {
+    // Supplied only to reconciliation of an already recorded shared intent.
+    // The empty generation can never match an active grant.
+    pub(crate) fn for_receipt(db: &Db, full: &str) -> Result<Self> {
+        if !valid_name(full) || gh::reserved_repository(full) {
+            return Err(Error::InvalidQuery);
+        }
+        db.0.lock().unwrap().query_row(
+            "select owner_id,repository_id from repository_bindings where full=?
+            and owner_id=? and repository_id>0 and repository_id<>?",
+            params![
+                full,
+                crate::coordination::OWNER,
+                gh::COORDINATION_REPOSITORY_ID
+            ],
+            |r| {
+                Ok(Self {
+                    full: full.into(),
+                    owner_id: r.get(0)?,
+                    repository_id: r.get(1)?,
+                    generation: String::new(),
+                })
+            },
+        )
+    }
+
+    pub(crate) fn generation(&self) -> &str {
+        &self.generation
+    }
+
     pub(crate) async fn for_job(db: &Db, job: &Job) -> std::result::Result<Self, String> {
         let grant = Self::read(db, &job.repo, Some(job.id))?;
         grant.verify_job(db, job).await?;
+        Ok(grant)
+    }
+
+    // A rerun or a new default-branch tip may supersede an Actions failure
+    // after dispatch. Only reconcile its recorded effect. Every new send,
+    // including the creation of a PR after a push, still needs for_job.
+    pub(crate) async fn for_recovery(db: &Db, job: &Job) -> std::result::Result<Self, String> {
+        let grant = Self::read(db, &job.repo, Some(job.id))?;
+        grant.verify_origin(db, job, true).await?;
         Ok(grant)
     }
 
@@ -506,6 +545,15 @@ impl Grant {
     }
 
     pub(crate) async fn verify_job(&self, db: &Db, job: &Job) -> std::result::Result<(), String> {
+        self.verify_origin(db, job, false).await
+    }
+
+    async fn verify_origin(
+        &self,
+        db: &Db,
+        job: &Job,
+        recovery: bool,
+    ) -> std::result::Result<(), String> {
         if self.full != job.repo
             || job.id <= 0
             || job.num < 0
@@ -518,6 +566,11 @@ impl Grant {
             return Err("Invalid job origin".into());
         }
         self.verify(db, Some(job.id)).await?;
+        if recovery {
+            crate::actions::recorded_job(db, self, job)?;
+        } else {
+            crate::actions::verify_job(db, self, job).await?;
+        }
         if let Some(number) = job.pr.or_else(|| job.d["after"].as_i64()) {
             self.check_pr(number).await?;
         } else if job.kind == "fix" && job.num > 0 {

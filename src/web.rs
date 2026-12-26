@@ -19,7 +19,25 @@ fn wipe_office_data(db: &crate::db::Db) -> rusqlite::Result<()> {
     let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     // An empty live worker inventory cannot prove that an outstanding
     // provider call has finished or that its usage has been reconciled.
-    if crate::db::has_unresolved_provider_usage(&tx)? {
+    // A wipe cannot invalidate a shared claim or prove that a pending
+    // delivery failed. Keep its local counterpart and the installation ID.
+    if crate::db::has_unresolved_provider_usage(&tx)? || tx.query_row(
+        "select exists(
+            select 1 from private_installation
+            union all select 1 from coordination_state
+            union all select 1 from coordination_completed
+            union all select 1 from watcher_outbox where state='uncertain'
+            union all select 1 from steward_closures where state not in ('complete','observed')
+            union all select 1 from kv where k glob 'submit_publication:*'
+               or k glob 'steward:merge_attempt:*'
+               or (k glob 'steward:update:*' and case when json_valid(v)
+                  then coalesce(json_extract(v,'$.status'),'') not in ('observed','updated','blocked')
+                  else 1 end)
+            union all select 1 from jobs where st<>'done' and case when json_valid(d)
+                then json_type(d,'$.fix_push_intent') is not null or json_type(d,'$.fork_intent') is not null
+                else 1 end
+            union all select 1 from actions_quota where resume>?
+         )", [crate::db::now()], |row| row.get::<_,bool>(0))? {
         return Err(rusqlite::Error::InvalidQuery);
     }
     tx.execute_batch(
@@ -44,6 +62,9 @@ fn wipe_office_data(db: &crate::db::Db) -> rusqlite::Result<()> {
          delete from cm;
          delete from rp;
          delete from steward_closures;
+         delete from actions_failures;
+         delete from actions_cursor;
+         delete from actions_quota;
          delete from repository_replies;
          delete from repository_jobs;
          delete from repository_bindings;
@@ -75,6 +96,9 @@ fn wipe_office_data(db: &crate::db::Db) -> rusqlite::Result<()> {
            union all select 1 from cm
            union all select 1 from rp
            union all select 1 from steward_closures
+           union all select 1 from actions_failures
+           union all select 1 from actions_cursor
+           union all select 1 from actions_quota
            union all select 1 from repository_replies
            union all select 1 from repository_jobs
            union all select 1 from repository_bindings
@@ -2451,7 +2475,7 @@ fn try_cfg(a: &Ax) -> rusqlite::Result<Value> {
         "google": crate::goog::linked(a)["email"],
         "upd": crate::upd::info(a),
         "asset": crate::upd::asset(),
-        "api": {"on": api["h"].is_string(), "t0": api["t0"], "last": api["last"], "port": a.port, "inbound_reports": a.inbound_reports},
+        "api": {"on": api["h"].is_string(), "t0": api["t0"], "last": api["last"], "port": a.port, "inbound_reports": a.inbound_reports, "actions_poll":a.actions_poll},
         "hook": {"on": hook["h"].is_string(), "t0": hook["t0"]}
     }))
 }
@@ -3779,7 +3803,10 @@ async fn hook(a: &Ax, q: &str, hd: &HeaderMap, b: Body) -> Response<Body> {
 }
 
 async fn v1(a: &Ax, m: &Method, p: &str, q: &str, hd: &HeaderMap, b: Body) -> Response<Body> {
-    if !a.inbound_reports && m == Method::POST && matches!(p, "/v1/report" | "/v1/hook") {
+    if (!a.inbound_reports || a.actions_poll || a.coordinator.is_some())
+        && m == Method::POST
+        && matches!(p, "/v1/report" | "/v1/hook")
+    {
         return er(StatusCode::FORBIDDEN, "inbound reports disabled");
     }
     if m == Method::POST && p == "/v1/hook" {
@@ -4133,6 +4160,16 @@ async fn api(a: &Ax, m: &Method, p: &str, q: &str, b: Value) -> Response<Body> {
             }
         }
         ("GET", "/api/cfg") => cfg_response(a),
+        ("GET", "/api/actions") => match crate::actions::status(&a.db, &qv("repo")) {
+            Ok(value) => js(value),
+            Err(crate::github_http::Error::Revoked) => {
+                er(StatusCode::FORBIDDEN, "repository not authorized")
+            }
+            Err(_) => er(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Actions inventory unavailable",
+            ),
+        },
         ("GET", "/api/check") => js(checks(a).await),
         ("GET", "/api/queue") => match crate::pipe::queue_explain(a, 50) {
             Ok(value) => js(value),
@@ -4696,7 +4733,7 @@ async fn api(a: &Ax, m: &Method, p: &str, q: &str, b: Value) -> Response<Body> {
                     let Some(row) = rows.first() else {
                         return er(StatusCode::CONFLICT, "reply is no longer uncertain");
                     };
-                    let origin = match crate::repository::ReplyOrigin::reconcile(&a.db, row).await {
+                    let origin = match crate::wk::confirm_watcher_delivery(a, row).await {
                         Ok(Some(origin)) => origin,
                         Ok(None) => {
                             return js(json!({"ok":true,"state":"uncertain","confirmed":false}))
@@ -4816,6 +4853,10 @@ async fn api(a: &Ax, m: &Method, p: &str, q: &str, b: Value) -> Response<Body> {
                     if b["sure"].as_str() != Some("delete") {
                         return er(StatusCode::BAD_REQUEST, "type delete to confirm");
                     }
+                    if a.coordinator.is_some() {
+                        return er(StatusCode::CONFLICT,
+                            "private installation history must be retained for shared task recovery");
+                    }
                     let _transition = a.update_transition.lock().unwrap();
                     if a.drain.load(std::sync::atomic::Ordering::SeqCst)
                         || !crate::upd::manually_paused(a)
@@ -4831,7 +4872,7 @@ async fn api(a: &Ax, m: &Method, p: &str, q: &str, b: Value) -> Response<Body> {
                     if wipe_office_data(&a.db).is_err() {
                         return er(
                             StatusCode::CONFLICT,
-                            "data deletion blocked or failed; reconcile pending provider receipts before retrying; office remains paused",
+                            "data deletion blocked or failed. Reconcile pending provider receipts and remote operations first. Office remains paused.",
                         );
                     }
                     crate::net::forget_all_hosts(a);
@@ -8283,6 +8324,29 @@ mod t {
             request(path, true).await.status(),
             StatusCode::SERVICE_UNAVAILABLE
         );
+    }
+
+    #[test]
+    fn wipe_retains_shared_ownership_and_unresolved_effects() {
+        for fault in [
+            "insert into private_installation(slot,instance) values(1,'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa')",
+            "insert into watcher_outbox(id,repo,num,author,body,state,created,updated)
+             values('reply','o/r',1,'owner','receipt','uncertain',1,1)",
+            "insert into kv(k,v) values('steward:update:o/r#1','invalid')",
+            "insert into kv(k,v) values('steward:update:o/r#1','{}')",
+            "insert into kv(k,v) values('steward:merge_attempt:o/r#1','{}')",
+            "insert into kv(k,v) values('submit_publication:1','{}')",
+            "insert into actions_quota(slot,resume) values(1,9223372036854775807)",
+        ] {
+            let db = crate::db::Db::mem();
+            db.0.lock().unwrap().execute_batch("insert into rp(on_,full) values(1,'o/r');").unwrap();
+            db.0.lock().unwrap().execute_batch(fault).unwrap();
+            assert!(wipe_office_data(&db).is_err(),"{fault}");
+            assert_eq!(db.n("select count(*) from rp where full='o/r'",pa![]),1);
+        }
+        let db = crate::db::Db::mem();
+        db.run("insert into actions_quota(slot,resume) values(1,1)", pa![]);
+        wipe_office_data(&db).unwrap();
     }
 
     #[test]

@@ -6,7 +6,19 @@ O serviço Windows e o serviço Linux usam o mesmo [worker Linux](../src/worker.
 
 Em Linux o scanner usa o UID e GID do utilizador que guardou a imagem. Exige diretório privado, arquivo regular do utilizador sem outras ligações e cache nova com modo 0700. O arquivo fica com modo 0400 e montagem só de leitura. Em Windows a cache fica num volume dedicado descartável. Nas duas plataformas só a atualização da base do scanner usa a rede. As leituras mantêm a rede desligada, todas as capacidades removidas e a elevação de privilégios bloqueada.
 
-No ensaio de 26/12/2026 com volume Linux, UID 0 sem capacidades obteve recusa no controlo de leitura. UID e GID 1000 conseguiram ler o arquivo de teste. A leitura completa com o mesmo utilizador, arquivo da imagem com modo 0400 e cache privada confirmou os inventários abaixo e zero alertas. A base permaneceu idêntica entre leituras. É um ensaio local. Confirmar também a montagem de ficheiro no runner Linux.
+No ensaio de 26/12/2026 com volume Linux, UID 0 sem capacidades obteve recusa no controlo de leitura. UID e GID 1000 conseguiram ler o arquivo de teste. A leitura completa com o mesmo utilizador, arquivo da imagem com modo 0400 e cache privada confirmou os inventários abaixo e zero alertas. A base permaneceu idêntica entre leituras. O [CI da revisão 60fab9b](https://github.com/croquete1/ApolloOffice/actions/runs/51903223421) confirmou também a montagem no runner Ubuntu.
+
+## Captura de CI em 26/12/2026
+
+O [arquivo de 60 ficheiros](https://github.com/croquete1/ApolloOffice/actions/runs/51903223421/artifacts/17895486571) do SHA `60fab9bde28d2af5da51394679ffb733f039a3f6` foi conferido pelo SHA-256 `83a4fe7ff4b5e48dc5e650ddf6f7193912cf20a69722be22a139fbb817ab5425`. O Trivy 0.77.0 usou a base de 26/12 às 01h21 UTC e não detetou alertas. A comparação por componente e versão com a imagem local coincidiu, incluindo XDo. O inventário independente também coincidiu nas 86 correspondências e nos nove avisos altos. Os identificadores de imagem e de configuração diferem entre os ambientes. A concordância de inventários não demonstra uma construção reprodutível.
+
+| Objeto de CI | SHA-256 |
+| --- | --- |
+| Imagem | `7618c75289165562c51c75bf64a19d2d7dc06100d12db6616291c2c2934f7743` |
+| Configuração | `144a1209f06b495a6c01d3bad81177a31ad8478db068617bfb94a99ffe1a3996` |
+| Relatório integral | `1737dfc8c88d7b53534946d9c46f2c584bf31edc760c72058dcd9c2e86ace131` |
+| Relatório XDo | `6dbde4adab5d6ec4cfdeb87f6e8ec456dff888b5fb3e886fcea035ae53d07501` |
+| Comparação independente | `13b72dd66d51357bc8ffb6457a1141fadb89a05118a2ad55f51099f804a9923e` |
 
 ## Repetir a verificação
 

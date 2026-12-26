@@ -128,6 +128,27 @@ async fn post_comment(
     at: &str,
 ) -> Result<(), String> {
     let path = format!("repos/{}/issues/{}", grant.full, intent.number);
+    let shared = intent.operation(grant, true)?;
+    let ready = shared
+        .admit(a, async {
+            if a.coordinator.is_some() {
+                grant.verify(&a.db, None).await?;
+                let current = grant.check_pr(intent.number).await?;
+                if !intent.confirmed(&current) || current["updated_at"] != at {
+                    return Err("Closure changed before comment".into());
+                }
+            }
+            let authorized = !a.hold("watcher")
+                && !a.drain.load(std::sync::atomic::Ordering::SeqCst)
+                && intent
+                    .comment_authorized(&a.db, grant, at)
+                    .map_err(|_| "Comment receipt unavailable")?;
+            Ok(authorized.then_some(()))
+        })
+        .await?;
+    if ready.is_none() {
+        return Err("Closure comment authorization changed".into());
+    }
     let response = gh_input(
         &[
             "api",
@@ -151,6 +172,7 @@ async fn post_comment(
     {
         return Err("Unconfirmed closure comment identity".into());
     }
+    shared.observed(a).await?;
     intent
         .comment_recorded(&a.db, at)
         .map_err(|_| "Closure comment receipt unavailable".into())
@@ -359,11 +381,33 @@ pub async fn run(a: &Ax, repo: &str, open: &[Value]) -> Result<(), String> {
                     rand::random::<u128>()
                 ),
             };
-            if a.drain.load(std::sync::atomic::Ordering::SeqCst)
-                || !intent
-                    .reserve(&a.db, &grant)
-                    .map_err(|_| "Closure reservation failed")?
-            {
+            let shared = intent.operation(&grant, false)?;
+            let ready = shared
+                .admit(a, async {
+                    if a.coordinator.is_some() {
+                        if grant.verify(&a.db, None).await?.default_branch != base {
+                            return Err("Default branch changed during coordination".into());
+                        }
+                        let current = grant.check_pr(number).await?;
+                        if !valid_open_target(&current, number, repo, &login, base, &issue_set)
+                            || current["head"]["sha"] != intent.head
+                            || current["updated_at"] != intent.updated
+                        {
+                            return Ok(None);
+                        }
+                    }
+                    if a.hold("watcher")
+                        || a.drain.load(std::sync::atomic::Ordering::SeqCst)
+                        || !intent
+                            .reserve(&a.db, &grant)
+                            .map_err(|_| "Closure reservation failed")?
+                    {
+                        return Ok(None);
+                    }
+                    Ok(Some(()))
+                })
+                .await?;
+            if ready.is_none() {
                 continue;
             }
             let receipt = ghj(
@@ -382,6 +426,10 @@ pub async fn run(a: &Ax, repo: &str, open: &[Value]) -> Result<(), String> {
                 return Err("PR closure response did not confirm the requested identity".into());
             }
             let closed = grant.check_pr(number).await?;
+            if !intent.confirmed(&closed) {
+                return Err("Closure target changed during readback".into());
+            }
+            shared.observed(a).await?;
             let at = closed["updated_at"]
                 .as_str()
                 .ok_or("Missing closure timestamp")?;
@@ -481,8 +529,8 @@ mod tests {
             let grant = crate::repository::Grant::authorized(&a.db, "o/r", None)
                 .await
                 .unwrap();
-            reconcile(&a.db, &grant).await.unwrap();
-            reconcile(&a.db, &grant).await.unwrap();
+            reconcile(&a, &grant).await.unwrap();
+            reconcile(&a, &grant).await.unwrap();
             run(&a, "o/r", &open).await.unwrap();
             let state:String = a.db.0.lock().unwrap().query_row(
                 "select coalesce((select state from steward_closures where repo='o/r' and num=8),'')",
