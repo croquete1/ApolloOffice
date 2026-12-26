@@ -84,16 +84,69 @@ fn branch(entry: &Entry) -> String {
     format!("apollo/v1/{}", entry.record.task)
 }
 
-pub(super) async fn verify(api: &mut impl Api, entry: &Entry) -> Result<()> {
+async fn verify_object(api: &mut impl Api, entry: &Entry) -> Result<()> {
     let sha = entry.sha.as_deref().ok_or(Error::Invalid)?;
     let row = api
         .get(&format!("repos/{CONTROL}/git/commits/{sha}"))
         .await?;
     commit(entry, &row)?;
+    Ok(())
+}
+
+pub(super) async fn verify(api: &mut impl Api, entry: &Entry) -> Result<()> {
+    verify_object(api, entry).await?;
+    let sha = entry.sha.as_deref().ok_or(Error::Invalid)?;
     if tip(api, &branch(entry)).await? != sha {
         return Err(Error::Conflict);
     }
     Ok(())
+}
+
+// A push and creation share one ref. Replaying a confirmed push is only
+// valid through consecutive, explicitly unsent attempts of the same PR.
+pub(super) async fn verify_unsent_history(
+    api: &mut impl Api,
+    previous: &Entry,
+    latest: &Entry,
+) -> Result<()> {
+    // Reserve room for the three repository reads, both stored objects and
+    // the final tip. Longer histories require reconciliation outside this call.
+    let steps = latest
+        .record
+        .seq
+        .checked_sub(previous.record.seq)
+        .ok_or(Error::Invalid)?;
+    if steps < 2 || !steps.is_multiple_of(2) || steps > u64::from(super::LIMIT - 6) {
+        return Err(Error::Conflict);
+    }
+    let mut expected = latest.record.clone();
+    let mut sha = latest.parent.clone();
+    for _ in 1..steps {
+        expected.seq -= 1;
+        expected.phase = if expected.seq.is_multiple_of(2) {
+            super::Phase::NotSent
+        } else {
+            super::Phase::Intent
+        };
+        let row = api
+            .get(&format!("repos/{CONTROL}/git/commits/{sha}"))
+            .await?;
+        let parent = row["parents"][0]["sha"].as_str().ok_or(Error::Invalid)?;
+        let entry = Entry {
+            record: expected.clone(),
+            stage: Stage::Confirmed,
+            sha: Some(sha),
+            parent: parent.into(),
+        };
+        entry.raw()?;
+        commit(&entry, &row)?;
+        sha = parent.into();
+    }
+    if previous.sha.as_deref() != Some(&sha) {
+        return Err(Error::Conflict);
+    }
+    verify_object(api, previous).await?;
+    verify(api, latest).await
 }
 
 pub(super) fn confirm(db: &Db, g: &Grant, mut entry: Entry, active: bool) -> Result<Entry> {

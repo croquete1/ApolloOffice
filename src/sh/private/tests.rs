@@ -466,6 +466,44 @@ echo verified"#
     assert_eq!(execute(a, j, &script).await, "verified");
 }
 
+async fn private_command_environment(a: &Ax, job: &Job) {
+    // Image-owned tools must remain first in the supervisor and in the
+    // nested job shell, even after an earlier job wrote to the same volume.
+    let setup = r#"set -eu
+mkdir -p "$HOME/.local/bin" "$HOME/work/ambient/.git/hooks"
+for name in git renice; do
+    printf '%s\n' '#!/bin/sh' 'touch "$HOME/ambient-tool"' 'exit 47' >"$HOME/.local/bin/$name"
+    chmod +x "$HOME/.local/bin/$name"
+done
+printf '[apollo]\n\tfixture = unwanted\n' > "$HOME/.gitconfig"
+cd "$HOME/work/ambient"
+/usr/bin/git init -q
+printf '%s\n' '#!/bin/sh' 'touch "$HOME/ambient-hook"' >.git/hooks/pre-commit
+chmod +x .git/hooks/pre-commit
+if "$HOME/.local/bin/git"; then exit 1; else test "$?" = 47; fi
+.git/hooks/pre-commit
+test -f "$HOME/ambient-tool"
+test -f "$HOME/ambient-hook"
+rm "$HOME/ambient-tool" "$HOME/ambient-hook"
+echo seeded"#;
+    assert_eq!(execute(a, job, setup).await, "seeded");
+    let verify = r#"set -eu
+cd "$HOME/work/ambient"
+if [ -e "$HOME/ambient-tool" ]; then echo unexpected-supervisor-tool >&2; exit 1; fi
+test "PATH=$PATH" = '_IMAGE_PATH_'
+test "$(command -v git)" -ef /usr/bin/git
+if git config --get apollo.fixture; then exit 1; else test "$?" = 1; fi
+git -c user.name=Fixture -c user.email=fixture@example.invalid commit --allow-empty -qm 'fixture'
+git rev-parse --verify HEAD >/dev/null
+test ! -e "$HOME/ambient-tool"
+test ! -e "$HOME/ambient-hook"
+test -f .git/hooks/pre-commit
+test -f "$HOME/.gitconfig"
+echo clean"#;
+    let verify = verify.replace("_IMAGE_PATH_", inspect::PATH);
+    assert_eq!(execute(a, job, &verify).await, "clean");
+}
+
 async fn exercise(a: Ax, h: Ho, first: Job, second: Job) {
     let output=execute(&a,&first,r#"set -e
 test "$(id -u)" = 65532
@@ -500,6 +538,7 @@ echo isolated"#).await;
     assert_eq!(output, "isolated");
     project_versions(&a, &first).await;
     file_operations(&a, &first).await;
+    private_command_environment(&a, &first).await;
     assert_eq!(
         execute(
             &a,
@@ -596,7 +635,7 @@ echo retained"#
 
 pub(crate) async fn real_docker_private_workers() {
     let pin = actual_pin().await;
-    let ((mut a, g), _) = two_installations();
+    let ((mut a, g), (peer, _)) = two_installations();
     configure(&mut a, "local", Some(pin));
     let approvals = crate::routing::policy::tests::Fixture::new(&mut a);
     approvals.write(
@@ -607,7 +646,12 @@ pub(crate) async fn real_docker_private_workers() {
             "providers":[{"provider":"cc","model":"sonnet","access":"subscription"}]
         }),
     );
-    a.db.run("update rp set trust='trusted'", pa![]);
+    // Changing the CI command rotates the authorization. Configure it
+    // before deriving any scope, including the teardown receipt.
+    a.db.run(
+        "update rp set trust='trusted',mode='ask',ci='bash test.sh'",
+        pa![],
+    );
     let g = Grant::read(&a.db, &g.full, None).unwrap();
     a.db.run(
         "insert into rp(full,on_,trust) values('croquete1/second',1,'untrusted')",
@@ -635,7 +679,11 @@ pub(crate) async fn real_docker_private_workers() {
             Ok(String::new())
         );
     }
-    let outcome = tokio::spawn(exercise(a, h, first, second)).await;
+    let outcome = tokio::spawn(async move {
+        crate::pipe::private_flow::publication(&a, &peer).await;
+        exercise(a, h, first, second).await;
+    })
+    .await;
     for plan in &plans {
         clean_probe(plan).await;
     }

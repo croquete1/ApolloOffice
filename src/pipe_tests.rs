@@ -7187,10 +7187,44 @@ else:
         assert!(output.status.success());
         let encoded = String::from_utf8(output.stdout).unwrap();
         let wrong = "b".repeat(40);
-        assert!(!bash(&target, &bundle_import_script(&encoded, "refs/ao/in/1", "refs/ao/dst/1", &wrong, None)).status.success());
+        let receipt = "APOLLO_BUNDLE_test\n";
+        let import = |frame: &str, src: &str, dst: &str, expected: &str, previous: Option<&str>, trailer: &str| {
+            use std::io::Write;
+            let (header, bytes) = frame.split_once('\n').unwrap();
+            let size = header.strip_prefix("AO1 ").unwrap().parse::<u64>().unwrap();
+            assert_eq!(header, format!("AO1 {size:010}"));
+            let body = bundle_import_script(src, dst, expected, previous);
+            let script = crate::sh::bundle::upload_script(&body, size, receipt.trim_end());
+            let mut child = std::process::Command::new("/bin/bash")
+                .arg("-s")
+                .current_dir(&target)
+                .env("TMPDIR", &root)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn().unwrap();
+            let mut pipe = child.stdin.take().unwrap();
+            pipe.write_all(format!("{script}{bytes}{trailer}").as_bytes()).unwrap();
+            std::mem::drop(pipe);
+            child.wait_with_output().unwrap()
+        };
+        for trailer in ["", "APOLLO_BUNDLE_other\n", "APOLLO_BUNDLE_test", "extra\n"] {
+            let out = import(&encoded, "refs/ao/in/1", "refs/ao/dst/1", &sha, None, trailer);
+            assert!(!out.status.success());
+            assert!(out.stdout.is_empty());
+            assert!(!bash(&target, "git rev-parse --verify refs/ao/dst/1").status.success());
+            assert!(!bash(&target, &format!("git cat-file -e {sha}")).status.success());
+        }
+        let truncated = &encoded[..encoded.len()-4];
+        assert!(!import(truncated, "refs/ao/in/1", "refs/ao/dst/1", &sha, None, "").status.success());
+        assert!(!import(&encoded, "refs/ao/in/1", "refs/ao/dst/1", &wrong, None, receipt).status.success());
         assert!(!bash(&target, "git rev-parse --verify refs/ao/dst/1").status.success());
-        assert!(!bash(&target, &bundle_import_script("!invalid!", "refs/ao/in/1", "refs/ao/dst/1", &sha, None)).status.success());
-        assert!(bash(&target, &bundle_import_script(&encoded, "refs/ao/in/1", "refs/ao/dst/1", &sha, None)).status.success());
+        assert!(!import("AO1 0000000006\n!invalid", "refs/ao/in/1", "refs/ao/dst/1", &sha, None, receipt).status.success());
+        let received = import(&encoded, "refs/ao/in/1", "refs/ao/dst/1", &sha, None, receipt);
+        assert!(received.status.success(), "{}", String::from_utf8_lossy(&received.stderr));
+        assert_eq!(received.stdout, format!("{sha}\n").as_bytes());
         assert!(!bash(&source, &bundle_export_script("refs/ao/in/1", &wrong, None)).status.success());
         let next = bash(&source, "git -c user.name=Fixture -c user.email=fixture@example.invalid commit --allow-empty -qm second && git update-ref refs/ao/in/1 HEAD && git rev-parse HEAD");
         assert!(next.status.success());
@@ -7203,15 +7237,15 @@ else:
         let delta = String::from_utf8(delta.stdout).unwrap();
         // Another operation owns the destination now; a stale absence
         // observation must not overwrite it, even with a valid bundle.
-        assert!(!bash(&target, &bundle_import_script(&delta, "refs/ao/in/1", "refs/ao/dst/1", &next, None)).status.success());
+        assert!(!import(&delta, "refs/ao/in/1", "refs/ao/dst/1", &next, None, receipt).status.success());
         let observed = bash(&target, "git rev-parse refs/ao/dst/1");
         assert_eq!(String::from_utf8(observed.stdout).unwrap().trim(), sha);
-        assert!(bash(&target, &bundle_import_script(&delta, "refs/ao/in/1", "refs/ao/dst/1", &next, Some(&sha))).status.success());
+        assert!(import(&delta, "refs/ao/in/1", "refs/ao/dst/1", &next, Some(&sha), receipt).status.success());
         let observed = bash(&target, "git rev-parse refs/ao/dst/1");
         assert_eq!(String::from_utf8(observed.stdout).unwrap().trim(), next);
         // A dangling symbolic ref is not equivalent to absence.
         assert!(bash(&target, "git symbolic-ref refs/ao/symbolic refs/ao/missing").status.success());
-        assert!(!bash(&target, &bundle_import_script(&encoded, "refs/ao/in/1", "refs/ao/symbolic", &sha, None)).status.success());
+        assert!(!import(&encoded, "refs/ao/in/1", "refs/ao/symbolic", &sha, None, receipt).status.success());
         let observed = bash(&target, "git symbolic-ref refs/ao/symbolic");
         assert_eq!(String::from_utf8(observed.stdout).unwrap().trim(), "refs/ao/missing");
         assert_eq!(std::fs::read_to_string(&sentinel).unwrap(), "preserve");
@@ -8327,11 +8361,20 @@ print(json.dumps({"type":"turn.completed","usage":{"input_tokens":10,"output_tok
             "apollo-office".into(),
         ));
         let job = a.db.jg(id).unwrap();
+        let before = head_sha(&repo);
+        a.db.run("update rp set tcmd='^true$'",pa![]);
+        for request in [json!({"test_cmd":"echo disallowed"}),json!({"test_cmd":true}),json!({"test_cmd":"true","tests":["ok",null]})] {
+            let result = vrev(&a, &job, &request).await.unwrap();
+            assert!(!result.is_empty(), "unexpected review execution {request:?}");
+            assert_eq!(head_sha(&repo),before);
+        }
         let fb = vrev(&a, &job, &json!({})).await.unwrap();
         assert_eq!(fb, "");
         assert_eq!(git(&["rev-list", "--count", &format!("{base}..HEAD")]), "1");
         assert_eq!(git(&["log", "-1", "--format=%s"]), "Address review");
         assert_eq!(git(&["show", "HEAD:b.txt"]), "3");
+        assert_eq!(vrev(&a,&job,&json!({"test_cmd":"true"})).await.unwrap(),"");
+        assert_eq!(git(&["symbolic-ref","HEAD"]),"refs/heads/work");
         std::fs::remove_dir_all(dd).unwrap();
     }
 
@@ -8449,6 +8492,35 @@ print(json.dumps({"type":"turn.completed","usage":{"input_tokens":10,"output_tok
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn hunter_checkout_refuses_dirty_moved_and_detached_state_without_cleaning() {
+        let (a, id, dd, repo) = staged_fixture();
+        let _cleanup = crate::test_support::TempDirGuard::new(dd);
+        let j = a.db.jg(id).unwrap();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git").args(args).current_dir(&repo).output().unwrap();
+            assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        };
+        findings::checkout(&a,&j).await.unwrap();
+        let marker = repo.join("local data");
+        std::fs::write(&marker,b"keep").unwrap();
+        assert!(findings::checkout(&a,&j).await.is_err());
+        assert_eq!(std::fs::read(&marker).unwrap(),b"keep");
+        std::fs::remove_file(marker).unwrap();
+        git(&["checkout", "-q", "--detach"]);
+        assert!(findings::checkout(&a,&j).await.is_err());
+        git(&["checkout", "-qb", "different"]);
+        assert!(findings::checkout(&a,&j).await.is_err());
+        git(&["checkout", "-q", "work"]);
+        findings::checkout(&a,&j).await.unwrap();
+        git(&["commit","--allow-empty","-qm","unrelated"]);
+        let head = head_sha(&repo);
+        assert_ne!(head,j.s("base"));
+        assert!(findings::checkout(&a,&j).await.is_err());
+        assert_eq!(head_sha(&repo),head);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn worker_observations_do_not_run_after_failed_cd() {
         let (a, id, root, repo) = staged_fixture();
         let _cleanup = crate::test_support::TempDirGuard::new(root.clone());
@@ -8457,6 +8529,8 @@ print(json.dumps({"type":"turn.completed","usage":{"input_tokens":10,"output_tok
         let probe = format!("touch {} && printf observed", q(marker.to_str().unwrap()));
         std::fs::rename(&repo, root.join("parked")).unwrap();
         assert!(git_observation(&a, &job, &probe).await.is_err());
+        let compound = format!("false; {probe}");
+        assert_ne!(x(&a, &job, &compound, 60).await.c, 0);
         assert!(!marker.exists());
         std::fs::rename(root.join("parked"), &repo).unwrap();
         assert_eq!(git_observation(&a, &job, &probe).await.unwrap(), "observed");
@@ -9512,6 +9586,28 @@ print(json.dumps({"type": "turn.completed", "usage": {"input_tokens": 1, "output
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn rebase_cannot_skip_a_denied_or_malformed_test_command() {
+        let (a, id, dd, repo) = staged_fixture();
+        let _cleanup = crate::test_support::TempDirGuard::new(dd);
+        let mut job = a.db.jg(id).unwrap();
+        job.kind = "rebase".into();
+        a.db.run("update rp set tcmd='^true$'",pa![]);
+        let marker=repo.parent().unwrap().join("unapproved");
+        let before = head_sha(&repo);
+        for command in [json!("touch ../unapproved"),json!(false),json!("git push --help"),json!(" ")] {
+            job.d["test_cmd"] = command;
+            assert!(matches!(prep(&a,&mut job).await,Err(X::Drop(m)) if m.contains("test_cmd")));
+            assert!(matches!(reb(&a,&mut job).await,Err(X::Drop(m)) if m.contains("test_cmd")));
+            assert!(job.d.get("rebase_intent").is_none());
+            let result=finish_rebase_validation(&a,&mut job).await;
+            assert!(!marker.exists());
+            assert!(matches!(result,Err(X::Drop(message)) if message.contains("test_cmd")));
+            assert_eq!(head_sha(&repo),before);
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn rebase_conflict_intent_preserves_uncertain_resolution_without_redispatch() {
         let (a, _, dd, repo) = staged_fixture();
         let git = |args: &[&str]| {
@@ -9520,11 +9616,16 @@ print(json.dumps({"type": "turn.completed", "usage": {"input_tokens": 1, "output
             String::from_utf8_lossy(&out.stdout).trim().to_string()
         };
         let original = head_sha(&repo);
+        let unusual = "one\nfile with spaces ";
+        std::fs::write(repo.join(unusual), "source change\n").unwrap();
+        git(&["add", "--", unusual]);
         std::fs::write(repo.join("add.sh"), "source change\n").unwrap();
         git(&["add", "add.sh"]);
         git(&["commit", "-qm", "source"]);
         let source = head_sha(&repo);
         git(&["checkout", "-qb", "main", &original]);
+        std::fs::write(repo.join(unusual), "target change\n").unwrap();
+        git(&["add", "--", unusual]);
         std::fs::write(repo.join("add.sh"), "target change\n").unwrap();
         git(&["add", "add.sh"]);
         git(&["commit", "-qm", "target"]);
@@ -9539,6 +9640,7 @@ print(json.dumps({"type": "turn.completed", "usage": {"input_tokens": 1, "output
         let result = std::process::Command::new("git").args(["rebase","-q",&target]).current_dir(&repo).output().unwrap();
         assert!(!result.status.success());
         assert_eq!(observe_local_rebase(&a,&job,&target).await.unwrap(),RebaseLocalState::Conflicted);
+        assert_eq!(rebase_conflicts(&a,&job).await.unwrap(),["add.sh",unusual]);
         let mut next = job.d.clone();
         next["rebase_intent"]["resolution_started"] = json!(true);
         persist_recovery_metadata(&a,&mut job,next,None).unwrap();
@@ -9967,11 +10069,13 @@ print(json.dumps({"type":"turn.completed","usage":{"input_tokens":10,"output_tok
         db.run("insert into rp(on_,full) values(1,'o/r')", pa![]);
         let a = std::sync::Arc::new(crate::app::App::new(db, std::env::temp_dir(), 1, "x".into()));
         let j = crate::db::Job::of(json!({"repo":"o/r","kind":"fix"}));
+        let policy = checks::Policy::read(&a, &j).unwrap();
+        let classifier = policy.classifier().unwrap();
         for p in ["t/sum_test.sh", "tests/test_x.py", "src/foo_test.go", "spec/foo_spec.rb", "FooTest.java", "__tests__/a.js", "conftest.py"] {
-            assert!(testish(&a, &j, p), "expected test: {p}");
+            assert!(testish(classifier.as_ref(), p), "expected test: {p}");
         }
         for p in ["src/add.sh", "lib/maths.py", "main.go", "README.md"] {
-            assert!(!testish(&a, &j, p), "expected non-test: {p}");
+            assert!(!testish(classifier.as_ref(), p), "expected non-test: {p}");
         }
         // explicit per-repo override (rp.tests regex) wins over the heuristic
         let a2 = {
@@ -9979,16 +10083,21 @@ print(json.dumps({"type":"turn.completed","usage":{"input_tokens":10,"output_tok
             db.run("insert into rp(on_,full,tests) values(1,'o/r','^impl/')", pa![]);
             std::sync::Arc::new(crate::app::App::new(db, std::env::temp_dir(), 1, "x".into()))
         };
-        assert!(testish(&a2, &j, "impl/whatever"));
-        assert!(!testish(&a2, &j, "tests/test_x.py"));
+        let policy = checks::Policy::read(&a2, &j).unwrap();
+        let classifier = policy.classifier().unwrap();
+        assert!(testish(classifier.as_ref(), "impl/whatever"));
+        assert!(!testish(classifier.as_ref(), "tests/test_x.py"));
         // An invalid override regex must not panic; it falls back to the heuristic.
         let a3 = {
             let db = crate::db::Db::mem();
             db.run("insert into rp(on_,full,tests) values(1,'o/r','[unclosed(')", pa![]);
             std::sync::Arc::new(crate::app::App::new(db, std::env::temp_dir(), 1, "x".into()))
         };
-        assert!(testish(&a3, &j, "tests/test_x.py"));
-        assert!(!testish(&a3, &j, "src/add.sh"));
+        let policy = checks::Policy::read(&a3, &j).unwrap();
+        assert!(policy.classifier().is_err());
+        let classifier = policy.classifier().unwrap_or_default();
+        assert!(testish(classifier.as_ref(), "tests/test_x.py"));
+        assert!(!testish(classifier.as_ref(), "src/add.sh"));
     }
 
     // Adversarial: the shell guard (STAGED_GIT) is defeatable (a script the regex
@@ -10248,7 +10357,7 @@ print(json.dumps({"type":"turn.completed","usage":{"input_tokens":10,"output_tok
     fn status_keeps_both_paths_and_alignment_across_ignored_entries() {
         let mut status = "?? build/a.o\0R  tests/new.rs\0src/old.rs\0".repeat(512);
         status.push_str(" C target.class\0src/kept.rs\0?? end.txt\0");
-        let paths = parse_status_z(&status);
+        let paths = parse_status_z(&status).unwrap();
         assert_eq!(paths.len(), 1026);
         for [new_path, old_path] in paths[..1024].as_chunks::<2>().0 {
             assert_eq!(new_path, "tests/new.rs");
@@ -10260,12 +10369,186 @@ print(json.dumps({"type":"turn.completed","usage":{"input_tokens":10,"output_tok
         assert!(!junk("src/__pycache__extra/main.py"));
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn review_inputs_bind_actual_ancestry_and_block_large_or_binary_changes() {
+        let (a, id, dd, repo) = staged_fixture();
+        let _cleanup = crate::test_support::TempDirGuard::new(dd);
+        let mut job = a.db.jg(id).unwrap();
+        let git = |args: &[&str]| {
+            let result = std::process::Command::new("git").args(args).current_dir(&repo).output().unwrap();
+            assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+            String::from_utf8(result.stdout).unwrap().trim().to_string()
+        };
+        let commit = |contents: &[u8]| {
+            std::fs::write(repo.join("change"), contents).unwrap();
+            git(&["add", "--", "change"]);
+            git(&["commit", "-qm", "test change"]);
+        };
+        commit(b"reviewed text\n");
+        let head = head_sha(&repo);
+        job.d["old"] = json!(head);
+        let input = review_input::Input::capture(&a, &job, 4096).await.unwrap();
+        assert_eq!(input.head, head);
+        assert!(input.diff.contains("+reviewed text"));
+        assert!(input.messages.contains("test change"));
+        let comparison = input.range_diff(&a, &job).await.unwrap();
+        assert!(comparison.contains("test change"));
+        input.confirm(&a, &job).await.unwrap();
+        job.d["ci_tree"] = json!(input.tree);
+        job.d["ci_verified_at"] = json!(now());
+        job.d["ci_evidence"] = json!({"exit":0,"candidate":head,"command":"bash t/run.sh"});
+        input.require_ci(&job).unwrap();
+        for (field, invalid) in [("exit",json!(1)), ("candidate",json!("e".repeat(40))), ("command",json!(""))] {
+            let mut altered = job.clone();
+            altered.d["ci_evidence"][field] = invalid;
+            assert!(input.require_ci(&altered).is_err());
+        }
+        commit(&vec![b'x'; review_input::REVIEW_LIMIT + 1]);
+        assert!(input.confirm(&a, &job).await.is_err());
+        assert!(review_input::Input::capture(&a, &job, review_input::REVIEW_LIMIT).await.is_err());
+        commit(b"opaque\0change\n");
+        assert!(review_input::Input::capture(&a, &job, review_input::REVIEW_LIMIT).await.is_err());
+        commit(b"recovered\n");
+        assert!(review_input::Input::capture(&a, &job, review_input::REVIEW_LIMIT).await.unwrap().diff.contains("+recovered"));
+    }
+
+    #[test]
+    fn worktree_requires_complete_literal_git_records() {
+        let head = "a".repeat(40);
+        let parse = |raw: &str| parse_worktree(&format!("{head}\n{raw}"));
+        let (_, paths) = parse(" M  src/a \0R  t/β\0 src/α \0?? a\nb\0").unwrap();
+        assert_eq!(paths, [" src/a ", "t/β", " src/α ", "a\nb"]);
+        for status in [
+            " M missing", "?? a\0\0", "?\0", " M \0", " Mxsrc/f\0",
+            "R  t/a\0", " C t/b\0\0", " M src/../alt\0", "XY src/f\0",
+            "?? /abs\0", "  unchanged\0", " M src/\u{fffd}\0", " M a\0?? b\0?\0",
+            " M a\0R  t/a\0", "?? src//file\0", "éé/f\0",
+        ] {
+            assert!(parse(status).is_err(), "accepted {status:?}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn staged_commit_detects_an_index_change_during_commit_before_cleanup() {
+        use std::os::unix::fs::PermissionsExt;
+        let (a, id, dd, repo) = staged_fixture();
+        let _cleanup = crate::test_support::TempDirGuard::new(dd);
+        let job = a.db.jg(id).unwrap();
+        let file = "t/fixture_test.sh";
+        std::fs::write(repo.join(file), "original\n").unwrap();
+        std::fs::write(repo.join("keep-me"), "preserve\n").unwrap();
+        let hook = repo.join(".git/hooks/pre-commit");
+        std::fs::write(&hook, "#!/bin/sh\nprintf 'changed\\n' > t/fixture_test.sh && git add -- t/fixture_test.sh\n").unwrap();
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let result = commit_scope(&a, &job, &job.s("base"), &[file.into()], "test: exact").await;
+        let actual = std::process::Command::new("git").args(["show","HEAD:t/fixture_test.sh"])
+            .current_dir(&repo).output().unwrap();
+        assert!(actual.status.success());
+        assert_eq!(actual.stdout, b"changed\n");
+        assert!(matches!(result,Err(X::Defer(msg)) if msg.contains("commit")));
+        assert_eq!(std::fs::read_to_string(repo.join("keep-me")).unwrap(),"preserve\n");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn verification_rejects_non_linear_commits_and_preserves_a_moved_branch() {
+        let (a, id, dd, repo) = staged_fixture();
+        let _cleanup = crate::test_support::TempDirGuard::new(dd);
+        let mut job = a.db.jg(id).unwrap();
+        let base=job.s("base");
+        let commit = |args: &[&str]| {
+            let out = std::process::Command::new("git").args(args).current_dir(&repo).output().unwrap();
+            assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+            String::from_utf8(out.stdout).unwrap().trim().to_string()
+        };
+        let tree=commit(&["rev-parse","HEAD^{tree}"]);
+        let first=commit(&["commit-tree",&tree,"-p",&base,"-m","test"]);
+        let merge=commit(&["commit-tree",&tree,"-p",&first,"-p",&base,"-m","merge"]);
+        commit(&["update-ref","refs/heads/work",&merge,&base]);
+        assert_eq!(count_above(&repo,&base),"2");
+        let marker=repo.parent().unwrap().join("unapproved");
+        let request=json!({"test_cmd":"touch ../unapproved","tests":["one"]});
+        let result=verify(&a,&mut job,&request).await.unwrap();
+        assert!(result.contains("single-parent"),"{result:?}");
+        assert!(vrev(&a,&job,&request).await.unwrap().contains("linear"));
+        assert!(!marker.exists());
+        assert_eq!(head_sha(&repo),merge);
+
+        commit(&["checkout","-q","--detach",&merge]);
+        commit(&["update-ref","refs/heads/work",&first,&merge]);
+        assert!(matches!(restore_test_branch(&a,&job,&merge).await,Err(X::Defer(_))));
+        assert_eq!(commit(&["rev-parse","refs/heads/work"]),first);
+        assert_eq!(head_sha(&repo),merge);
+        restore_test_branch(&a,&job,&first).await.unwrap();
+        assert_eq!(commit(&["symbolic-ref","HEAD"]),"refs/heads/work");
+        let mut prior = job.clone();
+        prior.d["test_cmd"]=json!("echo 'test previous ... ok'");
+        prior.d["tests"]=json!(["previous"]);
+        let additional=json!({"test_cmd":"echo 'test added ... ok'","tests":["added"]});
+        assert_eq!(vrev(&a,&prior,&additional).await.unwrap(),"");
+        prior.d["tests"]=json!(["missing"]);
+        assert!(vrev(&a,&prior,&additional).await.unwrap().contains("missing"));
+        prior.d["test_cmd"]=Value::Null;
+        assert!(vrev(&a,&prior,&additional).await.unwrap().contains("test_cmd"));
+        let local=repo.join("preserve.txt");
+        std::fs::write(&local,"unsaved").unwrap();
+        assert!(matches!(run_t(&a,&job,&first,"touch ../unapproved",&[]).await,Err(X::Defer(_))));
+        assert_eq!(std::fs::read_to_string(local).unwrap(),"unsaved");
+        assert!(!marker.exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn verification_rejects_mixed_and_duplicate_checks_before_history_or_execution() {
+        let (a, id, dd, _repo) = staged_fixture();
+        let _cleanup = crate::test_support::TempDirGuard::new(dd);
+        let mut job = a.db.jg(id).unwrap();
+        for tests in [json!(["one",null]), json!(["one",12]), json!(["one",""]), json!(["one","one"]),
+                      json!(["one"," bad "]),json!(["one","line\nbreak"]),json!(["one", "z".repeat(MAX_NAMED_CHECK_NAME_BYTES+1)])] {
+            let result = verify(&a, &mut job, &json!({"tests":tests,"test_cmd":"bash t/run.sh"})).await.unwrap();
+            assert!(result.contains("check"), "{tests:?}: {result:?}");
+        }
+        a.db.run("update rp set tcmd='^bash t/run\\.sh$'",pa![]);
+        let mut f = json!({"tests":["one","two"],"test_cmd":"bash other.sh"});
+        assert!(verify(&a,&mut job,&f).await.unwrap().contains("not permitted"));
+        f["test_cmd"] = json!("bash t/run.sh");
+        assert!(verify(&a,&mut job,&f).await.unwrap().contains("expected exactly 2 commits"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn staged_git_uses_exact_filenames_without_pathspec_expansion() {
+        let (a, id, dd, repo) = staged_fixture();
+        let _cleanup = crate::test_support::TempDirGuard::new(dd);
+        let job = a.db.jg(id).unwrap();
+        let name = "t/ *β ";
+        let other = "t/ moreβ ";
+        for path in [name, other] {
+            std::fs::write(repo.join(path), "fixture\n").unwrap();
+        }
+        let paths = changed_paths(&a, &job).await.unwrap();
+        assert_eq!(paths, [name, other]);
+        let result = commit_scope(&a, &job, &job.s("base"), &[name.into()], "test: exact").await.unwrap();
+        assert!(result.is_none(), "{result:?}");
+        let changed = std::process::Command::new("git")
+            .args(["diff", "--name-only", "--no-renames", "-z", "HEAD^..HEAD"])
+            .current_dir(&repo).output().unwrap();
+        assert!(changed.status.success());
+        assert_eq!(changed.stdout, format!("{name}\0").as_bytes());
+        assert!(dirty(&a, &job).await.unwrap().is_none());
+        std::fs::write(repo.join(name), "modified\n").unwrap();
+        assert!(dirty(&a, &job).await.unwrap().unwrap().contains(name));
+        assert_eq!(std::fs::read_to_string(repo.join(name)).unwrap(), "modified\n");
+    }
+
     #[test]
     fn parse_status_z_handles_modify_rename_untracked_and_spaces() {
-        assert_eq!(parse_status_z(" M add.sh\0"), vec!["add.sh"]);
-        assert_eq!(parse_status_z("R  test/x.sh\0src/x.sh\0"), vec!["test/x.sh", "src/x.sh"]);
-        assert_eq!(parse_status_z("?? new file.sh\0"), vec!["new file.sh"]);
-        assert!(parse_status_z("").is_empty());
+        assert_eq!(parse_status_z(" M add.sh\0").unwrap(), vec!["add.sh"]);
+        assert_eq!(parse_status_z("R  test/x.sh\0src/x.sh\0").unwrap(), vec!["test/x.sh", "src/x.sh"]);
+        assert_eq!(parse_status_z("?? new file.sh\0").unwrap(), vec!["new file.sh"]);
+        assert!(parse_status_z("").unwrap().is_empty());
     }
 
     // ===== v2 audit: P0-1, P0-2, P1-3, P2-5 =====
@@ -10363,10 +10646,10 @@ print(json.dumps({"type":"turn.completed","usage":{"input_tokens":10,"output_tok
         std::fs::write(repo.join("real.sh"), "x\n").unwrap();
         // Authorise a real changed file plus a phantom that does not exist -> add of
         // the phantom stages nothing for it, so the sets differ and it is rejected.
-        let fb = commit_scope(&a, &job, &["real.sh".to_string()], "test: x").await;
+        let fb = commit_scope(&a, &job, &job.s("base"), &["real.sh".to_string()], "test: x").await;
         assert!(fb.is_ok() && fb.unwrap().is_none(), "exact set commits cleanly");
         std::fs::write(repo.join("real2.sh"), "y\n").unwrap();
-        let fb = commit_scope(&a, &job, &["real2.sh".to_string(), "ghost.sh".to_string()], "test: y").await.unwrap();
+        let fb = commit_scope(&a, &job, &job.s("base"), &["real2.sh".to_string(), "ghost.sh".to_string()], "test: y").await.unwrap();
         let m = fb.as_deref().unwrap_or("");
         assert!(m.contains("could not stage") || m.contains("unexpected staging state"), "missing authorised path must be caught: {fb:?}");
         std::fs::remove_dir_all(dd).unwrap();

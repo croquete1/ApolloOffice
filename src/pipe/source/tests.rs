@@ -118,6 +118,56 @@ fn refuses_unpinned_actions_commit_overrides_and_pr_requests() {
 }
 
 #[test]
+fn private_git_transport_requires_exact_named_refs_and_a_matching_lease() {
+    let repo = "croquete1/r";
+    let base = "refs/heads/main";
+    let branch = "refs/heads/fix/change";
+    let creation = format!("--force-with-lease={branch}:");
+    let update = format!("{creation}{BASE}");
+    let candidate = format!("{TOPIC}:{branch}");
+    assert!(remote(repo, &["ls-remote", "--refs", URL, base]));
+    assert!(remote(repo, &["ls-remote", "--refs", URL, base, branch]));
+    assert!(!remote(repo, &["ls-remote", "--refs", URL, base, base]));
+    for lease in [&creation, &update] {
+        assert!(remote(repo, &["push", "-q", lease, URL, &candidate]));
+    }
+    for bad in [
+        "refs/heads/*",
+        "--tags",
+        "refs/heads/../elsewhere",
+        "refs/tags/main",
+        "refs/heads/",
+    ] {
+        assert!(!remote(repo, &["ls-remote", "--refs", URL, bad]));
+        assert!(!remote(repo, &["ls-remote", "--refs", URL, base, bad]));
+        assert!(!remote(
+            repo,
+            &[
+                "push",
+                "-q",
+                &format!("--force-with-lease={bad}:"),
+                URL,
+                &format!("{TOPIC}:{bad}")
+            ]
+        ));
+    }
+    for lease in [
+        "--force",
+        "--force-with-lease",
+        "--force-with-lease=refs/heads/main:",
+        "--force-with-lease=refs/heads/fix/change:truncated",
+    ] {
+        assert!(!remote(repo, &["push", "-q", lease, URL, &candidate]));
+    }
+    for src in ["", "HEAD", "+HEAD", "refs/heads/main"] {
+        assert!(!remote(
+            repo,
+            &["push", "-q", &creation, URL, &format!("{src}:{branch}")]
+        ));
+    }
+}
+
+#[test]
 fn only_the_exact_github_url_branch_and_oid_reach_git() {
     let j = job("fix");
     let base = result().snapshot.base;
@@ -196,6 +246,9 @@ async fn real_fetch_after_branch_advance_imports_only_the_approved_object() {
         "-m",
         "fixture",
     ];
+    let template = "PULL_REQUEST_TEMPLATE.md";
+    std::fs::write(root.join(template), b"Approved template\n").unwrap();
+    git_at(&root, &["-c", "core.autocrlf=false", "add", template]).await;
     git_at(&root, &commit).await;
     let first = git_at(&root, &["rev-parse", "HEAD"]).await;
     let base = Head {
@@ -204,7 +257,12 @@ async fn real_fetch_after_branch_advance_imports_only_the_approved_object() {
     };
     let spec = fetch(&j, URL, "main", "refs/remotes/origin/main", &base).unwrap();
     std::fs::write(root.join("later"), b"later").unwrap();
-    git_at(&root, &["add", "later"]).await;
+    std::fs::write(root.join(template), b"Changed template\n").unwrap();
+    git_at(
+        &root,
+        &["-c", "core.autocrlf=false", "add", "later", template],
+    )
+    .await;
     git_at(&root, &commit).await;
     let second = git_at(&root, &["rev-parse", "HEAD"]).await;
     assert_ne!(first, second);
@@ -240,6 +298,16 @@ async fn real_fetch_after_branch_advance_imports_only_the_approved_object() {
         0
     );
     assert!(!mirror.join("FETCH_HEAD").exists());
+    assert_eq!(
+        crate::pipe::templates::at(&a, &j.repo, &first)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("Approved template\n")
+    );
+    assert!(crate::pipe::templates::at(&a, &j.repo, &second)
+        .await
+        .is_err());
     assert!(validate_mirror(&mirror).await);
     git_at(
         &mirror,

@@ -6,6 +6,7 @@ use std::process::Stdio;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
+pub(crate) mod bundle;
 pub(crate) mod private;
 mod provider_stream;
 
@@ -336,24 +337,40 @@ async fn read_github_stdout(
     String::from_utf8(bytes).map_err(|_| "GitHub stdout is not UTF-8")
 }
 
-async fn read_stderr_tail(mut reader: impl tokio::io::AsyncRead + Unpin) -> String {
+const MAX_KEPT_STDOUT: usize = 32 * 1024 * 1024;
+const MAX_JOB_LINE: usize = 4 * 1024 * 1024;
+const OMITTED_STDOUT: &str = "[earlier stdout omitted]\n";
+
+fn marked_tail(value: &str, marker: &str) -> String {
+    if value.len() <= MAXO {
+        return value.to_owned();
+    }
+    format!("{marker}{}", last(value, MAXO - marker.len()))
+}
+
+async fn read_log_tail(
+    mut reader: impl tokio::io::AsyncRead + Unpin,
+    marker: &str,
+) -> Result<String, &'static str> {
     let mut bytes = Vec::new();
-    // Keep the scratch buffer off nested async futures' stack frames.
     let mut chunk = vec![0; 8192];
-    while let Ok(n) = reader.read(&mut chunk).await {
+    loop {
+        let n = reader
+            .read(&mut chunk)
+            .await
+            .map_err(|_| "worker output read failed")?;
         if n == 0 {
             break;
         }
         bytes.extend_from_slice(&chunk[..n]);
         if bytes.len() > MAXO * 2 {
-            // Keep enough preceding bytes for a UTF-8 sequence at the
-            // boundary; only the final MAXO decoded bytes are returned.
+            // Retain a possible UTF-8 sequence spanning the final boundary.
             let start = bytes.len() - MAXO - 4;
             bytes.copy_within(start.., 0);
             bytes.truncate(MAXO + 4);
         }
     }
-    last(&String::from_utf8_lossy(&bytes), MAXO)
+    Ok(marked_tail(&String::from_utf8_lossy(&bytes), marker))
 }
 
 async fn read_stdout(
@@ -371,31 +388,52 @@ async fn read_stdout(
         }
         return Ok(if keep { text } else { tail(&text) });
     }
+    if !keep && line.is_none() {
+        return read_log_tail(reader, OMITTED_STDOUT).await;
+    }
     let mut reader = BufReader::new(reader);
     let mut output = String::new();
     let mut bytes = Vec::new();
     loop {
         bytes.clear();
-        match reader.read_until(b'\n', &mut bytes).await {
+        // Bare log consumers can stream a long line. A callback must only
+        // receive a complete record, and retained output has a total budget.
+        let mut limit = if line.is_some() {
+            MAX_JOB_LINE
+        } else {
+            MAX_KEPT_STDOUT
+        };
+        if keep {
+            limit = limit.min(MAX_KEPT_STDOUT - output.len());
+        }
+        let read = (&mut reader)
+            .take(limit as u64 + 1)
+            .read_until(b'\n', &mut bytes)
+            .await;
+        match read {
             Ok(0) => break,
-            Err(_) => break,
-            Ok(_) => {
-                let text = String::from_utf8_lossy(&bytes);
-                if let Some(callback) = line {
-                    callback(text.trim_end());
-                }
-                output.push_str(&text);
-                if !keep && output.len() > MAXO * 2 {
-                    let mut offset = output.len() - MAXO;
-                    while !output.is_char_boundary(offset) {
-                        offset += 1;
-                    }
-                    output = output.split_off(offset);
-                }
-            }
+            Err(_) if keep && line.is_none() => break, // Legacy plain-text prefix.
+            Err(_) => return Err("worker stdout read failed"),
+            Ok(n) if n > limit => return Err("worker stdout exceeds safe limit"),
+            Ok(_) => {}
+        }
+        let text = String::from_utf8_lossy(&bytes);
+        if keep && text.len() > MAX_KEPT_STDOUT - output.len() {
+            return Err("worker stdout exceeds safe limit");
+        }
+        if let Some(callback) = line {
+            callback(text.trim_end());
+        }
+        output.push_str(&text);
+        if !keep && output.len() > MAXO * 2 {
+            output = marked_tail(&output, OMITTED_STDOUT);
         }
     }
-    Ok(output)
+    Ok(if keep {
+        output
+    } else {
+        marked_tail(&output, OMITTED_STDOUT)
+    })
 }
 
 // Native Linux workers may create nested GNU timeout process groups. Killing
@@ -498,6 +536,17 @@ async fn run_with_spawn_priority(
     r: Rq<'_>,
     low_priority: bool,
     strict_stdout: bool,
+) -> (Out, bool) {
+    run_command(p, a, r, low_priority, strict_stdout, None).await
+}
+
+async fn run_command(
+    p: &str,
+    a: &[String],
+    r: Rq<'_>,
+    low_priority: bool,
+    strict_stdout: bool,
+    transfer: Option<bundle::Transfer>,
 ) -> (Out, bool) {
     let mut c = cmd(p, a);
     #[cfg(target_os = "linux")]
@@ -610,33 +659,36 @@ async fn run_with_spawn_priority(
         #[cfg(target_os = "linux")]
         session: local_session,
     };
-    // Dropped when this function returns (after exit or the watchdog kill),
-    // which releases a held stdin.
-    let (_release_stdin, mut stdin_released) = tokio::sync::oneshot::channel::<()>();
-    if let (Some(i), Some(mut si)) = (r.i, ch.stdin.take()) {
-        let hold = r.hold_stdin;
-        tokio::spawn(async move {
-            if hold {
-                // A cancelled transport must also stop a blocked script write,
-                // not keep dispatching bytes until write_all finally finishes.
-                tokio::select! {
-                    biased;
-                    _ = &mut stdin_released => {}
-                    result = async {
-                        si.write_all(i.as_bytes()).await?;
-                        si.flush().await
-                    } => {
-                        if result.is_ok() {
-                            let _ = stdin_released.await;
-                        }
-                    }
+    // The writer is owned by this invocation. Cancellation drops even a
+    // blocked write. Only the supervisor keeps stdin open after a full send.
+    let mut stdin = ch.stdin.take();
+    let (upload, download) = match transfer {
+        Some(bundle::Transfer::Upload(file)) => (Some(file), None),
+        Some(bundle::Transfer::Download(file)) => (None, Some(file)),
+        None => (None, None),
+    };
+    let required = r.hold_stdin || strict_stdout || r.provider_events || r.private_helper;
+    let write = Box::pin(async {
+        if let Some(input) = r.i {
+            let sink = stdin.as_mut().ok_or("command input unavailable")?;
+            let result = async {
+                sink.write_all(input.as_bytes()).await?;
+                if let Some(upload) = upload {
+                    upload.send(&mut *sink).await?;
                 }
-            } else {
-                let _ = si.write_all(i.as_bytes()).await;
-                let _ = si.shutdown().await;
+                sink.flush().await
             }
-        });
-    }
+            .await;
+            if !r.hold_stdin {
+                let _ = sink.shutdown().await;
+                drop(stdin.take());
+            }
+            if required {
+                result.map_err(|_| "command input incomplete")?;
+            }
+        }
+        Ok::<(), &'static str>(())
+    });
     let so = ch.stdout.take().unwrap();
     let se = ch.stderr.take().unwrap();
     let ln = r.ln;
@@ -645,44 +697,50 @@ async fn run_with_spawn_priority(
     // Box at the shared boundary to avoid amplifying their state sizes.
     let restricted = r.provider_events;
     let rd = Box::pin(async move {
+        if let Some(download) = download {
+            return download.receive(so).await;
+        }
         if let Some(callback) = ln.filter(|_| restricted) {
             return provider_stream::events(so, callback).await;
         }
+        if kp && !strict_stdout && (r.private_helper || r.hold_stdin) {
+            return read_github_stdout(so, MAX_KEPT_STDOUT)
+                .await
+                .map_err(|_| "worker receipt incomplete or invalid");
+        }
         read_stdout(so, ln, kp, strict_stdout).await
     });
-    let re = Box::pin(read_stderr_tail(se));
+    let re = Box::pin(read_log_tail(se, "[earlier stderr omitted]\n"));
     let w = async {
-        let (o, e) = tokio::join!(rd, re);
+        let (o, e, ()) = tokio::try_join!(rd, re, write)?;
         let st = ch.wait().await;
-        (o, e, st)
+        Ok::<_, &'static str>((o, e, st))
     };
     let result = match tokio::time::timeout(Duration::from_secs(r.t), w).await {
-        Ok((o, e, st)) => {
+        Ok(Ok((o, e, st))) => {
             #[cfg(unix)]
             if st.is_ok() {
                 process_group.pid = 0;
             }
-            match o {
-                Ok(o) => Out {
-                    c: st.ok().and_then(|s| s.code()).unwrap_or(-1),
-                    o: if kp { o } else { tail(&o) },
-                    e,
-                },
-                Err(error) => Out {
-                    c: -1,
-                    o: String::new(),
-                    e: error.into(),
-                },
+            Out {
+                c: st.ok().and_then(|s| s.code()).unwrap_or(-1),
+                o: if kp { o } else { tail(&o) },
+                e,
             }
         }
-        Err(_) => {
-            // Unix uses the same ownership guard for timeout and cancellation.
+        failure => {
+            // Unix uses the same ownership guard for I/O errors, timeout and cancellation.
             #[cfg(not(unix))]
-            kill(pid);
+            if pid != 0 {
+                kill(pid);
+            }
             Out {
                 c: -1,
                 o: String::new(),
-                e: format!("timeout after {} s", r.t),
+                e: match failure {
+                    Ok(Err(reason)) => reason.into(),
+                    _ => format!("timeout after {} s", r.t),
+                },
             }
         }
     };
@@ -1385,7 +1443,19 @@ pub(crate) async fn hx_repo_output<'a>(
     keep: bool,
 ) -> Out {
     let repo = Some(repo.into()).filter(|r| !r.repo.is_empty());
-    hxr(a, id, repo, s, t, None, keep, true).await
+    hxr(
+        a,
+        id,
+        repo,
+        s,
+        t,
+        JobIo {
+            keep,
+            ..Default::default()
+        },
+        true,
+    )
+    .await
 }
 
 pub async fn hxl_repo(
@@ -1396,11 +1466,43 @@ pub async fn hxl_repo(
     t: u64,
     ln: Option<&(dyn Fn(&str) + Send + Sync)>,
 ) -> Out {
-    hxr(a, id, Some(repo), s, t, ln, false, true).await
+    hxr(
+        a,
+        id,
+        Some(repo),
+        s,
+        t,
+        JobIo {
+            ln,
+            ..Default::default()
+        },
+        true,
+    )
+    .await
 }
 
-pub async fn hxk_repo(a: &App, id: &str, repo: private::Request<'_>, s: &str, t: u64) -> Out {
-    hxr(a, id, Some(repo), s, t, None, true, true).await
+pub(crate) async fn hx_bundle(
+    a: &App,
+    id: &str,
+    repo: private::Request<'_>,
+    s: &str,
+    t: u64,
+    transfer: bundle::Transfer,
+) -> Out {
+    hxr(
+        a,
+        id,
+        Some(repo),
+        s,
+        t,
+        JobIo {
+            ln: None,
+            keep: true,
+            transfer: Some(transfer),
+        },
+        true,
+    )
+    .await
 }
 
 async fn hxo(
@@ -1412,7 +1514,20 @@ async fn hxo(
     keep: bool,
     isolate_npm: bool,
 ) -> Out {
-    hxr(a, id, None, s, t, ln, keep, isolate_npm).await
+    hxr(
+        a,
+        id,
+        None,
+        s,
+        t,
+        JobIo {
+            ln,
+            keep,
+            transfer: None,
+        },
+        isolate_npm,
+    )
+    .await
 }
 
 /// F12.2: runs a job script under a transport watchdog. Bash parses the
@@ -1428,21 +1543,30 @@ async fn hxo(
 /// direct children are signalled (best effort). Background commands of a non-interactive shell
 /// read /dev/null by default, hence the explicit `<&0`.
 fn supervised_job(s: &str, t: u64) -> String {
+    supervised_shell(s, t, PRE)
+}
+
+fn supervised_shell(s: &str, t: u64, header: &str) -> String {
     let boundary = format!("APOLLO_JOB_{}", hex::encode(rand::random::<[u8; 16]>()));
     format!(
-        "{{\n_ao_gnu=; _ao_has_gnu_timeout && _ao_gnu=1\n( if [ -n \"$_ao_gnu\" ]; then exec timeout -k 5 {t}s bash -s; else exec bash -s; fi <<'{boundary}'\n{PRE}{NODE_PRE}{s}\n{boundary}\n) &\n_ao_job=$!\n( while IFS= read -r _ao_line; do :; done; if [ -n \"$_ao_gnu\" ]; then kill -TERM -- \"-$_ao_job\" 2>/dev/null || kill -TERM \"$_ao_job\" 2>/dev/null; ( sleep 6; kill -KILL -- \"-$_ao_job\" ) >/dev/null 2>&1 & else command -v pkill >/dev/null 2>&1 && pkill -TERM -P \"$_ao_job\" 2>/dev/null; kill -TERM \"$_ao_job\" 2>/dev/null; fi ) <&0 &\n_ao_watch=$!\nwait \"$_ao_job\"; _ao_rc=$?\nkill \"$_ao_watch\" 2>/dev/null\nexit \"$_ao_rc\"\n}}\n"
+        "{{\n_ao_gnu=; _ao_has_gnu_timeout && _ao_gnu=1\n( if [ -n \"$_ao_gnu\" ]; then exec timeout -k 5 {t}s bash -s; else exec bash -s; fi <<'{boundary}'\n{header}{NODE_PRE}{s}\n{boundary}\n) &\n_ao_job=$!\n( while IFS= read -r _ao_line; do :; done; if [ -n \"$_ao_gnu\" ]; then kill -TERM -- \"-$_ao_job\" 2>/dev/null || kill -TERM \"$_ao_job\" 2>/dev/null; ( sleep 6; kill -KILL -- \"-$_ao_job\" ) >/dev/null 2>&1 & else command -v pkill >/dev/null 2>&1 && pkill -TERM -P \"$_ao_job\" 2>/dev/null; kill -TERM \"$_ao_job\" 2>/dev/null; fi ) <&0 &\n_ao_watch=$!\nwait \"$_ao_job\"; _ao_rc=$?\nkill \"$_ao_watch\" 2>/dev/null\nexit \"$_ao_rc\"\n}}\n"
     )
 }
 
-#[allow(clippy::too_many_arguments)]
+#[derive(Default)]
+struct JobIo<'a> {
+    ln: Option<&'a (dyn Fn(&str) + Send + Sync)>,
+    keep: bool,
+    transfer: Option<bundle::Transfer>,
+}
+
 async fn hxr(
     a: &App,
     id: &str,
     repo: Option<private::Request<'_>>,
     s: &str,
     t: u64,
-    ln: Option<&(dyn Fn(&str) + Send + Sync)>,
-    keep: bool,
+    io: JobIo<'_>,
     isolate_npm: bool,
 ) -> Out {
     let Some(h) = ho(a, id) else {
@@ -1465,7 +1589,17 @@ async fn hxr(
     // Stream even large git bundles through stdin; never place a script in argv.
     // GNU timeout runs on compatible workers; the outer process watchdog remains
     // active everywhere, including Windows/macOS without GNU coreutils timeout.
-    let body = supervised_job(s, t);
+    let header = a.coordinator.as_ref().map(|_| private::command_header());
+    let body = match &header {
+        Some(header) => supervised_shell(s, t, header),
+        None => supervised_job(s, t),
+    };
+    let JobIo { ln, keep, transfer } = io;
+    let body = if let Some(bundle::Transfer::Upload(upload)) = &transfer {
+        upload.wrap(&body)
+    } else {
+        body
+    };
     // Separate npm exec/npx installations for each command. Only content-
     // addressed downloads are shared; the wrapper removes its private cache.
     let npm_env = if a.coordinator.is_some() {
@@ -1480,7 +1614,8 @@ async fn hxr(
         hex::encode(rand::random::<[u8; 16]>())
     );
     let priority = jobs(a, &h).replace("Apollo Office: worker ", &format!("{diagnostic} "));
-    let i = format!("{PRE}{priority}{npm_env}{body}");
+    let header = header.as_deref().unwrap_or(PRE);
+    let i = format!("{header}{priority}{npm_env}{body}");
     let mut command: Vec<String> = if h.dk {
         vec!["docker".into(), "exec".into(), "-i".into(), container]
     } else {
@@ -1504,7 +1639,7 @@ async fn hxr(
         args.extend(command);
         (tool("ssh"), args)
     };
-    let mut r = run_with_spawn_priority(
+    let mut r = run_command(
         &p,
         &v,
         Rq {
@@ -1527,6 +1662,7 @@ async fn hxr(
         },
         h.ssh.is_empty() && !h.dk,
         false,
+        transfer,
     )
     .await
     .0;
@@ -1961,6 +2097,10 @@ pub async fn gh_input_with_spawn(
     t: u64,
     input: Option<String>,
 ) -> Result<String, (String, bool)> {
+    #[cfg(test)]
+    if let Some(response) = crate::pipe::private_flow::cli(a, input.as_deref()) {
+        return response;
+    }
     gh_counters()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -4334,7 +4474,9 @@ mod t {
         bytes.extend_from_slice(" café 🧪".repeat(MAXO / 4).as_bytes());
         bytes.extend_from_slice(b"\xff\nlast diagnostic");
         let expected = last(&String::from_utf8_lossy(&bytes), MAXO);
-        let actual = read_stderr_tail(std::io::Cursor::new(bytes)).await;
+        let actual = read_log_tail(std::io::Cursor::new(bytes), "")
+            .await
+            .unwrap();
         assert_eq!(actual, expected);
         assert!(actual.ends_with("last diagnostic"));
     }
@@ -4421,6 +4563,65 @@ mod t {
         assert!(api_pages("  ").is_err());
         assert!(api_pages("[{\"id\":1}]\n[{broken").is_err());
         assert!(api_pages("[]\n{\"message\":\"error\"}").is_err());
+    }
+
+    #[tokio::test]
+    async fn job_output_is_bounded_even_without_a_newline() {
+        let large = || tokio::io::repeat(b'x').take(4 * 1024 * 1024 + 1);
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let line = |_: &str| {
+            calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        };
+        assert!(read_stdout(large(), Some(&line), false, false)
+            .await
+            .is_err());
+        assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 0);
+        let boundary = tokio::io::repeat(b'y').take(MAX_JOB_LINE as u64);
+        let limited = read_stdout(boundary, Some(&line), false, false)
+            .await
+            .unwrap();
+        assert!(limited.len() <= MAXO && limited.starts_with(OMITTED_STDOUT));
+        assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 1);
+        let tail = read_stdout(large(), None, false, false).await.unwrap();
+        assert!(tail.len() <= MAXO && tail.starts_with("[earlier stdout omitted]\n"));
+        assert!(tail.ends_with("xxxx"));
+        let oversized = tokio::io::repeat(b'y').take(32 * 1024 * 1024 + 1);
+        assert!(read_stdout(oversized, None, true, false).await.is_err());
+        let boundary = tokio::io::repeat(b'y').take(MAX_KEPT_STDOUT as u64);
+        assert_eq!(
+            read_stdout(boundary, None, true, false)
+                .await
+                .unwrap()
+                .len(),
+            MAX_KEPT_STDOUT
+        );
+    }
+
+    #[tokio::test]
+    async fn job_transport_marks_omitted_logs_and_rejects_lossy_receipts() {
+        let command = [
+            "-c".into(),
+            "head -c 900000 /dev/zero | tr '\\0' z >&2; printf tail >&2".into(),
+        ];
+        let out = run(&bash(), &command, Rq::default()).await;
+        assert_eq!(out.c, 0);
+        assert_eq!(out.e.len(), MAXO);
+        assert!(out.e.starts_with("[earlier stderr omitted]\n"));
+        assert!(out.e.ends_with("ztail"));
+        let invalid = ["-c".into(), "printf 'valid\\377'".into()];
+        let out = run(
+            &bash(),
+            &invalid,
+            Rq {
+                hold_stdin: true,
+                keep: true,
+                ..Default::default()
+            },
+        )
+        .await;
+        assert_eq!(out.c, -1);
+        assert!(out.o.is_empty());
+        assert_eq!(out.e, "worker receipt incomplete or invalid");
     }
 
     #[tokio::test]

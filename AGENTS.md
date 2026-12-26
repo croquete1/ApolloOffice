@@ -149,6 +149,7 @@ As falhas repetidas de Rustfmt são um problema de processo: aplicar formataçã
 - Resolução de nomes Rust: no pipeline e nos testes que importam `app::drop`, usar `std::mem::drop` explicitamente para libertar recursos (ou limitar o âmbito lexical). `app::drop` constrói um erro do domínio, não liberta recursos. Rever imports e nomes ocultados antes de publicar testes. Erro E0277 em #262, CI 46221818623 (Ubuntu e Windows).
 - Recuperação ao arrancar: contagem de linhas não comprova retenção de metadados. Comparar snapshot de origem e verificar todos os jobs recuperados/preservados no fim da transação (incluindo alterações de linhas anteriores por triggers), antes de declarar sucesso; testar preservação do débito CI e aprovação. Não confundir com fencing integral de todas as tabelas.
 - Ao alterar argumentos, nomes ou ordem de chamadas Rust, procurar também as verificações textuais em quality/*.test.mjs e quality/test_*.py por símbolo alterado. Atualizar as asserções para comprovar a nova semântica, não apenas remover a antiga; verificar casos de controlo antes/depois. Não limpar manualmente estado que o caminho de recuperação deve limpar no teste de aceitação.
+- Uma publicação pode combinar vários efeitos. Antes de cada novo efeito, revalidar a autorização e o conteúdo exato aprovado, incluindo após a confirmação de uma etapa anterior. Na recuperação apenas de leitura, verificar a cadeia de recibos e testar a passagem por cancelamento antes de um novo envio.
 
 ## Gestão de armazenamento local e manutenção do ambiente
 

@@ -10,6 +10,17 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 
+// Preserve types and absence for the worker's policy check. A malformed
+// recorded value must not become an optional empty command during admission.
+pub(crate) fn carry_checks(source: &Value, mut data: Value) -> Value {
+    for name in ["test_cmd", "tests"] {
+        if let Some(value) = source.get(name) {
+            data[name] = value.clone();
+        }
+    }
+    data
+}
+
 // Use the paginated REST inventory as the completeness authority. The CLI
 // batch is only an enrichment optimization, never proof that all PRs were read.
 const DETAIL_FIELDS: &str = "number,title,body,url,isDraft,headRefOid,baseRefName,baseRefOid,createdAt,updatedAt,mergeStateStatus,reviewDecision,statusCheckRollup,files,author";
@@ -1685,7 +1696,10 @@ async fn process_open_review(
             let act = decision.action_requested;
             outbound = decision.reply;
             if let Some(ch) = decision.change {
-                let data = json!({"change": ch, "comment": crate::sh::head(&mc.iter().map(|c| format!("{}: {}", c["by"].as_str().unwrap_or(""), c["t"].as_str().unwrap_or(""))).collect::<Vec<_>>().join("\n\n"), 6000), "branch": hrn, "head": hd, "test_cmd": p["d"]["test_cmd"],"source_head":source_head});
+                let data = carry_checks(
+                    &p["d"],
+                    json!({"change": ch, "comment": crate::sh::head(&mc.iter().map(|c| format!("{}: {}", c["by"].as_str().unwrap_or(""), c["t"].as_str().unwrap_or(""))).collect::<Vec<_>>().join("\n\n"), 6000), "branch": hrn, "head": hd, "source_head":source_head}),
+                );
                 let request = json!({"title":v["title"],"url":v["url"],"change":ch,"data":data,"reply":outbound});
                 if !admit_comment_review(
                     a,
@@ -1839,9 +1853,9 @@ fn conflict_request(listed: &Value, fresh: &Value, saved: &Value, login: &str) -
     let url = fresh["url"].as_str().filter(|s| !s.trim().is_empty())?;
     Some(json!({
         "title":title,"url":url,"why":format!("merge conflict with {base}"),
-        "data":{"branch":branch,"head":format!("{login}/{source}"),"test_cmd":saved["d"]["test_cmd"],
-                "steward_rebase_base_ref":base,"steward_rebase_base_sha":base_sha,
-                "steward_rebase_activation":activation}
+        "data":carry_checks(&saved["d"],json!({"branch":branch,"head":format!("{login}/{source}"),
+            "steward_rebase_base_ref":base,"steward_rebase_base_sha":base_sha,
+            "steward_rebase_activation":activation}))
     }))
 }
 
@@ -2932,10 +2946,16 @@ mod tests {
             ["steward_activation"]
             .clone();
         let saved = json!({"st":"open","upd":updated,"steward_activation":token,
-            "d":{"watcher_head":head,"watcher_base_sha":base,"test_cmd":"cargo test","default_branch":"main","base":"main"}});
+            "d":{"watcher_head":head,"watcher_base_sha":base,"test_cmd":"cargo test","tests":["sum"],"default_branch":"main","base":"main"}});
         let request = conflict_request(&listed, &fresh, &saved, "owner").unwrap();
         assert_eq!(request["data"]["head"], "owner/fork");
         assert_eq!(request["data"]["test_cmd"], "cargo test");
+        assert_eq!(request["data"]["tests"], json!(["sum"]));
+        assert_eq!(
+            carry_checks(&json!({"test_cmd":false,"tests":[null]}), json!({})),
+            json!({"test_cmd":false,"tests":[null]})
+        );
+        assert_eq!(carry_checks(&json!({}), json!({})), json!({}));
         assert_eq!(request["data"]["steward_rebase_base_ref"], "main");
         assert_eq!(request["data"]["steward_rebase_base_sha"], base);
         let mut other_listed = listed.clone();

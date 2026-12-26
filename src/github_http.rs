@@ -169,6 +169,10 @@ impl Api for GitHub {
     async fn call(&mut self, method: Method, path: &str, data: Option<Value>) -> Result<Value> {
         self.remaining = self.remaining.checked_sub(1).ok_or(Error::Unavailable)?;
         let target = url(path)?;
+        #[cfg(test)]
+        if let Some(value) = crate::pipe::private_flow::api(&method, path, data.as_ref()) {
+            return Ok(value);
+        }
         let mut req = self.client.request(method.clone(), target.clone());
         if let Some(value) = data {
             req = req.json(&value);

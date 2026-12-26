@@ -1,3 +1,4 @@
+use self::paths::parse_status_z;
 use crate::ai::{ask, p as P, wrap, Ask};
 use crate::app::{drop, e, sl, Ax, Rn, R, X};
 use crate::db::{now, Job};
@@ -112,7 +113,7 @@ fn oe(o: &Out, s: &str, h: &str) -> X {
 }
 
 pub(crate) async fn x(a: &Ax, j: &Job, s: &str, t: u64) -> Out {
-    crate::sh::hx_repo(a, &j.h(), crate::sh::private::Request::job(j), &format!("cd \"{}\" && {s}", dir(a, j)), t).await
+    crate::sh::hx_repo(a, &j.h(), crate::sh::private::Request::job(j), &format!("cd -- \"{}\" || exit 1\n{s}", dir(a, j)), t).await
 }
 
 async fn ok(a: &Ax, j: &Job, s: &str, t: u64) -> R<String> {
@@ -242,6 +243,10 @@ async fn lg(a: &Ax, r: &str, av: &[&str], tok: bool, t: u64) -> Out {
     let mut request = source::request(private, t, env);
     if private {
         request.cwd = Some(m);
+    }
+    #[cfg(test)]
+    if tok && !private_flow::git_transport(&mut v, av.first().copied().unwrap_or_default()) {
+        return refused();
     }
     crate::sh::run(&crate::sh::tool("git"), &v, request).await
 }
@@ -379,7 +384,6 @@ async fn mirror_bundle_cas(
 }
 
 fn bundle_import_script(
-    encoded: &str,
     src: &str,
     dst: &str,
     sha: &str,
@@ -393,22 +397,18 @@ fn bundle_import_script(
     format!(
         r#"(
 set -e
-umask 077
-if [ -z "$TMPDIR" ]; then TMPDIR=/tmp; fi
-_ao_bundle=$(mktemp -d "$TMPDIR/ao-bundle.XXXXXXXX")
-trap 'rm -f -- "$_ao_bundle/transfer.bundle"; rmdir -- "$_ao_bundle"' EXIT
-base64 -d > "$_ao_bundle/transfer.bundle" <<'AO_BUNDLE_DATA'
-{encoded}
-AO_BUNDLE_DATA
-_ao_heads=$(git bundle list-heads "$_ao_bundle/transfer.bundle")
+[ -n "$_ao_upload" ] && [ -f "$_ao_upload" ] && [ ! -L "$_ao_upload" ] || exit 1
+_ao_heads=$(git bundle list-heads "$_ao_upload")
 [ "$_ao_heads" = {head} ]
-git fetch -q --no-tags --no-write-fetch-head -- "$_ao_bundle/transfer.bundle" {src}
+git fetch -q --no-tags --no-write-fetch-head -- "$_ao_upload" {src}
 git cat-file -e {expected}'^{{commit}}'
 _ao_sym=0
 git symbolic-ref -q {dst} >/dev/null 2>&1 || _ao_sym=$?
 [ "$_ao_sym" = 1 ]
 git update-ref --no-deref {dst} {expected} {previous}
-[ "$(git rev-parse --verify {dst})" = {expected} ]
+_ao_actual=$(git rev-parse --verify {dst})
+[ "$_ao_actual" = {expected} ]
+printf '%s\n' "$_ao_actual"
 )"#
     )
 }
@@ -416,6 +416,7 @@ git update-ref --no-deref {dst} {expected} {previous}
 fn bundle_export_script(reference: &str, sha: &str, base: Option<&str>) -> String {
     let expected = q(&format!("{sha} {reference}"));
     let reference = q(reference);
+    let limit = crate::sh::bundle::MAX_BYTES;
     let exclude = base.map(|base| q(&format!("^{base}"))).unwrap_or_default();
     format!(
         r#"(
@@ -428,6 +429,9 @@ trap 'rm -f -- "$_ao_bundle/transfer.bundle"; rmdir -- "$_ao_bundle"' EXIT
 git bundle create -q "$_ao_bundle/transfer.bundle" {reference} {exclude}
 _ao_heads=$(git bundle list-heads "$_ao_bundle/transfer.bundle")
 [ "$_ao_heads" = {expected} ]
+_ao_size=$(wc -c < "$_ao_bundle/transfer.bundle")
+[ "$_ao_size" -gt 0 ] && [ "$_ao_size" -le {limit} ] || exit 1
+printf 'AO1 %010d\n' "$_ao_size"
 base64 < "$_ao_bundle/transfer.bundle" | tr -d '\n\r'
 )"#
     )
@@ -476,18 +480,18 @@ async fn ship(a: &Ax, j: &Job, src: &str, dst: &str, pinned: Option<&crate::orig
             return Err(X::Defer("Bundle is not bound to the approved commit".into()));
         }
     }
-    use base64::Engine;
-    let b = base64::engine::general_purpose::STANDARD
-        .encode(std::fs::read(&spool.file).map_err(|e| X::E(e.to_string()))?);
+    let upload = crate::sh::bundle::Transfer::upload(&spool.file)
+        .map_err(|error| X::E(format!("Unable to open the outgoing Git bundle: {error}")))?;
     kill(a, j)?;
-    let receipt = x(
-        a,
-        j,
-        &bundle_import_script(&b, src, dst, &tg, have.as_deref()),
-        1800,
-    )
-    .await;
-    if receipt.c != 0 {
+    let command = format!(
+        "cd \"{}\" && {}",
+        dir(a, j),
+        bundle_import_script(src, dst, &tg, have.as_deref()),
+    );
+    let receipt = crate::sh::hx_bundle(
+        a, &j.h(), crate::sh::private::Request::job(j), &command, 1800, upload,
+    ).await;
+    if receipt.c != 0 || receipt.o != format!("{tg}\n") {
         return Err(X::Defer("Bundle transfer or exact destination confirmation failed; reconcile before retry".into()));
     }
     Ok(())
@@ -1365,6 +1369,7 @@ fn checkout_head(value: String) -> R<String> {
 }
 
 async fn prep(a: &Ax, j: &mut Job) -> R<()> {
+    checks::preflight(a,j)?;
     job_network_probe(a, j).await?;
     let (grant, approved) = source::load(a, j).await?;
     let pin = approved.as_ref();
@@ -1887,30 +1892,24 @@ pub fn junk(p: &str) -> bool {
     JUNK.is_match(p)
 }
 
+const WORKTREE_STATUS: &str = "git status --porcelain=v1 -z -uall --ignore-submodules=none";
+
 async fn dirty(a: &Ax, j: &Job) -> R<Option<String>> {
-    let st = ok(a, j, "git status --porcelain", 60).await?;
-    let ps: Vec<String> = st
-        .lines()
-        .filter(|l| l.len() > 3)
-        .map(|l| l[3..].trim().trim_matches('"').to_string())
-        .collect();
-    if ps.is_empty() {
+    let raw = git_observation(a, j, WORKTREE_STATUS).await?;
+    let status = paths::status(&raw)?;
+    if status.paths.is_empty() {
         return Ok(None);
     }
-    if ps.iter().all(|p| junk(p)) && st.lines().all(|l| l.starts_with(" M")) {
-        ok(
-            a,
-            j,
-            &format!(
-                "git checkout -q -f -- {}",
-                ps.iter().map(|p| q(p)).collect::<Vec<_>>().join(" ")
-            ),
-            60,
-        )
-        .await?;
-        return Ok(None);
+    if status.modified_only && status.paths.iter().all(|p| junk(p)) {
+        let spec = status.paths.iter().map(|p| q(p)).collect::<Vec<_>>().join(" ");
+        ok(a, j, &format!("git --literal-pathspecs checkout -q -f -- {spec}"), 60).await?;
+        if git_observation(a, j, WORKTREE_STATUS).await?.is_empty() {
+            return Ok(None);
+        }
+        return Ok(Some("working tree changed during generated-file cleanup".into()));
     }
-    Ok(Some(format!("working tree not clean, uncommitted changes in: {}. Commit them into the test or fix commit, or restore them with git checkout / remove them.", ps.iter().take(10).cloned().collect::<Vec<_>>().join(", "))))
+    let display = status.paths.iter().take(10).map(|p| p.escape_debug().to_string()).collect::<Vec<_>>().join(", ");
+    Ok(Some(format!("working tree not clean, uncommitted changes in: {display}. Commit them into the test or fix commit, or restore them with git checkout / remove them.")))
 }
 
 const MAX_NAMED_CHECKS: usize = 64;
@@ -1968,7 +1967,8 @@ async fn run_t(a: &Ax, j: &Job, at: &str, c: &str, named: &[String]) -> R<(i32, 
     let nonce = hex::encode(rand::random::<[u8; 16]>());
     // Group the whole script behind x()'s directory check. Emit the receipt
     // only after checkout, output collection, identity and cleanup succeed.
-    let script = format!("({VERIFY_LOG_SETUP}; {CI_OBJECT_GUARD}; git checkout -q {} || exit 1; {CI_TRACKED_GUARD}; expected=$(git rev-parse --verify HEAD) || exit 1; {{ to 3600 bash -c {}\n}} > \"$ao_t_log\" 2>&1; e=$?; {evidence} tail -c 30000 \"$ao_t_log\" || exit 1; actual=$(git rev-parse --verify HEAD) || exit 1; test \"$actual\" = \"$expected\" && git diff --cached --quiet || exit 1; git checkout -q -f -- . && git clean -fdq || exit 1; {CI_OBJECT_GUARD}; {CI_TRACKED_GUARD}; printf '\\n[ci-exit:{nonce}:%s]\\n' \"$e\")", q(at), q(c));
+    let oid=if at=="HEAD" {ci_snapshot(a,j).await?.0} else {checkout_head(at.to_owned())?};
+    let script = format!("({VERIFY_LOG_SETUP}; {CI_OBJECT_GUARD}; before=$(git status --porcelain=v1 -uall --ignore-submodules=none) && test -z \"$before\" || exit 1; git checkout -q --detach {oid} -- || exit 1; {CI_TRACKED_GUARD}; expected=$(git rev-parse --verify HEAD) && test \"$expected\" = {oid} || exit 1; {{ to 3600 bash -c {}\n}} > \"$ao_t_log\" 2>&1; e=$?; {evidence} tail -c 30000 \"$ao_t_log\" || exit 1; actual=$(git rev-parse --verify HEAD) || exit 1; test \"$actual\" = \"$expected\" && git diff --cached --quiet || exit 1; git checkout -q -f -- . && git clean -fdq || exit 1; {CI_OBJECT_GUARD}; {CI_TRACKED_GUARD}; printf '\\n[ci-exit:{nonce}:%s]\\n' \"$e\")", q(c));
     verification_run_result(x(a, j, &script, 3700).await, &nonce)
 }
 
@@ -2263,62 +2263,53 @@ fn named_check_failed(output: &str, name: &str) -> bool {
 }
 
 async fn verify(a: &Ax, j: &mut Job, f: &Value) -> R<String> {
-    let ts: Vec<String> = f["tests"]
-        .as_array()
-        .cloned()
-        .unwrap_or_default()
-        .iter()
-        .filter_map(|x| x.as_str().map(String::from))
-        .filter(|x| !x.is_empty())
-        .collect();
+    let ts = match checks::requested(&f["tests"]) {
+        Ok(names) => names,
+        Err(message) => return Ok(message),
+    };
     let tc = f["test_cmd"].as_str().unwrap_or("").to_string();
-    if tc.is_empty() || ts.is_empty() {
-        return Ok("answer without test_cmd or tests".into());
-    }
-    if ts.len() > MAX_NAMED_CHECKS
-        || ts.iter().any(|name| {
-            name.trim().is_empty()
-                || name.len() > MAX_NAMED_CHECK_NAME_BYTES
-                || name.chars().any(char::is_control)
-        })
-    {
-        return Ok(format!(
-            "answer must name at most {MAX_NAMED_CHECKS} checks; each name must be non-empty, at most {MAX_NAMED_CHECK_NAME_BYTES} bytes, and contain no control characters"
-        ));
-    }
-    if Regex::new(crate::mcp::BAD).unwrap().is_match(&tc) {
-        return Ok("test_cmd contains forbidden commands".into());
+    let policy = checks::Policy::read(a, j)?;
+    if let Some(message) = policy.bad_command(&tc) {
+        return Ok(message);
     }
     let base = checkout_head(j.s("base"))?;
+    let branch = test_branch(j)?;
     let script = format!(r#"{CI_OBJECT_GUARD};
 head=$(git rev-parse --verify HEAD) || exit 1
+git symbolic-ref --no-recurse HEAD || exit 1
 git rev-list --count {base}.."$head" -- || exit 1
-git log --no-show-signature --format=%H -n2 "$head" -- || exit 1
-git status --porcelain"#);
+git rev-list -n2 --parents "$head" --"#);
     let observation = git_observation(a, j, &script).await?;
     let mut lines = observation.lines();
+    if lines.next() != Some(format!("refs/heads/{branch}").as_str()) {
+        return Err(X::Defer("Verification checkout is not on its reserved branch".into()));
+    }
     let n = lines.next().and_then(|v| v.parse::<u64>().ok())
         .ok_or_else(|| X::Defer("Verification history unavailable".into()))?;
     if n != 2 {
         let commit_roles = if j.opt() { "verification, optimization" } else if j.feat() { "test, feature" } else { "test, fix" };
         return Ok(format!("expected exactly 2 commits ({commit_roles}) on top of the base, found {n}"));
     }
-    let b = checkout_head(lines.next().unwrap_or_default().to_string())?;
-    let at = checkout_head(lines.next().unwrap_or_default().to_string())?;
-    if lines.next().is_some() {
-        // Keep the existing build-junk reconciliation and do not reuse an
-        // earlier history observation if the checkout moved during cleanup.
-        if let Some(m) = dirty(a, j).await? {
-            return Ok(m);
-        }
-        let current = git_observation(a, j, &script).await?;
-        if current.lines().ne(["2", b.as_str(), at.as_str()]) {
-            return Err(X::Defer("Verification checkout changed during cleanup".into()));
-        }
+    let linear = "expected exactly 2 single-parent commits on top of the base";
+    let Some((b,at))=lines.next().and_then(|l|l.split_once(' ')) else { return Ok(linear.into()); };
+    if lines.next()!=Some(format!("{at} {base}").as_str()) || lines.next().is_some() {
+        return Ok(linear.into());
     }
+    let b=checkout_head(b.into())?;
+    let at=checkout_head(at.into())?;
+    if let Some(message)=dirty(a,j).await? {
+        return Ok(message);
+    }
+    if git_observation(a,j,&script).await? != observation {
+        return Err(X::Defer("Verification checkout changed during cleanup".into()));
+    }
+    policy.confirm(a, j)?;
     let (ae, ao) = run_t(a, j, &at, &tc, &ts).await?;
+    policy.confirm(a, j)?;
     let (be, bo) = run_t(a, j, &b, &tc, &ts).await?;
-    ok(a, j, &format!("git checkout -q {}", q(&j.s("br"))), 120).await?;
+    policy.confirm(a, j)?;
+    restore_test_branch(a,j,&b).await?;
+    policy.confirm(a,j)?;
     let r = if j.opt() { judgeopt(&ts, ae, &ao, be, &bo) } else if j.feat() { judgef(&ts, ae, &ao, be, &bo) } else { judge(&ts, ae, &ao, be, &bo) };
     if r.is_empty() {
         let fl = Regex::new(r"(?i)FAIL|panicked|assert|Error|expected|^not ok\b").unwrap();
@@ -2490,7 +2481,7 @@ async fn prepare_pr_ci_checkpoint(a: &Ax, j: &mut Job) -> R<()> {
         return require_ci_snapshot(&expected, &ci_snapshot(a, j).await?);
     }
     if ok(a, j, "git symbolic-ref --short HEAD", 60).await? != j.s("br")
-        || !ok(a, j, "git status --porcelain", 60).await?.is_empty()
+        || !changed_paths(a,j).await?.is_empty()
     {
         return drop("PR candidate is not on its clean prepared branch");
     }
@@ -2516,19 +2507,11 @@ async fn resume_pr_candidate(a: &Ax, j: &Job) -> R<(String, String)> {
         steward_rebase_work_authorized(&a.db, j)?;
     }
     let expected = pr_ci_checkpoint(j).ok_or_else(|| X::Defer("PR candidate checkpoint invalid; manual reconciliation required".into()))?;
-    let reference = format!("refs/heads/{}", j.s("br"));
-    let branch = ok(a, j, &format!("git rev-parse --verify {}", q(&reference)), 60)
-        .await
-        .map_err(|error| X::Defer(format!("PR candidate checkout unavailable: {error}")))?;
-    let status = ok(a, j, "git status --porcelain", 60).await
-        .map_err(|error| X::Defer(format!("PR candidate status unavailable: {error}")))?;
-    if branch != expected.0 || !status.is_empty() {
+    if !changed_paths(a,j).await?.is_empty() {
         return Err(X::Defer("PR candidate checkout changed; manual reconciliation required".into()));
     }
     kill(a, j)?;
-    ok(a, j, &format!("git checkout -q {}", q(&j.s("br"))), 120)
-        .await
-        .map_err(|error| X::Defer(format!("PR candidate checkout unavailable: {error}")))?;
+    restore_test_branch(a,j,&expected.0).await?;
     let actual = ci_snapshot(a, j).await
         .map_err(|error| X::Defer(format!("PR candidate identity unavailable: {error}")))?;
     if actual != expected {
@@ -2628,7 +2611,7 @@ fn ci_snapshot_script() -> String {
 }
 
 async fn ci_snapshot(a: &Ax, j: &Job) -> R<(String, String)> {
-    parse_ci_snapshot(&ok(a, j, &ci_snapshot_script(), 60).await?)
+    parse_ci_snapshot(&git_observation(a,j,&ci_snapshot_script()).await?)
 }
 
 fn require_ci_snapshot(expected: &(String, String), actual: &(String, String)) -> R<()> {
@@ -2853,6 +2836,16 @@ fn store_ci_job_data(a: &Ax, j: &Job, previous: &mut String) -> R<()> {
 
 async fn record_ci_success(a: &Ax, j: &mut Job, expected: &(String, String), previous: &mut String) -> R<()> {
     require_ci_snapshot(expected, &ci_snapshot(a, j).await?)?;
+    if a.coordinator.is_some() {
+        if j.d["ci_evidence"]["exit"] != 0
+            || (matches!(j.kind.as_str(), "fix" | "mergecheck") && j.d["ci_evidence"]["candidate"] != expected.0)
+        {
+            return drop("Private CI requires a successful run on the exact candidate");
+        }
+        // A PR update has no two-commit regression proof. Record the HEAD
+        // actually checked before and after the repository command.
+        j.d["ci_evidence"]["candidate"] = json!(expected.0);
+    }
     j.d["ci_tree"] = json!(expected.1);
     j.d["ci_verified_at"] = json!(now());
     store_ci_job_data(a, j, previous)
@@ -3072,7 +3065,7 @@ async fn ci0(a: &Ax, j: &mut Job) -> R<String> {
         }
         if bred {
             let nw: Vec<String> = fs.iter().filter(|n| !bn.contains(n)).cloned().collect();
-            if !fs.is_empty() && nw.is_empty() {
+            if a.coordinator.is_none() && !fs.is_empty() && nw.is_empty() {
                 j.d["known"] = json!(fs);
                 record_ci_success(a, j, &candidate, &mut previous_job_data).await?;
                 a.st("ci", "idle", None, "ok");
@@ -3136,13 +3129,7 @@ fn body_lang(j: &Job, f: &Value, ci: &str, ft: &str, pt: bool) -> String {
             s
         }
     };
-    let ts: Vec<String> = f["tests"]
-        .as_array()
-        .cloned()
-        .unwrap_or_default()
-        .iter()
-        .filter_map(|x| x.as_str().map(String::from))
-        .collect();
+    let ts = checks::requested(&f["tests"]).unwrap_or_default();
     let pl = ts.len() > 1;
     let kn: Vec<String> = j.d["known"]
         .as_array()
@@ -3504,20 +3491,12 @@ async fn review_mode(a: &Ax, j: &mut Job, f: &mut Value, diagnostic: bool) -> R<
 
 async fn review_mode_admitted(a: &Ax, j: &mut Job, f: &mut Value, diagnostic: bool) -> R<String> {
     a.flow("ci", "reviewer", &j.tag());
-    let df = ok(
-        a,
-        j,
-        &format!("git diff {}..HEAD | head -c 60000", j.s("base")),
-        120,
-    )
-    .await?;
-    let lg = ok(
-        a,
-        j,
-        &format!("git log --format='%s%n%b' {}..HEAD", j.s("base")),
-        60,
-    )
-    .await?;
+    let input = review_input::Input::capture(a, j, review_input::REVIEW_LIMIT).await?;
+    if a.coordinator.is_some() && !diagnostic {
+        input.require_ci(j)?;
+    }
+    let df = wrap("candidate-diff", &input.diff);
+    let lg = wrap("candidate-messages", &input.messages);
     let ci = rp(a, &j.repo)["ci"].as_str().unwrap_or("").to_string();
     let p = format!(
         "Repository {}, {}.\n\n{}\n\n{}Commit messages:\n{lg}\n\nPR title: {}\nPR body:\n{}\n\nDiff:\n{df}{}",
@@ -3542,6 +3521,10 @@ async fn review_mode_admitted(a: &Ax, j: &mut Job, f: &mut Value, diagnostic: bo
     let mut result = None;
     let mut reviewer_feedback = String::new();
     for (attempt, md) in candidates.into_iter().enumerate() {
+        if a.coordinator.is_some() && !review_input::independent(&author, &md) {
+            continue;
+        }
+        input.confirm(a, j).await?;
         crate::routing::event(a, Some(j.id), "reviewer", attempt, &md, &reviewer_feedback);
         // Reviewer has no worker tools and cannot silently edit the author's tree.
         let rp = if crate::routing::enabled(a) {
@@ -3555,20 +3538,14 @@ async fn review_mode_admitted(a: &Ax, j: &mut Job, f: &mut Value, diagnostic: bo
         o.job = Some(j.id);
         o.ef = Some("medium");
         match ask(a, o).await {
-            Ok((_, js))
-                if js["ok"].is_boolean()
-                    && (js["ok"] == true
-                        || js["issues"]
-                            .as_array()
-                            .map(|v| !v.is_empty())
-                            .unwrap_or(false)) =>
-            {
+            Ok((_, js)) if review_input::verdict(&js) => {
+                input.confirm(a, j).await?;
                 let mut next = j.d.clone();
                 next[if diagnostic {
                     "last_diagnosis"
                 } else {
                     "last_review"
-                }] = json!({"model": md,"verdict": js,"t":now()});
+                }] = json!({"model": md,"verdict": js,"t":now(),"input":input.receipt()});
                 persist_worker_checkpoint(a, j, next, None)?;
                 if !diagnostic {
                     crate::routing::lesson(
@@ -3577,7 +3554,7 @@ async fn review_mode_admitted(a: &Ax, j: &mut Job, f: &mut Value, diagnostic: bo
                         &md,
                         &js,
                         j.d["verification_feedback"].as_str().unwrap_or(""),
-                        &df,
+                        &input.diff,
                     );
                 }
                 result = Some(js);
@@ -3697,48 +3674,104 @@ fn fixp(a: &Ax, j: &Job, fb: &str, approved: &str) -> String {
     )
 }
 
+fn test_branch(j: &Job) -> R<String> {
+    let branch = j.s("br");
+    crate::origin::branch_segment(&branch)
+        .map_err(|_| X::Defer("Test branch identity unavailable".into()))?;
+    Ok(branch)
+}
+
+async fn restore_test_branch(a: &Ax, j: &Job, expected: &str) -> R<()> {
+    let head = checkout_head(expected.to_string())?;
+    let branch = test_branch(j)?;
+    let reference = format!("refs/heads/{branch}");
+    let script = format!(
+        r#"{CI_OBJECT_GUARD};
+ref=$(git rev-parse --verify {full}) && test "$ref" = {head} || exit 1
+git checkout -q --no-guess {name} -- || exit 1
+{CI_TRACKED_GUARD};
+git symbolic-ref --no-recurse HEAD && git rev-parse --verify HEAD"#,
+        full = q(&reference), name = q(&branch)
+    );
+    let observed = git_observation(a,j,&script).await.map_err(|_| X::Defer("Test branch unavailable or moved; checkout preserved".into()))?;
+    if observed.lines().ne([reference.as_str(), head.as_str()]) {
+        return Err(X::Defer("Test branch changed; checkout preserved".into()));
+    }
+    Ok(())
+}
+
+// Construct the single review commit off-ref. A failed commit or an advanced
+// branch must never leave the old series reset to its base.
+async fn squash_review(a: &Ax, j: &Job, base: &str, snap: &(String, String), n: u64) -> R<String> {
+    let (head,tree) = snap;
+    let branch = test_branch(j)?;
+    let script = format!(r#"{CI_OBJECT_GUARD};
+set -o pipefail || exit 1
+first=$(git rev-parse --verify {head}~{offset}) || exit 1
+parent=$(git rev-list -1 --parents "$first" --) && test "$parent" = "$first {base}" || exit 1
+original() {{ git log -1 --no-color --no-notes --no-decorate --no-show-signature --format="$1" "$first" --; }}
+GIT_AUTHOR_NAME=$(original %an) && GIT_AUTHOR_EMAIL=$(original %ae) && GIT_AUTHOR_DATE=$(original %aI) || exit 1
+export GIT_AUTHOR_NAME GIT_AUTHOR_EMAIL GIT_AUTHOR_DATE
+new=$(original %B | git commit-tree {tree} -p {base}) || exit 1
+observed=$(git log -1 --format='%H %T %P' --no-notes --no-decorate --no-show-signature "$new" --) && test "$observed" = "$new {tree} {base}" || exit 1
+{CI_TRACKED_GUARD};
+ref=$(git symbolic-ref --no-recurse HEAD) && test "$ref" = {reference} || exit 1
+git update-ref --no-deref "$ref" "$new" {head} || exit 1
+git symbolic-ref --no-recurse HEAD && git rev-parse --verify HEAD && printf '%s\n' "$new""#,
+        offset=n-1,reference=q(&format!("refs/heads/{branch}")));
+    let result=git_observation(a,j,&script).await.map_err(|_| X::Defer("Review commit outcome unavailable; preserve checkout".into()))?;
+    let mut fields=result.lines();
+    if fields.next()!=Some(format!("refs/heads/{branch}").as_str()) {
+        return Err(X::Defer("Review branch changed; preserve checkout".into()));
+    }
+    let new=checkout_head(fields.next().unwrap_or_default().into())?;
+    if fields.next()!=Some(&new) || fields.next().is_some() {
+        return Err(X::Defer("Review commit changed; preserve checkout".into()));
+    }
+    Ok(new)
+}
+
 async fn vrev(a: &Ax, j: &Job, f: &Value) -> R<String> {
-    let mut n: i64 = ok(
-        a,
-        j,
-        &format!("git rev-list --count {}..HEAD", j.s("base")),
-        60,
-    )
-    .await?
-    .parse()
-    .unwrap_or(0);
-    if n > 1 {
-        let b = q(&j.s("base"));
-        ok(a, j, &format!("c=$(git rev-list --reverse {b}..HEAD | head -1) && git reset -q --soft {b} && git commit -q -C \"$c\""), 60).await?;
-        n = ok(a, j, &format!("git rev-list --count {b}..HEAD"), 60)
-            .await?
-            .parse()
-            .unwrap_or(0);
+    let policy = checks::Policy::read(a,j)?;
+    let requests = match checks::pr_requests(&policy, &j.d, Some(f)) {
+        Ok(requests) => requests,
+        Err(message) => return Ok(message),
+    };
+    let base = checkout_head(j.s("base"))?;
+    let branch = test_branch(j)?;
+    let mut snap = ci_snapshot(a,j).await?;
+    if let Some(message) = dirty(a,j).await? {
+        return Ok(message);
     }
-    if n != 1 {
-        return Ok(format!(
-            "expected exactly 1 new commit on top of the PR head, found {n}"
-        ));
+    let head=&snap.0;
+    let script = format!(r#"{CI_OBJECT_GUARD};
+git symbolic-ref --no-recurse HEAD || exit 1
+git rev-parse --verify HEAD || exit 1
+git merge-base --is-ancestor {base} {head} || exit 1
+git rev-list --count --merges {base}..{head} -- || exit 1
+git rev-list --count {base}..{head} --"#);
+    let history=git_observation(a,j,&script).await?;
+    let mut fields=history.lines();
+    if fields.next()!=Some(format!("refs/heads/{branch}").as_str()) || fields.next()!=Some(head) {
+        return Err(X::Defer("Review checkout changed; preserve checkout".into()));
     }
-    if let Some(m) = dirty(a, j).await? {
-        return Ok(m);
+    if fields.next()!=Some("0") {
+        return Ok("A review must have a linear history on top of the PR head".into());
     }
-    let c = f["test_cmd"]
-        .as_str()
-        .map(String::from)
-        .filter(|x| !x.is_empty())
-        .unwrap_or(j.s("test_cmd"));
-    if !c.is_empty() {
-        if Regex::new(crate::mcp::BAD).unwrap().is_match(&c) {
-            return Ok("test_cmd contains forbidden commands".into());
-        }
-        let (e, o) = run_t(a, j, "HEAD", &c, &[]).await?;
-        ok(a, j, &format!("git checkout -q {}", q(&j.s("br"))), 120).await?;
-        if e != 0 {
-            return Ok(format!("Tests fail:\n{}", crate::sh::last(&o, 3000)));
-        }
+    let n=fields.next().and_then(|s| s.parse::<u64>().ok()).filter(|_|fields.next().is_none())
+        .ok_or_else(||X::Defer("Review history unavailable".into()))?;
+    if n==0 {
+        return Ok("expected exactly 1 new commit on top of the PR head, found 0".into());
     }
-    Ok(String::new())
+    if n>1 {
+        policy.confirm(a,j)?;
+        snap.0=squash_review(a,j,&base,&snap,n).await?;
+    }
+    require_ci_snapshot(&snap,&ci_snapshot(a,j).await?)?;
+    if !changed_paths(a,j).await?.is_empty() {
+        return Err(X::Defer("Review checkout changed during validation".into()));
+    }
+    checks::run_pr_checks(a,j,&policy,&requests,&snap).await
 }
 
 fn one_line(s: &str) -> String {
@@ -3765,11 +3798,9 @@ fn runner_cfg(p: &str) -> bool {
 /// Classify a repo path as a test file. Repo config `tests` (a regex) wins; the
 /// fallback covers the common test layouts across languages. Used in staged mode
 /// to reject production changes in the RED phase.
-fn testish(a: &Ax, j: &Job, p: &str) -> bool {
-    if let Some(re) = rp(a, &j.repo)["tests"].as_str().filter(|s| !s.trim().is_empty()) {
-        if let Ok(rx) = Regex::new(re) {
-            return rx.is_match(p);
-        }
+fn testish(classifier: Option<&Regex>, p: &str) -> bool {
+    if let Some(rx) = classifier {
+        return rx.is_match(p);
     }
     static DEFAULT_TEST: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
         Regex::new(r"(?i)(^|/)(tests?|specs?|__tests__|testing)/|(^|/)conftest\.py$|_test|_spec|test_|spec_|\.test\.|\.spec\.|(^|/)test[^/]*$|Tests?\.(java|kt|kts|cs|scala|go|rb|py|php|swift)$").unwrap()
@@ -3777,50 +3808,20 @@ fn testish(a: &Ax, j: &Job, p: &str) -> bool {
     DEFAULT_TEST.is_match(p)
 }
 
-/// Parse `git status --porcelain=v1 -z -uall` output. NUL-delimited and `-uall`
-/// so new directories expand to files and no path needs unquoting. For a rename
-/// or copy (X or Y is R/C) the next NUL field is the ORIGIN path; BOTH the origin
-/// and the destination are returned, so renaming production into a test directory
-/// still surfaces the production path for classification.
-pub(crate) fn parse_status_z(st: &str) -> Vec<String> {
-    let mut fields = st.split('\0');
-    let mut out = Vec::new();
-    while let Some(f) = fields.next() {
-        if f.len() < 4 {
-            continue;
-        }
-        let b = f.as_bytes();
-        let (x, y) = (b[0] as char, b[1] as char);
-        let path = f[3..].trim(); // "XY PATH"
-        if !path.is_empty() && !junk(path) {
-            out.push(path.to_string());
-        }
-        if x == 'R' || x == 'C' || y == 'R' || y == 'C' {
-            if let Some(orig) = fields.next() {
-                let orig = orig.trim();
-                if !orig.is_empty() && !junk(orig) {
-                    out.push(orig.to_string());
-                }
-            }
-        }
-    }
-    out
-}
-
-/// Run a git command whose output must NOT be trimmed (the leading status byte of
-/// `-z` porcelain is significant, and `ok()` would strip it). Errors on nonzero.
-async fn okz(a: &Ax, j: &Job, cmd: &str) -> R<String> {
-    let r = x(a, j, cmd, 60).await;
-    if r.c != 0 {
-        return Err(oe(&r, cmd, &j.h()));
-    }
-    Ok(r.o)
-}
-
-/// Working-tree changed paths vs the index/HEAD (staged and unstaged), excluding
-/// build junk, with rename origins included.
 async fn changed_paths(a: &Ax, j: &Job) -> R<Vec<String>> {
-    Ok(parse_status_z(&okz(a, j, "git status --porcelain=v1 -z -uall").await?))
+    parse_status_z(&git_observation(a, j, WORKTREE_STATUS).await?)
+}
+
+async fn committed_paths(a: &Ax, j: &Job, base: &str, head: &str) -> R<Vec<String>> {
+    if !crate::db::valid_git_sha(base) || !crate::db::valid_git_sha(head) {
+        return drop("Invalid Git identity for the committed path inventory");
+    }
+    let command = format!("{CI_OBJECT_GUARD}; git diff --no-ext-diff --no-textconv --name-only --no-renames --ignore-submodules=none -z {base}..{head} --");
+    let paths = paths::names(&git_observation(a, j, &command).await?)?;
+    if paths.is_empty() {
+        return drop("Missing committed path inventory");
+    }
+    Ok(paths)
 }
 
 // Worker output may retain only the tail, or stop on a transport error.
@@ -3850,13 +3851,12 @@ fn parse_worktree(output: &str) -> R<(String, Vec<String>)> {
     if !crate::db::valid_git_sha(head) || !(status.is_empty() || status.ends_with('\0')) {
         return drop("Incomplete checkout observation");
     }
-    Ok((head.to_string(), parse_status_z(status)))
+    Ok((head.to_string(), parse_status_z(status)?))
 }
 
 async fn worktree(a: &Ax, j: &Job) -> R<(String, Vec<String>)> {
-    let command = "git rev-parse --verify HEAD || exit 1
-git status --porcelain=v1 -z -uall";
-    parse_worktree(&git_observation(a, j, command).await?)
+    let command = format!("git rev-parse --verify HEAD || exit 1\n{WORKTREE_STATUS}");
+    parse_worktree(&git_observation(a, j, &command).await?)
 }
 
 /// Run a command in the current working tree (no checkout), returning (exit, output).
@@ -3866,62 +3866,18 @@ async fn run_wt(a: &Ax, j: &Job, c: &str) -> R<(i32, String)> {
     verification_run_result(x(a, j, &script, 3700).await, &nonce)
 }
 
-/// A model-supplied test command may only run the project's tests: it is never
-/// trusted to touch git or the shell. `mcp::BAD` blocks push/remote/config and
-/// `mcp::STAGED_GIT` blocks every history/index mutation, closing the `run_wt`
-/// path that bypasses the `sh`-tool guard. Not a sandbox — paired with a HEAD and
-/// working-tree re-check after the command runs.
-fn bad_test_cmd(a: &Ax, j: &Job, tc: &str) -> Option<String> {
-    if tc.trim().is_empty() {
-        return Some("test_cmd is empty".into());
-    }
-    if Regex::new(crate::mcp::BAD).unwrap().is_match(tc) {
-        return Some("test_cmd contains forbidden commands".into());
-    }
-    if Regex::new(crate::mcp::STAGED_GIT).unwrap().is_match(tc) {
-        return Some("test_cmd must only run the tests; it may not run git history, index or commit commands".into());
-    }
-    // Optional per-repo test-command allowlist (rp.tcmd, a regex). When set, the
-    // model's test_cmd must match it, so an untrusted command cannot run arbitrary
-    // code on the executor. Defence in depth, not a substitute for a sandbox.
-    if let Some(re) = rp(a, &j.repo)["tcmd"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
-        match Regex::new(re) {
-            Ok(rx) if !rx.is_match(tc) => return Some(format!("test_cmd is not permitted by this repository's approved test-command policy ({re})")),
-            Err(e) => return Some(format!("repository test-command policy regex is invalid ({e})")),
-            _ => {}
-        }
-    }
-    None
-}
-
-/// The repo's test classifier regex (`rp.tests`), validated. A configured but
-/// invalid regex fails closed (Err) rather than silently falling back (A3).
-fn tests_re(a: &Ax, j: &Job) -> Result<(), String> {
-    match rp(a, &j.repo)["tests"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
-        Some(re) => Regex::new(re).map(|_| ()).map_err(|e| format!("repository test classifier regex is invalid ({e}); fix rp.tests before staged runs")),
-        None => Ok(()),
-    }
-}
-
-/// The mandatory GREEN production allowlist (`rp.green`, a regex). Only paths
-/// matching it may be changed by a GREEN fix. Fails closed: unset/empty means no
-/// GREEN can proceed, and an invalid regex is an explicit error (V3-P0-1).
-fn green_allow(a: &Ax, j: &Job) -> Result<Regex, String> {
-    match rp(a, &j.repo)["green"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
-        None => Err("staged GREEN requires a production-file allowlist for this repository (rp.green); none configured, so no fix may be committed".into()),
-        Some(re) => Regex::new(re).map_err(|e| format!("repository GREEN allowlist regex is invalid ({e}); fix rp.green before staged runs")),
-    }
-}
-
 /// Stage exactly `paths` (never `-A`, so nothing a test command created outside
 /// the authorised set is committed), confirm the staged set is exactly `paths`,
 /// commit, then restore the working tree to the new HEAD so any residue a test
 /// left behind is dropped and the tree is pristine for the next phase.
-async fn commit_scope(a: &Ax, j: &Job, paths: &[String], msg: &str) -> R<Option<String>> {
+async fn commit_scope(a: &Ax, j: &Job, parent: &str, paths: &[String], msg: &str) -> R<Option<String>> {
+    if !crate::db::valid_git_sha(parent) || paths.is_empty() {
+        return drop("Missing commit parent or path inventory");
+    }
     let spec = paths.iter().map(|p| q(p)).collect::<Vec<_>>().join(" ");
     // Run the add tolerantly: an authorised path that no longer matches makes git
     // exit nonzero, which is a controlled rejection (the set check also guards).
-    let add = x(a, j, &format!("git add -- {spec}"), 120).await;
+    let add = x(a, j, &format!(r#"{CI_OBJECT_GUARD}; [ "$(git rev-parse --verify HEAD)" = '{parent}' ] || exit 1; git --literal-pathspecs add -- {spec}"#), 120).await;
     if add.c != 0 {
         ok(a, j, "git reset -q", 60).await?;
         return Ok(Some(format!("could not stage the authorised paths {:?}: {}", paths, crate::sh::last(add.all().trim(), 300))));
@@ -3930,17 +3886,42 @@ async fn commit_scope(a: &Ax, j: &Job, paths: &[String], msg: &str) -> R<Option<
     // `changed_paths` records both sides, so the sets compare exactly. The staged
     // set must EQUAL the authorised set: no extra path a test command may have
     // created, and no authorised path silently missing.
-    let cached: BTreeSet<String> = okz(a, j, "git diff --cached --name-only --no-renames -z").await?.split('\0').map(str::trim).filter(|s| !s.is_empty()).map(String::from).collect();
+    let index = format!(r#"{CI_OBJECT_GUARD}
+[ "$(git rev-parse --verify HEAD)" = '{parent}' ] || exit 1
+tree=$(git write-tree) || exit 1
+printf '%s\n' "$tree" || exit 1
+git diff --no-ext-diff --no-textconv --name-only --no-renames --ignore-submodules=none -z {parent} "$tree" --"#);
+    let staged = git_observation(a, j, &index).await?;
+    let Some((tree, names)) = staged.split_once('\n').filter(|(tree,_)| crate::db::valid_git_sha(tree)) else {
+        return Err(X::Defer("Missing staged tree; checkout preserved".into()));
+    };
+    let cached: BTreeSet<String> = paths::names(names)?.into_iter().collect();
     let want: BTreeSet<String> = paths.iter().cloned().collect();
-    if cached != want {
+    if cached != want || paths.len() != want.len() {
         ok(a, j, "git reset -q", 60).await?;
         return Ok(Some(format!("unexpected staging state (staged {:?}, authorised {:?})", cached, want)));
     }
-    ok(a, j, &format!("git commit -q -m {}", q(msg)), 120).await?;
-    // Drop anything the test command left unstaged/untracked; keep the commit.
-    ok(a, j, "git checkout -q -f -- . 2>/dev/null; git clean -fdq", 120).await?;
-    if !changed_paths(a, j).await?.is_empty() {
-        return Ok(Some("working tree not clean after the commit".into()));
+    // The path set alone cannot distinguish a different version of the same
+    // file. Confirm the full tree and single parent before dropping residue.
+    let commit = format!(r#"{CI_OBJECT_GUARD}
+[ "$(git rev-parse --verify HEAD)" = '{parent}' ] && [ "$(git write-tree)" = '{tree}' ] || exit 1
+git commit -q -m {}"#, q(msg));
+    ok(a, j, &commit, 120).await?;
+    let current = format!("{CI_OBJECT_GUARD}; git --no-pager log -1 --no-decorate --no-color --no-notes --no-show-signature --format='%H%n%T%n%P' HEAD --");
+    let receipt = git_observation(a, j, &current).await?;
+    let Some((head,rest)) = receipt.split_once('\n').filter(|(h,_)| crate::db::valid_git_sha(h)) else {
+        return Err(X::Defer("Missing commit receipt; checkout preserved".into()));
+    };
+    if rest != format!("{tree}\n{parent}\n") {
+        return Err(X::Defer("Unexpected commit tree or parent; checkout preserved".into()));
+    }
+    let cleanup = format!(r#"{CI_OBJECT_GUARD}
+[ "$(git rev-parse --verify HEAD)" = '{head}' ] && [ "$(git write-tree)" = '{tree}' ] || exit 1
+git checkout -q -f -- . && git clean -fdq"#);
+    ok(a, j, &cleanup, 120).await?;
+    let (observed, residue) = worktree(a, j).await?;
+    if head != observed || !residue.is_empty() {
+        return Err(X::Defer("Unexpected checkout after the commit; reconcile before retry".into()));
     }
     Ok(None)
 }
@@ -4022,12 +4003,14 @@ fn persist_staged_handoff(db: &crate::db::Db, j: &mut Job, changes: &[(&str, Val
 }
 
 async fn red_commit(a: &Ax, j: &mut Job, tc: &str, ts: &[String], title: &str) -> R<Option<String>> {
-    if let Some(m) = bad_test_cmd(a, j, tc) {
+    let policy = checks::Policy::read(a, j)?;
+    if let Some(m) = policy.bad_command(tc) {
         return Ok(Some(m));
     }
-    if let Err(m) = tests_re(a, j) {
-        return Ok(Some(m));
-    }
+    let classifier = match policy.classifier() {
+        Ok(rx) => rx,
+        Err(m) => return Ok(Some(m)),
+    };
     let base = j.s("base");
     // The office owns history: before RED the branch must still be at the base.
     let (observed, pre) = worktree(a, j).await?;
@@ -4037,17 +4020,19 @@ async fn red_commit(a: &Ax, j: &mut Job, tc: &str, ts: &[String], title: &str) -
     if pre.is_empty() {
         return Ok(Some("The RED phase made no changes; write a regression test that fails on the current code.".into()));
     }
-    let nontest: Vec<String> = pre.iter().filter(|p| !testish(a, j, p)).cloned().collect();
+    let nontest: Vec<String> = pre.iter().filter(|p| !testish(classifier.as_ref(), p)).cloned().collect();
     if !nontest.is_empty() {
         return Ok(Some(format!("The RED phase must change test files only, but these look like implementation code: {}. Move every production change to the GREEN phase.", nontest.iter().take(10).cloned().collect::<Vec<_>>().join(", "))));
     }
+    policy.confirm(a, j)?;
     let (e, o) = run_wt(a, j, tc).await?;
+    policy.confirm(a, j)?;
     // TOCTOU / untrusted test_cmd: re-read state AFTER the command ran.
     let (observed, post) = worktree(a, j).await?;
     if observed != base {
         return Ok(Some("The test command changed git history. test_cmd may only run the tests. Output:\n".to_string() + &crate::sh::last(&o, 2000)));
     }
-    let post_nontest: Vec<String> = post.iter().filter(|p| !testish(a, j, p)).cloned().collect();
+    let post_nontest: Vec<String> = post.iter().filter(|p| !testish(classifier.as_ref(), p)).cloned().collect();
     if !post_nontest.is_empty() {
         return Ok(Some(format!("The test command modified non-test files: {}. A regression test must not write to production code. Output:\n{}", post_nontest.iter().take(10).cloned().collect::<Vec<_>>().join(", "), crate::sh::last(&o, 2000))));
     }
@@ -4071,7 +4056,7 @@ async fn red_commit(a: &Ax, j: &mut Job, tc: &str, ts: &[String], title: &str) -
     }
     persist_red_precommit(&a.db, j, "red_output", json!(crate::sh::last(&o, 2000)))
         .map_err(|error| X::Defer(format!("RED evidence persistence failed before commit: {error}")))?;
-    commit_scope(a, j, &post, &format!("test: {}", one_line(title))).await
+    commit_scope(a, j, &base, &post, &format!("test: {}", one_line(title))).await
 }
 
 /// GREEN: the fix changes only production code (no test or runner file, none of
@@ -4080,12 +4065,14 @@ async fn red_commit(a: &Ax, j: &mut Job, tc: &str, ts: &[String], title: &str) -
 /// or replacing the runner is rejected), then the controller creates the fix-only
 /// commit. `tc`/`ts` are the frozen RED values, never the GREEN answer's.
 async fn green_commit(a: &Ax, j: &mut Job, red_files: &[String], test_commit: &str, tc: &str, ts: &[String], title: &str) -> R<Option<String>> {
-    if let Some(m) = bad_test_cmd(a, j, tc) {
+    let policy = checks::Policy::read(a, j)?;
+    if let Some(m) = policy.bad_command(tc) {
         return Ok(Some(m));
     }
-    if let Err(m) = tests_re(a, j) {
-        return Ok(Some(m));
-    }
+    let classifier = match policy.classifier() {
+        Ok(rx) => rx,
+        Err(m) => return Ok(Some(m)),
+    };
     let (observed, pre) = worktree(a, j).await?;
     if observed != test_commit {
         return Ok(Some("The branch history changed during the GREEN phase. The office creates every commit; do not create, amend or reset commits. Edit production files only and leave them uncommitted.".into()));
@@ -4096,12 +4083,12 @@ async fn green_commit(a: &Ax, j: &mut Job, red_files: &[String], test_commit: &s
     // an INDIRECT runner script the test command invokes — is rejected because it
     // is simply not on the list. Fails closed: a staged repo with no allowlist
     // cannot run a GREEN phase at all.
-    let allow = match green_allow(a, j) {
+    let allow = match policy.green_allow() {
         Ok(rx) => rx,
         Err(m) => return Ok(Some(m)),
     };
     // Defence in depth on top of the allowlist.
-    let protected = |p: &str| testish(a, j, p) || runner_cfg(p) || red_files.iter().any(|r| r == p) || tc.contains(p);
+    let protected = |p: &str| testish(classifier.as_ref(), p) || runner_cfg(p) || red_files.iter().any(|r| r == p) || tc.contains(p);
     let offending = |paths: &[String]| -> Vec<String> { paths.iter().filter(|p| !allow.is_match(p) || protected(p)).cloned().collect() };
     if pre.is_empty() {
         return Ok(Some("The GREEN phase made no changes; implement the fix so the committed test passes.".into()));
@@ -4110,7 +4097,9 @@ async fn green_commit(a: &Ax, j: &mut Job, red_files: &[String], test_commit: &s
     if !bad.is_empty() {
         return Ok(Some(format!("The fix may change only the allowlisted production files for this repository; these are not permitted: {}. The regression test, the test runner and any script it invokes must stay exactly as committed in the RED phase.", bad.iter().take(10).cloned().collect::<Vec<_>>().join(", "))));
     }
+    policy.confirm(a, j)?;
     let (e, o) = run_wt(a, j, tc).await?;
+    policy.confirm(a, j)?;
     let (observed, post) = worktree(a, j).await?;
     if observed != test_commit {
         return Ok(Some("The test command changed git history. test_cmd may only run the tests. Output:\n".to_string() + &crate::sh::last(&o, 2000)));
@@ -4133,7 +4122,7 @@ async fn green_commit(a: &Ax, j: &mut Job, red_files: &[String], test_commit: &s
     if !missing.is_empty() {
         return Ok(Some(format!("Could not confirm the regression test(s) ran and passed with the fix: {}. Use a verbose runner that reports exact test names and status. Do not disable, replace or skip the test runner. Output:\n{}", missing.join(", "), crate::sh::last(&o, 3000))));
     }
-    commit_scope(a, j, &post, &format!("fix: {}", one_line(title))).await
+    commit_scope(a, j, test_commit, &post, &format!("fix: {}", one_line(title))).await
 }
 
 #[cfg(test)]
@@ -4254,6 +4243,15 @@ fn clear_staged_checkpoint(a: &Ax, j: &mut Job) -> R<()> {
     ]).map_err(|error| X::Defer(format!("staged checkpoint clearance failed: {error}")))
 }
 
+// A pending pre-commit receipt and older checkpoints may lack a list.
+// Reconstruct those only from the actual commit. A conflicting list is fatal.
+fn confirm_red_paths(checkpoint: &Value, paths: &[String]) -> R<()> {
+    if checkpoint.get("red_files").is_some_and(|saved| *saved != json!(paths)) {
+        return drop("staged resume: RED path inventory differs from the frozen checkpoint; manual inspection required");
+    }
+    Ok(())
+}
+
 /// Decide how to resume a staged job, NEVER moving the branch ref off an accessible
 /// commit without an explicit, persisted decision (V4). It recovers a finished
 /// RED+GREEN pair, continues from a RED commit (even one whose post-commit
@@ -4285,16 +4283,20 @@ async fn staged_resume(a: &Ax, j: &mut Job, base: &str, br: &str) -> R<Resume> {
 
     // --- RED checkpoint present (may be pending, i.e. committed-but-not-finalised) ---
     let tc = cp["test_cmd"].as_str().unwrap_or("").to_string();
-    let ts: Vec<String> = cp["tests"].as_array().cloned().unwrap_or_default().iter().filter_map(|x| x.as_str().map(String::from)).collect();
-    let mut red_files: Vec<String> = cp["red_files"].as_array().cloned().unwrap_or_default().iter().filter_map(|x| x.as_str().map(String::from)).collect();
     let title = cp["title"].as_str().unwrap_or("").to_string();
-    if tc.is_empty() || ts.is_empty() {
+    let Ok(ts) = checks::requested(&cp["tests"]).and_then(|names| {
+        if tc.trim().is_empty() { Err("empty command".into()) } else { Ok(names) }
+    }) else {
         // Corrupt checkpoint. Only safe to drop when the branch is at the base.
         if head == base {
             clear_staged_checkpoint(a, j)?;
             return Ok(Resume::Fresh);
         }
         return drop(format!("staged resume: corrupt checkpoint with commits on the branch (HEAD={}); refusing to reset, manual inspection required", crate::sh::head(&head, 12)));
+    };
+    let policy = checks::Policy::read(a,j)?;
+    if policy.bad_command(&tc).is_some() {
+        return drop("staged resume: the frozen test command is no longer permitted; manual inspection required".to_string());
     }
 
     match head_count.as_str() {
@@ -4308,6 +4310,7 @@ async fn staged_resume(a: &Ax, j: &mut Job, base: &str, br: &str) -> R<Resume> {
             if cp["test_commit"].as_str() != Some(red.as_str()) {
                 return drop("staged resume: RED commit differs from the frozen checkpoint; manual inspection required");
             }
+            confirm_red_paths(&cp, &committed_paths(a, j, base, &red).await?)?;
             let js = if sg.is_null() {
                 json!({"title": if title.is_empty() { "fix".into() } else { title }, "test_cmd": tc, "tests": ts, "cause": "", "fix": ""})
             } else if sg["commit"].as_str() == Some(head.as_str()) && sg["js"].is_object()
@@ -4331,17 +4334,18 @@ async fn staged_resume(a: &Ax, j: &mut Job, base: &str, br: &str) -> R<Resume> {
             if red_parent != base {
                 return drop(format!("staged resume: single commit not based on the base (HEAD={}); refusing to reset, manual inspection required", crate::sh::head(&head, 12)));
             }
+            let red_files = committed_paths(a, j, base, &red).await?;
+            confirm_red_paths(&cp, &red_files)?;
             ok(a, j, &format!("git checkout -q -f -B {} {}", q(br), q(&red)), 300).await?;
             ok(a, j, &format!("git reset -q --hard {} && git clean -fdq", q(&red)), 300).await?;
-            if bad_test_cmd(a, j, &tc).is_some() {
-                return drop("staged resume: the frozen test command is no longer permitted; manual inspection required".to_string());
-            }
+            policy.confirm(a, j)?;
             let (e, o) = run_wt(a, j, &tc).await?;
+            policy.confirm(a, j)?;
             if e == 0 || Regex::new(CE).unwrap().is_match(&o) || !ts.iter().any(|t| named_check_failed(&o, t)) {
                 return drop(format!("staged resume: the RED commit {} no longer fails its frozen test legitimately; refusing to reset, manual inspection required", crate::sh::head(&red, 12)));
             }
-            if red_files.is_empty() {
-                red_files = ok(a, j, &format!("git diff --name-only {}..HEAD", q(base)), 60).await?.lines().map(|l| l.trim().to_string()).filter(|s| !s.is_empty()).collect();
+            if checkout_head(ok(a, j, "git rev-parse --verify HEAD", 60).await?)? != red {
+                return drop("staged resume: RED HEAD changed while rechecking the frozen test");
             }
             // Finalise the checkpoint now that the RED commit is bound.
             persist_staged_handoff(&a.db, j, &[
@@ -4403,8 +4407,14 @@ async fn staged_author_with_lessons(a: &Ax, j: &mut Job, fb: &mut String, md: &s
             if red.is_null() { *fb = "The RED phase returned no JSON.".into(); return Ok(None); }
             if let Some(g) = red["give_up"].as_str() { *fb = format!("Author gave up in the RED phase: {g}."); return Ok(None); }
             let tc = red["test_cmd"].as_str().unwrap_or("").to_string();
-            let ts: Vec<String> = red["tests"].as_array().cloned().unwrap_or_default().iter().filter_map(|x| x.as_str().map(String::from)).filter(|x| !x.is_empty()).collect();
-            if tc.is_empty() || ts.is_empty() { *fb = "The RED answer is missing test_cmd or tests.".into(); return Ok(None); }
+            let ts = match checks::requested(&red["tests"]) {
+                Ok(names) => names,
+                Err(message) => { *fb = message; return Ok(None); }
+            };
+            if let Some(message) = checks::Policy::read(a, j)?.bad_command(&tc) {
+                *fb = message;
+                return Ok(None);
+            }
             let red_title = red["title"].as_str().unwrap_or("").to_string();
             // Persist the RED identity BEFORE creating the commit (window A): if the
             // process dies between `git commit` and finalising this checkpoint, the
@@ -4419,7 +4429,7 @@ async fn staged_author_with_lessons(a: &Ax, j: &mut Job, fb: &mut String, md: &s
                 return Ok(None);
             }
             let test_commit = ok(a, j, "git rev-parse HEAD", 60).await?;
-            let red_files: Vec<String> = ok(a, j, &format!("git diff --name-only {}..HEAD", q(&base)), 60).await?.lines().map(|l| l.trim().to_string()).filter(|s| !s.is_empty()).collect();
+            let red_files = committed_paths(a, j, &base, &test_commit).await?;
             // Finalise: freeze command, names, the exact commit and files. GREEN
             // cannot change them and the verifier uses only these (B6 / A6 / P1-3).
             persist_staged_handoff(&a.db, j, &[("staged_red", json!({"test_commit": test_commit, "test_cmd": tc, "tests": ts, "red_files": red_files, "title": red_title, "stage": "committed"}))])
@@ -4891,6 +4901,7 @@ fn finish_fix_acceptance(
 
 async fn fix(a: &Ax, j: &mut Job, fb0: String, k0: u64) -> R<Value> {
     kill(a, j)?;
+    checks::preflight(a,j)?;
     if staged_conflict(a, j) {
         return drop("staged TDD pilot requires free_first OFF: free-first routing would replace the configured FIXER/REVIEWER. Disable free_first for this installation or remove the repo from staged_repos.".to_string());
     }
@@ -5254,11 +5265,20 @@ fn rebase_intent_target(j: &Job) -> R<String> {
 // Reconciliation must observe, not retry an uncertain mutating command.
 async fn rebase_read(a: &Ax, j: &Job, command: &str) -> R<String> {
     kill(a, j)?;
-    let result = x(a, j, command, 60).await;
-    if result.c != 0 {
-        return Err(X::Defer(format!("Rebase observation unavailable; checkout preserved: {}", oe(&result, command, &j.h()))));
+    let observed = git_observation(a, j, &format!("{CI_OBJECT_GUARD}; {command}")).await
+        .map_err(|_| X::Defer("Rebase observation unavailable; checkout preserved".into()))?;
+    kill(a, j)?;
+    Ok(observed.trim_end_matches(['\r', '\n']).to_string())
+}
+
+async fn rebase_conflicts(a: &Ax, j: &Job) -> R<Vec<String>> {
+    kill(a, j)?;
+    let names = git_observation(a, j, &format!("{CI_OBJECT_GUARD}; git diff --no-ext-diff --no-textconv --name-only --diff-filter=U --ignore-submodules=none -z --")).await?;
+    kill(a,j)?;
+    if names.len() > review_input::REVIEW_LIMIT {
+        return Err(X::Defer("Conflict inventory exceeds safe context; checkout preserved".into()));
     }
-    Ok(result.o.trim().to_string())
+    paths::names(&names)
 }
 
 async fn observe_local_rebase(a: &Ax, j: &Job, target: &str) -> R<RebaseLocalState> {
@@ -5275,7 +5295,7 @@ async fn observe_local_rebase(a: &Ax, j: &Job, target: &str) -> R<RebaseLocalSta
         {
             return Err(X::Defer("Active rebase does not match the recorded intent; checkout preserved".into()));
         }
-        let conflicts = rebase_read(a, j, "git diff --name-only --diff-filter=U").await?;
+        let conflicts = rebase_conflicts(a, j).await?;
         if conflicts.is_empty() {
             return Err(X::Defer("Active rebase has no unresolved paths; reconcile before continuing".into()));
         }
@@ -5283,7 +5303,7 @@ async fn observe_local_rebase(a: &Ax, j: &Job, target: &str) -> R<RebaseLocalSta
     }
     let head = rebase_read(a, j, "git rev-parse HEAD").await?;
     let checked_branch = rebase_read(a, j, "git symbolic-ref --short HEAD").await?;
-    let status = rebase_read(a, j, "git status --porcelain").await?;
+    let status = changed_paths(a, j).await?;
     if head != branch || checked_branch != j.s("br") || !status.is_empty() {
         return Err(X::Defer("Rebase checkout is not the expected clean branch; checkout preserved".into()));
     }
@@ -5336,6 +5356,7 @@ async fn start_rebase_intent(a: &Ax, j: &mut Job, target: &str) -> R<()> {
 async fn reb(a: &Ax, j: &mut Job) -> R<()> {
     kill(a, j)?;
     steward_rebase_work_authorized(&a.db, j)?;
+    checks::preflight(a,j)?;
     let approved = source::resumed(a, j).await?;
     let pin = approved.as_ref().map(|s| &s.base);
     let recovering = j.d.get("rebase_intent").is_some();
@@ -5386,22 +5407,27 @@ async fn reb(a: &Ax, j: &mut Job) -> R<()> {
         if j.d["rebase_intent"]["resolution_started"] == true {
             return Err(X::Defer("Previous conflict resolution outcome uncertain; checkout preserved without redispatch".into()));
         }
+        let conflicts = rebase_conflicts(a, j).await?;
+        if conflicts.is_empty() {
+            return Err(X::Defer("Conflict paths changed before resolution; checkout preserved".into()));
+        }
+        let paths = json!(conflicts).to_string();
+        if paths.len() > review_input::REVIEW_LIMIT {
+            return Err(X::Defer("Encoded conflict inventory exceeds safe context; checkout preserved".into()));
+        }
+        let fs = wrap("conflicting-paths", &paths);
+        kill(a, j)?;
+        steward_rebase_work_authorized(&a.db, j)?;
         let mut next = j.d.clone();
         next["rebase_intent"]["resolution_started"] = json!(true);
         persist_recovery_metadata(a, j, next, None)?;
-        let fs = rebase_read(a, j, "git diff --name-only --diff-filter=U").await?;
-        if fs.is_empty() {
-            return Err(X::Defer("Conflict paths changed before resolution; checkout preserved".into()));
-        }
-        kill(a, j)?;
-        steward_rebase_work_authorized(&a.db, j)?;
         a.say(
             "fixer",
-            &format!("conflicts in {} file(s), resolving", fs.lines().count()),
+            &format!("conflicts in {} file(s), resolving", conflicts.len()),
             Some(j.id),
         );
         let md = a.md("fixer");
-        use_(a, j, &md)?;
+        persist_author(a, j, &md)?;
         let mut o = Ask::new("fixer", md, P("rebase"), format!("Repository {}. The rebase of pull request branch {} (PR #{}: {}) onto origin/{mn} stopped with conflicts in:\n{fs}\n\nResolve every conflict, `git add` the files and run `GIT_EDITOR=true git rebase --continue`; repeat until the rebase is finished. Do not add other changes. Run targeted builds and tests for touched files. Finish with a clean tree: `git status --porcelain` must print nothing. Then answer only with JSON {{\"title\": \"one line on how you resolved it\"}} or {{\"give_up\": \"reason\"}}.", j.repo, j.s("br"), j.pr.unwrap_or(0), wrap("title", &j.title)));
         o.job = Some(j.id);
         o.rn = rn(a, j);
@@ -5449,11 +5475,14 @@ async fn finish_rebase_validation(a: &Ax, j: &mut Job) -> R<()> {
     steward_rebase_work_authorized(&a.db, j)?;
     let mn = j.s("mn");
     let fx = j.s("fx");
-    let tc = j.s("test_cmd");
-    if !tc.is_empty() && !Regex::new(crate::mcp::BAD).unwrap().is_match(&tc) {
-        let (e, _) = run_t(a, j, "HEAD", &tc, &[]).await?;
-        ok(a, j, &format!("git checkout -q {}", q(&j.s("br"))), 120).await?;
-        if e != 0 {
+    let policy = checks::Policy::read(a,j)?;
+    let requests = match checks::pr_requests(&policy, &j.d, None) {
+        Ok(requests) => requests,
+        Err(message) => return drop(message),
+    };
+    if !requests.is_empty() {
+        let expected = ci_snapshot(a,j).await?;
+        if !checks::run_pr_checks(a,j,&policy,&requests,&expected).await?.is_empty() {
             return drop("PR tests fail after rebase");
         }
     }
@@ -5462,24 +5491,32 @@ async fn finish_rebase_validation(a: &Ax, j: &mut Job) -> R<()> {
     if !c.is_empty() {
         return drop(rbw(j, &c));
     }
-    if !fx.is_empty() || j.d["rebase_recovered_review"] == true {
-        let note = if fx.is_empty() { "recovered rebase; verify the exact candidate" } else { &fx };
-        let df = ok(a, j, &format!("git range-diff {o}~$(git rev-list --count {b}..HEAD)..{o} {b}..HEAD | head -c 40000", o = j.s("old"), b = j.s("base")), 120).await.unwrap_or_default();
-        let fd = ok(
-            a,
-            j,
-            &format!("git diff {}..HEAD | head -c 30000", j.s("base")),
-            120,
-        )
-        .await
-        .unwrap_or_default();
+    if a.coordinator.is_some() || !fx.is_empty() || j.d["rebase_recovered_review"] == true {
+        let input = review_input::Input::capture(a, j, 30_000).await?;
         let md = a.md("reviewer");
+        if a.coordinator.is_some() {
+            input.require_ci(j)?;
+            if (!fx.is_empty() || j.d["author"].is_string()) && !review_input::independent(&j.s("author"), &md) {
+                return drop("An independent Reviewer is required for the rebased changes");
+            }
+        }
+        let note = if fx.is_empty() { "verify the exact rebased candidate" } else { &fx };
+        let df = wrap("range-diff", &input.range_diff(a, j).await?);
+        let fd = wrap("final-diff", &input.diff);
+        input.confirm(a, j).await?;
         use_(a, j, &md)?;
-        let mut o = Ask::new("reviewer", md, P("rebrev"), format!("PR #{} {}\nResolution note: {note}\n\ngit range-diff (old PR commits vs rebased commits):\n{df}\n\nFinal diff {mn}..HEAD:\n{fd}", j.pr.unwrap_or(0), wrap("title", &j.title)));
+        let mut o = Ask::new("reviewer", md.clone(), P("rebrev"), format!("PR #{} {}\nResolution note: {}\n\ngit range-diff (old PR commits vs rebased commits):\n{df}\n\nFinal diff {mn}..HEAD:\n{fd}", j.pr.unwrap_or(0), wrap("title", &j.title), wrap("resolution",note)));
         o.job = Some(j.id);
         o.ef = Some("medium");
         let (_, js) = ask(a, o).await?;
-        let g = js["ok"].as_bool().unwrap_or(false);
+        input.confirm(a, j).await?;
+        if !review_input::verdict(&js) {
+            return drop("Missing or inconsistent Reviewer verdict on the rebased candidate");
+        }
+        let mut next = j.d.clone();
+        next["last_review"] = json!({"model": md,"verdict": js,"t":now(),"input":input.receipt()});
+        persist_worker_checkpoint(a, j, next, None)?;
+        let g = js["ok"] == true;
         a.st("reviewer", "idle", None, if g { "ok" } else { "sad" });
         if !g {
             return drop(format!(
@@ -5790,30 +5827,13 @@ async fn gate(a: &Ax, j: &mut Job) -> R<()> {
     revalidate_gate_ci(a, j).await
 }
 
-async fn tmpl(r: &str) -> Option<String> {
-    for p in [
-        ".github/pull_request_template.md",
-        ".github/PULL_REQUEST_TEMPLATE.md",
-        "pull_request_template.md",
-        "PULL_REQUEST_TEMPLATE.md",
-        "docs/pull_request_template.md",
-    ] {
-        if let Some(t) = crate::gh::file(r, p).await {
-            if !t.trim().is_empty() {
-                return Some(t);
-            }
-        }
-    }
-    None
-}
-
 async fn mkbody(a: &Ax, j: &mut Job) -> R<()> {
     let f = j.d["f"].clone();
     let ci = rp(a, &j.repo)["ci"].as_str().unwrap_or("").to_string();
     let ft = fo(a, j);
     let mut b = body_lang(j, &f, &ci, ft, pr_pt(a, j));
     if j.kind == "fix" {
-        if let Some(t) = tmpl(&j.repo).await {
+        if let Some(t) = templates::get(a,j).await? {
             a.say(
                 "submit",
                 "repo has a PR template, filling it in",
@@ -5868,14 +5888,7 @@ async fn mkbody(a: &Ax, j: &mut Job) -> R<()> {
     let mut next = j.d.clone();
     next["pt"] = json!(f["title"].as_str().unwrap_or(&j.title));
     next["pb"] = json!(b);
-    next["df"] = json!(ok(
-        a,
-        j,
-        &format!("git diff {}..HEAD | head -c 120000", j.s("base")),
-        120
-    )
-    .await?);
-    next["pbase"] = json!(j.s("base"));
+    approval::preview(a, j, &mut next).await?;
     persist_worker_checkpoint(a, j, next, None)
 }
 
@@ -6385,7 +6398,7 @@ fn persist_approval_preview(db: &crate::db::Db, j: &Job, next: &Value, reason: &
         return Err(rusqlite::Error::InvalidQuery);
     }
     let mut permitted = j.d.clone();
-    for field in ["pt", "pb", "pb_footer", "df", "pbase"] {
+    for field in ["pt", "pb", "pb_footer", "df", "pbase", "private_preview"] {
         if let Some(value) = next.get(field) {
             permitted[field] = value.clone();
         }
@@ -6412,6 +6425,7 @@ fn persist_approval_preview(db: &crate::db::Db, j: &Job, next: &Value, reason: &
         |row| Ok((row.get(0)?,row.get(1)?)),
     )?;
     if crate::codex_usage::unique_json(&raw).map_err(|_|rusqlite::Error::InvalidQuery)? != j.d
+        || !approval::allowed(&tx, j, next)?
         || !fix_acceptance_allowed(&tx,j)? || tx.execute(
         "update jobs set st='approve',why=?1,d=?2,t1=?3
          where id=?4 and repo=?5 and num=?6 and kind=?7 and pr is ?8 and t0=?9
@@ -6430,7 +6444,9 @@ fn persist_approval_preview(db: &crate::db::Db, j: &Job, next: &Value, reason: &
         rusqlite::params![j.id,j.repo,j.num,j.kind,j.pr,j.t0,reason,data,at,key,j.title,j.url],
         |row| row.get(0),
     )?;
-    if !retained || !fix_acceptance_allowed(&tx,j)? { return Err(rusqlite::Error::InvalidQuery); }
+    if !retained || !fix_acceptance_allowed(&tx,j)? || !approval::allowed(&tx, j, next)? {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
     tx.commit()?;
     crate::app::chg();
     Ok(())
@@ -6743,6 +6759,7 @@ async fn finish_fix_publication(a: &Ax, j: &mut Job, title: &str, body: &str, pu
     let mut creation=publication.clone();
     creation.as_object_mut().ok_or_else(||X::Defer("Publication missing".into()))?.remove("shared_operation");
     let effect = if existing.is_none() {
+        approval::dispatch(a,j,&creation,title,body)?;
         let grant=crate::repository::Grant::for_job(&a.db,j).await.map_err(X::Defer)?;
         publication::Action::Create.reserve(a,j,&grant,&mut creation).await?
     } else {None};
@@ -6752,13 +6769,8 @@ async fn finish_fix_publication(a: &Ax, j: &mut Job, title: &str, body: &str, pu
                 return Err(X::Defer("PR already exists after coordination".into()));
             }
             // The tested base must still be current after all remote reservations.
-            let mn = j.s("mn");
-            let url = format!("{}{}.git",gitb(),j.repo);
-            let remote = lok(a,&j.repo,&["ls-remote","--refs",&url,&format!("refs/heads/{mn}")],true,120)
-                .await.map_err(|error| X::Defer(format!("Publication base verification unavailable: {error}")))?;
-            if remote_branch_sha(&remote,&mn)?.as_deref() != Some(j.s("base").as_str()) {
-                return Err(X::Defer("Publication base changed; retain confirmed push for reconciliation".into()));
-            }
+            publication::verify_branches(a,j,&creation).await?;
+            approval::dispatch(a,j,&creation,title,body)?;
             publication::current(a,effect.as_ref())?;
         }
         submission_intent_current(a,j)?;
@@ -6772,7 +6784,9 @@ async fn finish_fix_publication(a: &Ax, j: &mut Job, title: &str, body: &str, pu
         let hd = if head.eq_ignore_ascii_case(&j.repo) { branch } else {
             format!("{}:{branch}",head.split_once('/').map(|(owner,_)|owner).unwrap_or(""))
         };
-        if let Err(error) = submission_intent_current(a,j).and_then(|_|publication::current(a,effect.as_ref())) {
+        if let Err(error) = submission_intent_current(a,j)
+            .and_then(|_| approval::dispatch(a,j,&creation,title,body))
+            .and_then(|_| publication::current(a,effect.as_ref())) {
             release_unstarted_publication(&a.db,j,&checkpoint)
                 .map_err(|error| X::Defer(format!("Could not release unstarted PR intent: {error}")))?;
             crate::coordination::finish(a,effect,false).await.map_err(X::Defer)?;
@@ -6853,6 +6867,7 @@ async fn start_local_rewrite(a:&Ax,j:&mut Job,ti:&str,tr:&[String])->R<RewriteOb
     }
     let initial = observe_rewrite(a, j).await?;
     let RewriteObservation { head: source, tree, clean, parents, .. } = &initial;
+    approval::candidate(a, j, source, tree)?;
     if !ci_tree_verified(&j.d,tree) || !clean
     {
         return Err(X::Defer("Local rewrite requires the clean tested checkout".into()));
@@ -6914,6 +6929,7 @@ async fn reconcile_local_rewrite(a:&Ax,j:&mut Job,initial:Option<RewriteObservat
     {
         return Err(X::Defer("Local rewrite identity changed; checkout preserved".into()));
     }
+    approval::candidate(a, j, source, tree)?;
     // A fresh intent already identified its source. Recheck the index, branch,
     // immutable HEAD and replacement refs before mutation. Recovery always rereads.
     let observed = match initial {
@@ -6953,6 +6969,9 @@ async fn reconcile_local_rewrite(a:&Ax,j:&mut Job,initial:Option<RewriteObservat
     }
     let mut next=j.d.clone();
     next["sq"]=json!(true);
+    if a.coordinator.is_some() {
+        next["private_rewritten_head"]=json!(confirmed.head);
+    }
     next["publish_tree"]=json!(tree);
     next.as_object_mut().unwrap().remove("local_rewrite_intent");
     persist_worker_checkpoint(a,j,next,None)?;
@@ -6992,17 +7011,15 @@ async fn submit(a: &Ax, j: &mut Job) -> R<(String, i64)> {
         let footer = fo(a, j);
         next["pb_footer"] = json!(footer);
         next["pb"] = json!(body_lang(j, &f, &ci, footer, pr_pt(a, j)));
-        let tip = if j.s("br").is_empty() {
-            "HEAD".to_string()
+        if a.coordinator.is_some() {
+            approval::preview(a, j, &mut next).await?;
         } else {
-            j.s("br")
-        };
-        let range = q(&format!("{}..{}", j.s("base"), tip));
-        next["df"] = json!(
-            ok(a, j, &format!("git diff {range} -- | head -c 120000"), 120)
-                .await
-                .unwrap_or_default()
-        );
+            // A legacy job with an absent checkout remains held locally.
+            // Never present a partial diff as an intact preview.
+            next["df"] = json!(review_input::Input::capture(a, j, review_input::PREVIEW_LIMIT).await
+                .map(|input| input.diff)
+                .unwrap_or_else(|_| "[complete diff unavailable; inspect the checkout]".into()));
+        }
         publish_approval(a, j, &next, "waiting for explicit owner approval, including resumed jobs")?;
         j.d = next;
         a.say(
@@ -7023,6 +7040,7 @@ async fn submit(a: &Ax, j: &mut Job) -> R<(String, i64)> {
         return recover_fix_push(a,j).await;
     }
     source::resumed(a,j).await?;
+    approval::before_rewrite(a,j).await?;
     job_network_probe(a, j).await?;
     // The original bound SHA must also survive checkpoint/recovery paths.
     check_review_checkout(j,&j.s("old"))?;
@@ -7050,6 +7068,7 @@ async fn submit(a: &Ax, j: &mut Job) -> R<(String, i64)> {
         persist_worker_checkpoint(a,j,next,None)?;
         (candidate.0, candidate.2)
     };
+    approval::candidate(a, j, &sha, &j.s("publish_tree"))?;
     let pb = j.d["pb"].as_str().map(String::from).unwrap_or_else(|| {
         body_lang(
             j,
@@ -7127,8 +7146,6 @@ async fn submit(a: &Ax, j: &mut Job) -> R<(String, i64)> {
         )
         .await;
     }
-    let spool = BundleSpool::new(&a.dd, j.id)?;
-    let bfs = spool.file.to_str().ok_or_else(|| X::E("Invalid bundle path".into()))?;
     let source = format!("refs/heads/{br}");
     let mut got = false;
     for exclusion in [Some(base.as_str()), None] {
@@ -7137,15 +7154,14 @@ async fn submit(a: &Ax, j: &mut Job) -> R<(String, i64)> {
         }
         kill(a, j)?;
         let c = format!("cd \"{}\" && {}", dir(a, j), bundle_export_script(&source, &sha, exclusion));
-        let o = crate::sh::hxk_repo(a, &j.h(), crate::sh::private::Request::job(j), &c, 1800).await;
+        let spool = BundleSpool::new(&a.dd, j.id)?;
+        let bfs = spool.file.to_str().ok_or_else(|| X::E("Invalid bundle path".into()))?;
+        let download = crate::sh::bundle::Transfer::download(&spool.file)
+            .map_err(|error| X::E(format!("Unable to create the incoming Git bundle: {error}")))?;
+        let o = crate::sh::hx_bundle(
+            a, &j.h(), crate::sh::private::Request::job(j), &c, 1800, download,
+        ).await;
         if o.c != 0 {
-            continue;
-        }
-        use base64::Engine;
-        let Ok(b) = base64::engine::general_purpose::STANDARD.decode(o.o.trim()) else {
-            continue;
-        };
-        if std::fs::write(&spool.file, b).is_err() {
             continue;
         }
         // The worker is not the authority for the received bytes. Validate
@@ -7171,7 +7187,6 @@ async fn submit(a: &Ax, j: &mut Job) -> R<(String, i64)> {
             break;
         }
     }
-    std::mem::drop(spool);
     if !got {
         return e("could not take the commits from the build machine");
     }
@@ -7219,6 +7234,7 @@ async fn submit(a: &Ax, j: &mut Job) -> R<(String, i64)> {
         "branch":br,"head":hr,"head_sha":sha,"base_branch":j.s("mn")
     }));
     let effect = if lease.is_some() || update.is_some() {
+        approval::dispatch(a,j,&publication,&ti,&pb)?;
         check_human_review_remote(&a.db,j).await?;
         let grant=crate::repository::Grant::for_job(&a.db,j).await.map_err(X::Defer)?;
         kill(a,j)?;
@@ -7251,6 +7267,7 @@ async fn submit(a: &Ax, j: &mut Job) -> R<(String, i64)> {
     let update_checkpoint=publication::abort_on_error(a,effect.as_ref(),prepared).await?;
     let push_result = if let Some(fo) = lease {
         let dispatch=(||{
+            approval::dispatch(a,j,&publication,&ti,&pb)?;
             let refspec = refspec.as_deref().ok_or_else(|| X::Defer("publication refspec unavailable; no push".into()))?;
             publication::current(a,effect.as_ref())?;
             if let Some(checkpoint) = update_checkpoint.as_ref() {
@@ -7497,6 +7514,10 @@ fn persist_hunter_result_tx(
     } else { None };
     let stamped = match (private.as_ref(), finding) {
         (Some(grant),Some(data))=>Some(findings::stamp(j,grant,data)?),
+        (Some(grant), None) => {
+            findings::evidence(j,grant)?;
+            None
+        }
         _=>None,
     };
     let finding=stamped.as_ref().or(finding);
@@ -7745,6 +7766,9 @@ async fn hunt(a: &Ax, j: &mut Job) -> R<i64> {
     if known.chars().count()>200_000 {
         return Err(X::Defer("Hunter: inventory exceeds safe context capacity; manual triage required".into()));
     }
+    if grant.private() {
+        findings::checkout(a, j).await?;
+    }
     let md = a.md("hunter");
     let mut o = Ask::new(
         "hunter",
@@ -7762,7 +7786,10 @@ async fn hunt(a: &Ax, j: &mut Job) -> R<i64> {
     o.turns = 100;
     o.t = 90 * 60;
     let (_, js) = ask(a, o).await?;
-    x(a, j, "git checkout -q -- . && git clean -fdq", 120).await;
+    if !grant.private() {
+        ok(a, j, "git checkout -q -- . && git clean -fdq", 120).await?;
+    }
+    findings::confirm(a,j,&grant).await?;
     let fs = hunter_findings(&js)?;
     a.st(
         "hunter",
@@ -7771,6 +7798,8 @@ async fn hunt(a: &Ax, j: &mut Job) -> R<i64> {
         if fs.is_empty() { "sad" } else { "ok" },
     );
     if fs.is_empty() {
+        let _transition = a.update_transition.lock().unwrap();
+        kill(a,j)?;
         let count = persist_hunter_result(a, j, None)?;
         a.say("hunter", &format!("{}: nothing proven", j.repo), Some(j.id));
         return Ok(count);
@@ -7816,6 +7845,7 @@ async fn hunt(a: &Ax, j: &mut Job) -> R<i64> {
             "title":x["title"],"body":format!("{}\n\nWhere: {}\nProof: {}",x["desc"].as_str().unwrap_or(""),x["where"].as_str().unwrap_or(""),x["proof"].as_str().unwrap_or("-"))});
         guarded = Some(data);
     }
+    findings::confirm(a,j,&grant).await?;
     let _transition = a.update_transition.lock().unwrap();
     kill(a, j)?;
     let n = persist_hunter_result(a, j, guarded.as_ref())?;
@@ -7833,15 +7863,17 @@ async fn hunt(a: &Ax, j: &mut Job) -> R<i64> {
 }
 
 async fn desc(a: &Ax, j: &mut Job) -> R<Value> {
-    let df = ok(a, j, &format!("git diff {}..HEAD | head -c 50000", j.s("base")), 120).await?;
-    let lg = ok(a, j, &format!("git log --format='%s%n%b' {}..HEAD", j.s("base")), 60).await?;
+    let input = review_input::Input::capture(a, j, 50_000).await?;
+    let df = wrap("candidate-diff", &input.diff);
+    let lg = wrap("candidate-messages", &input.messages);
     let mut o = Ask::new("fixer", a.md("reviewer"), P("desc"), format!("Repository {}. {}\n\nProof lines from the verification run:\n{}\n\nCommits:\n{lg}\n\nDiff:\n{df}\n\nAnswer with {{\"title\": \"PR title, imperative, max 72 chars\", \"cause\": \"root cause or concrete inefficiency, 1-3 sentences\", \"fix\": \"what changed, 1-3 sentences\", \"untouched\": \"behavior or areas preserved, or empty\", \"tests\": [\"exact names of the checks used for this job type\"], \"test_cmd\": \"exact shell command from the repo root that runs only those checks\"}}", j.repo, wrap("issue", &format!("{}\n\n{}", j.title, crate::sh::head(&j.s("body"), 3000))), j.d["proof"]));
     o.job = Some(j.id);
     o.ef = Some("medium");
     let (_, js) = ask(a, o).await?;
+    input.confirm(a, j).await?;
     if !js["title"].is_string()
-        || js["tests"].as_array().map(|x| x.is_empty()).unwrap_or(true)
-        || !js["test_cmd"].is_string()
+        || checks::requested(&js["tests"]).is_err()
+        || checks::Policy::read(a,j)?.bad_command(js["test_cmd"].as_str().unwrap_or_default()).is_some()
     {
         return e("could not reconstruct the fix description");
     }
@@ -7874,7 +7906,7 @@ async fn restore_legacy_ci_proof(a: &Ax, j: &mut Job, f: &Value) -> R<()> {
         return Err(X::Defer("Legacy CI candidate identity unavailable; checkout preserved".into()));
     }
     if ok(a, j, "git symbolic-ref --short HEAD", 60).await? != j.s("br")
-        || !ok(a, j, "git status --porcelain", 60).await?.is_empty()
+        || !changed_paths(a,j).await?.is_empty()
     {
         return Err(X::Defer("Legacy CI candidate is not on its clean reserved branch".into()));
     }
@@ -7899,6 +7931,7 @@ async fn restore_legacy_ci_proof(a: &Ax, j: &mut Job, f: &Value) -> R<()> {
 
 async fn resume(a: &Ax, j: &mut Job) -> R<Value> {
     sync_resumed_ci(a, j)?;
+    checks::preflight(a,j)?;
     a.say(
         "ci",
         &format!("[{}] resuming {} after a restart", j.h(), j.tag()),
@@ -8247,13 +8280,7 @@ async fn go(a: &Ax, id: i64, h: &str) {
             .map(|x| j = x)?;
             if j.kind == "fix" && j.s("base") != j.s("pbase") {
                 let mut next = j.d.clone();
-                next["df"] = json!(ok(
-                    a,
-                    &j,
-                    &format!("git diff {}..HEAD | head -c 120000", j.s("base")),
-                    120
-                )
-                .await?);
+                approval::preview(a, &j, &mut next).await?;
                 persist_worker_checkpoint(a, &mut j, next, None)?;
             }
         } else if rs {

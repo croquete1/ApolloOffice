@@ -72,7 +72,7 @@ pub fn validate(a: &Ax, md: &str) -> R<()> {
 
 // Adaptive routing is deliberately limited to the ordinary Fixer. The staged
 // RED/GREEN pilot and the free-first authorization policy retain their plans.
-fn independent_model(author: &str, reviewer: &str) -> bool {
+pub(crate) fn independent_model(author: &str, reviewer: &str) -> bool {
     let (ap, am) = crate::prov::parse(author);
     let (rp, rm) = crate::prov::parse(reviewer);
     if ap != rp {

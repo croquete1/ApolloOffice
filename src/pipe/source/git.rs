@@ -26,6 +26,7 @@ pub(in crate::pipe) fn request(private: bool, t: u64, env: Vec<(String, String)>
         t,
         env,
         private_helper: private,
+        keep: private,
         ..Default::default()
     };
     if private {
@@ -100,7 +101,6 @@ pub(in crate::pipe) async fn validate_mirror(mirror: &Path) -> bool {
         return false;
     };
     let mut req = request(true, 30, vec![]);
-    req.keep = true;
     req.cwd = Some(mirror.to_owned());
     let out = crate::sh::run(
         &crate::sh::tool("git"),
@@ -119,11 +119,36 @@ pub(in crate::pipe) async fn validate_mirror(mirror: &Path) -> bool {
     out.c == 0 && out.e.is_empty() && bare_config(&out.o)
 }
 
+fn branch_ref(r: &str) -> bool {
+    r.strip_prefix("refs/heads/")
+        .is_some_and(|s| branch_segment(s).is_ok())
+}
+
+fn leased_push(lease: &str, spec: &str) -> bool {
+    let Some((head, target)) = spec.split_once(':') else {
+        return false;
+    };
+    let Some((destination, previous)) = lease
+        .strip_prefix("--force-with-lease=")
+        .and_then(|s| s.split_once(':'))
+    else {
+        return false;
+    };
+    crate::db::valid_git_sha(head)
+        && branch_ref(target)
+        && target == destination
+        && (previous.is_empty() || crate::db::valid_git_sha(previous))
+}
+
 pub(in crate::pipe) fn remote(repo: &str, args: &[&str]) -> bool {
     let url = format!("https://github.com/{repo}.git");
     crate::sh::valid_repo(repo)
         && match args {
-            ["ls-remote", "--refs", target, _] | ["push", "-q", _, target, _] => *target == url,
+            ["ls-remote", "--refs", target, name] => *target == url && branch_ref(name),
+            ["ls-remote", "--refs", target, base, topic] => {
+                *target == url && base != topic && branch_ref(base) && branch_ref(topic)
+            }
+            ["push", "-q", lease, target, spec] => *target == url && leased_push(lease, spec),
             ["fetch", "-q", "--no-tags", "--no-recurse-submodules", "--no-write-fetch-head", "--", target, spec] => {
                 *target == url
                     && spec

@@ -855,13 +855,18 @@
       B.innerHTML = `<div class="sec"><div class="box"><div class="hd2"><b>${esc(j.repo)}${j.num ? " #" + j.num : j.ext ? " (reported by " + esc(j.ext) + ")" : " (found by Hunter)"}</b>${j.url ? `<a class="a" href="#" data-u="${esc(j.url)}">${j.num ? "open issue" : "open repository"}</a>` : ""}</div><div class="msg">Tipo: ${esc(work)} · Built and tested on ${esc(j.h || "")}. Nothing is on GitHub yet.</div>${cs}</div></div>
       <div class="sec"><h4>Pull request</h4><input type="text" id="pt" value="${esc(j.pt || j.title)}"><textarea id="pb" style="min-height:220px;margin-top:8px">${esc(j.pb || "")}</textarea></div>
       ${j.proof ? `<div class="sec"><h4>Proof</h4><pre class="df">${esc((j.proof.a || "") + "\n\n" + (j.proof.b || ""))}</pre></div>` : ""}
-      <div class="sec"><h4>Diff</h4>${dview(j.df)}</div>
+      <div class="sec"><h4>Diff</h4>${dview(j.df)}
+      ${j.revision ? `<details><summary>Diff original, incluindo metadados</summary><pre class="df" id="approvalRaw"></pre></details>` : ""}</div>
       <div class="acts"><button class="pri" id="ba">Submit pull request</button><button class="dng" id="bd">Drop</button></div><div class="msg" id="jm"></div>
       ${logs}`;
+      if (j.revision) $("approvalRaw").textContent = j.df;
       bindJobLogs(events, loadEvents);
       $("ba").onclick = async () => {
         busy($("ba"), true, "Submitting…");
-        const r = await post({ a: "approve", id, pt: $("pt").value, pb: $("pb").value });
+        const button = $("ba");
+        const r = await post({ a: "approve", id, revision: j.revision, pt: $("pt").value, pb: $("pb").value })
+          .catch(() => ({ error: "Resultado por confirmar. Consulte o estado do trabalho antes de repetir." }));
+        if (dr.hidden || cur !== "job" || jid !== id || $("ba") !== button) return;
         if (r.error) { busy($("ba"), false, "Submit pull request"); $("jm").className = "msg bad2"; $("jm").textContent = r.error; return; }
         A.apply(r); hide();
       };

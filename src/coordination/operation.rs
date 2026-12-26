@@ -150,6 +150,53 @@ impl Operation {
                 "Shared operation confirmation unavailable. Do not retry the delivery.".into()
             })
     }
+
+    async fn confirm_before_retry(
+        &self,
+        api: &mut (impl Api + Send),
+        db: &Db,
+        instance: &str,
+        next: &Operation,
+    ) -> Result<()> {
+        let saved = ledger::load(&db.0.lock().unwrap(), &self.task.0)?.ok_or(Error::Storage)?;
+        if saved.record.phase != Phase::NotSent {
+            return self.complete(api, db, instance).await;
+        }
+        if self.task.0 != next.task.0
+            || self.grant != next.grant
+            || saved.record.instance != instance
+            || saved.record.operation.as_deref() != Some(&next.fingerprint)
+            || saved.stage == Stage::Creating
+        {
+            return Err(Error::Conflict);
+        }
+        let prior = |latest: &Entry| {
+            ledger::previous_confirmation(
+                &db.0.lock().unwrap(),
+                &self.grant,
+                latest,
+                &self.fingerprint,
+            )
+        };
+        let original = prior(&saved)?;
+        remote::repository(api).await?;
+        remote::verify_unsent_history(api, &original, &saved).await?;
+        let confirmed = remote::confirm(db, &self.grant, saved, false)?;
+        if prior(&confirmed)? != original {
+            return Err(Error::Storage);
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn observed_push(&self, a: &Ax, creation: &Operation) -> Outcome<()> {
+        let c = a
+            .coordinator
+            .as_ref()
+            .ok_or("Private coordination unavailable")?;
+        self.confirm_before_retry(&mut c.transport(&a.db), &a.db, &c.instance, creation)
+            .await
+            .map_err(|_| "Shared push confirmation unavailable. Do not retry the delivery.".into())
+    }
 }
 
 pub(crate) fn dispatch_current(a: &Ax, effect: Option<&Effect>) -> bool {

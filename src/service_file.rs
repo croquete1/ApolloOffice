@@ -13,7 +13,7 @@ fn invalid() -> Error {
     Error::other("expected a private service file")
 }
 
-fn check(file: &File) -> Result<()> {
+fn check_owner(file: &File) -> Result<()> {
     let meta = file.metadata()?;
     if !meta.is_file() {
         return Err(invalid());
@@ -21,10 +21,7 @@ fn check(file: &File) -> Result<()> {
     #[cfg(unix)]
     {
         // SAFETY: geteuid has no arguments and cannot fail.
-        if meta.uid() != unsafe { libc::geteuid() }
-            || meta.nlink() != 1
-            || !matches!(meta.mode() & 0o7777, 0o400 | 0o600)
-        {
+        if meta.uid() != unsafe { libc::geteuid() } || meta.nlink() != 1 {
             return Err(invalid());
         }
     }
@@ -33,7 +30,16 @@ fn check(file: &File) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn private_text(path: &Path, min: u64, max: u64) -> Result<String> {
+fn check(file: &File) -> Result<()> {
+    check_owner(file)?;
+    #[cfg(unix)]
+    if !matches!(file.metadata()?.mode() & 0o7777, 0o400 | 0o600) {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
+fn input(path: &Path) -> Result<File> {
     if !path.is_absolute() {
         return Err(invalid());
     }
@@ -50,7 +56,11 @@ pub(crate) fn private_text(path: &Path, min: u64, max: u64) -> Result<String> {
         crate::windows_storage::validate_local_path(path)?;
         opts.custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT);
     }
-    let file = opts.read(true).open(path)?;
+    opts.read(true).open(path)
+}
+
+pub(crate) fn private_text(path: &Path, min: u64, max: u64) -> Result<String> {
+    let file = input(path)?;
     check(&file)?;
     let meta = file.metadata()?;
     if !(min..=max).contains(&meta.len()) {
@@ -62,6 +72,31 @@ pub(crate) fn private_text(path: &Path, min: u64, max: u64) -> Result<String> {
         return Err(invalid());
     }
     Ok(secret)
+}
+
+/// Git writes with the process umask inside a fresh, private spool. Enforce
+/// the mode on the observed single-link handle, never on a path or a secret.
+pub(crate) fn git_bundle(path: &Path, create: bool) -> Result<File> {
+    directory(path.parent().ok_or_else(invalid)?, false)?;
+    let file = if create {
+        let mut options = OpenOptions::new();
+        #[cfg(unix)]
+        options
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+        options.read(true).write(true).create_new(true).open(path)?
+    } else {
+        let file = input(path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            check_owner(&file)?;
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        }
+        file
+    };
+    check(&file)?;
+    Ok(file)
 }
 
 pub(crate) fn directory(path: &Path, exclusive: bool) -> Result<()> {

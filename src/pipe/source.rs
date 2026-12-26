@@ -45,6 +45,39 @@ fn recorded(j: &Job, source: &Snapshot) -> bool {
         || (matches!(j.kind.as_str(), "mergecheck" | "rebase") && j.d["base"] == source.base.sha)
 }
 
+// A local approval is a decision about a specific, previously verified
+// checkout. It cannot replace refresh() at the next remote boundary.
+pub(super) fn approval_bound(j: &Job, next: &Value) -> bool {
+    let Ok(source) = serde_json::from_value::<Snapshot>(next["private_source"].clone()) else {
+        return false;
+    };
+    if !matches!(j.kind.as_str(), "fix" | "review" | "rebase")
+        || !std::iter::once(&source.base)
+            .chain(&source.topic)
+            .all(|h| branch_segment(&h.branch).is_ok() && crate::db::valid_git_sha(&h.sha))
+        || [
+            "private_source",
+            "private_grant",
+            "private_worker",
+            "mn",
+            "br",
+            "old",
+            "base",
+        ]
+        .iter()
+        .any(|key| j.d.get(*key) != next.get(*key))
+        || !recorded(j, &source)
+    {
+        return false;
+    }
+    if j.kind == "fix" {
+        return target_matches(j, &source, None);
+    }
+    source.topic.as_ref().is_some_and(|topic| {
+        j.pr.is_some_and(|number| number > 0) && local_pull_matches(j, &source.base, topic)
+    })
+}
+
 fn target_matches(j: &Job, source: &Snapshot, pr: Option<&Value>) -> bool {
     let base = &source.base;
     if matches!(j.kind.as_str(), "fix" | "hunt") {
@@ -61,7 +94,15 @@ fn target_matches(j: &Job, source: &Snapshot, pr: Option<&Value>) -> bool {
         || row["number"] != number
         || row["state"] != "open"
         || row["merged"] != false
-        || j.d["branch"] != topic.branch
+        || (j.kind == "mergecheck" && row["draft"] != false)
+    {
+        return false;
+    }
+    local_pull_matches(j, base, topic)
+}
+
+fn local_pull_matches(j: &Job, base: &Head, topic: &Head) -> bool {
+    if j.d["branch"] != topic.branch
         || !j.s("head").eq_ignore_ascii_case(&j.repo)
         || check_review_checkout(j, &topic.sha).is_err()
         || rebase_base_matches(j, &base.branch, &base.sha).is_err()
@@ -79,11 +120,7 @@ fn target_matches(j: &Job, source: &Snapshot, pr: Option<&Value>) -> bool {
                 }
         }
         "rebase" => matches!(review_bound_head(j), Ok(Some(_))),
-        "mergecheck" => {
-            row["draft"] == false
-                && j.d["expected_head"] == topic.sha
-                && j.d["expected_base"] == base.sha
-        }
+        "mergecheck" => j.d["expected_head"] == topic.sha && j.d["expected_base"] == base.sha,
         _ => false,
     }
 }

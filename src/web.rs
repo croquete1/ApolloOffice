@@ -333,16 +333,14 @@ fn owner_job_transition(
         if st != "approve" || publication_pending {
             return Err(rusqlite::Error::QueryReturnedNoRows);
         }
-        let mut d: Value = serde_json::from_str(&raw).map_err(|_| rusqlite::Error::InvalidQuery)?;
-        if !d.is_object() {
-            return Err(rusqlite::Error::InvalidQuery);
-        }
+        let mut d = metadata;
         for k in ["pt", "pb"] {
             if let Some(t) = b[k].as_str().filter(|s| !s.trim().is_empty()) {
                 d[k] = json!(t.trim());
             }
         }
         d["ap"] = json!(true);
+        let job = crate::pipe::approval::approve(&tx, id, b, &mut d)?;
         let data = d.to_string();
         let at = now();
         let changed = tx.execute(
@@ -355,7 +353,7 @@ fn owner_job_transition(
             rusqlite::params![id, data, at],
             |row| row.get(0),
         )?;
-        if changed != 1 || !retained {
+        if changed != 1 || !retained || !crate::pipe::approval::retained(&tx, job.as_ref(), &d)? {
             return Err(rusqlite::Error::InvalidQuery);
         }
     } else if !publication_pending
@@ -4216,6 +4214,7 @@ async fn api(a: &Ax, m: &Method, p: &str, q: &str, b: Value) -> Response<Body> {
                 .into_iter()
                 .map(|job| {
                     json!({"id": job.id, "repo": job.repo, "num": job.num, "kind": job.kind,
+                        "revision": crate::pipe::approval::revision(&job),
                         "title": job.title, "url": job.url, "st": job.st, "why": job.why,
                         "d": job.d, "pr": job.pr, "t0": job.t0})
                 })
@@ -4235,7 +4234,7 @@ async fn api(a: &Ax, m: &Method, p: &str, q: &str, b: Value) -> Response<Body> {
                         }
                     };
                     js(
-                        json!({"id": j["id"], "repo": j["repo"], "num": j["num"], "kind": j["kind"], "work_class": work_class(j), "title": j["title"], "url": j["url"], "st": j["st"], "why": j["why"], "schedule": a.db.one("select manual_priority,retry_after,retry_reason from job_schedule where job=?",pa![id]), "adaptive_route": route, "adaptive_route_status": route_status, "schedule_editable": j["st"]=="ready" && j["kind"]=="fix" && j["d"]["rs"]!=true && j["d"]["rp"]!=true && !a.lk.lock().unwrap().contains(&id), "dependencies": a.db.all("select d.prerequisite,j.st,p.st pr_state from job_dependencies d left join jobs j on j.id=d.prerequisite left join prs p on p.repo=j.repo and p.num=j.pr where d.job=? order by d.prerequisite",pa![id]), "failure": j["d"]["failure"], "pt": j["d"]["pt"], "pb": j["d"]["pb"], "df": j["d"]["df"], "proof": j["d"]["proof"], "known": j["d"]["known"], "h": j["d"]["h"], "ext": external_job_source(j), "cost": a.db.one("select sum(case when sub=0 then usd end) usd, sum(case when sub=1 then usd end) val, sum(tin+tcw+tcr) ti, sum(tout) tou, count(*) n from cost where job=?", pa![id]), "ev": a.db.all("select t,w,m from ev where j=? order by id desc limit 80", pa![id])}),
+                        json!({"id": j["id"], "repo": j["repo"], "num": j["num"], "kind": j["kind"], "work_class": work_class(j), "title": j["title"], "url": j["url"], "st": j["st"], "why": j["why"], "schedule": a.db.one("select manual_priority,retry_after,retry_reason from job_schedule where job=?",pa![id]), "adaptive_route": route, "adaptive_route_status": route_status, "schedule_editable": j["st"]=="ready" && j["kind"]=="fix" && j["d"]["rs"]!=true && j["d"]["rp"]!=true && !a.lk.lock().unwrap().contains(&id), "dependencies": a.db.all("select d.prerequisite,j.st,p.st pr_state from job_dependencies d left join jobs j on j.id=d.prerequisite left join prs p on p.repo=j.repo and p.num=j.pr where d.job=? order by d.prerequisite",pa![id]), "failure": j["d"]["failure"], "pt": j["d"]["pt"], "pb": j["d"]["pb"], "df": j["d"]["df"], "revision": j["revision"], "proof": j["d"]["proof"], "known": j["d"]["known"], "h": j["d"]["h"], "ext": external_job_source(j), "cost": a.db.one("select sum(case when sub=0 then usd end) usd, sum(case when sub=1 then usd end) val, sum(tin+tcw+tcr) ti, sum(tout) tou, count(*) n from cost where job=?", pa![id]), "ev": a.db.all("select t,w,m from ev where j=? order by id desc limit 80", pa![id])}),
                     )
                 }
                 _ => er(StatusCode::NOT_FOUND, "no such job"),

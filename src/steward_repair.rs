@@ -440,21 +440,22 @@ async fn enqueue(
     }
     let title = detail["title"].as_str().unwrap_or("Revisão pendente");
     let url = detail["html_url"].as_str().unwrap_or("");
-    let test_cmd = tracked["d"]["test_cmd"].as_str().unwrap_or("");
-    let body = json!({
-        "change": request,
-        "comment": format!("Revisão #{rid} em {repo}#{number}:\n{request}"),
-        "branch": branch,
-        "head": repo,
-        "test_cmd": test_cmd,
-        "steward_review_id": rid,
-        "steward_activation": activation,
-        "steward_head": head,
-        "source_head": head,
-        "source_updated_at": detail["updated_at"],
-        "steward_base_sha": detail["base"]["sha"],
-        "steward_base_ref": detail["base"]["ref"]
-    });
+    let body = crate::steward::carry_checks(
+        &tracked["d"],
+        json!({
+            "change": request,
+            "comment": format!("Revisão #{rid} em {repo}#{number}:\n{request}"),
+            "branch": branch,
+            "head": repo,
+            "steward_review_id": rid,
+            "steward_activation": activation,
+            "steward_head": head,
+            "source_head": head,
+            "source_updated_at": detail["updated_at"],
+            "steward_base_sha": detail["base"]["sha"],
+            "steward_base_ref": detail["base"]["ref"]
+        }),
+    );
     let inserted = admit_review(&a.db, (repo, number, head), (rid, since), title, url, &body)
         .map_err(|error| error.to_string())?;
     if inserted {

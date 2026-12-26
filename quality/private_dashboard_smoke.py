@@ -61,6 +61,23 @@ window.addEventListener("load", async () => {
         await saved;
         check(byId("sm").textContent === "Saved.", "save");
         check(byId("hn") && byId("htv") && byId("fs").elements.ntfy, "legacy positive control");
+        await frame.AO.job(71);
+        const raw = byId("approvalRaw");
+        check(raw && raw.textContent.includes("old mode 100644\nnew mode 100755"), "metadata");
+        check(raw.textContent.includes("+<i>text</i>") && !raw.querySelector("i"), "escaped diff");
+        byId("pt").value = "Reviewed title";
+        const rejection = new Promise(resolve => {
+            const observer = new MutationObserver(() => {
+                if (byId("jm").textContent === "stale preview") {
+                    observer.disconnect();
+                    resolve();
+                }
+            });
+            observer.observe(byId("jm"), { childList: true, subtree: true });
+        });
+        byId("ba").click();
+        await rejection;
+        check(!byId("ba").disabled && byId("pt").value === "Reviewed title", "stale preview");
         document.body.dataset.settings = "passed";
     } catch (error) {
         document.body.dataset.settings = "failed";
@@ -74,6 +91,7 @@ window.addEventListener("load", async () => {
 def run_settings(browser: str, ui: Path, state: dict, width: int) -> None:
     configured = 0
     posted = []
+    approvals = []
 
     class Service(SimpleHTTPRequestHandler):
         def __init__(self, *args, **kwargs):
@@ -82,10 +100,10 @@ def run_settings(browser: str, ui: Path, state: dict, width: int) -> None:
         def log_message(self, *_):
             pass
 
-        def send_value(self, value):
+        def send_value(self, value, status=200):
             html = isinstance(value, str)
             data = (value if html else json.dumps(value)).encode()
-            self.send_response(200)
+            self.send_response(status)
             self.send_header("Content-Type", ("text/html" if html else "application/json") + "; charset=utf-8")
             self.send_header("Cache-Control", "no-store")
             self.send_header("Content-Length", str(len(data)))
@@ -102,6 +120,13 @@ def run_settings(browser: str, ui: Path, state: dict, width: int) -> None:
                 )
             if path == "/api/state":
                 return self.send_value(state)
+            if self.path == "/api/job?id=71":
+                return self.send_value({
+                    "id": 71, "kind": "fix", "st": "approve", "num": 2, "repo": "owner/project",
+                    "pt": "Original title", "pb": "Reviewed body", "revision": "b" * 64,
+                    "df": "diff --git a/a b/a\nold mode 100644\nnew mode 100755\n@@ -0,0 +1 @@\n+<i>text</i>\n",
+                    "ev": [],
+                })
             if path == "/api/cfg":
                 configured += 1
                 return self.send_value(configuration(private=not posted))
@@ -111,11 +136,14 @@ def run_settings(browser: str, ui: Path, state: dict, width: int) -> None:
 
         def do_POST(self):
             size = int(self.headers.get("Content-Length", 0))
-            if (self.path != "/api/set" or not 1 <= size <= 4096
+            if (self.path not in ("/api/set", "/api/act") or not 1 <= size <= 4096
                     or self.headers.get("X-AO") != "1" or self.headers.get("Origin") != origin
                     or self.headers.get_content_type() != "application/json"):
                 posted.append({"unexpected": True})
                 return self.send_error(400)
+            if self.path == "/api/act":
+                approvals.append(json.loads(self.rfile.read(size)))
+                return self.send_value({"error": "stale preview"}, 409)
             posted.append(json.loads(self.rfile.read(size)))
             return self.send_value({"ok": True})
 
@@ -140,4 +168,7 @@ def run_settings(browser: str, ui: Path, state: dict, width: int) -> None:
     if (configured != 2 or len(posted) != 1 or posted[0].get("hunters") != 2
             or blocked.intersection(posted[0])):
         raise AssertionError(f"unexpected settings traffic at {width}px")
-    print(f"PASS: private settings and legacy controls at {width}px")
+    if approvals != [{"a": "approve", "id": 71, "revision": "b" * 64,
+                      "pt": "Reviewed title", "pb": "Reviewed body"}]:
+        raise AssertionError(f"unexpected approval traffic at {width}px")
+    print(f"PASS: private settings, approval and legacy controls at {width}px")

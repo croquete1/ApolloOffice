@@ -327,6 +327,35 @@ pub(crate) async fn verified(
         .map_err(|_| "Repository activity, commits or approval not verified".into())
 }
 
+// A pushed fix has no PR yet. Validate its actor history before requesting
+// a new pull, including on recovery of an existing branch.
+pub(crate) async fn published_topic(
+    db: &crate::db::Db,
+    grant: &Grant,
+    job: i64,
+    target: &Head,
+) -> std::result::Result<(), String> {
+    let mut bound = operator(db, grant, Some(job), 3).await?;
+    let user = bound
+        .get("user")
+        .await
+        .map_err(|_| "Publication actor unavailable")?;
+    let repo = bound
+        .get(&format!("repos/{}", grant.full))
+        .await
+        .map_err(|_| "Publication repository unavailable")?;
+    let owner = crate::gh::owned_repository(&grant.full, &user, &repo)?;
+    if !grant.matches(&owner)
+        || owner.default_branch == target.branch
+        || !crate::db::valid_git_sha(&target.sha)
+    {
+        return Err("Publication target changed".into());
+    }
+    activity::topic(&mut bound, grant, target, false)
+        .await
+        .map_err(|_| "Publication branch activity or approval not verified".into())
+}
+
 // GET /pulls/n/files follows a moving branch. Bind both ends of a private
 // comparison before reading any file metadata or associated patches.
 async fn compare(api: &mut impl Api, grant: &Grant, detail: &Value) -> Result<Vec<Value>> {

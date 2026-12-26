@@ -123,6 +123,36 @@ fn completed(c: &Connection, task: &str, operation: &str) -> Result<Option<Strin
     .optional()?)
 }
 
+// Read the immutable receipt and the current operation from the same
+// connection. No later operation may stand in for a missing confirmation.
+pub(super) fn previous_confirmation(
+    c: &Connection,
+    grant: &Grant,
+    latest: &Entry,
+    operation: &str,
+) -> Result<Entry> {
+    check(c, grant, latest, false)?;
+    let task = &latest.record.task;
+    let pending = latest.record.operation.as_deref().ok_or(Error::Conflict)?;
+    if latest.record.phase != Phase::NotSent || completed(c, task, pending)?.is_some() {
+        return Err(Error::Conflict);
+    }
+    let raw = completed(c, task, operation)?.ok_or(Error::Storage)?;
+    let old: Entry = serde_json::from_str(&raw).map_err(|_| Error::Storage)?;
+    let mut expected = latest.record.clone();
+    expected.seq = old.record.seq;
+    expected.operation = Some(operation.to_owned());
+    expected.phase = Phase::Confirmed;
+    if old.stage != Stage::Confirmed
+        || old.record != expected
+        || old.raw()? != raw
+        || old.record.seq >= latest.record.seq
+    {
+        return Err(Error::Storage);
+    }
+    Ok(old)
+}
+
 pub(super) fn write(
     db: &Db,
     grant: &Grant,

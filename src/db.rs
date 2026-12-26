@@ -3223,9 +3223,12 @@ impl Db {
 
     /// Distinguishes a missing job (`Ok(None)`) from an unavailable read.
     pub fn try_jg(&self, id: i64) -> rusqlite::Result<Option<Job>> {
+        Self::try_jg_on(&self.0.lock().unwrap(), id)
+    }
+
+    pub(crate) fn try_jg_on(c: &Connection, id: i64) -> rusqlite::Result<Option<Job>> {
         use rusqlite::types::ValueRef;
         // One SQLite read: the job is built from exactly the row validated.
-        let c = self.0.lock().unwrap();
         let mut statement =
             c.prepare("select id,repo,num,kind,title,url,st,why,d,pr,t0 from jobs where id=?")?;
         let mut rows = statement.query([id])?;

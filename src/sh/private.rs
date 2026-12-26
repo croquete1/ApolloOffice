@@ -348,8 +348,24 @@ case "$available" in ''|*[!0-9]*) exit 1;; esac
 if [ "$available" -lt 5242880 ]; then echo 'Private worker requires 5 GiB free' >&2; exit 1; fi
 "#;
 
+/// Apply after PRE in both shells, before priority helpers, timeout or Git.
+/// A repository's persistent home can contain files left by previous jobs.
+pub(super) fn command_header() -> String {
+    format!(
+        "{}export {} GIT_CONFIG_GLOBAL=/dev/null GIT_CEILING_DIRECTORIES={WORK}\n\
+         export GIT_CONFIG_COUNT=4 GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=/dev/null\n\
+         export GIT_CONFIG_KEY_1=core.fsmonitor GIT_CONFIG_VALUE_1=false\n\
+         export GIT_CONFIG_KEY_2=protocol.allow GIT_CONFIG_VALUE_2=never\n\
+         export GIT_CONFIG_KEY_3=protocol.file.allow GIT_CONFIG_VALUE_3=always\n",
+        super::PRE,
+        inspect::PATH,
+    )
+}
+
 pub(super) fn environment(isolate_npm: bool) -> String {
-    let mut setup=format!("export {}\numask 077\n{STORAGE}mkdir -p -- /home/nonroot/{{tmp,work,.cargo,.fnm}} || exit 1\n",inspect::PATH);
+    let mut setup = format!(
+        "umask 077\n{STORAGE}mkdir -p -- /home/nonroot/{{tmp,work,.cargo,.fnm}} || exit 1\n"
+    );
     if isolate_npm {
         setup.push_str(&super::isolated_npm_cache_setup(CACHE));
     }

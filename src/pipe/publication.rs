@@ -89,11 +89,67 @@ impl Action {
         }
         let grant = Grant::for_receipt(&a.db, &j.repo)
             .map_err(|_| X::Defer("Publication binding unavailable".into()))?;
-        self.operation(&grant, j, p)?
-            .observed(a)
-            .await
-            .map_err(X::Defer)
+        let operation = self.operation(&grant, j, p)?;
+        match self {
+            Self::Push if j.kind == "fix" => {
+                operation
+                    .observed_push(a, &Self::Create.operation(&grant, j, p)?)
+                    .await
+            }
+            _ => operation.observed(a).await,
+        }
+        .map_err(X::Defer)
     }
+}
+
+fn exact_branches(output: &str, base: &crate::origin::Head, topic: &crate::origin::Head) -> bool {
+    let record = |h: &crate::origin::Head| format!("{}\trefs/heads/{}\n", h.sha, h.branch);
+    let left = record(base);
+    let right = record(topic);
+    base.branch != topic.branch
+        && (output == format!("{left}{right}") || output == format!("{right}{left}"))
+}
+
+pub(super) async fn verify_branches(a: &Ax, j: &Job, p: &Value) -> R<()> {
+    let base = crate::origin::Head {
+        branch: j.s("mn"),
+        sha: j.s("base"),
+    };
+    let url = format!("{}{}.git", super::gitb(), j.repo);
+    let main = format!("refs/heads/{}", base.branch);
+    let valid = if a.coordinator.is_some() {
+        let grant = Grant::read(&a.db, &j.repo, Some(j.id)).map_err(X::Defer)?;
+        let topic = crate::origin::Head {
+            branch: j.s("br"),
+            sha: p["head_sha"].as_str().unwrap_or_default().into(),
+        };
+        crate::origin::published_topic(&a.db, &grant, j.id, &topic)
+            .await
+            .map_err(X::Defer)?;
+        let name = format!("refs/heads/{}", topic.branch);
+        let out = super::lg(
+            a,
+            &j.repo,
+            &["ls-remote", "--refs", &url, &main, &name],
+            true,
+            120,
+        )
+        .await;
+        out.c == 0 && exact_branches(&out.o, &base, &topic) && grant.current(&a.db, Some(j.id))
+    } else {
+        let remote = super::lok(a, &j.repo, &["ls-remote", "--refs", &url, &main], true, 120)
+            .await
+            .map_err(|error| {
+                X::Defer(format!(
+                    "Publication base verification unavailable: {error}"
+                ))
+            })?;
+        super::remote_branch_sha(&remote, &base.branch)?.as_deref() == Some(base.sha.as_str())
+    };
+    if !valid {
+        return Err(X::Defer("Publication base changed or topic unconfirmed; retain confirmed push for reconciliation".into()));
+    }
+    Ok(())
 }
 
 pub(super) fn current(a: &Ax, effect: Option<&Effect>) -> R<()> {

@@ -385,6 +385,96 @@ fn endpoint(api: &Fixture, id: &str) -> (crate::app::Ax, Grant) {
 }
 
 #[tokio::test]
+async fn push_receipt_must_be_an_exact_ancestor_through_only_unsent_creation_attempts() {
+    let api = Fixture::default();
+    let (a, g) = endpoint(&api, A);
+    let push = Operation::branch(&g, "fix/one", &["push", "one"]).unwrap();
+    let create = Operation::branch(&g, "fix/one", &["create", "one"]).unwrap();
+    let other = Operation::branch(&g, "fix/one", &["create", "two"]).unwrap();
+    let effect = push.begin(&a).await.unwrap().unwrap();
+    let task = effect.entry.record.task.clone();
+    push.observed_push(&a, &create).await.unwrap();
+    let read = || {
+        ledger::load(&a.db.0.lock().unwrap(), &task)
+            .unwrap()
+            .unwrap()
+    };
+    let original = read();
+    let mut intermediate = String::new();
+    for i in 0..2 {
+        let held = create.begin(&a).await.unwrap();
+        if i == 0 {
+            intermediate = read().sha.unwrap();
+        }
+        assert!(push.observed_push(&a, &create).await.is_err());
+        finish(&a, held, false).await.unwrap();
+        push.observed_push(&a, &create).await.unwrap();
+    }
+    let latest = read();
+    assert_eq!(latest.record.seq, original.record.seq + 4);
+    let writes = api.state.lock().unwrap().writes;
+    assert!(push.observed_push(&a, &other).await.is_err());
+    assert!(other.observed_push(&a, &create).await.is_err());
+    assert!(push.observed(&a).await.is_err());
+    let old = api.state.lock().unwrap().objects[&intermediate].clone();
+    for (field, wrong) in [
+        ("sha", json!("a".repeat(40))),
+        ("parents", json!([])),
+        ("message", json!(original.record.message().unwrap())),
+        ("tree", json!({"sha":TREE})),
+        ("url", json!("unrelated")),
+    ] {
+        let mut changed = old.clone();
+        changed[field] = wrong;
+        api.state
+            .lock()
+            .unwrap()
+            .objects
+            .insert(intermediate.clone(), changed);
+        assert!(push.observed_push(&a, &create).await.is_err(), "{field}");
+    }
+    api.state.lock().unwrap().objects.insert(intermediate, old);
+    let branch = format!("apollo/v1/{task}");
+    api.state
+        .lock()
+        .unwrap()
+        .branches
+        .insert(branch.clone(), original.sha.clone().unwrap());
+    assert!(push.observed_push(&a, &create).await.is_err());
+    api.state
+        .lock()
+        .unwrap()
+        .branches
+        .insert(branch, latest.sha.clone().unwrap());
+    let receipt = original.raw().unwrap();
+    for value in [
+        "{}".to_owned(),
+        latest.raw().unwrap(),
+        format!("{receipt} "),
+    ] {
+        a.db.0
+            .lock()
+            .unwrap()
+            .execute("update coordination_completed set receipt=?", [value])
+            .unwrap();
+        assert!(push.observed_push(&a, &create).await.is_err());
+    }
+    a.db.0
+        .lock()
+        .unwrap()
+        .execute("update coordination_completed set receipt=?", [receipt])
+        .unwrap();
+    assert_eq!(read(), latest);
+    push.observed_push(&a, &create).await.unwrap();
+    assert_eq!(api.state.lock().unwrap().writes, writes);
+    assert!(push.begin(&a).await.is_err());
+    create.begin(&a).await.unwrap().unwrap();
+    create.observed(&a).await.unwrap();
+    assert!(push.observed_push(&a, &create).await.is_err());
+    assert!(create.begin(&a).await.is_err());
+}
+
+#[tokio::test]
 async fn shared_dispatch_gate_checks_owner_before_work_and_fences_one_base_revision() {
     let api = Fixture::default();
     let (left, g) = endpoint(&api, A);

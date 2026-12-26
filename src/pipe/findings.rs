@@ -5,7 +5,47 @@ use crate::repository::Grant;
 use rusqlite::{Error, Result};
 use serde_json::{json, Value};
 
-fn evidence(parent: &Job, g: &Grant) -> Result<Value> {
+// An empty result also describes a particular checkout. Preserve any
+// unexpected branch, commit or worktree instead of resetting it on failure.
+pub(super) async fn checkout(a: &super::Ax, j: &Job) -> super::R<()> {
+    let expected = j.s("base");
+    let branch = j.s("br");
+    let stale = || {
+        super::X::Defer("Hunter checkout changed or incomplete; preserve for reconciliation".into())
+    };
+    if !crate::db::valid_git_sha(&expected) || crate::origin::branch_segment(&branch).is_err() {
+        return Err(stale());
+    }
+    let script = format!(
+        r#"{}
+git rev-parse --verify HEAD || exit 1
+git symbolic-ref --quiet HEAD || exit 1
+git status --porcelain=v1 -z -uall --ignore-submodules=none"#,
+        super::CI_OBJECT_GUARD
+    );
+    super::kill(a, j)?;
+    let observation = super::git_observation(a, j, &script)
+        .await
+        .map_err(|_| stale())?;
+    if observation != format!("{expected}\nrefs/heads/{branch}\n") {
+        return Err(stale());
+    }
+    super::kill(a, j)
+}
+
+pub(super) async fn confirm(a: &super::Ax, j: &Job, grant: &Grant) -> super::R<()> {
+    super::kill(a, j)?;
+    if grant.private() {
+        let expected =
+            serde_json::from_value::<crate::origin::Snapshot>(j.d["private_source"].clone())
+                .map_err(|_| super::X::Defer("Hunter source unavailable".into()))?;
+        super::source::refresh(a, j, grant, Some(&expected)).await?;
+        checkout(a, j).await?;
+    }
+    super::kill(a, j)
+}
+
+pub(super) fn evidence(parent: &Job, g: &Grant) -> Result<Value> {
     let source =
         serde_json::from_value::<crate::origin::Snapshot>(parent.d["private_source"].clone())
             .map_err(|_| Error::InvalidQuery)?;
@@ -217,6 +257,44 @@ mod tests {
         db.run("delete from repository_jobs where job=?", pa![id]);
         assert!(history(db, &g).is_err());
         assert!(verify(db, &g, &db.jg(child).unwrap()).is_err());
+    }
+
+    #[test]
+    fn empty_hunter_result_needs_the_same_pinned_source_as_a_finding() {
+        let ((a, g), _) = two_installations();
+        let db = &a.db;
+        db.run("update rp set ci='true',hunt=1", pa![]);
+        let g = Grant::read(db, &g.full, None).unwrap();
+        let data = json!({"h":"docker","mn":"main","base":BASE,
+            "private_grant":g.evidence(),
+            "private_source":{"base":{"branch":"main","sha":BASE},"topic":null}});
+        let id = db.jnew(
+            &g.full,
+            0,
+            "hunt",
+            "Hunter",
+            "",
+            "hunt",
+            "",
+            data.clone(),
+            None,
+            0.0,
+        );
+        for field in ["base", "private_grant", "private_source", "mn"] {
+            let mut invalid = data.clone();
+            invalid[field] = Value::Null;
+            db.jset(id, &[("d", invalid.clone())]);
+            let mut job = db.jg(id).unwrap();
+            assert!(persist_hunter_result_tx(&a, &mut job, None).is_err());
+            assert_eq!(db.jg(id).unwrap().d, invalid);
+        }
+        db.jset(id, &[("d", data)]);
+        let mut job = db.jg(id).unwrap();
+        assert_eq!(
+            persist_hunter_result_tx(&a, &mut job, None).unwrap(),
+            Some(0)
+        );
+        assert_eq!(db.jg(id).unwrap().d["hunter_result"], 0);
     }
 
     #[test]
