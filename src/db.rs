@@ -1,3 +1,4 @@
+pub(crate) mod security;
 use rusqlite::{params_from_iter, types::ValueRef, Connection, OptionalExtension, ToSql};
 use serde::de::{self, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer};
@@ -1203,7 +1204,10 @@ fn provider_usage_row_matches(
 
 impl Db {
     pub fn open(f: &Path) -> anyhow::Result<Db> {
-        let mut c = Connection::open(f)?;
+        let mut c = security::open(
+            f,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_CREATE,
+        )?;
         init(&mut c)?;
         // The daemon shares one connection. Keep hot history pages across
         // metrics windows without indexing every settlement field on writes.
@@ -1221,6 +1225,7 @@ impl Db {
     #[cfg(test)]
     pub fn mem() -> Db {
         let mut c = Connection::open_in_memory().unwrap();
+        security::configure(&c).unwrap();
         init(&mut c).unwrap();
         Db(Arc::new(Mutex::new(c)))
     }

@@ -77,13 +77,61 @@ enum C {
 }
 
 fn prepare_data_dir(dd: &std::path::Path) -> anyhow::Result<()> {
+    #[cfg(not(unix))]
     std::fs::create_dir_all(dd)?;
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(dd, std::fs::Permissions::from_mode(0o700));
+        use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dd)?;
+        let dir = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+            .open(dd)?;
+        let meta = dir.metadata()?;
+        // SAFETY: geteuid has no arguments and cannot fail.
+        anyhow::ensure!(
+            meta.uid() == unsafe { libc::geteuid() },
+            "data directory is not owned by the service account"
+        );
+        if meta.mode() & 0o7777 != 0o700 {
+            // Never chmod an arbitrary populated directory supplied by mistake.
+            let recognized = ["office.db", "office.lock", "office-update.lock"]
+                .iter()
+                .any(|name| {
+                    dd.join(name)
+                        .symlink_metadata()
+                        .is_ok_and(|m| db::security::check_file(&m).is_ok())
+                });
+            anyhow::ensure!(
+                dd.read_dir()?.next().is_none() || (recognized && meta.mode() & 0o022 == 0),
+                "select a private data directory with mode 0700"
+            );
+            dir.set_permissions(std::fs::Permissions::from_mode(0o700))?;
+            anyhow::ensure!(
+                dir.metadata()?.mode() & 0o7777 == 0o700,
+                "data directory must be private"
+            );
+        }
     }
     Ok(())
+}
+
+// A configured data root may point at a dedicated volume. Resolve it once
+// before taking locks. SQLite must still reject symlinks inside that root.
+#[cfg(unix)]
+fn resolve_data_dir(dd: PathBuf) -> anyhow::Result<PathBuf> {
+    use std::os::unix::fs::DirBuilderExt;
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&dd)?;
+    let root = dd.canonicalize()?;
+    anyhow::ensure!(root.parent().is_some(), "select a dedicated data directory");
+    prepare_data_dir(&root)?;
+    Ok(root)
 }
 
 fn open(dd: &std::path::Path) -> anyhow::Result<db::Db> {
@@ -105,12 +153,27 @@ fn lock_update_transition(dd: &std::path::Path) -> anyhow::Result<std::fs::File>
 
 fn lock_named_file(dd: &std::path::Path, name: &str) -> anyhow::Result<std::fs::File> {
     prepare_data_dir(dd)?;
-    let file = std::fs::OpenOptions::new()
+    let mut options = std::fs::OpenOptions::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = options
         .read(true)
         .write(true)
         .create(true)
         .truncate(false)
         .open(dd.join(name))?;
+    db::security::check_file(&file.metadata()?)?;
     let started = std::time::Instant::now();
     loop {
         match file.try_lock() {
@@ -245,6 +308,12 @@ async fn run() -> anyhow::Result<Exit> {
         return Ok(Exit::Done);
     }
     let dd = app::ddir(a.data.clone());
+    #[cfg(unix)]
+    let dd = if matches!(a.c, Some(C::RecoverUpdate { .. } | C::Autostart { .. })) {
+        dd
+    } else {
+        resolve_data_dir(dd)?
+    };
     let me = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("apollo-office"));
     match a.c {
         Some(C::LoginLink) => {
@@ -375,6 +444,52 @@ async fn run() -> anyhow::Result<Exit> {
 mod update_shutdown_tests {
     use super::*;
     use std::sync::atomic::Ordering;
+
+    #[cfg(unix)]
+    #[test]
+    fn configured_volume_is_resolved_once_and_files_cannot_redirect() {
+        use std::{
+            fs,
+            os::unix::fs::{symlink, MetadataExt},
+        };
+        let root =
+            std::env::temp_dir().join(format!("apollo-data-{:032x}", rand::random::<u128>()));
+        fs::create_dir(&root).unwrap();
+        let _cleanup = crate::test_support::TempDirGuard::new(root.clone());
+        let mounted = root.join("volume");
+        let data = root.join("data");
+        let unrelated = root.join("unrelated");
+        fs::create_dir(&unrelated).unwrap();
+        fs::write(unrelated.join("existing"), b"preserve").unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&unrelated, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(resolve_data_dir(unrelated.clone()).is_err());
+        assert_eq!(unrelated.metadata().unwrap().mode() & 0o7777, 0o755);
+        fs::create_dir(&mounted).unwrap();
+        symlink(&mounted, &data).unwrap();
+        let dd = resolve_data_dir(data.clone()).unwrap();
+        assert_eq!(dd, mounted.canonicalize().unwrap());
+        assert_eq!(dd.metadata().unwrap().mode() & 0o7777, 0o700);
+        fs::remove_file(&data).unwrap();
+        symlink(&root, &data).unwrap();
+        let lock = lock_data_dir(&dd).unwrap();
+        let db = open(&dd).unwrap();
+        assert!(!root.join("office.db").exists());
+        drop(db);
+        drop(lock);
+        let real = dd.join("saved");
+        fs::rename(dd.join("office.db"), &real).unwrap();
+        let before = fs::read(&real).unwrap();
+        symlink(&real, dd.join("office.db")).unwrap();
+        assert!(open(&dd).is_err());
+        fs::remove_file(dd.join("office.db")).unwrap();
+        fs::hard_link(&real, dd.join("office.db")).unwrap();
+        assert!(open(&dd).is_err());
+        fs::remove_file(dd.join("office.lock")).unwrap();
+        symlink(&real, dd.join("office.lock")).unwrap();
+        assert!(lock_data_dir(&dd).is_err());
+        assert_eq!(fs::read(&real).unwrap(), before);
+    }
 
     #[test]
     fn update_transition_lock_is_independent_of_daemon_lock() {

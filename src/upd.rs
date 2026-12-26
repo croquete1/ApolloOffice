@@ -631,9 +631,7 @@ fn backup_update_database(a: &Ax) -> std::io::Result<PathBuf> {
         .map_err(std::io::Error::other)?;
     c.execute("VACUUM INTO ?1", [name])
         .map_err(std::io::Error::other)?;
-    let check =
-        rusqlite::Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
-            .map_err(std::io::Error::other)?;
+    let check = crate::db::security::open(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     let integrity: String = check
         .query_row("pragma quick_check", [], |r| r.get(0))
         .map_err(std::io::Error::other)?;
@@ -700,11 +698,7 @@ fn recovery_receipt(dir: &Path) -> std::io::Result<Value> {
     }
     let db_hash = recovery_hash(&database)?;
     let executable_hash = recovery_hash(&executable)?;
-    let c = rusqlite::Connection::open_with_flags(
-        &database,
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-    )
-    .map_err(std::io::Error::other)?;
+    let c = crate::db::security::open(&database, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     let integrity: String = c
         .query_row("pragma quick_check", [], |row| row.get(0))
         .map_err(std::io::Error::other)?;
@@ -1131,9 +1125,7 @@ pub fn rollback_in_place(dd: &Path, me: &Path) -> std::io::Result<PathBuf> {
 // existing read connection from producing a logical VACUUM INTO snapshot.
 // Keep the reservation until binary replacement is complete.
 fn reserve_database_writer(path: &Path) -> std::io::Result<rusqlite::Connection> {
-    let c =
-        rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)
-            .map_err(std::io::Error::other)?;
+    let c = crate::db::security::open(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?;
     c.busy_timeout(Duration::ZERO)
         .map_err(std::io::Error::other)?;
     c.execute_batch("begin immediate")

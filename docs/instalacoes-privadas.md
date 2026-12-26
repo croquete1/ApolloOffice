@@ -2,6 +2,14 @@
 
 O perfil privado exige autorização individual para cada repositório, consulta de Actions por saída e coordenação pelo GitHub. Este guia serve para ensaios isolados. A entrada em produção continua sujeita ao [plano aprovado](plano-producao-apollo.md).
 
+## Base de dados do serviço
+
+Compilar a partir da raiz do checkout com `cargo build --release --locked` e manter [.cargo/config.toml](../.cargo/config.toml). Utilizar a mesma configuração para os testes e o executável de recuperação. Uma compilação diferente pode concluir a ligação do executável e ser recusada ao abrir a base. Confirmar com `cargo test --locked db::security`, `cargo test --locked upd::` e o teste de arranque em dados descartáveis.
+
+O daemon passou a rusqlite 0.44 com [SQLite 3.55.0](https://sqlite.org/releaselog/3_55_0.html). O esquema do Apollo Office usa tabelas, JSON, triggers e WAL. Não requer índices FTS ou extensões carregáveis. A compilação omite estas capacidades, incluindo o módulo abrangido pelas duas correções posteriores de [FTS5](https://github.com/sqlite/sqlite/commit/2f98790dd224128726c92a5771334d50fbab5f3a) e [leitura de índices](https://github.com/sqlite/sqlite/commit/2e21a28e8d6f579abceae3e995797a866e83356e). A [configuração defensiva](https://sqlite.org/security.html) também se aplica à verificação das cópias e à reserva de escrita durante atualizações. O [worker](worker-security.md) conserva FTS com as correções próprias para os projetos que o utilizam.
+
+Antes da atualização, suspender admissões, drenar e verificar uma cópia consistente do par executável/base. O diretório de dados em Linux pode apontar para um volume dedicado da conta do serviço. O daemon resolve a raiz antes de adquirir os bloqueios, exige modo 0700 e rejeita ficheiros de bloqueio e bases com ligações simbólicas ou físicas adicionais. Uma instalação antiga que usa um diretório partilhado deve ser migrada para um diretório privado em isolamento. Não reutilizar uma base personalizada com tabelas virtuais, extensões ou identificadores tratados como literais. Ensaiar a abertura e a reversão numa cópia isolada e manter o original até confirmar o sucesso. A remoção segura de registos SQLite não elimina cópias, snapshots ou ficheiros WAL antigos. Proteger o volume e as cópias separadamente.
+
 ## Identidade e credenciais
 
 1. Usar contas locais de serviço distintas em Windows e Linux. Cada sistema mantém o seu diretório de dados, SQLite, chaveiro, fila, cache e motor Linux. Nunca copiar a base entre instalações ativas. Verificar a conta autenticada em `gh` para github.com e limitar o seu acesso aos projetos aprovados. A autorização individual no Apollo Office continua obrigatória.

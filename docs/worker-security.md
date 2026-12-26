@@ -10,6 +10,8 @@ No ensaio de 26/12/2026 com volume Linux, UID 0 sem capacidades obteve recusa no
 
 ## Captura de CI em 26/12/2026
 
+O [CI de 7243c11](https://github.com/croquete1/ApolloOffice/actions/runs/51907235003) repetiu a análise no [artefacto verificado](https://github.com/croquete1/ApolloOffice/actions/runs/51907235003/artifacts/17897171381). Imagem `sha256:cdf2e289c9ae35b992db21c52a3f74e5c9941cd19eef85580b879db0fa771ba9`, configuração `sha256:3667bb73bc17bad0c50362c2b0f79091b09444a132f610f2a3264ce9cbd306ef`, arquivo `sha256:5c8359194afe1c8ef510a7e10b5b2511e7f6fa8abc34ece5e1ffc7add27506b9`. A base Trivy, os componentes e versões e o inventário de avisos coincidiram com a captura anterior. Zero alertas Trivy, nove avisos altos independentes. SHA-256 do relatório integral `f29b9f85891ade25d2d26177b7161eb9c27df40291d32deacb09ea6b0e764b5f`, XDo `d11055f40bda4c9c858595226ed455dc7c1de4dd38b4571cb297b83df5e0d91a`, comparação independente `14d82758b5f79e2d29925cf8d20e996b05e5f9a0f798c11fc04cae5eb9c59559`.
+
 O [arquivo de 60 ficheiros](https://github.com/croquete1/ApolloOffice/actions/runs/51903223421/artifacts/17895486571) do SHA `60fab9bde28d2af5da51394679ffb733f039a3f6` foi conferido pelo SHA-256 `83a4fe7ff4b5e48dc5e650ddf6f7193912cf20a69722be22a139fbb817ab5425`. O Trivy 0.77.0 usou a base de 26/12 às 01h21 UTC e não detetou alertas. A comparação por componente e versão com a imagem local coincidiu, incluindo XDo. O inventário independente também coincidiu nas 86 correspondências e nos nove avisos altos. Os identificadores de imagem e de configuração diferem entre os ambientes. A concordância de inventários não demonstra uma construção reprodutível.
 
 | Objeto de CI | SHA-256 |
