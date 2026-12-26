@@ -2,6 +2,12 @@
 
 O serviço Windows e o serviço Linux usam o mesmo [worker Linux](../src/worker.Dockerfile). Os testes descritos abaixo correram no Docker Desktop com Linux amd64. Cada instalação precisa de validar a sua imagem concreta, o motor, o kernel ativo, os volumes, os comandos dos projetos autorizados e a recuperação. Não há aprovação para produção.
 
+## Execução privada do Trivy
+
+Em Linux o scanner usa o UID e GID do utilizador que guardou a imagem. Exige diretório privado, arquivo regular do utilizador sem outras ligações e cache nova com modo 0700. O arquivo fica com modo 0400 e montagem só de leitura. Em Windows a cache fica num volume dedicado descartável. Nas duas plataformas só a atualização da base do scanner usa a rede. As leituras mantêm a rede desligada, todas as capacidades removidas e a elevação de privilégios bloqueada.
+
+No ensaio de 26/12/2026 com volume Linux, UID 0 sem capacidades obteve recusa no controlo de leitura. UID e GID 1000 conseguiram ler o arquivo de teste. A leitura completa com o mesmo utilizador, arquivo da imagem com modo 0400 e cache privada confirmou os inventários abaixo e zero alertas. A base permaneceu idêntica entre leituras. É um ensaio local. Confirmar também a montagem de ficheiro no runner Linux.
+
 ## Repetir a verificação
 
 Num motor Linux descartável e sem credenciais, com Python 3.11 ou superior, usar uma pasta privada nova. A partir da raiz do projeto, em Bash, executar

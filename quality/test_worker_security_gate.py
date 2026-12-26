@@ -5,13 +5,54 @@ from io import BytesIO
 import gzip
 import hashlib
 import json
+import os
 from pathlib import Path
+import stat
 import tarfile
 import tempfile
 import unittest
 from unittest.mock import patch
 
 import worker_security_gate as gate
+
+
+class PrivateScanner(unittest.TestCase):
+    def test_scanner_keeps_owner_and_private_archive(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "worker.tar"
+            path.write_bytes(b"private")
+            args = gate.scanner_container(path, lambda: "fresh-test-cache")
+            self.assertIn("--cap-drop=ALL", args)
+            self.assertIn("--security-opt=no-new-privileges", args)
+            self.assertIn("TRIVY_CACHE_DIR=/cache", args)
+            self.assertNotIn("--privileged", args)
+            self.assertFalse(any(value.startswith("--cap-add") for value in args))
+            if os.name == "nt":
+                self.assertIn("type=volume,source=fresh-test-cache,target=/cache", args)
+            else:
+                self.assertEqual(args[args.index("--user") + 1], f"{os.geteuid()}:{os.getegid()}")
+                cache = path.parent / "scan-cache"
+                self.assertIn(f"type=bind,source={cache},target=/cache", args)
+                self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o400)
+                self.assertEqual(stat.S_IMODE(cache.stat().st_mode), 0o700)
+                self.assertEqual(path.read_bytes(), b"private")
+
+    def test_refuse_another_uid_or_shared_file_before_chmod(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "worker.tar"
+            path.write_bytes(b"private")
+            original = path.stat()
+            with (patch.object(gate.os, "name", "posix"),
+                  patch.object(gate.os, "geteuid", create=True, return_value=original.st_uid + 1),
+                  patch.object(gate.os, "getegid", create=True, return_value=original.st_gid)):
+                with self.assertRaises(ValueError):
+                    gate.scanner_container(path, lambda: self.fail("unexpected volume"))
+            self.assertEqual(original.st_mode, path.stat().st_mode)
+            if os.name != "nt":
+                (path.parent / "another").hardlink_to(path)
+                with self.assertRaises(ValueError):
+                    gate.scanner_container(path, lambda: self.fail("unexpected volume"))
+                self.assertEqual(original.st_mode, path.stat().st_mode)
 
 
 def package(name, version="1", origin=None):

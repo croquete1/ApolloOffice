@@ -1,5 +1,7 @@
 # Registo de aprendizagem de engenharia
 
+**KB-WORKER-UID · #689** — No [CI 51900146347](https://github.com/croquete1/ApolloOffice/actions/runs/51900146347), UID 0 sem capacidades não conseguiu ler o arquivo de outro utilizador. Testar com permissões Unix reais e a identidade do proprietário. Preservar isolamento do scanner, conferir proprietário e ligações antes de alterar o modo e usar uma cache nova por execução. O acesso pelo Docker Desktop a um ficheiro Windows não prova acesso num host Linux.
+
 **KB-REPO-CLOSE · #689** — Cruzar o [ID global de cada objeto REST e GraphQL](https://docs.github.com/en/graphql/guides/using-global-node-ids) quando a decisão depende do evento que fechou uma issue. Confirmar separadamente reservas e recibos do fecho e do comentário. A fixture de transporte lê a reserva numa ligação SQLite independente antes da resposta e conta todas as mutações após reabertura. Um evento de outro objeto com o mesmo número não origina efeitos.
 
 **KB-WORKER-SOURCE · #689** — O [CI 51895622002](https://github.com/croquete1/ApolloOffice/actions/runs/51895622002) falhou antes do Trivy. Distinguir indisponibilidade da origem de erro TLS ou de integridade. O teste de X.Org executa o bloco real do Dockerfile com transporte simulado, verifica as opções e a ordem das consultas e recusa um corpo alterado do mesmo comprimento. Validar também os dois arquivos reais, a imagem resultante e os relatórios completos.

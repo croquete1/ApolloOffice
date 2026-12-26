@@ -13,6 +13,7 @@ import json
 import os
 from pathlib import Path
 import re
+import stat
 import subprocess
 import tarfile
 import tempfile
@@ -24,7 +25,7 @@ TRIVY_VERSION = "0.77.0"
 GO_TOOLS = {"asm", "cgo", "compile", "cover", "fix", "link", "preprofile", "vet"}
 DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
 NO_PRIVILEGES = ["--cap-drop=ALL", "--security-opt=no-new-privileges"]
-CACHE = "/root/.cache/trivy"
+CACHE = "/cache"
 REQUIRED_OS = frozenset({
     "libexpat1", "expat-dev", "libxml2-16", "sqlite-libs", "python-3.13-base",
     "util-linux", "linux-headers", "git", "xorg-server", "libx11-6", "libxi6",
@@ -220,6 +221,30 @@ def verify_reports(native, xdo, config, layers, apk, architecture):
             "passed": counts["CRITICAL"] == counts["HIGH"] == 0}
 
 
+def scanner_container(archive, volume):
+    # docker save -o belongs to the invoking user. A root process without
+    # DAC_OVERRIDE cannot read a different user's private archive.
+    args = ["run", "--rm", *NO_PRIVILEGES, "--env", "HOME=/tmp",
+            "--env", f"TRIVY_CACHE_DIR={CACHE}"]
+    if os.name == "nt":
+        mount = f"type=volume,source={volume()},target={CACHE}"
+    else:
+        uid, gid = os.geteuid(), os.getegid()
+        directory, saved = archive.parent.lstat(), archive.lstat()
+        require(stat.S_ISDIR(directory.st_mode) and directory.st_uid == uid
+                and stat.S_IMODE(directory.st_mode) == 0o700, "private scan directory required")
+        require(stat.S_ISREG(saved.st_mode) and saved.st_uid == uid and saved.st_nlink == 1
+                and saved.st_mode & stat.S_IRUSR, "invalid archive owner or mode")
+        archive.chmod(0o400)
+        cache = archive.parent / "scan-cache"
+        cache.mkdir(mode=0o700)
+        require(stat.S_IMODE(archive.stat().st_mode) == 0o400
+                and stat.S_IMODE(cache.stat().st_mode) == 0o700, "private scanner inputs required")
+        args.extend(["--user", f"{uid}:{gid}"])
+        mount = f"type=bind,source={cache},target={CACHE}"
+    return [*args, "--mount", mount]
+
+
 def run(image_id, evidence):
     require(bool(DIGEST.fullmatch(image_id)), "pass the immutable local image ID")
     evidence.mkdir(parents=True, mode=0o700, exist_ok=False)
@@ -234,7 +259,7 @@ def run(image_id, evidence):
             stack.callback(docker, "volume", "rm", name)
             return name
 
-        db_volume, xdo_volume = volume(), volume()
+        xdo_volume = volume()
         temp = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="apollo-image-")))
         # Docker populates an empty volume on create. Never execute worker code
         # while collecting its installed inventory or supplementary rootfs.
@@ -249,9 +274,8 @@ def run(image_id, evidence):
         apk = parse_apk(installed.read_bytes())
         archive = temp / "worker.tar"
         docker("image", "save", "-o", str(archive), image_id, timeout=1800)
+        container = scanner_container(archive, volume)
         config = read_config(archive, inspect)
-        container = ["run", "--rm", *NO_PRIVILEGES, "--mount",
-                     f"type=volume,source={db_volume},target={CACHE}"]
         docker(*container, TRIVY, "image", "--download-db-only", "--no-progress", timeout=600)
         isolated = [*container, "--network=none"]
 
