@@ -459,9 +459,9 @@ def scenario(source_binary, lost=False, revoke=False, failure=None, negative_gro
                "APOLLO_OFFICE_OPENCODE": "/bin/false"}
         timestamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         rest = {"number": 1, "state": "open", "draft": False, "updated_at": timestamp,
-                "head": {"sha": HEAD, "ref": "fix", "repo": {"full_name": "o/r"}},
-                "base": {"sha": BASE, "ref": "main", "repo": {"full_name": "o/r"}},
-                "user": {"login": "tester"}, "mergeable": True, "mergeable_state": "clean",
+                "head": {"sha": HEAD, "ref": "fix", "repo": {"id": 2, "owner": {"login": "o", "id": 1}, "full_name": "o/r"}},
+                "base": {"sha": BASE, "ref": "main", "repo": {"id": 2, "owner": {"login": "o", "id": 1}, "full_name": "o/r"}},
+                "user": {"login": "o", "id": 1}, "mergeable": True, "mergeable_state": "clean",
                 "changed_files": 1}
         detail = {"number": 1, "title": "Fixture", "body": "", "url": "https://github.com/o/r/pull/1",
                   "isDraft": False, "headRefOid": HEAD, "baseRefName": "main", "baseRefOid": BASE,
@@ -486,9 +486,9 @@ def scenario(source_binary, lost=False, revoke=False, failure=None, negative_gro
             peer_sha = "d" * 40
             peer_rest = {
                 "number": 2, "state": "open", "draft": False, "updated_at": timestamp,
-                "head": {"sha": peer_sha, "ref": "peer", "repo": {"full_name": "o/r"}},
-                "base": {"sha": BASE, "ref": "main", "repo": {"full_name": "o/r"}},
-                "user": {"login": "another-author"}, "mergeable": False,
+                "head": {"sha": peer_sha, "ref": "peer", "repo": {"id": 2, "owner": {"login": "o", "id": 1}, "full_name": "o/r"}},
+                "base": {"sha": BASE, "ref": "main", "repo": {"id": 2, "owner": {"login": "o", "id": 1}, "full_name": "o/r"}},
+                "user": {"login": "o", "id": 1}, "mergeable": False,
                 "mergeable_state": "blocked", "changed_files": 1,
             }
             peer_detail = {
@@ -534,7 +534,7 @@ def scenario(source_binary, lost=False, revoke=False, failure=None, negative_gro
                     "baseRefName": "main",
                     "updatedAt": timestamp,
                     "isDraft": False,
-                    "headRepositoryOwner": {"login": "tester"},
+                    "headRepositoryOwner": {"login": "o"},
                     "headRepository": {"name": "r"},
                     "headRefName": "fix",
                     "title": "Fixture conflict",
@@ -546,10 +546,10 @@ def scenario(source_binary, lost=False, revoke=False, failure=None, negative_gro
                     "number": 3, "state": "open", "draft": False,
                     "updated_at": timestamp,
                     "head": {"sha": "e" * 40, "ref": "new-change",
-                             "repo": {"full_name": "o/r"}},
+                             "repo": {"id": 2, "owner": {"login": "o", "id": 1}, "full_name": "o/r"}},
                     "base": {"sha": BASE, "ref": "main",
-                             "repo": {"full_name": "o/r"}},
-                    "user": {"login": "third-author"}, "mergeable": False,
+                             "repo": {"id": 2, "owner": {"login": "o", "id": 1}, "full_name": "o/r"}},
+                    "user": {"login": "o", "id": 1}, "mergeable": False,
                     "mergeable_state": "blocked", "changed_files": 1,
                 }
         if drop_recovery_case:
@@ -595,6 +595,7 @@ def scenario(source_binary, lost=False, revoke=False, failure=None, negative_gro
                 "values('o/r',1,0,0,?,0)",
                 (int(not cause_plan_only),),
             )
+            db.execute("insert into repository_bindings(full,owner_id,repository_id,approved) values('o/r',1,2,1)")
             db.execute("insert into prs(repo,num,st,upd,d) values('o/r',1,'open',?,?)", (timestamp, "{}"))
             if tracked_rebase_route:
                 tracked_snapshot = {

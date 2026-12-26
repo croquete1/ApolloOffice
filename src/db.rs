@@ -137,7 +137,7 @@ const SCH: &str = "
 create table if not exists kv(k text primary key, v text);
 create table if not exists ses(id text primary key, exp int);
 create table if not exists lnk(c text primary key, exp int);
-create table if not exists rp(id integer primary key, full text unique, iss int default 1, hunt int default 0, ci text default '', setup text default '', rules text default '', mode text default 'ask', merge int default 1, maxo int default 3, maxd int default 5, ai int default 1, on_ int default 1, t0 int, coderabbit_review int default 0, coderabbit_repair int default 0, coderabbit_epoch int default 0, coderabbit_review_since int default 0, coderabbit_free_confirmed int default 0);
+create table if not exists rp(id integer primary key, full text unique, iss int default 1, hunt int default 0, ci text default '', setup text default '', rules text default '', mode text default 'ask', merge int default 1, maxo int default 3, maxd int default 5, ai int default 1, on_ int not null default 0 check(on_ in (0,1)), t0 int, coderabbit_review int default 0, coderabbit_repair int default 0, coderabbit_epoch int default 0, coderabbit_review_since int default 0, coderabbit_free_confirmed int default 0);
 create table if not exists hs(id text primary key, ssh text default '', dk int default 0, ln int default 1, ci int default 1, gb int default 50, raw int default 0, on_ int default 1, t0 int);
 create table if not exists jobs(id integer primary key autoincrement, repo text, num int, kind text default 'fix', title text, url text, st text, why text default '', d text default '{}', pr int, prio real default 0, t0 int, t1 int);
 create index if not exists jobs_st on jobs(st);
@@ -172,16 +172,17 @@ create index if not exists coderabbit_findings_pr on coderabbit_findings(repo,nu
 create table if not exists coderabbit_cycles(repo text not null, number integer not null, cycles integer not null check(cycles>=0), primary key(repo,number));
 ";
 
-const SCHEMA_VERSION: i64 = 16;
+// Binaries predating durable repository identity must never resume this queue.
+pub(crate) const SCHEMA_VERSION: i64 = 18;
 /// F12.1 rollback guard: while any trust policy exists that binaries without
 /// trust tiers would ignore (an untrusted repository, or a machine restricted
 /// to one tier) the database is marked with this version, which those
 /// binaries refuse to open.
-pub(crate) const UNTRUSTED_SCHEMA_VERSION: i64 = 17;
+pub(crate) const UNTRUSTED_SCHEMA_VERSION: i64 = 19;
 const MAX_SCHEMA_VERSION: i64 = UNTRUSTED_SCHEMA_VERSION;
 
 /// Marks the schema version from the current trust tiers, inside the caller's
-/// transaction (16 without trust policies, 17 with any untrusted repository
+/// transaction (18 without trust policies, 19 with any untrusted repository
 /// or any machine whose tier is not `any`).
 pub(crate) fn sync_trust_schema_version(tx: &rusqlite::Transaction) -> rusqlite::Result<()> {
     let untrusted: bool = tx.query_row(
@@ -218,6 +219,8 @@ pub(crate) fn valid_git_sha(sha: &str) -> bool {
 // Inspect the schema rather than swallowing every ALTER TABLE error.
 const LEGACY_COLUMNS: &[(&str, &str, &str)] = &[
     ("rp", "on_", "alter table rp add column on_ int default 0"),
+    ("rp", "ci", "alter table rp add column ci text default ''"),
+    ("rp", "iss", "alter table rp add column iss int default 1"),
     // F12.1: trust tier of a repository and the tiers a machine accepts.
     // Existing repositories keep today's shared worker ('trusted'); the owner
     // marks untrusted ones explicitly.
@@ -912,6 +915,7 @@ fn init(c: &mut Connection) -> anyhow::Result<()> {
             tx.execute_batch(ddl)?;
         }
     }
+    crate::repository::migrate(&tx, version)?;
     tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     sync_trust_schema_version(&tx)?;
     tx.commit()?;
@@ -5016,7 +5020,7 @@ mod tests {
     fn pull_request_language_persists_with_english_as_default() {
         let db = Db::mem();
         db.run(
-            "insert into rp(full) values(?)",
+            "insert into rp(on_,full) values(1,?)",
             crate::pa!["o/r".to_string()],
         );
         assert_eq!(
@@ -5049,7 +5053,7 @@ mod comment_cursor_tests {
     #[test]
     fn comment_ack_is_atomic_and_preserves_other_metadata() {
         let db = Db::mem();
-        db.run("insert into rp(full) values('a/b')", vec![]);
+        db.run("insert into rp(on_,full) values(1,'a/b')", vec![]);
         let ids = vec!["review-1".to_string()];
         assert!(db.ack_merged_comments("a/b", 1, "new", &ids, true).is_err());
         assert_eq!(db.n("select count(*) from cm", vec![]), 0);
@@ -5074,7 +5078,7 @@ mod comment_cursor_tests {
     #[test]
     fn review_admission_and_ack_share_one_transaction_and_defer_active_work() {
         let db = Db::mem();
-        db.run("insert into rp(full) values('a/b')", vec![]);
+        db.run("insert into rp(on_,full) values(1,'a/b')", vec![]);
         let ids = vec!["review-1".to_string()];
         let request = json!({"title":"Fix","url":"https://github.com/a/b/pull/1","change":"Correct bug","data":{"source_head":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}});
         assert!(db
@@ -5115,7 +5119,7 @@ mod comment_cursor_tests {
     #[test]
     fn review_rejects_partial_replay_and_other_active_pr_operations() {
         let db = Db::mem();
-        db.run("insert into rp(full) values('a/b')", vec![]);
+        db.run("insert into rp(on_,full) values(1,'a/b')", vec![]);
         db.run(
             "insert into prs(repo,num,st,upd,d) values('a/b',1,'open','next',?)",
             crate::pa![
@@ -5176,7 +5180,7 @@ mod issue_snapshot_tests {
     #[test]
     fn issue_delta_is_atomic_ticketed_and_keeps_full_reconciliation_deadline() {
         let db = Db::mem();
-        db.run("insert into rp(full,ci) values('o/r','test')", vec![]);
+        db.run("insert into rp(on_,full,ci) values(1,'o/r','test')", vec![]);
         let full_ticket = db.begin_issue_scan("o/r").unwrap();
         db.replace_issue_snapshot_with_ticket("o/r", &[issue(1), issue(2)], 10, Some(&full_ticket))
             .unwrap();
@@ -5278,7 +5282,7 @@ mod issue_snapshot_tests {
         let open = || Db::open(&file).unwrap();
         {
             let db = open();
-            db.run("insert into rp(full,ci) values('o/r','test')", vec![]);
+            db.run("insert into rp(on_,full,ci) values(1,'o/r','test')", vec![]);
             let ticket = db.begin_issue_scan("o/r").unwrap();
             db.replace_issue_snapshot_with_ticket("o/r", &[issue(1)], 10, Some(&ticket))
                 .unwrap();
@@ -5307,7 +5311,7 @@ mod issue_snapshot_tests {
         let _ = std::fs::remove_dir_all(directory);
 
         let db = Db::mem();
-        db.run("insert into rp(full,ci) values('o/r','test')", vec![]);
+        db.run("insert into rp(on_,full,ci) values(1,'o/r','test')", vec![]);
         let ticket = db.begin_issue_scan("o/r").unwrap();
         db.replace_issue_snapshot_with_ticket("o/r", &[issue(1)], 10, Some(&ticket))
             .unwrap();
@@ -5347,7 +5351,7 @@ mod issue_snapshot_tests {
     fn issue_scan_failure_preserves_success_and_reports_database_errors() {
         let db = Db::mem();
         assert!(db.record_issue_scan_failure("o/r", "network", 10).is_err());
-        db.run("insert into rp(full,ci) values('o/r','test')", vec![]);
+        db.run("insert into rp(on_,full,ci) values(1,'o/r','test')", vec![]);
         db.record_issue_scan_failure("o/r", "network", 10).unwrap();
         assert!(db.kg("iscan:o/r")["at"].is_null());
         db.replace_issue_snapshot("o/r", &[issue(1)], 20).unwrap();
@@ -5379,7 +5383,7 @@ mod issue_snapshot_tests {
     #[test]
     fn issue_scan_ticket_is_revoked_by_repository_lifecycle() {
         let db = Db::mem();
-        db.run("insert into rp(full,ci) values('o/r','test')", vec![]);
+        db.run("insert into rp(on_,full,ci) values(1,'o/r','test')", vec![]);
         let first = db.begin_issue_scan("o/r").unwrap();
         db.replace_issue_snapshot_with_ticket("o/r", &[issue(1)], 10, Some(&first))
             .unwrap();
@@ -5391,7 +5395,7 @@ mod issue_snapshot_tests {
             .is_err());
         let second = db.begin_issue_scan("o/r").unwrap();
         db.run("delete from rp where full='o/r'", vec![]);
-        db.run("insert into rp(full,ci) values('o/r','test')", vec![]);
+        db.run("insert into rp(on_,full,ci) values(1,'o/r','test')", vec![]);
         assert!(db
             .record_issue_scan_failure_with_ticket("o/r", "late", 30, Some(&second))
             .is_err());
@@ -5413,7 +5417,7 @@ mod issue_snapshot_tests {
     #[test]
     fn issue_scan_rejects_stale_or_ambiguous_success_and_failure() {
         let db = Db::mem();
-        db.run("insert into rp(full,ci) values('o/r','test')", vec![]);
+        db.run("insert into rp(on_,full,ci) values(1,'o/r','test')", vec![]);
         db.replace_issue_snapshot("o/r", &[issue(1)], 10).unwrap();
         db.record_issue_scan_failure("o/r", "newer failure", 30)
             .unwrap();
@@ -5449,7 +5453,7 @@ mod issue_snapshot_tests {
     fn issue_snapshot_rejects_removed_or_disabled_repository() {
         let db = Db::mem();
         assert!(db.replace_issue_snapshot("o/r", &[issue(1)], 10).is_err());
-        db.run("insert into rp(full,ci) values('o/r','test')", vec![]);
+        db.run("insert into rp(on_,full,ci) values(1,'o/r','test')", vec![]);
         db.replace_issue_snapshot("o/r", &[issue(1)], 20).unwrap();
         db.run("update rp set on_=0 where full='o/r'", vec![]);
         assert!(db.replace_issue_snapshot("o/r", &[issue(2)], 30).is_err());
@@ -5465,7 +5469,7 @@ mod issue_snapshot_tests {
     #[test]
     fn issue_snapshot_requires_exact_membership_metadata_and_receipt() {
         let db = Db::mem();
-        db.run("insert into rp(full,ci) values('o/r','test')", vec![]);
+        db.run("insert into rp(on_,full,ci) values(1,'o/r','test')", vec![]);
         db.replace_issue_snapshot("o/r", &[issue(1), issue(2)], 10)
             .unwrap();
         db.run(
@@ -5538,7 +5542,7 @@ mod issue_snapshot_tests {
     #[test]
     fn failed_snapshot_rolls_back_rows_closures_and_scan_metadata() {
         let db = Db::mem();
-        db.run("insert into rp(full,ci) values('o/r','test')", vec![]);
+        db.run("insert into rp(on_,full,ci) values(1,'o/r','test')", vec![]);
         db.replace_issue_snapshot("o/r", &[issue(1)], 10).unwrap();
         assert!(db
             .replace_issue_snapshot("o/r", &[issue(2), json!({"number":3})], 20)
@@ -6184,7 +6188,7 @@ mod strict_db_tests {
                  drop trigger watcher_outbox_pr_terminal_v2;
                  create trigger watcher_inbox_pr_terminal after update of st on prs begin select 1; end;
                  create trigger watcher_outbox_pr_terminal after update of st on prs begin select 1; end;
-                 insert into rp(full) values('o/r');
+                 insert into rp(on_,full) values(1,'o/r');
                  insert into prs(repo,num,st) values('o/r',1,'closed');
                  insert into watcher_inbox(repo,num,head,comment_id,snapshot,state,received_at,updated_at)
                     values('o/r',1,'head','r1','t','received',1,1);
@@ -6301,6 +6305,12 @@ mod strict_db_tests {
             c.query_row("select merge_activation from rp", [], |r| r.get(0))
                 .unwrap()
         }
+        assert_eq!(
+            c.query_row("select on_ from rp", [], |row| row.get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+        c.execute("update rp set on_=1", []).unwrap();
         let first = token(&c);
         assert_eq!(first.len(), 32);
         init(&mut c).unwrap();
@@ -6333,7 +6343,7 @@ mod strict_db_tests {
             1
         );
         c.execute_batch(
-            "drop trigger ignore_merge_epoch; delete from rp; insert into rp(full) values('o/r');",
+            "drop trigger ignore_merge_epoch; delete from rp; insert into rp(on_,full) values(1,'o/r');",
         )
         .unwrap();
         assert_ne!(token(&c), before);
@@ -6361,6 +6371,16 @@ mod strict_db_tests {
             c.query_row("select recovery_activation from rp", [], |r| r.get(0))
                 .unwrap()
         }
+        assert_eq!(
+            c.query_row("select on_ from rp", [], |row| row.get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+        c.execute("update rp set on_=1", []).unwrap();
+        let approved_steward: String = c
+            .query_row("select steward_activation from rp", [], |row| row.get(0))
+            .unwrap();
+        assert_ne!(approved_steward, steward);
         let first = recovery(&c);
         assert_eq!(first.len(), 32);
         init(&mut c).unwrap();
@@ -6384,7 +6404,7 @@ mod strict_db_tests {
         let actual_steward: String = c
             .query_row("select steward_activation from rp", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(actual_steward, steward);
+        assert_eq!(actual_steward, approved_steward);
         c.execute("update rp set on_=0", []).unwrap();
         assert_ne!(recovery(&c), last);
         let disabled = recovery(&c);
@@ -6695,7 +6715,7 @@ mod strict_db_tests {
     #[test]
     fn codex_classification_must_match_at_durable_reservation() {
         let db = Db::mem();
-        db.run("insert into rp(full,bud) values('o/r',0)", pa![]);
+        db.run("insert into rp(on_,full,bud) values(1,'o/r',0)", pa![]);
         let id = db.jnew(
             "o/r",
             1,
@@ -6731,7 +6751,7 @@ mod strict_db_tests {
     #[test]
     fn provider_usage_reservation_is_durable_and_finalization_is_once_only() {
         let db = Db::mem();
-        db.run("insert into rp(full,bud) values('o/r',1.0)", pa![]);
+        db.run("insert into rp(on_,full,bud) values(1,'o/r',1.0)", pa![]);
         let receipt = db
             .reserve_provider_usage(
                 None,
@@ -7694,7 +7714,7 @@ mod strict_db_tests {
         std::fs::create_dir_all(&root).unwrap();
         let path = root.join("office.db");
         let first = Db::open(&path).unwrap();
-        first.run("insert into rp(full,bud) values('o/r',1.0)", pa![]);
+        first.run("insert into rp(on_,full,bud) values(1,'o/r',1.0)", pa![]);
         let second = Db::open(&path).unwrap();
         let gate = Arc::new(std::sync::Barrier::new(3));
         let workers = [("guard", first), ("watcher", second)].map(|(worker, db)| {
@@ -7783,7 +7803,7 @@ mod late_followup_tests {
     #[test]
     fn followup_commit_replay_and_pending_batch_are_atomic() {
         let db = Db::mem();
-        db.run("insert into rp(full) values('o/r')", vec![]);
+        db.run("insert into rp(on_,full) values(1,'o/r')", vec![]);
         db.run(
             "insert into prs(repo,num,st,upd,d) values('o/r',1,'merged','t1','{}')",
             vec![],
@@ -7820,7 +7840,7 @@ mod late_followup_tests {
     #[test]
     fn revoked_repository_cannot_consume_merged_comments() {
         let db = Db::mem();
-        db.run("insert into rp(full) values('o/r')", vec![]);
+        db.run("insert into rp(on_,full) values(1,'o/r')", vec![]);
         db.run(
             "insert into prs(repo,num,st,upd,d) values('o/r',1,'merged','t','{}')",
             vec![],
@@ -7846,7 +7866,7 @@ mod late_followup_tests {
     fn ignored_merged_ack_rolls_back_followup_and_preserves_cursor() {
         for complete in [false, true] {
             let db = Db::mem();
-            db.run("insert into rp(full) values('o/r')", vec![]);
+            db.run("insert into rp(on_,full) values(1,'o/r')", vec![]);
             db.run(
                 "insert into prs(repo,num,st,upd,d) values('o/r',1,'merged','new',?)",
                 crate::pa![json!({"comment_seen_at":"old"}).to_string()],
@@ -7889,7 +7909,7 @@ mod late_followup_tests {
             "create trigger mutate_job after insert on cm begin delete from jobs where kind='fix'; end;",
         ] {
             let db = Db::mem();
-            db.run("insert into rp(full) values('o/r')", vec![]);
+            db.run("insert into rp(on_,full) values(1,'o/r')", vec![]);
             db.run(
                 "insert into prs(repo,num,st,upd,d) values('o/r',1,'merged','new',?)",
                 crate::pa![json!({"comment_seen_at":"old"}).to_string()],
@@ -7920,7 +7940,7 @@ mod late_followup_tests {
     fn ignored_followup_insert_preserves_comments_and_cursor() {
         for complete in [false, true] {
             let db = Db::mem();
-            db.run("insert into rp(full) values('o/r')", vec![]);
+            db.run("insert into rp(on_,full) values(1,'o/r')", vec![]);
             db.run(
                 "insert into prs(repo,num,st,upd,d) values('o/r',1,'merged','new',?)",
                 crate::pa![json!({"comment_seen_at":"old"}).to_string()],
@@ -7965,7 +7985,7 @@ mod late_followup_tests {
     #[test]
     fn partial_merged_ack_preserves_cursor_until_complete() {
         let db = Db::mem();
-        db.run("insert into rp(full) values('o/r')", vec![]);
+        db.run("insert into rp(on_,full) values(1,'o/r')", vec![]);
         db.run(
             "insert into prs(repo,num,st,upd,d) values('o/r',1,'merged','new',?)",
             crate::pa![json!({"comment_seen_at":"old"}).to_string()],
@@ -8246,7 +8266,7 @@ mod hunter_duplicate_tests {
     fn seed() -> Db {
         let db = Db::mem();
         db.run(
-            "insert into rp(full,hunt,ci) values('o/r',1,'true'),('o/s',1,'true')",
+            "insert into rp(on_,full,hunt,ci) values(1,'o/r',1,'true'),(1,'o/s',1,'true')",
             vec![],
         );
         db.run(
@@ -8302,7 +8322,7 @@ mod hunter_duplicate_tests {
         {
             let db = Db::open(&file).unwrap();
             db.run(
-                "insert into rp(full,hunt,ci) values('o/r',1,'true')",
+                "insert into rp(on_,full,hunt,ci) values(1,'o/r',1,'true')",
                 vec![],
             );
             db.run(
@@ -8467,7 +8487,7 @@ mod watcher_outbox_tests {
     #[test]
     fn reply_is_atomic_with_review_and_never_claimed_twice() {
         let db = Db::mem();
-        db.run("insert into rp(full) values('o/r')", vec![]);
+        db.run("insert into rp(on_,full) values(1,'o/r')", vec![]);
         db.run(
             "insert into prs(repo,num,st,upd,d) values('o/r',1,'open','t',?)",
             crate::pa![
@@ -8589,7 +8609,7 @@ mod watcher_outbox_tests {
     fn reply_claim_requires_durable_uncertain_state_before_post() {
         let db = Db::mem();
         let head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-        db.run("insert into rp(full) values('o/r')", vec![]);
+        db.run("insert into rp(on_,full) values(1,'o/r')", vec![]);
         db.run(
             "insert into prs(repo,num,st,upd,d) values('o/r',1,'open','t',?)",
             crate::pa![json!({"watcher_head":head}).to_string()],
@@ -8721,7 +8741,7 @@ mod watcher_outbox_tests {
             "update prs set d='{}' where repo='o/r' and num=1",
         ] {
             let db = Db::mem();
-            db.run("insert into rp(full) values('o/r')", vec![]);
+            db.run("insert into rp(on_,full) values(1,'o/r')", vec![]);
             db.run(
                 "insert into prs(repo,num,st,upd,d) values('o/r',1,'open','t',?)",
                 crate::pa![json!({"watcher_head":head}).to_string()],
@@ -8762,7 +8782,10 @@ mod watcher_outbox_tests {
     #[test]
     fn repository_revocation_cancels_pending_but_preserves_uncertain_replies() {
         let db = Db::mem();
-        db.run("insert into rp(full) values('o/r'),('other/r')", vec![]);
+        db.run(
+            "insert into rp(on_,full) values(1,'o/r'),(1,'other/r')",
+            vec![],
+        );
         db.run("insert into watcher_outbox(id,repo,num,author,body,state,created,updated) values('a','o/r',1,'owner','reply','pending',1,1),('b','o/r',1,'owner','reply','uncertain',1,1),('c','other/r',1,'owner','reply','pending',1,1)",vec![]);
         db.run("update rp set on_=0 where full='o/r'", vec![]);
         assert!(!db.claim_watcher_reply("a", "owner").unwrap());
@@ -8770,7 +8793,7 @@ mod watcher_outbox_tests {
         assert_eq!(db.watcher_outbox_counts().unwrap()["uncertain"], 1);
         db.run("delete from rp where full='other/r'", vec![]);
         assert!(!db.claim_watcher_reply("c", "owner").unwrap());
-        db.run("insert into rp(full) values('other/r')", vec![]);
+        db.run("insert into rp(on_,full) values(1,'other/r')", vec![]);
         assert!(!db.claim_watcher_reply("c", "owner").unwrap());
         assert_eq!(db.watcher_outbox_counts().unwrap()["cancelled"], 2);
         assert!(db.finish_watcher_reply("b", "sent").unwrap());
@@ -8779,7 +8802,7 @@ mod watcher_outbox_tests {
     #[test]
     fn terminal_or_deleted_pr_cancels_only_pending_replies() {
         let db = Db::mem();
-        db.run("insert into rp(full) values('o/r')", vec![]);
+        db.run("insert into rp(on_,full) values(1,'o/r')", vec![]);
         db.run("insert into prs(repo,num,st,upd,d) values('o/r',1,'open','t','{}'),('o/r',2,'open','t','{}'),('o/r',3,'open','t','{}')",vec![]);
         db.run(
             "update prs set d=json_object('watcher_head',?)",
@@ -8808,7 +8831,7 @@ mod watcher_outbox_tests {
         let db = Db::mem();
         let head = "a".repeat(40);
         let next = "b".repeat(40);
-        db.run("insert into rp(full) values('o/r')", vec![]);
+        db.run("insert into rp(on_,full) values(1,'o/r')", vec![]);
         db.run(
             "insert into prs(repo,num,st,upd,d) values('o/r',1,'open','t',?)",
             crate::pa![json!({"watcher_head":head}).to_string()],
@@ -8835,7 +8858,7 @@ mod watcher_outbox_tests {
     #[test]
     fn startup_cancels_legacy_unbound_pending_but_keeps_history() {
         let db = Db::mem();
-        db.run("insert into rp(full) values('o/r')", vec![]);
+        db.run("insert into rp(on_,full) values(1,'o/r')", vec![]);
         db.run(
             "insert into prs(repo,num,st,upd,d) values('o/r',1,'open','t',?)",
             crate::pa![json!({"watcher_head":"a".repeat(40)}).to_string()],
@@ -8856,7 +8879,7 @@ mod watcher_outbox_tests {
         let db = Db::mem();
         let head = "a".repeat(40);
         let ids = vec!["r1".into()];
-        db.run("insert into rp(full) values('o/r')", vec![]);
+        db.run("insert into rp(on_,full) values(1,'o/r')", vec![]);
         db.run(
             "insert into prs(repo,num,st,upd,d) values('o/r',1,'open','t',?)",
             crate::pa![json!({"watcher_head":head}).to_string()],
@@ -8879,7 +8902,7 @@ mod watcher_outbox_tests {
     #[test]
     fn stale_snapshot_cannot_acknowledge_or_enqueue_review() {
         let db = Db::mem();
-        db.run("insert into rp(full) values('o/r')", vec![]);
+        db.run("insert into rp(on_,full) values(1,'o/r')", vec![]);
         let head = "a".repeat(40);
         let newer = "b".repeat(40);
         db.run(
@@ -8902,7 +8925,7 @@ mod watcher_outbox_tests {
     #[test]
     fn owner_inventory_prioritizes_unresolved_and_cancel_cannot_race_claim() {
         let db = Db::mem();
-        db.run("insert into rp(full) values('o/r')", vec![]);
+        db.run("insert into rp(on_,full) values(1,'o/r')", vec![]);
         db.run(
             "insert into prs(repo,num,st,upd,d) values('o/r',1,'open','t','{}')",
             vec![],
@@ -8934,7 +8957,7 @@ mod watcher_outbox_tests {
     #[test]
     fn failed_ack_rolls_back_reply_and_replay_does_not_queue() {
         let db = Db::mem();
-        db.run("insert into rp(full) values('o/r')", vec![]);
+        db.run("insert into rp(on_,full) values(1,'o/r')", vec![]);
         db.run(
             "insert into prs(repo,num,st,upd,d) values('o/r',1,'open','t','bad json')",
             vec![],
@@ -8988,7 +9011,7 @@ mod watcher_inbox_tests {
     #[test]
     fn receipt_survives_failed_ack_and_replay_is_idempotent() {
         let db = Db::mem();
-        db.run("insert into rp(full) values('o/r')", vec![]);
+        db.run("insert into rp(on_,full) values(1,'o/r')", vec![]);
         db.run(
             "insert into prs(repo,num,st,upd,d) values('o/r',1,'open','t',?)",
             crate::pa![json!({"watcher_head":HEAD}).to_string()],
@@ -9034,7 +9057,7 @@ mod watcher_inbox_tests {
     #[test]
     fn new_head_supersedes_only_unfinished_old_receipts() {
         let db = Db::mem();
-        db.run("insert into rp(full) values('o/r')", vec![]);
+        db.run("insert into rp(on_,full) values(1,'o/r')", vec![]);
         let next = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
         db.run(
             "insert into prs(repo,num,st,upd,d) values('o/r',1,'open','t',?)",
@@ -9084,7 +9107,7 @@ mod watcher_retry_tests {
     fn active_pr_jobs_defer_analysis_without_consuming_retry_window() {
         let db = Db::mem();
         let head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-        db.run("insert into rp(full) values('o/r')", vec![]);
+        db.run("insert into rp(on_,full) values(1,'o/r')", vec![]);
         db.run(
             "insert into prs(repo,num,st,upd,d) values('o/r',1,'open','t',?)",
             crate::pa![json!({"watcher_head":head}).to_string()],
@@ -9129,7 +9152,7 @@ mod watcher_retry_tests {
     fn analysis_ticket_is_exclusive_and_stale_release_cannot_clear_replacement() {
         let db = Db::mem();
         let head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-        db.run("insert into rp(full) values('o/r')", vec![]);
+        db.run("insert into rp(on_,full) values(1,'o/r')", vec![]);
         db.run(
             "insert into prs(repo,num,st,upd,d) values('o/r',1,'open','t',?)",
             crate::pa![json!({"watcher_head":head}).to_string()],
@@ -9178,7 +9201,7 @@ mod watcher_retry_tests {
     fn ignored_analysis_release_is_reported_and_keeps_retry_deadline() {
         let db = Db::mem();
         let head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-        db.run("insert into rp(full) values('o/r')", vec![]);
+        db.run("insert into rp(on_,full) values(1,'o/r')", vec![]);
         db.run(
             "insert into prs(repo,num,st,upd,d) values('o/r',1,'open','t',?)",
             crate::pa![json!({"watcher_head":head}).to_string()],
@@ -9260,7 +9283,7 @@ mod watcher_retry_tests {
     #[test]
     fn retry_window_is_persistent_and_snapshot_scoped() {
         let db = Db::mem();
-        db.run("insert into rp(full) values('o/r')", vec![]);
+        db.run("insert into rp(on_,full) values(1,'o/r')", vec![]);
         let head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
         db.run(
             "insert into prs(repo,num,st,upd,d) values('o/r',1,'open','t',?)",
@@ -9310,7 +9333,7 @@ mod watcher_receipt_lifecycle_tests {
     const HEAD: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     fn setup() -> Db {
         let db = Db::mem();
-        db.run("insert into rp(full) values('o/r')", vec![]);
+        db.run("insert into rp(on_,full) values(1,'o/r')", vec![]);
         db.run(
             "insert into prs(repo,num,st,upd,d) values('o/r',1,'open','t',?)",
             crate::pa![json!({"watcher_head":HEAD}).to_string()],
@@ -9423,7 +9446,7 @@ mod watcher_rebase_admission_tests {
     #[test]
     fn rebase_admission_respects_snapshot_and_other_pr_operations() {
         let db = Db::mem();
-        db.run("insert into rp(full) values('o/r')", vec![]);
+        db.run("insert into rp(on_,full) values(1,'o/r')", vec![]);
         db.run(
             "insert into prs(repo,num,st,upd,d) values('o/r',1,'open','t',?)",
             crate::pa![
@@ -9522,7 +9545,7 @@ mod watcher_storage_failure_tests {
     const HEAD: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 
     fn seed(db: &Db) {
-        db.run("insert into rp(full) values('o/r')", vec![]);
+        db.run("insert into rp(on_,full) values(1,'o/r')", vec![]);
         db.run(
             "insert into prs(repo,num,st,upd,d) values('o/r',1,'open','t',?)",
             crate::pa![json!({"watcher_head":HEAD}).to_string()],
@@ -10582,7 +10605,7 @@ mod watcher_storage_failure_tests {
     fn repository_lifecycle_revokes_attempt_without_resetting_retry() {
         for change in [
             "update rp set on_=0 where full='o/r'; update rp set on_=1 where full='o/r';",
-            "delete from rp where full='o/r'; insert into rp(full) values('o/r');",
+            "delete from rp where full='o/r'; insert into rp(on_,full) values(1,'o/r');",
             "update rp set full='o/other' where full='o/r'; update rp set full='o/r' where full='o/other';",
         ] {
             let db = Db::mem();
@@ -10774,8 +10797,11 @@ mod trust_migration_tests {
         assert!(c
             .execute("update hs set trust='x' where id='local'", [])
             .is_err());
-        c.execute("insert into rp(full,trust) values('o/new','untrusted')", [])
-            .unwrap();
+        c.execute(
+            "insert into rp(on_,full,trust) values(1,'o/new','untrusted')",
+            [],
+        )
+        .unwrap();
         init(&mut c).unwrap();
         let tier: String = c
             .query_row("select trust from rp where full='o/new'", [], |r| r.get(0))

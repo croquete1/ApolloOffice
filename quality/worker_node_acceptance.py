@@ -44,83 +44,39 @@ def mount_posthook_acceptance(name, image_id):
     if not re.fullmatch(r"sha256:[0-9a-f]{64}", image_id):
         raise ValueError("Unexpected immutable worker image ID")
     probe_name = name + "-util-linux"
+    # Wolfi ships no mount helper. Require its absence, including aliases
+    # and BusyBox applets, and reject privileged executables anywhere on disk.
     script = r'''set -eu
-assert_equal() {
-    label=$1 expected=$2 actual=$3
-    if [ "$actual" != "$expected" ]; then
-        printf 'assertion failed: %s expected=%s actual=%s\n' "$label" "$expected" "$actual" >&2
-        exit 1
-    fi
-}
-assert_equal 'mount is SUID root' '4755:0:0' "$(stat -c '%a:%u:%g' /usr/bin/mount)"
-cp /usr/bin/id /tmp/apollo-suid-id
-chown 0:0 /tmp/apollo-suid-id
-chmod 4755 /tmp/apollo-suid-id
-assert_equal 'SUID is honored' '0' "$(setpriv --reuid=65534 --regid=65534 --clear-groups /tmp/apollo-suid-id -u)"
-mkdir -p /srv/apollo-util-linux-target
-: > /srv/apollo-util-linux-source
-chown 0:0 /srv/apollo-util-linux-target /srv/apollo-util-linux-source
-chmod 0755 /srv/apollo-util-linux-target
-target_before=$(stat -c '%d:%i:%u:%g:%a' /srv/apollo-util-linux-target)
-cat > /sbin/mount.apollofail <<'HELPER'
-#!/bin/sh
-printf '%s:%s\n' "$(id -ru)" "$(id -u)" > /tmp/apollo-util-linux-failed-helper-ran
-exit 1
-HELPER
-chmod 0755 /sbin/mount.apollofail
-printf '%s\n' '/srv/apollo-util-linux-source /srv/apollo-util-linux-target apollofail user,noauto,nosuid,nodev,noexec,X-mount.owner=65534,X-mount.group=65534,X-mount.mode=0700 0 0' > /etc/fstab
-chown 0:0 /etc/fstab
-chmod 0644 /etc/fstab
-if setpriv --reuid=65534 --regid=65534 --clear-groups /usr/bin/mount /srv/apollo-util-linux-target; then
-    status=0
-else
-    status=$?
-fi
-assert_equal 'failed helper status' '1' "$status"
-assert_equal 'failed helper ran without privilege' '65534:65534' "$(cat /tmp/apollo-util-linux-failed-helper-ran)"
-if /usr/bin/mountpoint -q /srv/apollo-util-linux-target; then
-    printf '%s\n' 'assertion failed: failed helper created a mount' >&2
-    exit 1
-fi
-target_state=$(stat -c '%u:%g:%a' /srv/apollo-util-linux-target)
-assert_equal 'failed helper leaves physical target unchanged' '0:0:755' "$target_state"
-assert_equal 'failed helper preserves target inode' "$target_before" "$(stat -c '%d:%i:%u:%g:%a' /srv/apollo-util-linux-target)"
-printf 'failed_helper status=%s target=%s\n' "$status" "$target_state"
-chown 0:0 /srv/apollo-util-linux-target
-chmod 0755 /srv/apollo-util-linux-target
-cat > /sbin/mount.apollosuccess <<'HELPER'
-#!/bin/sh
-printf '%s:%s\n' "$(id -ru)" "$(id -u)" > /tmp/apollo-util-linux-success-helper-ran
-exit 0
-HELPER
-chmod 0755 /sbin/mount.apollosuccess
-printf '%s\n' '/srv/apollo-util-linux-source /srv/apollo-util-linux-target apollosuccess user,noauto,nosuid,nodev,noexec,X-mount.owner=65534,X-mount.group=65534,X-mount.mode=0700 0 0' > /etc/fstab
-if setpriv --reuid=65534 --regid=65534 --clear-groups /usr/bin/mount /srv/apollo-util-linux-target; then
-    status=0
-else
-    status=$?
-fi
-assert_equal 'successful helper status' '0' "$status"
-assert_equal 'successful helper ran without privilege' '65534:65534' "$(cat /tmp/apollo-util-linux-success-helper-ran)"
-target_state=$(stat -c '%u:%g:%a' /srv/apollo-util-linux-target)
-assert_equal 'successful helper applies the requested post-hook' '65534:65534:700' "$target_state"
-printf 'successful_helper status=%s target=%s\n' "$status" "$target_state"
-printf '%s\n' 'CVE-2026-76642: failed helper preserved target; successful helper post-hook passed'
+grep -Fx ID=wolfi /etc/os-release
+test "$(apk --no-network --no-cache info -v --installed util-linux)" = util-linux-2.42.4-r4
+test "$(id -u)" = 0
+test "$(stat -c '%u:%g:%a' /usr/libexec/Xorg.wrap)" = 0:0:755
+test -x /usr/bin/busybox
+for binary in mount umount; do
+    if command -v "$binary"; then exit 1; fi
+    if busybox "$binary" --help > /tmp/command 2>&1; then exit 1; fi
+    grep -F 'applet not found' /tmp/command
+done
+busybox --list > /tmp/applets
+grep -Fx mountpoint /tmp/applets
+if grep -Ex 'mount|umount|wget|ssh' /tmp/applets; then exit 1; fi
+find / -xdev -type f \( -perm -4000 -o -perm -2000 -o \( -perm /111 \( -name mount -o -name umount -o -name 'mount.*' \) \) \) > /tmp/matches
+test ! -s /tmp/matches
+test ! -e /bin/mount && test ! -e /usr/bin/mount
+touch /tmp/control
+chmod 4755 /tmp/control
+test "$(find /tmp -type f -perm -4000)" = /tmp/control
+printf '%s\n' 'CVE-2026-76642: no mount, helper, SUID or SGID executable'
 '''
     result = subprocess.run(
         ["docker", "run", "--rm", "--name", probe_name, "--network", "none",
-         "--security-opt", "no-new-privileges=false", image_id,
-         "/bin/sh", "-ec", script],
+         "--read-only", "--security-opt", "no-new-privileges", "--cap-drop=ALL",
+         "--cap-add=DAC_OVERRIDE", "--tmpfs", "/tmp:nosuid,nodev,noexec,size=8m",
+         image_id, "/bin/sh", "-ec", script],
         text=True, capture_output=True, timeout=90,
     )
-    if result.returncode != 0:
-        raise RuntimeError(
-            "util-linux mount post-hook acceptance failed: "
-            f"exit={result.returncode}; stdout={result.stdout[-2000:]!r}; "
-            f"stderr={result.stderr[-2000:]!r}"
-        )
-    if "CVE-2026-76642: failed helper preserved target; successful helper post-hook passed" not in result.stdout:
-        raise RuntimeError("util-linux mount post-hook acceptance did not report completion")
+    if result.returncode or "CVE-2026-76642: no mount, helper, SUID or SGID executable" not in result.stdout:
+        raise RuntimeError(f"mount exposure check failed: {result.returncode} {result.stderr[-2000:]!r}")
     print(result.stdout.strip(), flush=True)
 
 
@@ -141,10 +97,10 @@ import weakref
 import xml.parsers.expat as pyexpat
 
 version = subprocess.run(
-    ["dpkg-query", "-W", "-f=${Version}", "libpython3.13-minimal"],
+    ["apk", "--no-network", "--no-cache", "info", "-v", "--installed", "python-3.13-base"],
     check=True, capture_output=True, text=True,
 ).stdout.strip()
-if version != "3.13.5-2+deb13u5+apollo1":
+if version != "python-3.13-base-3.13.18_git20261215-r0":
     raise RuntimeError(f"unexpected patched Python package version: {version}")
 
 class CountingHTMLParser(html.parser.HTMLParser):
@@ -296,6 +252,8 @@ XML_Bool XML_SetHashSalt16Bytes(XML_Parser parser, const uint8_t entropy[16]) {
         [
             "cc", "-shared", "-fPIC", "-Wall", "-Wextra", "-Werror",
             "-o", str(probe_library), str(probe_source), "-ldl",
+            # The Wolfi extension loads Expat with local symbol scope.
+            "-Wl,--no-as-needed", "-lexpat",
         ],
         check=True, capture_output=True, timeout=30,
     )
@@ -401,8 +359,10 @@ def run_acceptance():
     select = shell_constant("src/pipe_impl.rs", "NODE_VERSION_SELECTION")
 
     def execute(script):
+        # bash consumes LF even when the Docker client runs on Windows.
         return subprocess.run(["docker", "exec", "-i", name, "bash", "-s"],
-                              input=script, text=True, check=True, capture_output=True, timeout=90).stdout
+                              input=script.encode("utf-8"), check=True, capture_output=True,
+                              timeout=90).stdout.decode("utf-8")
 
     # Real proof: the build-only npm cache is absent, but the installed
     # tools still run. Do not warm the persistent per-job npm cache here.

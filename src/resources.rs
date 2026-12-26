@@ -286,9 +286,10 @@ mod tests {
     fn night_and_pressure_limit_only_new_admissions() {
         let db = crate::db::Db::mem();
         db.run(
-            "insert into rp(full,ci) values('o/a','true'),('o/b','true'),('o/c','true')",
+            "insert into rp(on_,full,ci) values(1,'o/a','true'),(1,'o/b','true'),(1,'o/c','true')",
             vec![],
         );
+        crate::test_support::bind_scheduler_fixtures(&db);
         db.run("insert into hs(id,ln,on_) values('local',4,1)", vec![]);
         let a = std::sync::Arc::new(App::new(
             db,

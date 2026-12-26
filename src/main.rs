@@ -15,6 +15,7 @@ mod ntf;
 mod pipe;
 mod prov;
 mod quality;
+mod repository;
 mod resources;
 mod routing;
 mod sh;
@@ -185,6 +186,7 @@ async fn start_checked(
     pending: bool,
 ) -> anyhow::Result<(Ax, tokio::net::TcpListener)> {
     let d = open(dd)?;
+    repository::secure_start(&d)?;
     d.try_ks("port", &serde_json::json!(port))?;
     let l = tokio::net::TcpListener::bind(("127.0.0.1", port))
         .await

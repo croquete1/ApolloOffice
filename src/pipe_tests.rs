@@ -163,7 +163,8 @@ mod t {
             crate::db::Db::mem(), path.clone(), 1, "x".into(),
         ));
         a.db.run("insert into hs(id,on_) values('local',1)", pa![]);
-        a.db.run("insert into rp(full,ci) values('o/r','true'),('o/other','true'),('o/legacy','true')", pa![]);
+        a.db.run("insert into rp(on_,full,ci) values(1,'o/r','true'),(1,'o/other','true'),(1,'o/legacy','true')", pa![]);
+        crate::test_support::bind_scheduler_fixtures(&a.db);
         let timestamp = crate::db::now();
         a.db.run(
             "insert into jobs(id,repo,kind,st,t0,t1) values(1,'o/r','fix','ready',?,?),(2,'o/other','fix','ready',?,?)",
@@ -215,7 +216,8 @@ mod t {
         let scoped = json!({"sha":"b".repeat(40),"t":2});
         {
             let db = crate::db::Db::open(&file).unwrap();
-            db.run("insert into rp(full,ci) values('o/r','true')", pa![]);
+            db.run("insert into rp(on_,full,ci) values(1,'o/r','true')", pa![]);
+            crate::test_support::bind_scheduler_fixtures(&db);
             db.run("insert into jobs(id,repo,kind,st) values(1,'o/r','fix','ready')", pa![]);
             let a = std::sync::Arc::new(crate::app::App::new(db, path.clone(), 1, "x".into()));
             a.db.run("create trigger fail_ci_journal before insert on kv when new.k glob 'cired:*' begin select raise(abort,'injected'); end", pa![]);
@@ -476,6 +478,14 @@ mod t {
             1,
             "x".into(),
         ));
+        // New installations reject NULL at the schema boundary. Exercise
+        // the additional admission checks on a nullable legacy snapshot.
+        {
+            let c=a.db.0.lock().unwrap();
+            let ddl:String=c.query_row("select sql from sqlite_master where type='table' and name='rp'",[],|r|r.get(0)).unwrap();
+            c.execute("alter table rp rename to rp_modern",[]).unwrap();
+            c.execute(&ddl.replace("on_ int not null","on_ int"),[]).unwrap();
+        }
         a.db.run(
             "insert into rp(full,on_,ci,hunt) values('o/r',1,'true',1)",
             pa![],
@@ -497,7 +507,7 @@ mod t {
             "update rp set ci=' '",
             "update rp set ci=char(9)||char(10)",
         ] {
-            a.db.run(revoke, pa![]);
+            assert_eq!(a.db.0.lock().unwrap().execute(revoke,[]).unwrap(),1);
             assert!(!admit(1).unwrap(), "{revoke}");
             assert!(!admit(2).unwrap(), "{revoke}");
             assert_eq!(reserved.get(), 0);
@@ -569,6 +579,7 @@ mod t {
         let db=crate::db::Db::mem();
         db.run("insert into hs(id,ssh,ln,dk,on_) values('local','',1,0,1),('other','fixture-other',1,0,1)",pa![]);
         db.run("insert into rp(full,ci,on_,maxo,maxd) values('o/r','true',1,1,0),('o/other','true',1,1,0)",pa![]);
+        crate::test_support::bind_scheduler_fixtures(&db);
         let first=db.jnew("o/r",1,"fix","fixture","","ready","",json!({}),None,0.0);
         let second=db.jnew("o/r",2,"fix","fixture","","ready","",json!({}),None,0.0);
         let other=db.jnew("o/other",1,"fix","fixture","","ready","",json!({}),None,0.0);
@@ -632,6 +643,7 @@ mod t {
         for n in 0..12 {
             let repo = format!("o/r{n}");
             db.run("insert into rp(full,ci,on_,maxo,maxd) values(?,'true',1,0,0)", pa![repo.clone()]);
+            crate::test_support::bind_scheduler_fixtures(&db);
             jobs.push((repo.clone(), db.jnew(&repo, 1, "fix", "fixture", "", "ready", "", json!({}), None, 0.0)));
         }
         db.ks("set", &json!({"resource_profile":"performance"}));
@@ -734,8 +746,12 @@ with open(os.path.join(d, "started.tmp"), "w") as marker:
 os.replace(os.path.join(d, "started.tmp"), os.path.join(d, "started"))
 while not os.path.exists(os.path.join(d, "release")):
     time.sleep(0.02)
-print(json.dumps({"head":{"sha":"b"*40,"ref":"topic","repo":{"full_name":"o/r"}},
-                  "base":{"sha":"c"*40},"state":"open","draft":False}))
+owner = {"id":1, "login":"o"}
+repo = {"id":2,"full_name":"o/r","default_branch":"main","private":True,"archived":False,
+        "disabled":False,"fork":False,"owner":owner}
+pr = {"number":1,"user":owner,"head":{"sha":"b"*40,"ref":"topic","repo":repo},
+      "base":{"sha":"c"*40,"repo":repo},"state":"open","draft":False}
+print(json.dumps({"user":owner,"repos/o/r":repo,"repos/o/r/pulls/1":pr}[sys.argv[2]]))
 open(os.path.join(d, "finished"), "w").write("0")
 "##).unwrap();
         std::fs::set_permissions(&github, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -746,6 +762,7 @@ open(os.path.join(d, "finished"), "w").write("0")
         db.run("insert into hs(id,ssh,ln,dk,on_) values('local','',2,0,1)", pa![]);
         db.run("insert into rp(full,on_,auto_merge,local_merge,ci,maxo,maxd) values('o/r',1,1,1,'true',0,0),('o/s',1,0,0,'true',0,0)", pa![]);
         db.ks("set", &json!({"resource_profile":"performance"}));
+        crate::test_support::bind_scheduler_fixtures(&db);
         let activation = db.one("select merge_activation from rp where full='o/r'", pa![]).unwrap()["merge_activation"].clone();
         let job = db.jnew("o/r", 1, "mergecheck", "recheck", "", "ready", "",
             json!({"merge_activation":activation,"expected_head":"a".repeat(40),"expected_base":"c".repeat(40),
@@ -921,7 +938,7 @@ open(os.path.join(d, "finished"), "w").write("0")
         let db = crate::db::Db::mem();
         let c = db.0.lock().unwrap();
         c.execute_batch(
-            "insert into rp(full,maxo,maxd) values('o/a',10,20);
+            "insert into rp(on_,full,maxo,maxd) values(1,'o/a',10,20);
              insert into jobs(id,repo,num,kind,st) values
              (1,'o/a',1,'fix','ready'),(2,'o/a',2,'review','ready'),
              (3,'o/a',3,'review','approve'),(4,'o/a',4,'fix','approve'),
@@ -984,6 +1001,7 @@ open(os.path.join(d, "finished"), "w").write("0")
         let db=crate::db::Db::mem();
         db.run("insert into hs(id,ssh,ln,dk,on_) values('local','',4,0,1)",pa![]);
         db.run("insert into rp(full,ci,on_,maxo,maxd) values('o/a','true',1,0,0),('o/b','true',1,0,0),('o/off','true',0,0,0),('o/c','true',1,0,0)",pa![]);
+        crate::test_support::bind_scheduler_fixtures(&db);
         let low=db.jnew("o/a",1,"fix","low","","ready","",json!({}),None,0.0);
         let urgent=db.jnew("o/b",1,"fix","urgent","","ready","",json!({}),None,0.0);
         let cooling=db.jnew("o/c",1,"fix","cooling","","ready","",json!({}),None,0.0);
@@ -1088,6 +1106,7 @@ open(os.path.join(d, "finished"), "w").write("0")
         let db=crate::db::Db::mem();
         db.run("insert into hs(id,ssh,ln,dk,on_,trust) values('raw','',2,0,1,'any'),('docker','fixture-d',2,1,1,'any'),('only-trusted','fixture-t',2,1,1,'trusted'),('only-untrusted','fixture-u',2,1,1,'untrusted')",pa![]);
         db.run("insert into rp(full,ci,on_,maxo,maxd,trust) values('o/t','true',1,0,0,'trusted'),('o/u','true',1,0,0,'untrusted')",pa![]);
+        crate::test_support::bind_scheduler_fixtures(&db);
         let trusted=db.jnew("o/t",1,"fix","t","","ready","",json!({}),None,0.0);
         let untrusted=db.jnew("o/u",1,"fix","u","","ready","",json!({}),None,0.0);
         let a=std::sync::Arc::new(crate::app::App::new(db,std::env::temp_dir(),1,"x".into()));
@@ -1118,7 +1137,7 @@ open(os.path.join(d, "finished"), "w").write("0")
             matches!(result, Err(X::Defer(reason)) if reason.contains(text))
         };
         assert!(deferred(ci_command(&a, "o/r"), "configuration unavailable"));
-        a.db.run("insert into rp(full,ci) values('o/r','  ')", pa![]);
+        a.db.run("insert into rp(on_,full,ci) values(1,'o/r','  ')", pa![]);
         assert!(deferred(ci_command(&a, "o/r"), "no tests were run"));
         a.db.run("update rp set ci=' cargo test ' where full='o/r'", pa![]);
         assert_eq!(ci_command(&a, "o/r").unwrap(), "cargo test");
@@ -1309,6 +1328,7 @@ open(os.path.join(d, "finished"), "w").write("0")
             pa![],
         );
         db.run("insert into rp(full,ci,on_) values('o/ready','true',1)", pa![]);
+        crate::test_support::bind_scheduler_fixtures(&db);
         let ready = db.jnew(
             "o/ready", 1, "fix", "fixture", "", "ready", "", json!({"h":"fixture"}), None, 0.0,
         );
@@ -1399,6 +1419,7 @@ open(os.path.join(d, "finished"), "w").write("0")
                 "insert into rp(full,ci,on_,maxo,maxd) values('o/first','true',1,0,0),('o/other','true',1,0,0)",
                 pa![],
             );
+            crate::test_support::bind_scheduler_fixtures(&db);
             let first = db.jnew(
                 "o/first", 1, "fix", "fixture", "", "ready", "", json!({}), None, 0.0,
             );
@@ -1534,6 +1555,7 @@ open(os.path.join(d, "finished"), "w").write("0")
             "insert into rp(full,ci,on_,maxo,maxd) values('o/first','true',1,0,0),('o/other','true',1,0,0)",
             pa![],
         );
+        crate::test_support::bind_scheduler_fixtures(&db);
         let first = db.jnew(
             "o/first", 1, "fix", "fixture", "", "ready", "", json!({}), None, 0.0,
         );
@@ -1639,6 +1661,7 @@ open(os.path.join(d, "finished"), "w").write("0")
         let db=crate::db::Db::mem();
         db.run("insert into hs(id,ssh,ln,dk,on_) values('local','',1,0,1),('other','fixture-other',1,0,1)",pa![]);
         db.run("insert into rp(full,ci,on_,maxo,maxd) values('o/a','true',1,1,0),('o/b','true',1,1,0)",pa![]);
+        crate::test_support::bind_scheduler_fixtures(&db);
         let first=db.jnew("o/a",1,"fix","fixture","","ready","",json!({}),None,0.0);
         let second=db.jnew("o/a",2,"fix","fixture","","ready","",json!({}),None,0.0);
         let healthy=db.jnew("o/b",1,"fix","fixture","","ready","",json!({}),None,99.0);
@@ -1707,7 +1730,7 @@ open(os.path.join(d, "finished"), "w").write("0")
         let a = std::sync::Arc::new(crate::app::App::new(
             crate::db::Db::mem(), std::env::temp_dir(), 1, "x".into(),
         ));
-        a.db.run("insert into rp(full,ci) values('o/r','true')",pa![]);
+        a.db.run("insert into rp(on_,full,ci) values(1,'o/r','true')",pa![]);
         a.db.run("insert into jobs(id,repo,kind,st) values(1,'o/r','fix','ready')",pa![]);
         let reserved = std::cell::Cell::new(0);
         let admit = || record_ci_admission(&a,"o/r","",1, &[], || reserved.set(reserved.get()+1));
@@ -1829,7 +1852,8 @@ open(os.path.join(d, "finished"), "w").write("0")
     #[test]
     fn disk_full_admission_does_not_reserve_lane_or_persist_history() {
         let db = crate::db::Db::mem();
-        db.run("insert into rp(full,ci) values('o/r','true')", pa![]);
+        db.run("insert into rp(on_,full,ci) values(1,'o/r','true')", pa![]);
+        crate::test_support::bind_scheduler_fixtures(&db);
         db.run("insert into hs(id,ln,on_) values('local',2,1)", pa![]);
         let id = db.jnew("o/r", 1, "fix", "fixture", "", "ready", "", json!({}), None, 0.0);
         let a = std::sync::Arc::new(crate::app::App::new(
@@ -1869,7 +1893,8 @@ open(os.path.join(d, "finished"), "w").write("0")
         let file = path.join("state.db");
         {
             let db = crate::db::Db::open(&file).unwrap();
-            db.run("insert into rp(full,ci) values('o/r','true')", pa![]);
+            db.run("insert into rp(on_,full,ci) values(1,'o/r','true')", pa![]);
+            crate::test_support::bind_scheduler_fixtures(&db);
             db.run("insert into hs(id,ln,on_) values('local',2,1)", pa![]);
             let id = db.jnew("o/r", 1, "fix", "fixture", "", "ready", "", json!({}), None, 0.0);
             db.0.lock().unwrap().busy_timeout(std::time::Duration::ZERO).unwrap();
@@ -2177,7 +2202,7 @@ open(os.path.join(d, "finished"), "w").write("0")
         let db = crate::db::Db::mem();
         // Exercise the production job constructor: repo, num and t0 must
         // survive the identity check, rather than relying on NULL defaults.
-        db.run("insert into rp(full) values('o/r')",pa![]);
+        db.run("insert into rp(on_,full) values(1,'o/r')",pa![]);
         assert_eq!(db.jnew("o/r",12,"fix","Fixture","","ready","",json!({}),None,0.0),1);
         let a = std::sync::Arc::new(crate::app::App::new(
             db,
@@ -2237,7 +2262,7 @@ open(os.path.join(d, "finished"), "w").write("0")
         let before = db.try_all("select * from jobs where id=1",pa![]).unwrap();
         assert!(persist_approval_preview(&db,&j,&next,"waiting").is_err());
         assert_eq!(db.try_all("select * from jobs where id=1",pa![]).unwrap(),before);
-        db.run("insert into rp(full) values('o/r')",pa![]);
+        db.run("insert into rp(on_,full) values(1,'o/r')",pa![]);
         let id = db.jnew("o/r",12,"fix","Fixture","","ready","",json!({}),None,0.0);
         let j = db.jg(id).unwrap();
         let mut next = j.d.clone();
@@ -2261,7 +2286,7 @@ open(os.path.join(d, "finished"), "w").write("0")
     fn startup_recovery_rejects_partially_released_analysis_tickets() {
         let db = crate::db::Db::mem();
         db.0.lock().unwrap().execute_batch(
-            "insert into rp(full) values('o/r');
+            "insert into rp(on_,full) values(1,'o/r');
              insert into prs(repo,num,st) values('o/r',1,'open'),('o/r',2,'open');
              insert into watcher_retry(repo,num,head,snapshot,attempts,next_attempt_at,analysis_ticket)
              values('o/r',1,'head','t',2,600000,'one'),('o/r',2,'head','t',3,1800000,'two');
@@ -2344,7 +2369,7 @@ open(os.path.join(d, "finished"), "w").write("0")
     fn startup_recovery_rejects_duplicate_job_evidence_without_releasing_receipts() {
         let db = crate::db::Db::mem();
         db.0.lock().unwrap().execute_batch(
-            "insert into rp(full,bud) values('o/r',0);
+            "insert into rp(on_,full,bud) values(1,'o/r',0);
              insert into prs(repo,num,st) values('o/r',1,'open');
              insert into watcher_retry(repo,num,head,snapshot,attempts,next_attempt_at,analysis_ticket)
              values('o/r',1,'head','t',2,600000,'pending-ticket');
@@ -3657,6 +3682,7 @@ open(os.path.join(d, "finished"), "w").write("0")
         let db = crate::db::Db::mem();
         db.run("insert into hs(id,ssh,ln,dk,on_) values('local','',1,0,1)", pa![]);
         db.run("insert into rp(full,ci,on_,maxo,maxd) values('o/a','true',1,0,0),('o/b','true',1,0,0)", pa![]);
+        crate::test_support::bind_scheduler_fixtures(&db);
         let approved = json!({"h":"local","ap":true,"deferred_checkpoint":"submit"});
         let first = db.jnew("o/a",1,"fix","approved","","submit","",approved.clone(),None,0.0);
         let other = db.jnew("o/b",2,"fix","independent","","ready","",json!({}),None,0.0);
@@ -3687,6 +3713,7 @@ open(os.path.join(d, "finished"), "w").write("0")
         let db = crate::db::Db::mem();
         db.run("insert into hs(id,ssh,ln,dk,on_) values('local','',1,0,1)", pa![]);
         db.run("insert into rp(full,ci,on_,maxo,maxd,bud) values('o/a','true',1,0,0,1.0),('o/b','true',1,0,0,0.0)", pa![]);
+        crate::test_support::bind_scheduler_fixtures(&db);
         let checkpoint = json!({
             "h":"local","br":"candidate","rs":true,"ap":true,
             "f0":{"title":"verified candidate"},
@@ -4047,6 +4074,7 @@ open(os.path.join(d, "finished"), "w").write("0")
         let db=crate::db::Db::mem();
         db.run("insert into hs(id,ssh,ln,dk,on_) values('local','',2,0,1),('other','remote',2,0,1)",pa![]);
         db.run("insert into rp(full,ci,on_,maxo,maxd) values('o/r','true',1,0,0),('o/s','true',1,0,0)",pa![]);
+        crate::test_support::bind_scheduler_fixtures(&db);
         let pending=db.jnew("o/r",1,"fix","waiting","","ready","",json!({"h":"other","rs":true,"deferred_checkpoint":"verified"}),None,0.0);
         let candidate=db.jnew("o/r",2,"fix","candidate","","ready","",json!({}),None,0.0);
         let independent=db.jnew("o/s",1,"fix","independent","","ready","",json!({}),None,0.0);
@@ -4083,7 +4111,7 @@ open(os.path.join(d, "finished"), "w").write("0")
     #[test]
     fn recovered_fix_in_ask_mode_needs_owner_approval() {
         let db=crate::db::Db::mem();
-        db.run("insert into rp(full,mode) values('o/r','ask')",pa![]);
+        db.run("insert into rp(on_,full,mode) values(1,'o/r','ask')",pa![]);
         let a=std::sync::Arc::new(crate::app::App::new(db,std::env::temp_dir(),1,"apollo-office".into()));
         let mut j=Job::of(json!({"repo":"o/r","kind":"fix","st":"submit","d":{"rs":true}}));
         assert!(needs_owner_approval(&a,&j));
@@ -4109,6 +4137,7 @@ open(os.path.join(d, "finished"), "w").write("0")
         let db = crate::db::Db::mem();
         db.run("insert into hs(id,ln,on_) values('local',2,1),('other',1,0)", pa![]);
         db.run("insert into rp(full,ci,on_) values('o/a','true',1),('o/b','true',1)", pa![]);
+        crate::test_support::bind_scheduler_fixtures(&db);
         let first = db.jnew("o/a",1,"review","first","","ready","",json!({}),None,0.0);
         let second = db.jnew("o/b",2,"rebase","second","","ready","",json!({}),None,0.0);
         let a = std::sync::Arc::new(crate::app::App::new(db,std::env::temp_dir(),1,"x".into()));
@@ -4240,6 +4269,7 @@ open(os.path.join(d, "finished"), "w").write("0")
         let db=crate::db::Db::mem();
         db.run("insert into hs(id,ssh,ln,dk,on_) values('local','',1,0,1)",pa![]);
         db.run("insert into rp(full,ci,on_,maxo,maxd,bud) values('o/a','true',1,0,0,0),('o/b','true',1,0,0,0),('o/c','true',1,0,0,0)",pa![]);
+        crate::test_support::bind_scheduler_fixtures(&db);
         let first=db.jnew("o/a",1,"fix","first","","ready","",json!({}),None,0.0);
         let healthy=db.jnew("o/b",1,"fix","healthy","","ready","",json!({}),None,0.0);
         let delayed=db.jnew("o/c",1,"fix","delayed","","ready","",json!({}),None,0.0);
@@ -4323,6 +4353,7 @@ open(os.path.join(d, "finished"), "w").write("0")
         let db=crate::db::Db::mem();
         db.run("insert into hs(id,ssh,ln,dk,on_) values('local','',1,0,1)",pa![]);
         db.run("insert into rp(full,ci,on_,maxo,maxd) values('o/quota','true',1,1,0),('o/off','true',0,0,0),('o/ok','true',1,0,0)",pa![]);
+        crate::test_support::bind_scheduler_fixtures(&db);
         db.run("insert into prs(repo,num,st) values('o/quota',1,'open')",pa![]);
         let blocked=db.jnew("o/quota",2,"fix","quota","","ready","",json!({}),None,0.0);
         let disabled=db.jnew("o/off",1,"fix","disabled","","ready","",json!({}),None,0.0);
@@ -4350,6 +4381,7 @@ open(os.path.join(d, "finished"), "w").write("0")
         // Explicit unlimited PR quotas avoid any GitHub calls. There are
         // no CI holds, no remote workers and no provider invocations.
         db.run("insert into rp(full,ci,on_,maxo,maxd) values('o/a','true',1,0,0),('o/b','true',1,0,0)",pa![]);
+        crate::test_support::bind_scheduler_fixtures(&db);
         let make=|repo:&str,num:i64,prio:f64| db.jnew(repo,num,"fix","fixture","","ready","",json!({"issue_priority":2}),None,prio);
         let a1=make("o/a",1,0.0);
         let a2=make("o/a",2,0.0);
@@ -4678,7 +4710,8 @@ open(os.path.join(d, "finished"), "w").write("0")
     #[tokio::test]
     async fn a_blocked_hunt_cannot_be_admitted_and_active_hunts_do_not_overlap() {
         let db = crate::db::Db::mem();
-        db.run("insert into rp(full,hunt,ci) values('o/r',1,'true')", pa![]);
+        db.run("insert into rp(on_,full,hunt,ci) values(1,'o/r',1,'true')", pa![]);
+        crate::test_support::bind_scheduler_fixtures(&db);
         let first = db.jnew(
             "o/r",
             0,
@@ -4747,7 +4780,8 @@ open(os.path.join(d, "finished"), "w").write("0")
     #[tokio::test]
     async fn unblocked_ready_hunt_cannot_exceed_the_active_hunter_cap() {
         let db = crate::db::Db::mem();
-        db.run("insert into rp(full,hunt,ci) values('o/blocked',1,'true'),('o/healthy',1,'true')", pa![]);
+        db.run("insert into rp(on_,full,hunt,ci) values(1,'o/blocked',1,'true'),(1,'o/healthy',1,'true')", pa![]);
+        crate::test_support::bind_scheduler_fixtures(&db);
         db.ks("set", &json!({"hunters": 1}));
         db.run("insert into hs(id,ln,dk,on_) values('local',2,0,1)", pa![]);
         let blocked_id = db.jnew(
@@ -4796,7 +4830,8 @@ open(os.path.join(d, "finished"), "w").write("0")
     #[tokio::test]
     async fn forecast_deferral_preserves_priority_admission_and_resumes_background() {
         let db = crate::db::Db::mem();
-        db.run("insert into rp(full,hunt,ci) values('o/hunt',1,'true'),('o/opt',0,'true'),('o/fix',0,'true')", pa![]);
+        db.run("insert into rp(on_,full,hunt,ci) values(1,'o/hunt',1,'true'),(1,'o/opt',0,'true'),(1,'o/fix',0,'true')", pa![]);
+        crate::test_support::bind_scheduler_fixtures(&db);
         db.run("insert into hs(id,ln,dk,on_) values('local',3,0,1)", pa![]);
         db.ks(
             "set",
@@ -4873,9 +4908,10 @@ open(os.path.join(d, "finished"), "w").write("0")
     async fn queued_hunt_rechecks_repository_policy_at_admission() {
         let db = crate::db::Db::mem();
         db.run(
-            "insert into rp(full,hunt,ci) values('o/r',1,'true')",
+            "insert into rp(on_,full,hunt,ci) values(1,'o/r',1,'true')",
             pa![],
         );
+        crate::test_support::bind_scheduler_fixtures(&db);
         db.run("insert into hs(id,ln,dk,on_) values('local',2,0,1)", pa![]);
         let id = db.jnew("o/r", 0, "hunt", "fixture", "", "ready", "", json!({}), None, 99.0);
         let a = std::sync::Arc::new(crate::app::App::new(
@@ -4894,6 +4930,10 @@ open(os.path.join(d, "finished"), "w").write("0")
             assert!(a.lk.lock().unwrap().is_empty());
             assert!(a.act.lock().unwrap().is_empty());
             a.db.run(restore, pa![]);
+            if revoke == "update rp set on_=0" {
+                assert!(!admit(&a, "o/r", "local", id));
+                a.db.run("update repository_bindings set approved=1 where full='o/r'", pa![]);
+            }
         }
         assert!(admit(&a, "o/r", "local", id));
     }
@@ -5030,7 +5070,7 @@ open(os.path.join(d, "finished"), "w").write("0")
     #[test]
     fn hunter_revocation_is_terminal_but_database_failure_is_retryable() {
         let db = crate::db::Db::mem();
-        db.run("insert into rp(full,hunt,ci) values('o/r',1,'true')", pa![]);
+        db.run("insert into rp(on_,full,hunt,ci) values(1,'o/r',1,'true')", pa![]);
         let first = db.jnew("o/r",0,"hunt","first","","hunt","",json!({}),None,0.0);
         let second = db.jnew("o/r",0,"hunt","second","","hunt","",json!({}),None,0.0);
         let third = db.jnew("o/r",0,"hunt","third","","hunt","",json!({}),None,0.0);
@@ -5051,7 +5091,8 @@ open(os.path.join(d, "finished"), "w").write("0")
     #[tokio::test]
     async fn idle_cache_cleanup_blocks_admission_and_releases_on_drop() {
         let db = crate::db::Db::mem();
-        db.run("insert into rp(full,ci) values('o/r','true')", pa![]);
+        db.run("insert into rp(on_,full,ci) values(1,'o/r','true')", pa![]);
+        crate::test_support::bind_scheduler_fixtures(&db);
         db.run(
             "insert into hs(id,ln,dk,on_) values('worker1',1,1,1)",
             pa![],
@@ -5099,7 +5140,7 @@ open(os.path.join(d, "finished"), "w").write("0")
     #[tokio::test]
     async fn cancelling_cache_cleanup_keeps_the_target_reserved_until_execution_ends() {
         let db = crate::db::Db::mem();
-        db.run("insert into rp(full,ci) values('o/r','true')", pa![]);
+        db.run("insert into rp(on_,full,ci) values(1,'o/r','true')", pa![]);
         db.run(
             "insert into hs(id,ssh,ln,dk,on_) values('one','host-one',1,1,1),('alias','host-one',1,1,1),('other','host-two',1,1,1)",
             pa![],
@@ -5224,7 +5265,8 @@ open(os.path.join(d, "finished"), "w").write("0")
     #[test]
     fn cache_maintenance_serializes_aliases_of_the_same_docker_target() {
         let db = crate::db::Db::mem();
-        db.run("insert into rp(full,ci) values('o/r','true')", pa![]);
+        db.run("insert into rp(on_,full,ci) values(1,'o/r','true')", pa![]);
+        crate::test_support::bind_scheduler_fixtures(&db);
         db.run(
             "insert into hs(id,ssh,ln,dk,on_) values('alias-a','worker@example',1,1,1)",
             pa![],
@@ -5399,6 +5441,7 @@ open(os.path.join(d, "finished"), "w").write("0")
             pa![],
         );
         db.run("insert into rp(full,ci,on_) values('o/r','true',1)", pa![]);
+        crate::test_support::bind_scheduler_fixtures(&db);
         let job = db.jnew("o/r", 1, "fix", "fixture", "", "ready", "", json!({}), None, 0.0);
         let a = std::sync::Arc::new(crate::app::App::new(
             db,
@@ -5581,6 +5624,7 @@ open(os.path.join(d, "finished"), "w").write("0")
         db.ks("set", &json!({"hunters": 2}));
         db.run("insert into hs(id,ln,dk,on_) values('local',2,0,1)", pa![]);
         db.run("insert into rp(full,ci,on_,hunt) values('o/r','true',1,1)", pa![]);
+        crate::test_support::bind_scheduler_fixtures(&db);
         let a = std::sync::Arc::new(crate::app::App::new(
             db,
             std::env::temp_dir(),
@@ -5612,6 +5656,7 @@ open(os.path.join(d, "finished"), "w").write("0")
     async fn hunter_result_reconciliation_needs_no_worker_and_preserves_retry_and_cancellation() {
         let db = crate::db::Db::mem();
         db.run("insert into rp(full,ci,on_,hunt) values('o/r','true',1,1)",pa![]);
+        crate::test_support::bind_scheduler_fixtures(&db);
         let a = std::sync::Arc::new(crate::app::App::new(db,std::env::temp_dir(),1,"x".into()));
         let make = |state: &str| a.db.jnew("o/r",0,"hunt","fixture","",state,"",json!({"h":"missing-host","hunter_result":1}),None,0.0);
         let due=make("ready");
@@ -5799,6 +5844,7 @@ open(os.path.join(d, "finished"), "w").write("0")
             "insert into rp(full,ci,on_,hunt) values('o/r','cargo test',1,1)",
             pa![],
         );
+        crate::test_support::bind_scheduler_fixtures(&db);
         let invalid = db.jnew(
             "o/other",
             0,
@@ -6162,7 +6208,7 @@ open(os.path.join(d, "finished"), "w").write("0")
         let head = "a".repeat(40);
         let published = "b".repeat(40);
         let j = Job::of(json!({"id":7,"repo":"o/r","kind":"fix","d":{}}));
-        db.run("insert into rp(full) values('o/r')", pa![]);
+        db.run("insert into rp(on_,full) values(1,'o/r')", pa![]);
         db.run("insert into jobs(id,repo,num,kind,st,t0) values(7,'o/r',0,'fix','submit',0)",pa![]);
         db.run("insert into prs(repo,num,st,upd,d) values('o/r',1,'open','fresh',?)",pa![json!({"watcher_head":head,"comment_seen_at":"fresh","seen":true,"auto_merge":false,"head_sha":head}).to_string()]);
         db.ack_pr_comments_with_reply("o/r",1,"fresh",&head,&["r1".into()],&json!({"author":"owner","body":"Thanks"})).unwrap();
@@ -6185,7 +6231,7 @@ open(os.path.join(d, "finished"), "w").write("0")
         let db = crate::db::Db::mem();
         let j = Job::of(json!({"id":7,"repo":"o/r","kind":"fix","d":{}}));
         let publication = json!({"job":7,"test_cmd":"cargo test","tests":["regression"],"branch":"fix","head":"o/r","head_sha":"a".repeat(40),"base_branch":"main"});
-        db.run("insert into rp(full) values('o/r')",pa![]);
+        db.run("insert into rp(on_,full) values(1,'o/r')",pa![]);
         db.run("insert into jobs(id,repo,num,kind,st,t0) values(7,'o/r',0,'fix','submit',0)",pa![]);
         record_submitted_pr(&db,&j,1,"Title","https://example.test",true,publication.clone()).unwrap();
         assert_eq!(db.one("select d from prs where num=1",pa![]).unwrap()["d"]["auto_merge"],true);
@@ -6199,7 +6245,7 @@ open(os.path.join(d, "finished"), "w").write("0")
     fn submission_fixture() -> (crate::db::Db, Job, Value, Value) {
         let db = crate::db::Db::mem();
         let j = Job::of(json!({"id":7,"repo":"o/r","kind":"fix","d":{}}));
-        db.run("insert into rp(full) values('o/r')",pa![]);
+        db.run("insert into rp(on_,full) values(1,'o/r')",pa![]);
         db.run("insert into jobs(id,repo,num,kind,st,t0) values(7,'o/r',0,'fix','submit',0)",pa![]);
         let sha = "a".repeat(40);
         let publication = json!({"job":7,"test_cmd":"cargo test","tests":["regression"],"branch":"fix","head":"o/r","head_sha":sha,"base_branch":"main"});
@@ -6316,7 +6362,7 @@ open(os.path.join(d, "finished"), "w").write("0")
     #[test]
     fn submission_completion_preserves_receipt_and_rolls_back_silent_writes() {
         let db = crate::db::Db::mem();
-        db.run("insert into rp(full) values('o/r')",pa![]);
+        db.run("insert into rp(on_,full) values(1,'o/r')",pa![]);
         let sha = "a".repeat(40);
         let id = db.jnew("o/r",12,"fix","Fixture","","submit","",json!({"published_sha":sha}),None,0.0);
         let j = db.jg(id).unwrap();
@@ -6357,7 +6403,7 @@ open(os.path.join(d, "finished"), "w").write("0")
     #[test]
     fn confirmed_fix_receipt_restores_missing_sha_without_republication() {
         let db = crate::db::Db::mem();
-        db.run("insert into rp(full) values('o/r')",pa![]);
+        db.run("insert into rp(on_,full) values(1,'o/r')",pa![]);
         let id = db.jnew("o/r",12,"fix","Fixture","","submit","",json!({}),None,0.0);
         let mut j = db.jg(id).unwrap();
         let sha = "a".repeat(40);
@@ -6375,7 +6421,7 @@ open(os.path.join(d, "finished"), "w").write("0")
     #[test]
     fn submission_completion_distinguishes_existing_pr_and_dry_run() {
         let db = crate::db::Db::mem();
-        db.run("insert into rp(full) values('o/r')",pa![]);
+        db.run("insert into rp(on_,full) values(1,'o/r')",pa![]);
         let sha = "a".repeat(40);
         for kind in ["review","rebase"] {
             let old = "b".repeat(40);
@@ -6601,7 +6647,7 @@ stage = Path(os.environ["APOLLO_FORK_STAGE"]).read_text()
 if args == ["api","user"]:
     print(json.dumps({"login":"worker","id":9}))
 elif args == ["api","repos/o/r"]:
-    print(json.dumps({"full_name":"o/r","id":12,"permissions":{"push":False}}))
+    print(json.dumps({"full_name":"o/r","id":12,"owner":{"id":8},"permissions":{"push":False}}))
 elif args == ["api","repos/worker/r"]:
     if stage in ("absent","create","create_wrong","delayed"):
         print("gh: Not Found (HTTP 404)",file=sys.stderr)
@@ -6627,19 +6673,24 @@ else:
         db.run("insert into rp(full,on_) values('o/r',1)",pa![]);
         let id = db.jnew("o/r",1,"fix","fixture","","submit","",json!({"ap":true}),None,0.0);
         let a = std::sync::Arc::new(crate::app::App::new(db,directory.clone(),1,"x".into()));
+        // The lower-level receipt protocol still covers the historical fork
+        // flow. Live calls derive the authority strictly from the owner's grant.
+        let authority=PublicationAuthority{login:"worker",actor_id:9,source_id:12,owner_id:8};
         let mut job = a.db.jg(id).unwrap();
-        assert!(matches!(fix_publication_destination(&a,&mut job,true).await,Err(X::Defer(_))));
+        assert!(fix_publication_destination(&a,&mut job,true).await.is_err());
+        assert!(!marker.exists());
+        assert!(matches!(verified_destination(&a,&mut job,true,&authority).await,Err(X::Defer(_))));
         assert_eq!(job.d["fork_intent"]["target"],"worker/r");
         recover(&a).unwrap();
         let mut job = a.db.jg(id).unwrap();
-        assert!(matches!(fix_publication_destination(&a,&mut job,true).await,Err(X::Defer(_))));
+        assert!(matches!(verified_destination(&a,&mut job,true,&authority).await,Err(X::Defer(_))));
         std::fs::write(&stage_file,"wrong").unwrap();
-        assert!(matches!(fix_publication_destination(&a,&mut job,true).await,Err(X::Defer(_))));
+        assert!(matches!(verified_destination(&a,&mut job,true,&authority).await,Err(X::Defer(_))));
         std::fs::write(&stage_file,"healthy").unwrap();
-        assert_eq!(fix_publication_destination(&a,&mut job,true).await.unwrap(),"worker/r");
-        assert_eq!(fix_publication_destination(&a,&mut job,false).await.unwrap(),"worker/r");
+        assert_eq!(verified_destination(&a,&mut job,true,&authority).await.unwrap(),"worker/r");
+        assert_eq!(verified_destination(&a,&mut job,false,&authority).await.unwrap(),"worker/r");
         std::fs::write(&stage_file,"absent").unwrap();
-        assert!(matches!(fix_publication_destination(&a,&mut job,false).await,Err(X::Defer(_))));
+        assert!(matches!(verified_destination(&a,&mut job,false,&authority).await,Err(X::Defer(_))));
         let calls = std::fs::read_to_string(&marker).unwrap();
         assert_eq!(calls.lines().filter(|line| line.starts_with("api -X POST")).count(),1);
         assert_eq!(job.d["ap"],true);
@@ -6648,14 +6699,14 @@ else:
             std::fs::write(&marker,"").unwrap();
             let id = a.db.jnew("o/r",number,"fix","fixture","","submit","",json!({"ap":true}),None,0.0);
             let mut job = a.db.jg(id).unwrap();
-            let result = fix_publication_destination(&a,&mut job,true).await;
+            let result = verified_destination(&a,&mut job,true,&authority).await;
             if stage == "create" {
                 assert_eq!(result.unwrap(),"worker/r");
             } else {
                 assert!(matches!(result,Err(X::Defer(_))));
                 assert_eq!(a.db.jg(id).unwrap().d["fork_intent"]["target"],"worker/r");
                 std::fs::write(&stage_file,"healthy").unwrap();
-                assert_eq!(fix_publication_destination(&a,&mut job,true).await.unwrap(),"worker/r");
+                assert_eq!(verified_destination(&a,&mut job,true,&authority).await.unwrap(),"worker/r");
             }
             let calls = std::fs::read_to_string(&marker).unwrap();
             assert_eq!(calls.lines().filter(|line| line.starts_with("api -X POST")).count(),1);
@@ -7480,10 +7531,12 @@ print(json.dumps({'type':'turn.completed','usage':{'input_tokens':10,'output_tok
             pa![],
         );
         db.run(
-            "insert into rp(full,ci) values('o/r','python3 sum.py')",
+            "insert into rp(on_,full,ci) values(1,'o/r','python3 sum.py')",
             pa![],
         );
-        let id=db.jnew("o/r",0,"fix","addition bug","", "fix","",json!({"h":"local","base":base,"ext":{"src":"fixture"},"verification_feedback":"real fixture verification: negative addition fails"}),None,0.0);
+        crate::test_support::approve_fixture(&db);
+        let _github = crate::test_support::github_fixture(&dd);
+        let id=db.jnew("o/r",0,"fix","addition bug","", "fix","",json!({"h":"local","base":base,"ext":{"src":"fixture"},"title":"addition bug","body":"negative addition fails","verification_feedback":"real fixture verification: negative addition fails"}),None,0.0);
         let a = std::sync::Arc::new(crate::app::App::new(
             db,
             dd.clone(),
@@ -7993,6 +8046,7 @@ print(json.dumps({"type":"turn.completed","usage":{"input_tokens":10,"output_tok
 "##).unwrap();
         std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o700)).unwrap();
         let _provider_env_lock = lock_provider_command_env().await;
+        let _github = crate::test_support::github_fixture(&data_dir);
         let _codex_env = EnvVarGuard::set("APOLLO_OFFICE_CODEX", cli.as_os_str());
         let _marker_env = EnvVarGuard::set("APOLLO_REVIEW_PHASE_MARKER", marker.as_os_str());
         let mut job = app.db.jg(id).unwrap();
@@ -8138,7 +8192,7 @@ print(json.dumps({"type":"turn.completed","usage":{"input_tokens":10,"output_tok
             pa![],
         );
         db.run(
-            "insert into rp(full,ci) values('o/r','python3 author_test.py')",
+            "insert into rp(on_,full,ci) values(1,'o/r','python3 author_test.py')",
             pa![],
         );
         let id = db.jnew(
@@ -8231,7 +8285,7 @@ print(json.dumps({"type":"turn.completed","usage":{"input_tokens":10,"output_tok
             "insert into hs(id,ssh,dk,raw,on_) values('local','',0,1,1)",
             pa![],
         );
-        db.run("insert into rp(full,ci) values('o/r','true')", pa![]);
+        db.run("insert into rp(on_,full,ci) values(1,'o/r','true')", pa![]);
         let id = db.jnew(
             "o/r",
             1,
@@ -8309,7 +8363,7 @@ print(json.dumps({"type":"turn.completed","usage":{"input_tokens":10,"output_tok
             "insert into hs(id,ssh,dk,raw,on_) values('local','',0,1,1)",
             pa![],
         );
-        db.run("insert into rp(full,mode) values('o/r','auto')", pa![]);
+        db.run("insert into rp(on_,full,mode) values(1,'o/r','auto')", pa![]);
         let id=db.jnew("o/r",0,"fix","fixture","","ready","resumed",json!({"h":"local","base":base,"br":"work","rs":true,"ap":false,"f":{"title":"Fixture","tests":[],"test_cmd":"true"}}),None,0.0);
         let a = std::sync::Arc::new(crate::app::App::new(
             db,
@@ -8364,8 +8418,9 @@ print(json.dumps({"type":"turn.completed","usage":{"input_tokens":10,"output_tok
         db.ks("set", &json!({"staged_tdd":true,"staged_repos":["o/r"]}));
         db.run("insert into hs(id,ssh,dk,raw,on_) values('local','',0,1,1)", pa![]);
         // Mandatory GREEN production allowlist for the pilot repo: only add.sh.
-        db.run("insert into rp(full,ci,green) values('o/r','bash t/run.sh','^add\\.sh$')", pa![]);
-        let id = db.jnew("o/r", 0, "fix", "wrong addition", "", "fix", "", json!({"h":"local","base":base,"br":"work","repro":{"how":"add 2 3 prints -1"}}), None, 0.0);
+        db.run("insert into rp(on_,full,ci,green) values(1,'o/r','bash t/run.sh','^add\\.sh$')", pa![]);
+        crate::test_support::approve_fixture(&db);
+        let id = db.jnew("o/r", 1, "fix", "wrong addition", "", "fix", "", json!({"h":"local","base":base,"br":"work","repro":{"how":"add 2 3 prints -1"}}), None, 0.0);
         let a = std::sync::Arc::new(crate::app::App::new(db, dd.clone(), 1, "apollo-office".into()));
         (a, id, dd, repo)
     }
@@ -8819,6 +8874,7 @@ print('{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}')
 
         for role in ["repro", "fixer-paused", "fixer-incomplete", "reviewer", "diagnosis"] {
             let (app, id, data_dir, _) = staged_fixture();
+            let _github = crate::test_support::github_fixture(&data_dir);
             let cleanup = TempDirGuard::new(data_dir.clone());
             app.db.ks("set", &json!({
                 "staged_tdd":false,"free_first":role!="fixer-incomplete","quality_checks":false,
@@ -8913,6 +8969,7 @@ print(json.dumps({"type":"turn.completed","usage":{"input_tokens":10,"output_tok
 "##).unwrap();
         std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o700)).unwrap();
         let _provider_env_lock = lock_provider_command_env().await;
+        let _github = crate::test_support::github_fixture(&data_dir);
         let _codex_env = EnvVarGuard::set("APOLLO_OFFICE_CODEX", cli.as_os_str());
         let _marker_env = EnvVarGuard::set("APOLLO_FIXTURE_FIXER_MARKER", invocations.as_os_str());
         let _free_first_env = EnvVarGuard::set("APOLLO_OFFICE_FREE_FIRST", std::ffi::OsStr::new("0"));
@@ -9013,6 +9070,7 @@ print(json.dumps({"type": "turn.completed", "usage": {"input_tokens": 10, "outpu
         .unwrap();
         std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o700)).unwrap();
         let _provider_env_lock = lock_provider_command_env().await;
+        let _github = crate::test_support::github_fixture(&data_dir);
         let _codex_env = EnvVarGuard::set("APOLLO_OFFICE_CODEX", cli.as_os_str());
         let _marker_env =
             EnvVarGuard::set("APOLLO_FIXTURE_ADAPTIVE_MODEL_MARKER", marker.as_os_str());
@@ -9127,6 +9185,7 @@ print(json.dumps({"type": "turn.completed", "usage": {"input_tokens": 1, "output
 "##).unwrap();
         std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o700)).unwrap();
         let _provider_env_lock = lock_provider_command_env().await;
+        let _github = crate::test_support::github_fixture(&data_dir);
         let _codex_env = EnvVarGuard::set("APOLLO_OFFICE_CODEX", cli.as_os_str());
         let _marker_env = EnvVarGuard::set("APOLLO_FIXTURE_LESSON_MARKER", marker.as_os_str());
         let _free_first_env = EnvVarGuard::set("APOLLO_OFFICE_FREE_FIRST", std::ffi::OsStr::new("0"));
@@ -9156,7 +9215,7 @@ print(json.dumps({"type": "turn.completed", "usage": {"input_tokens": 1, "output
 
     fn fix_attempt_fixture() -> (Ax, i64) {
         let db = crate::db::Db::mem();
-        db.run("insert into rp(full,ci) values('o/r','')", pa![]);
+        db.run("insert into rp(on_,full,ci) values(1,'o/r','')", pa![]);
         let id = db.jnew("o/r", 0, "fix", "fixture", "", "fix", "", json!({}), None, 0.0);
         db.jset(id, &[("st", json!("review"))]);
         let app = std::sync::Arc::new(crate::app::App::new(
@@ -9727,6 +9786,7 @@ print(json.dumps({"type":"turn.completed","usage":{"input_tokens":10,"output_tok
 "##).unwrap();
         std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o700)).unwrap();
         let _provider_env_lock = lock_provider_command_env().await;
+        let _github = crate::test_support::github_fixture(&dd);
         let _codex_env = EnvVarGuard::set("APOLLO_OFFICE_CODEX", cli.as_os_str());
         let _marker_env = EnvVarGuard::set("APOLLO_FIXTURE_REVIEW_MARKER", review_marker.as_os_str());
 
@@ -9882,7 +9942,7 @@ print(json.dumps({"type":"turn.completed","usage":{"input_tokens":10,"output_tok
     #[test]
     fn testish_classifies_common_layouts_and_honours_repo_override() {
         let db = crate::db::Db::mem();
-        db.run("insert into rp(full) values('o/r')", pa![]);
+        db.run("insert into rp(on_,full) values(1,'o/r')", pa![]);
         let a = std::sync::Arc::new(crate::app::App::new(db, std::env::temp_dir(), 1, "x".into()));
         let j = crate::db::Job::of(json!({"repo":"o/r","kind":"fix"}));
         for p in ["t/sum_test.sh", "tests/test_x.py", "src/foo_test.go", "spec/foo_spec.rb", "FooTest.java", "__tests__/a.js", "conftest.py"] {
@@ -9894,7 +9954,7 @@ print(json.dumps({"type":"turn.completed","usage":{"input_tokens":10,"output_tok
         // explicit per-repo override (rp.tests regex) wins over the heuristic
         let a2 = {
             let db = crate::db::Db::mem();
-            db.run("insert into rp(full,tests) values('o/r','^impl/')", pa![]);
+            db.run("insert into rp(on_,full,tests) values(1,'o/r','^impl/')", pa![]);
             std::sync::Arc::new(crate::app::App::new(db, std::env::temp_dir(), 1, "x".into()))
         };
         assert!(testish(&a2, &j, "impl/whatever"));
@@ -9902,7 +9962,7 @@ print(json.dumps({"type":"turn.completed","usage":{"input_tokens":10,"output_tok
         // An invalid override regex must not panic; it falls back to the heuristic.
         let a3 = {
             let db = crate::db::Db::mem();
-            db.run("insert into rp(full,tests) values('o/r','[unclosed(')", pa![]);
+            db.run("insert into rp(on_,full,tests) values(1,'o/r','[unclosed(')", pa![]);
             std::sync::Arc::new(crate::app::App::new(db, std::env::temp_dir(), 1, "x".into()))
         };
         assert!(testish(&a3, &j, "tests/test_x.py"));
@@ -10364,7 +10424,7 @@ print(json.dumps({"type":"turn.completed","usage":{"input_tokens":10,"output_tok
         db.ks("set", &json!({"staged_tdd":true,"staged_repos":["o/r"]}));
         db.run("insert into hs(id,ssh,dk,raw,on_) values('local','',0,1,1)", pa![]);
         // Production allowlist: ONLY src/calc.cjs.
-        db.run("insert into rp(full,green,tests) values('o/r','^src/calc\\.cjs$','(^|/)test/')", pa![]);
+        db.run("insert into rp(on_,full,green,tests) values(1,'o/r','^src/calc\\.cjs$','(^|/)test/')", pa![]);
         let id = db.jnew("o/r", 0, "fix", "subtraction", "", "fix", "", json!({"h":"local","base":base,"br":"work","repro":{"how":"x"}}), None, 0.0);
         let a = std::sync::Arc::new(crate::app::App::new(db, dd.clone(), 1, "apollo-office".into()));
         let mut job = a.db.jg(id).unwrap();

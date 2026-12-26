@@ -181,6 +181,10 @@ jobs:
           bash quality/run_required_rust_test.sh sh::t::real_docker_worker_lifecycle
           bash quality/run_required_rust_test.sh sh::t::real_docker_untrusted_repositories_are_isolated
           python3 quality/worker_node_acceptance.py
+          # Analyze the exact image of the disposable worker before replacement.
+          python3 quality/worker_security_gate.py
+          # Wolfi unfixed advisories require a separate inventory and review.
+          python3 quality/worker_advisories.py
           python3 quality/worker_build_failure_acceptance.py
           # F12.2: last, because the migration proof replaces the worker container
           # (Node versions installed by fnm live in its filesystem, not a volume).
@@ -195,6 +199,16 @@ jobs:
         if: runner.os == 'Linux'
         timeout-minutes: 10
         run: bash quality/ci_ssh_acceptance.sh
+
+      - name: Retain Docker security evidence
+        if: always() && runner.os == 'Linux'
+        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+        timeout-minutes: 5
+        with:
+          name: worker-trivy-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/worker-trivy/**/*.json
+          if-no-files-found: error
+          retention-days: 30
 
       # Optional representative comparison; keep all existing gates unchanged.
       - name: P4 release A/B acceptance (isolated network)

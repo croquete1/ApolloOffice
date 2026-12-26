@@ -43,6 +43,8 @@ fn wipe_office_data(db: &crate::db::Db) -> rusqlite::Result<()> {
          delete from seen;
          delete from cm;
          delete from rp;
+         delete from repository_jobs;
+         delete from repository_bindings;
          delete from hs;
          delete from lnk;
          delete from kv;
@@ -70,6 +72,8 @@ fn wipe_office_data(db: &crate::db::Db) -> rusqlite::Result<()> {
            union all select 1 from seen
            union all select 1 from cm
            union all select 1 from rp
+           union all select 1 from repository_jobs
+           union all select 1 from repository_bindings
            union all select 1 from hs
            union all select 1 from lnk
          )",
@@ -443,7 +447,12 @@ fn add_inactive_repo(
     Ok(())
 }
 
-fn save_repo_settings(db: &crate::db::Db, repo: &str, b: &Value) -> rusqlite::Result<()> {
+fn save_repo_settings(
+    db: &crate::db::Db,
+    repo: &str,
+    b: &Value,
+    approval: Option<&crate::repository::Activation>,
+) -> rusqlite::Result<()> {
     let mut c = db.0.lock().unwrap();
     let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let active: i64 = tx.query_row("select on_ from rp where full=?", [repo], |row| row.get(0))?;
@@ -455,6 +464,11 @@ fn save_repo_settings(db: &crate::db::Db, repo: &str, b: &Value) -> rusqlite::Re
             .filter(|v| matches!(v, 0 | 1))
             .ok_or(rusqlite::Error::InvalidQuery)?,
     };
+    match (approval, b.get("on_"), expected) {
+        (Some(grant), Some(_), 1) => grant.save(&tx, repo)?,
+        (None, None, _) | (None, Some(_), 0) => {}
+        _ => return Err(rusqlite::Error::InvalidQuery),
+    }
     for (k, kind) in [
         ("iss", 0),
         ("hunt", 0),
@@ -540,6 +554,9 @@ fn save_repo_settings(db: &crate::db::Db, repo: &str, b: &Value) -> rusqlite::Re
     })? != expected
     {
         return Err(rusqlite::Error::InvalidQuery);
+    }
+    if let Some(grant) = approval {
+        grant.confirm(&tx, repo)?;
     }
     tx.commit()?;
     crate::app::chg();
@@ -3976,8 +3993,7 @@ fn rid(s: &str) -> Option<String> {
         .trim_start_matches("https://github.com/")
         .trim_end_matches('/')
         .trim_end_matches(".git");
-    let re = regex::Regex::new(r"^[A-Za-z0-9-]+/[A-Za-z0-9._-]+$").unwrap();
-    if re.is_match(s) && !matches!(s.split_once('/'), Some((_, "." | ".."))) {
+    if crate::repository::valid_name(s) {
         Some(s.to_string())
     } else {
         None
@@ -4305,9 +4321,10 @@ async fn api(a: &Ax, m: &Method, p: &str, q: &str, b: Value) -> Response<Body> {
             };
             match op {
                 "add" => {
-                    let Ok(r) = crate::gh::verify_owned_repository(&r).await else {
+                    let Ok(identity) = crate::gh::verify_owned_repository(&r).await else {
                         return er(StatusCode::FORBIDDEN, "repository ownership not confirmed");
                     };
+                    let r = identity.full;
                     let (c, s) = crate::gh::detect(&r).await;
                     if add_inactive_repo(&a.db, &r, &c, &s).is_err() {
                         return er(StatusCode::CONFLICT, "repository was not added");
@@ -4316,16 +4333,19 @@ async fn api(a: &Ax, m: &Method, p: &str, q: &str, b: Value) -> Response<Body> {
                     cfg_json_response(a, json!({"full": r, "ci": c, "setup": s}))
                 }
                 "set" => {
+                    let mut approval = None;
                     if let Some(enabled) = b.get("on_") {
                         match (enabled.as_bool(), enabled.as_i64()) {
                             (Some(false), _) | (_, Some(0)) => {}
                             (Some(true), _) | (_, Some(1)) => {
-                                if crate::gh::verify_owned_repository(&r).await.is_err() {
+                                let Ok(verified) = crate::repository::activation(&a.db, &r).await
+                                else {
                                     return er(
                                         StatusCode::FORBIDDEN,
                                         "repository ownership not confirmed",
                                     );
-                                }
+                                };
+                                approval = Some(verified);
                             }
                             _ => {
                                 return er(StatusCode::BAD_REQUEST, "invalid repository activation")
@@ -4353,7 +4373,7 @@ async fn api(a: &Ax, m: &Method, p: &str, q: &str, b: Value) -> Response<Body> {
                         {
                             return Saved::Busy;
                         }
-                        if save_repo_settings(&a.db, &r, &b).is_ok() {
+                        if save_repo_settings(&a.db, &r, &b, approval.as_ref()).is_ok() {
                             Saved::Ok
                         } else {
                             Saved::Failed
@@ -4376,10 +4396,10 @@ async fn api(a: &Ax, m: &Method, p: &str, q: &str, b: Value) -> Response<Body> {
                     cfg_response(a)
                 }
                 "detect" => {
-                    let Ok(r) = crate::gh::verify_owned_repository(&r).await else {
+                    let Ok(identity) = crate::gh::verify_owned_repository(&r).await else {
                         return er(StatusCode::FORBIDDEN, "repository ownership not confirmed");
                     };
-                    let (c, s) = crate::gh::detect(&r).await;
+                    let (c, s) = crate::gh::detect(&identity.full).await;
                     js(json!({"ci": c, "setup": s}))
                 }
                 "del" => {
@@ -5862,6 +5882,7 @@ mod t {
                  insert into rp(full,ci,on_) values('o/r','true',1);",
             )
             .unwrap();
+        crate::test_support::bind_scheduler_fixtures(&db);
         let job = db.jnew(
             "o/r",
             1,
@@ -6610,7 +6631,7 @@ mod t {
             .lock()
             .unwrap()
             .execute_batch(
-                "insert into rp(full) values('o/r');
+                "insert into rp(on_,full) values(1,'o/r');
                  insert into jobs(id,repo,st) values(1,'o/r','done'),(2,'o/r','drop');
                  insert into job_schedule(job) values(1),(2);",
             )
@@ -6929,7 +6950,7 @@ mod t {
     #[test]
     fn owner_cancellation_and_repository_removal_preserve_publication_intents() {
         let db = crate::db::Db::mem();
-        db.run("insert into rp(full) values('o/r')", pa![]);
+        db.run("insert into rp(on_,full) values(1,'o/r')", pa![]);
         for (id, key) in [
             (1, "fork_intent"),
             (2, "fix_push_intent"),
@@ -6954,7 +6975,7 @@ mod t {
     fn repository_removal_is_atomic_and_cancels_parked_jobs() {
         let db = crate::db::Db::mem();
         db.0.lock().unwrap().execute_batch(
-            "insert into rp(full) values('o/r'),('other/r');
+            "insert into rp(on_,full) values(1,'o/r'),(1,'other/r');
              insert into jobs(repo,st) values('o/r','ready'),('o/r','park'),('other/r','ready');
              create trigger fail_drop before update of st on jobs begin select raise(abort,'injected'); end;",
         ).unwrap();
@@ -6995,7 +7016,7 @@ mod t {
             with_update_transition(&settings_app, || {
                 entered_tx.send(()).unwrap();
                 release_rx.recv().unwrap();
-                save_repo_settings(&settings_app.db, "o/r", &json!({"on_": false}))
+                save_repo_settings(&settings_app.db, "o/r", &json!({"on_": false}), None)
             })
         });
         entered_rx.recv().unwrap();
@@ -7046,7 +7067,7 @@ mod t {
         let settings = std::thread::spawn(move || {
             started_tx.send(()).unwrap();
             let result = with_update_transition(&settings_app, || {
-                save_repo_settings(&settings_app.db, "o/r", &json!({"on_": false}))
+                save_repo_settings(&settings_app.db, "o/r", &json!({"on_": false}), None)
             });
             saved_tx.send(result.is_ok()).unwrap();
             result
@@ -7070,7 +7091,10 @@ mod t {
     #[tokio::test]
     async fn repository_removal_blocks_reserved_work_and_cancels_queued_submission() {
         let db = crate::db::Db::mem();
-        db.run("insert into rp(full) values('o/r'),('other/r')", pa![]);
+        db.run(
+            "insert into rp(on_,full) values(1,'o/r'),(1,'other/r')",
+            pa![],
+        );
         db.run(
             "insert into jobs(id,repo,st) values(1,'o/r','ready'),(2,'o/r','vet'),(3,'o/r','submit'),(4,'other/r','ready')",
             pa![],
@@ -7344,7 +7368,7 @@ mod t {
         let db = crate::db::Db::mem();
         db.0.lock()
             .unwrap()
-            .execute("insert into rp(full) values('o/r')", [])
+            .execute("insert into rp(on_,full) values(1,'o/r')", [])
             .unwrap();
         db.0.lock()
             .unwrap()
@@ -7596,7 +7620,7 @@ mod t {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn trust_change_and_admission_are_serialized_by_the_admission_mutex() {
         let db = crate::db::Db::mem();
-        db.run("insert into rp(full) values('o/r')", pa![]);
+        db.run("insert into rp(on_,full) values(1,'o/r')", pa![]);
         let a = std::sync::Arc::new(crate::app::App::new(
             db,
             std::env::temp_dir(),
@@ -7688,19 +7712,22 @@ mod t {
     #[test]
     fn untrusted_repositories_lock_out_binaries_without_trust_tiers() {
         let db = crate::db::Db::mem();
-        db.run("insert into rp(full) values('o/r')", pa![]);
-        assert_eq!(db.n("pragma user_version", pa![]), 16);
-        save_repo_settings(&db, "o/r", &json!({"trust":"untrusted"})).unwrap();
+        db.run("insert into rp(on_,full) values(1,'o/r')", pa![]);
+        assert_eq!(
+            db.n("pragma user_version", pa![]),
+            crate::db::SCHEMA_VERSION
+        );
+        save_repo_settings(&db, "o/r", &json!({"trust":"untrusted"}), None).unwrap();
         assert_eq!(
             db.n("pragma user_version", pa![]),
             crate::db::UNTRUSTED_SCHEMA_VERSION,
             "a binary that supports only schema 16 refuses this database"
         );
-        save_repo_settings(&db, "o/r", &json!({"trust":"trusted"})).unwrap();
+        save_repo_settings(&db, "o/r", &json!({"trust":"trusted"}), None).unwrap();
         assert_eq!(
             db.n("pragma user_version", pa![]),
-            16,
-            "no untrusted repository, rollback allowed again"
+            crate::db::SCHEMA_VERSION,
+            "no untrusted repository, current single-tier schema restored"
         );
     }
 
@@ -7736,13 +7763,16 @@ mod t {
         );
         host.trust = "any".into();
         save_host_config(&db, host).unwrap();
-        assert_eq!(db.n("pragma user_version", pa![]), 16);
+        assert_eq!(
+            db.n("pragma user_version", pa![]),
+            crate::db::SCHEMA_VERSION
+        );
     }
 
     #[tokio::test]
     async fn repository_trust_is_validated_and_never_moved_under_a_running_job() {
         let db = crate::db::Db::mem();
-        db.run("insert into rp(full) values('o/r')", pa![]);
+        db.run("insert into rp(on_,full) values(1,'o/r')", pa![]);
         let a = std::sync::Arc::new(crate::app::App::new(
             db,
             std::env::temp_dir(),
@@ -7899,7 +7929,7 @@ mod t {
     #[tokio::test]
     async fn reset_hunt_reports_conflict_and_keeps_hold_when_delete_fails() {
         let db = crate::db::Db::mem();
-        db.run("insert into rp(full) values('o/r')", pa![]);
+        db.run("insert into rp(on_,full) values(1,'o/r')", pa![]);
         db.ks("hunt-fail:o/r", &json!({"failures":1,"until":0}));
         let a = std::sync::Arc::new(crate::app::App::new(
             db,
@@ -7997,7 +8027,7 @@ mod t {
     async fn wipe_requires_pause_and_idle_workers() {
         let db = crate::db::Db::mem();
         db.ks("hold", &json!({"fixer":true}));
-        db.run("insert into rp(full) values('o/r')", pa![]);
+        db.run("insert into rp(on_,full) values(1,'o/r')", pa![]);
         db.run(
             "insert into hs(id,ssh,dk,ln,ci,gb,raw,on_,t0,no,cpu,trust)
              values('wipe-worker','',0,1,1,50,1,1,1,'',0,'any')",
@@ -8090,7 +8120,7 @@ mod t {
         let cleanup = crate::test_support::TempDirGuard::new(root.clone());
         let database = root.join("office.db");
         let db = crate::db::Db::open(&database).unwrap();
-        db.run("insert into rp(full) values('o/r')", pa![]);
+        db.run("insert into rp(on_,full) values(1,'o/r')", pa![]);
         db.ks("set", &json!({"tokday":10,"budday":0}));
         let receipt = db
             .reserve_provider_usage(
@@ -8139,7 +8169,7 @@ mod t {
         let database = root.join("office.db");
         let writer = crate::db::Db::open(&database).unwrap();
         let reader = crate::db::Db::open(&database).unwrap();
-        writer.run("insert into rp(full) values('o/r')", pa![]);
+        writer.run("insert into rp(on_,full) values(1,'o/r')", pa![]);
         writer.run(
             "insert into cost(state,usage_complete,tin) values('settled',0,1)",
             pa![],
@@ -8261,7 +8291,7 @@ mod t {
     fn full_wipe_rolls_back_and_does_not_restore_old_coderabbit_history() {
         let db = crate::db::Db::mem();
         db.0.lock().unwrap().execute_batch(
-            "insert into rp(full) values('o/r');
+            "insert into rp(on_,full) values(1,'o/r');
              insert into jobs(id,repo,kind,pr,d) values(7,'o/r','review',1,'{\"coderabbit_source\":\"coderabbit\"}');
              insert into jobs(id,repo,num,kind,title,url,st,why,d,prio,t0,t1)
                values(8,'o/r',1,'fix','Issue','url','vet','','{}',0,1,1);
@@ -8304,7 +8334,7 @@ mod t {
             .execute_batch("drop trigger ignore_wipe")
             .unwrap();
         wipe_office_data(&db).unwrap();
-        db.run("insert into rp(full) values('o/r')", pa![]);
+        db.run("insert into rp(on_,full) values(1,'o/r')", pa![]);
         for table in [
             "jobs",
             "vet_ready_intents",
@@ -8324,9 +8354,9 @@ mod t {
     #[test]
     fn removed_coderabbit_settings_cannot_be_enabled() {
         let db = crate::db::Db::mem();
-        db.run("insert into rp(full) values('o/r')", pa![]);
+        db.run("insert into rp(on_,full) values(1,'o/r')", pa![]);
         let changes = json!({"coderabbit_free_confirmed":true,"coderabbit_review":true,"coderabbit_repair":true,"lang":"pt-PT"});
-        save_repo_settings(&db, "o/r", &changes).unwrap();
+        save_repo_settings(&db, "o/r", &changes, None).unwrap();
         let state = db.one("select * from rp where full='o/r'", pa![]).unwrap();
         assert_eq!(state["lang"], "pt-PT");
         assert_eq!(state["coderabbit_free_confirmed"], 0);
@@ -8336,12 +8366,24 @@ mod t {
     #[test]
     fn repository_language_and_steward_close_are_saved() {
         let db = crate::db::Db::mem();
-        db.run("insert into rp(full) values('o/r')", pa![]);
-        save_repo_settings(&db, "o/r", &json!({"lang":"pt-PT","steward_close":true})).unwrap();
+        db.run("insert into rp(on_,full) values(1,'o/r')", pa![]);
+        save_repo_settings(
+            &db,
+            "o/r",
+            &json!({"lang":"pt-PT","steward_close":true}),
+            None,
+        )
+        .unwrap();
         let state = db.one("select * from rp where full='o/r'", pa![]).unwrap();
         assert_eq!(state["lang"], "pt-PT");
         assert_eq!(state["steward_close"], 1);
-        save_repo_settings(&db, "o/r", &json!({"lang":"invalid","steward_close":false})).unwrap();
+        save_repo_settings(
+            &db,
+            "o/r",
+            &json!({"lang":"invalid","steward_close":false}),
+            None,
+        )
+        .unwrap();
         let state = db.one("select * from rp where full='o/r'", pa![]).unwrap();
         assert_eq!(state["lang"], "en");
         assert_eq!(state["steward_close"], 0);
@@ -8351,7 +8393,7 @@ mod t {
     fn repository_auto_merge_setting_is_configurable_and_exported() {
         let db = crate::db::Db::mem();
         db.run(
-            "insert into rp(full) values(?)",
+            "insert into rp(on_,full) values(1,?)",
             pa!["owner/repo".to_string()],
         );
         let a = std::sync::Arc::new(crate::app::App::new(
@@ -8839,18 +8881,127 @@ mod t {
         assert_ne!(x["id"], z["id"]);
     }
 
+    fn fixture_activation(
+        db: &crate::db::Db,
+        repo: &str,
+        owner_id: i64,
+        repository_id: i64,
+    ) -> crate::repository::Activation {
+        crate::repository::Activation {
+            observed: crate::repository::observe(&db.0.lock().unwrap(), repo).unwrap(),
+            remote: crate::gh::OwnedRepository {
+                full: repo.into(),
+                owner_id,
+                repository_id,
+                default_branch: "main".into(),
+            },
+        }
+    }
+
+    #[test]
+    fn repository_grants_survive_reopen_but_cannot_be_replayed_or_transferred() {
+        use crate::repository::{secure_start, Grant};
+        let dir = std::env::temp_dir().join(format!("apollo-grant-{}", rand::random::<u128>()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("office.db");
+        let db = crate::db::Db::open(&path).unwrap();
+        db.0.lock()
+            .unwrap()
+            .execute_batch(
+                "insert into rp(full) values('o/r');
+            insert into jobs(id,repo,kind,st) values(1,'o/r','fix','ready');",
+            )
+            .unwrap();
+        assert_eq!(db.n("select on_ from rp", pa![]), 0);
+        secure_start(&db).unwrap();
+        let activate = json!({"on_":true});
+        assert!(save_repo_settings(&db, "o/r", &activate, None).is_err());
+        let first = fixture_activation(&db, "o/r", 11, 22);
+        save_repo_settings(&db, "o/r", &activate, Some(&first)).unwrap();
+        assert!(Grant::read(&db, "o/r", Some(1)).is_err());
+        db.0.lock()
+            .unwrap()
+            .execute(
+                "insert into jobs(id,repo,kind,st) values(2,'o/r','fix','ready')",
+                [],
+            )
+            .unwrap();
+        let ticket = Grant::read(&db, "o/r", Some(2)).unwrap();
+        assert!(ticket.matches(&first.remote));
+        assert!(ticket.issue(&json!({"author":{"login":"o","id":11},"number":3,"url":"https://github.com/o/r/issues/3"})));
+        assert!(!ticket.issue(&json!({"author":{"login":"o","id":12},"number":3,"url":"https://github.com/o/r/issues/3"})));
+        assert!(!ticket.issue(&json!({"author":{"login":"o","id":11},"number":3,"url":"https://github.com/o/else/issues/3"})));
+        drop(db);
+        let db = crate::db::Db::open(&path).unwrap();
+        secure_start(&db).unwrap();
+        assert!(ticket.current(&db, Some(2)));
+        let pending = fixture_activation(&db, "o/r", 11, 22);
+        save_repo_settings(&db, "o/r", &json!({"on_":false}), None).unwrap();
+        assert!(!ticket.current(&db, Some(2)));
+        for invalid in [
+            pending,
+            fixture_activation(&db, "o/r", 12, 22),
+            fixture_activation(&db, "o/r", 11, 23),
+        ] {
+            assert!(save_repo_settings(&db, "o/r", &activate, Some(&invalid)).is_err());
+            assert_eq!(db.n("select on_ from rp", pa![]), 0);
+        }
+        let second = fixture_activation(&db, "o/r", 11, 22);
+        save_repo_settings(&db, "o/r", &activate, Some(&second)).unwrap();
+        assert!(!ticket.current(&db, Some(2)));
+        assert!(Grant::read(&db, "o/r", Some(2)).is_ok());
+        assert_eq!(db.n("select count(*) from jobs where st='ready'", pa![]), 2);
+        remove_repository(&db, "o/r").unwrap();
+        add_inactive_repo(&db, "o/r", "true", "").unwrap();
+        let substitute = fixture_activation(&db, "o/r", 11, 33);
+        assert!(save_repo_settings(&db, "o/r", &activate, Some(&substitute)).is_err());
+        drop(db);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn repository_grant_and_revocation_require_atomic_readback() {
+        let db = crate::db::Db::mem();
+        crate::repository::secure_start(&db).unwrap();
+        add_inactive_repo(&db, "o/r", "true", "").unwrap();
+        let proof = fixture_activation(&db, "o/r", 11, 22);
+        let settings = json!({"on_":1,"ci":"changed"});
+        for trigger in [
+            "create trigger corrupt before insert on repository_bindings begin select raise(ignore); end",
+            "create trigger corrupt after insert on repository_bindings begin update repository_bindings set repository_id=23; end",
+            "create trigger corrupt after update of ci on rp begin update repository_bindings set owner_id=12; end",
+        ] {
+            db.0.lock().unwrap().execute_batch(trigger).unwrap();
+            assert!(save_repo_settings(&db,"o/r",&settings,Some(&proof)).is_err());
+            assert_eq!(db.n("select count(*) from rp where on_=0 and ci='true'",pa![]),1);
+            assert_eq!(db.n("select count(*) from repository_bindings",pa![]),0);
+            db.0.lock().unwrap().execute_batch("drop trigger corrupt").unwrap();
+        }
+        save_repo_settings(&db, "o/r", &settings, Some(&proof)).unwrap();
+        db.0.lock().unwrap().execute_batch("create trigger corrupt before update on repository_bindings begin select raise(ignore); end").unwrap();
+        assert!(save_repo_settings(&db, "o/r", &json!({"on_":false}), None).is_err());
+        assert!(crate::repository::Grant::read(&db, "o/r", None).is_ok());
+        db.0.lock()
+            .unwrap()
+            .execute_batch("drop trigger corrupt")
+            .unwrap();
+        save_repo_settings(&db, "o/r", &json!({"on_":false}), None).unwrap();
+        assert!(crate::repository::Grant::read(&db, "o/r", None).is_err());
+    }
+
     #[test]
     fn repository_settings_reject_silent_activation_changes() {
         let db = crate::db::Db::mem();
         add_inactive_repo(&db, "o/r", "true", "").unwrap();
         db.0.lock().unwrap().execute_batch("create trigger activate after update of ci on rp begin update rp set on_=1 where full=new.full; end;").unwrap();
-        assert!(save_repo_settings(&db, "o/r", &json!({"ci":"false"})).is_err());
+        assert!(save_repo_settings(&db, "o/r", &json!({"ci":"false"}), None).is_err());
         assert_eq!(
             db.n("select count(*) from rp where on_=0 and ci='true'", pa![]),
             1
         );
-        save_repo_settings(&db, "o/r", &json!({"on_":true})).unwrap();
-        assert!(save_repo_settings(&db, "o/r", &json!({"on_":false,"ci":"false"})).is_err());
+        let approval = fixture_activation(&db, "o/r", 1, 2);
+        save_repo_settings(&db, "o/r", &json!({"on_":true}), Some(&approval)).unwrap();
+        assert!(save_repo_settings(&db, "o/r", &json!({"on_":false,"ci":"false"}), None).is_err());
         assert_eq!(
             db.n("select count(*) from rp where on_=1 and ci='true'", pa![]),
             1

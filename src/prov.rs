@@ -351,16 +351,7 @@ pub async fn models(a: &Ax, id: &str) -> Result<Vec<String>, String> {
 
 pub async fn test(a: &Ax, md: &str) -> R<String> {
     let t0 = std::time::Instant::now();
-    let o = crate::ai::Ask {
-        t: 180,
-        ..crate::ai::Ask::new(
-            "test",
-            md.to_string(),
-            "Answer with exactly one word.".into(),
-            "Say: ready".into(),
-        )
-    };
-    let (t, _) = crate::ai::ask1(a, o).await?;
+    let t = crate::ai::probe_model(a, md).await?;
     if t.trim().is_empty() {
         return Err(X::E("empty answer".into()));
     }

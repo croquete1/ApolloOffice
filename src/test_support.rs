@@ -32,6 +32,50 @@ pub(crate) async fn lock_provider_command_env() -> MutexGuard<'static, ()> {
     PROVIDER_COMMAND_ENV_LOCK.lock().await
 }
 
+pub(crate) fn approve_fixture(db: &crate::db::Db) {
+    let c = db.0.lock().unwrap();
+    c.execute(
+        "insert into rp(full,on_) values('o/r',1) on conflict(full) do update set on_=1",
+        [],
+    )
+    .unwrap();
+    c.execute(
+        "insert into repository_bindings(full,owner_id,repository_id,approved) values('o/r',1,2,1)",
+        [],
+    )
+    .unwrap();
+}
+
+pub(crate) fn bind_scheduler_fixtures(db: &crate::db::Db) {
+    db.0.lock()
+        .unwrap()
+        .execute(
+            "insert into repository_bindings(full,owner_id,repository_id,approved)
+         select full,1,id+1,1 from rp where on_=1
+         and not exists(select 1 from repository_bindings b where b.full=rp.full)",
+            [],
+        )
+        .unwrap();
+}
+
+// Hold lock_provider_command_env throughout the fixture's lifetime.
+#[cfg(unix)]
+pub(crate) fn github_fixture(root: &std::path::Path) -> EnvVarGuard {
+    use std::os::unix::fs::PermissionsExt;
+    let path = root.join("owner-gh");
+    std::fs::write(&path, r#"#!/bin/sh
+set -eu
+case "$*" in
+    'api user') echo '{"login":"o","id":1}' ;;
+    'api repos/o/r') echo '{"id":2,"full_name":"o/r","default_branch":"main","private":true,"archived":false,"disabled":false,"fork":false,"owner":{"login":"o","id":1}}' ;;
+    'api repos/o/r/issues/1') echo '{"number":1,"user":{"login":"o","id":1},"html_url":"https://github.com/o/r/issues/1","repository_url":"https://api.github.com/repos/o/r"}' ;;
+    *) exit 64 ;;
+esac
+"#).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    EnvVarGuard::set("APOLLO_OFFICE_GH", path.as_os_str())
+}
+
 #[cfg(unix)]
 pub(crate) struct EnvVarGuard {
     key: &'static str,

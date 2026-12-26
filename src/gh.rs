@@ -430,13 +430,25 @@ fn normalize_repository_metadata(v: &Value) -> Result<Value, String> {
 }
 
 // The coordination repository must never become an automation target, even after a rename.
-const COORDINATION_REPOSITORY_ID: i64 = 1_512_018_827;
+pub(crate) const COORDINATION_REPOSITORY_ID: i64 = 1_512_018_827;
 
 pub(crate) fn reserved_repository(repo: &str) -> bool {
     repo.eq_ignore_ascii_case("croquete1/ApolloOffice-coordination")
 }
 
-fn owned_repository(requested: &str, user: &Value, repo: &Value) -> Result<String, String> {
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct OwnedRepository {
+    pub full: String,
+    pub owner_id: i64,
+    pub repository_id: i64,
+    pub default_branch: String,
+}
+
+fn owned_repository(
+    requested: &str,
+    user: &Value,
+    repo: &Value,
+) -> Result<OwnedRepository, String> {
     let identity = normalize_user_identity(user)?;
     let metadata = normalize_repository_metadata(repo)?;
     let full = metadata["full"].as_str().ok_or("Missing repository")?;
@@ -456,11 +468,19 @@ fn owned_repository(requested: &str, user: &Value, repo: &Value) -> Result<Strin
     {
         return Err("Repository not eligible".into());
     }
-    Ok(full.to_owned())
+    Ok(OwnedRepository {
+        full: full.to_owned(),
+        owner_id: user["id"].as_i64().ok_or("Missing owner ID")?,
+        repository_id: repo["id"].as_i64().ok_or("Missing repository ID")?,
+        default_branch: metadata["main"]
+            .as_str()
+            .ok_or("Missing default branch")?
+            .to_owned(),
+    })
 }
 
-pub(crate) async fn verify_owned_repository(repo: &str) -> Result<String, String> {
-    if reserved_repository(repo) {
+pub(crate) async fn verify_owned_repository(repo: &str) -> Result<OwnedRepository, String> {
+    if reserved_repository(repo) || !crate::repository::valid_name(repo) {
         return Err("Reserved repository".into());
     }
     // Admission must not use the ten-minute display cache.
@@ -878,7 +898,12 @@ mod issue_listing_tests {
         repo["disabled"] = json!(false);
         assert_eq!(
             owned_repository("owner/repo", &user, &repo).unwrap(),
-            "Owner/Repo"
+            OwnedRepository {
+                full: "Owner/Repo".into(),
+                owner_id: 12,
+                repository_id: 34,
+                default_branch: "release/stable".into(),
+            }
         );
         for (key, value) in [
             ("id", json!(COORDINATION_REPOSITORY_ID)),

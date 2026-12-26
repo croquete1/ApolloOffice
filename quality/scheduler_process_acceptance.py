@@ -171,6 +171,21 @@ def scenario(source_binary):
         assert replay[3] == [(1,), (2,), (9,), (10,), (6,)]
         print("F05 scheduler daemon: rollback, cross-row readback, SIGKILL restart, preserved review/rebase intents and deadlines, no replay", flush=True)
 
+def owner_routes(repositories):
+    owner = {"login": "fixture", "id": 1}
+    routes = {"user": owner}
+    for name, repo_id, issue in repositories:
+        repo = f"fixture/{name}"
+        routes[f"repos/{repo}"] = {"id": repo_id, "full_name": repo, "owner": owner,
+                                    "disabled": False, "private": True, "fork": False,
+                                    "archived": False, "default_branch": "main"}
+        routes[f"repos/{repo}/issues/{issue}"] = {
+            "number": issue, "user": owner, "html_url": f"https://github.com/{repo}/issues/{issue}",
+            "repository_url": f"https://api.github.com/repos/{repo}"}
+    return "".join(f" 'api {key}') echo {shlex.quote(json.dumps(value))};;\n"
+                   for key, value in routes.items())
+
+
 def lane_deferral_scenario(source_binary):
     """Run real deferred jobs through a lane under a large blocked backlog."""
     with acceptance_directory(prefix="apollo-lane-deferral-") as directory:
@@ -181,7 +196,7 @@ def lane_deferral_scenario(source_binary):
         home.mkdir()
         gh = root / "gh"
         gh.write_text("#!/bin/sh\ncase \"$1 $2\" in\n"
-                      " 'api user') echo '{\"login\":\"tester\",\"id\":1}';;\n"
+                      + owner_routes([('a', 2, 1), ('b', 3, 2)]) +
                       " *) exit 99;;\nesac\n")
         gh.chmod(0o700)
         env = {"PATH": "/usr/bin:/bin", "HOME": str(home), "APOLLO_OFFICE_FAST": "1",
@@ -222,6 +237,8 @@ def lane_deferral_scenario(source_binary):
                        "on conflict(id) do update set ssh='',ln=1,ci=1,dk=0,on_=1")
             db.executemany("insert into rp(full,on_,ci,hunt,maxo,maxd,bud) values(?,1,'true',0,0,0,0)",
                            [("fixture/a",), ("fixture/b",), ("fixture/cold",)])
+            db.executemany("insert into repository_bindings(full,owner_id,repository_id,approved) values(?,1,?,1)",
+                           [("fixture/a", 2), ("fixture/b", 3), ("fixture/cold", 4)])
             for job, name in ((1, "a"), (2, "b")):
                 data = {"h": "local", "br": "candidate", "rp": True,
                         "ap": True, "base": candidates[job][1]}
@@ -367,7 +384,7 @@ def publication_recovery_scenario(source_binary, unknown_number=False):
         gh.write_text("#!/bin/sh\n"
                       'root=$(dirname "$0")\n'
                       'case "$1 $2" in\n'
-                      " 'api user') echo '{\"login\":\"tester\",\"id\":1}';;\n"
+                      + owner_routes([('recovery', 2, 1)]) +
                       " 'api rate_limit') echo 5000;;\n"
                       " 'api --paginate')\n"
                       '   [ "$5" = "repos/fixture/recovery/pulls?state=open&sort=created&direction=asc&per_page=100" ] || exit 99;\n'
@@ -398,9 +415,11 @@ def publication_recovery_scenario(source_binary, unknown_number=False):
         if unknown_number:
             checkpoint["identity"] = {"job": 1, "repo": repo, "num": 1, "kind": "fix", "pr": None, "t0": at}
         receipt = json.dumps(checkpoint, sort_keys=True, separators=(",", ":"))
-        remote = {"id": 123, "number": 12, "state": "open", "html_url": f"https://github.com/{repo}/pull/12",
-                  "base": {"repo": {"full_name": repo}, "ref": "main"},
-                  "head": {"repo": {"full_name": repo}, "ref": "candidate", "sha": sha}}
+        owner = {"login": "fixture", "id": 1}
+        identity = {"id": 2, "full_name": repo, "owner": owner}
+        remote = {"id": 123, "user": owner, "number": 12, "state": "open", "html_url": f"https://github.com/{repo}/pull/12",
+                  "base": {"repo": identity, "ref": "main"},
+                  "head": {"repo": identity, "ref": "candidate", "sha": sha}}
         (root / "remote.json").write_text(json.dumps(remote))
         data = {"ap": True, "h": "local", "br": "candidate", "ci_infra_attempts": 2}
         with closing(db_connection(root)) as db, db:
@@ -414,6 +433,7 @@ def publication_recovery_scenario(source_binary, unknown_number=False):
                        "on conflict(id) do update set ssh='',ln=1,ci=1,dk=0,on_=1")
             db.execute("insert into rp(full,on_,ci,hunt,maxo,maxd,bud,merge) values(?,1,'true',0,0,0,0,0)",
                        (repo,))
+            db.execute("insert into repository_bindings(full,owner_id,repository_id,approved) values(?,1,2,1)", (repo,))
             db.execute("insert into jobs(id,repo,num,kind,title,url,st,d,t0,t1) "
                        "values(1,?,1,'fix','Fixture','','submit',?,?,?)",
                        (repo, json.dumps(data), at, at))
@@ -826,6 +846,7 @@ def report_admission_scenario(source_binary):
                        (json.dumps({"h": hashlib.sha256(token.encode()).hexdigest(), "t0": 1}),))
             db.execute("update hs set on_=0")
             db.execute("insert into rp(full,on_,hunt,auto_merge) values('fixture/r',1,0,0)")
+            db.execute("insert into repository_bindings(full,owner_id,repository_id,approved) values('fixture/r',1,2,1)")
             db.execute("create trigger report_fault before insert on jobs begin select raise(ignore); end")
         with socket.socket() as sock:
             sock.bind(("127.0.0.1", 0))

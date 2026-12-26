@@ -107,7 +107,7 @@ test("fix jobs outrank hunts and capacity is reserved for pending fixes", () => 
 test("GitHub issue intake uses full paginated listing and atomic snapshot", () => {
   const scout = workers.slice(workers.indexOf("async fn scout1("), workers.indexOf("pub async fn scout("));
   assert.match(scout, /let scan_started = now\(\);\s*let ticket = match a\.db\.begin_issue_scan\(&r\)/);
-  assert.match(scout, /scout1_with\(a, &me, &LiveScoutIo\)\.await/);
+  assert.match(scout, /scout1_with\(a, &me, &LiveScoutIo\(&a\.db\)\)\.await/);
   const transport = workers.slice(workers.indexOf("impl ScoutIo for LiveScoutIo"), workers.indexOf("async fn scout1("));
   assert.match(transport, /async fn issues\(&self, repo: &str\)[\s\S]*?crate::gh::open_issues\(repo\)\.await/);
   assert.match(scout, /let is = match io\.issues\(&r\)\.await/);

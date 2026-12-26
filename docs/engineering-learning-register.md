@@ -1745,3 +1745,11 @@ Antes de assumir que uma CVE tem patch disponível, atualizar índices dentro de
 ### KB-062 — identidade antes da cache
 
 Comparar full_name com o repositório solicitado antes de guardar metadados. Testar mudança de proprietário e de nome, ausência de entrada após rejeição e recuperação com capitalização canónica. A comparação textual não comprova o ID imutável.
+
+### KB-063 — cobertura de pacotes e origens
+
+Em #689, uma análise verde da imagem Wolfi deixou avisos sem versão corrigida fora da cobertura do Trivy. Conferir os bytes das camadas, o inventário instalado por pacote, versão e origem e os payloads de outra distribuição. Consultar também avisos abertos por arquitetura, incluindo intervalos reabertos, e preservar o maior CVSS disponível. Os testes em `quality/test_worker_advisories.py` e `quality/test_worker_security_gate.py` distinguem cobertura incompleta, metadados ambíguos e alertas reais. A alteração de base não invalida a necessidade de provar as correções nos consumidores.
+
+### KB-064 — migração de autorizações
+
+Um nome igual ou o bit de ativação anterior não comprovam consentimento para o ID atual. Em #689, suspender entradas legadas sem reconstruir o histórico, revalidar a identidade da conta e do repositório e associar novos trabalhos à autorização na mesma transação. Não exigir acesso à rede para consumir um recibo local já confirmado. Manter a reconciliação de efeitos incertos distinta da autorização para novo despacho.

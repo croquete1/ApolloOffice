@@ -2093,13 +2093,8 @@ mod t {
     }
 
     #[test]
-    fn worker_image_pins_debian_and_requires_complete_updates() {
-        let base = DF
-            .lines()
-            .next()
-            .unwrap()
-            .strip_suffix(" AS worker")
-            .unwrap();
+    fn worker_image_pins_all_bases_and_requires_complete_updates() {
+        let base = DF.lines().next().unwrap().strip_suffix(" AS sdk").unwrap();
         let digest = base
             .strip_prefix("FROM rust:1.100.1-slim-trixie@sha256:")
             .unwrap();
@@ -2117,24 +2112,67 @@ mod t {
         assert!(digest.bytes().all(|b| b.is_ascii_hexdigit()));
         assert!(!DF.contains("--allow-unauthenticated"));
         assert!(!DF.contains("--allow-insecure-repositories"));
+        assert!(!DF.contains("--allow-untrusted"));
+        assert!(DF.contains("RUN apk upgrade --no-cache && apk add --no-cache"));
+        assert_eq!(
+            DF.lines()
+                .filter(|line| line.starts_with("FROM ") && line.contains('@'))
+                .count(),
+            3
+        );
+        for (prefix, name) in [
+            ("FROM cgr.dev/chainguard/wolfi-base@sha256:", " AS worker"),
+            ("FROM alpine:3.22@sha256:", " AS packages"),
+        ] {
+            let hash = DF
+                .lines()
+                .find_map(|line| line.strip_prefix(prefix))
+                .unwrap()
+                .strip_suffix(name)
+                .unwrap();
+            assert_eq!(hash.len(), 64);
+            assert!(hash.bytes().all(|b| b.is_ascii_hexdigit()));
+        }
+        assert!(DF.contains("COPY --from=xdosdk /xdo/ /opt/apollo-xdo/"));
+        assert!(DF.contains("cp -L /etc/debian_version"));
+        assert!(DF.contains("dpkg-query -s \"$pkg\" >> \"$dest/var/lib/dpkg/status\""));
+        assert!(DF.contains("dpkg-deb -f \"$1\" Version"));
+        assert!(DF.contains("su-exec nobody xvfb-run -a /tmp/probe"));
     }
 
     #[test]
     fn worker_security_updates_are_scoped_and_tested_offline() {
-        let installs: Vec<_> = DF
+        assert!(!DF.contains("backports install"));
+        assert!(DF.contains("linux-headers=7.4-r0"));
+        assert!(DF.contains("apk --no-network --no-cache info -v --installed"));
+        assert!(DF.contains("test ! -s /tmp/privileged"));
+        assert!(DF.contains("busybox --list"));
+        assert!(DF.contains("chmod u-s,g-s /usr/libexec/Xorg.wrap"));
+        let modules = DF
             .lines()
-            .map(str::trim)
-            .filter(|line| line.starts_with("backports install "))
-            .collect();
-        assert_eq!(
-            installs,
-            [
-                r"backports install -y --only-upgrade --no-install-recommends --no-remove linux-libc-dev; \"
-            ]
-        );
-        assert!(DF.contains("signed-by=/usr/share/keyrings/debian-archive-keyring.gpg"));
-        assert!(DF.contains("backports -o APT::Update::Error-Mode=any update"));
-        assert!(DF.contains("linux-libc-dev)\" ge 7.3.7-1"));
+            .filter(|line| line.starts_with("fetch ") && !line.contains("https://"))
+            .collect::<Vec<_>>();
+        assert_eq!(modules.len(), 9);
+        for line in &modules[..8] {
+            let digest = line.split_whitespace().last().unwrap();
+            assert_eq!(digest.len(), 128);
+            assert!(digest.bytes().all(|b| b.is_ascii_hexdigit()));
+        }
+        for marker in [
+            "fetch glob 14.0.9 ",
+            "fetch minimatch 11.0.27 ",
+            "fetch postcss-selector-parser 7.1.8 ",
+            "sha512sum -c -",
+            "fetch \"@pnpm/exe.linux-$arch\"",
+            "assert.deepEqual(actual.sort(), expected.sort())",
+            "npm query '.workspace'",
+            "npm pack --workspace alpha",
+        ] {
+            assert!(
+                DF.contains(marker),
+                "missing worker dependency check {marker}"
+            );
+        }
         assert!(DF.contains("https://registry.npmjs.org/tar/-/tar-8.1.12.tgz"));
         assert!(!DF.contains('\r'));
         assert!(DF.ends_with('\n'));
@@ -2166,62 +2204,93 @@ mod t {
     }
 
     #[test]
-    fn backports_require_tests_and_preserve_debian_identity() {
-        let (build, install) = DF.split_once("\nFROM worker\n").unwrap();
-        assert!(build.contains("FROM worker AS xmlbuild"));
-        assert!(build.contains("USER nobody\nRUN --network=none"));
-        assert!(build.contains("for id in 86140 74860 86138 86142 86143 86144"));
-        assert!(!build.contains("for id in 6653 86140"));
-        assert!(build.contains("cp ../CVE-2026-6653.patch debian/patches/CVE-2026-6653.patch"));
-        assert!(build.contains("echo CVE-2026-6653.patch >> debian/patches/series"));
-        assert!(build.contains("Origin: upstream, commits f19a9510 and e129c1d1"));
-        assert!(build.contains("748d3eb30c5ea70f33ca161cbc5787e3de08968bfd7317bedd607887c35e9d13"));
-        assert!(build.contains("CVE-2026-6653 regression failed with exit $status"));
-        assert!(build.contains("$(MAKE) -C builddir/main check"));
-        assert!(build.contains("test -f ../checked"));
-        let xbuild = build.split_once("FROM worker AS xbuild").unwrap().1;
+    fn worker_checks_both_expat_abis_and_installed_security_fixes() {
+        let (build, install) = DF.split_once("\nFROM worker AS patched\n").unwrap();
+        assert!(build.contains("FROM worker AS expatbuild"));
+        assert!(build.contains("USER 65534:65534\nRUN --network=none"));
+        assert!(build.contains("patch --fuzz=0 --batch --forward -p1"));
+        assert!(build.contains("build-char/tests/runtests --verbose"));
+        assert!(build.contains("ctest --test-dir build-char --output-on-failure --no-tests=error"));
+        assert!(build.contains("for id in 1537 1535 1538 1542 1545"));
         for id in [
-            "88806", "88807", "94286", "109089", "109090", "109908", "88812", "93516", "93521",
-            "93523", "109092", "109094", "109095", "109096",
+            "1537",
+            "1535",
+            "1538",
+            "1542",
+            "1545",
+            "1531",
+            "1534",
+            "1543",
+            "1555",
+            "1554",
+            "1558",
+            "1582",
+            "1575",
+            "152923",
+            "154741",
+            "154740",
+            "154739",
+            "sql-64d79a59",
+            "sql-72315111",
         ] {
-            let suffix = format!(" CVE-2026-{id}.patch ");
-            let hash = xbuild
+            let hash = build
                 .lines()
-                .find_map(|line| line.split_once(&suffix))
+                .find_map(|line| line.split_once(&format!(" {id}.patch ")))
                 .unwrap()
                 .1;
             assert_eq!(hash.len(), 64);
             assert!(hash.bytes().all(|b| b.is_ascii_hexdigit()));
         }
-        assert!(xbuild.contains("USER nobody\nRUN --network=none"));
-        assert!(xbuild.contains("sha256sum --quiet -c patched.sha256"));
-        let server = build.split_once("FROM worker AS xvfbbuild").unwrap().1;
-        assert!(server.contains("cmp ../upstream.changes ../local.changes"));
-        assert!(server.contains("QUILT_PATCH_OPTS=--fuzz=0"));
-        assert!(server.contains("debian/build/main/test && ./tests"));
-        assert!(build.contains("expat (2.11.0-2~apollo1)"));
-        assert!(build.contains("build/tests/runtests --verbose"));
-        assert!(install.contains("XML_Parse64"));
-        assert!(install.contains("xserver-common xvfb"));
-        assert!(install.contains("symbols before"));
-        assert!(install.contains("symbols after"));
-        assert!(install.contains("XkbGetMap"));
-        assert!(install.contains("XRecordQueryVersion"));
-        assert!(build.contains("FROM worker AS sqlbuild"));
-        assert!(build.contains("119373 119374 119379"));
-        for case in [
+        assert!(build.contains("lib/xmlparse.c\" | sha256sum -c -"));
+        assert!(build.contains("abuild-keygen -an"));
+        assert!(build.contains("type=tmpfs,target=/home/builder/.abuild"));
+        let (_, regression) = build.split_once("FROM sqlbuild AS sqltests").unwrap();
+        for marker in [
             "fts5prefix2-4-none-2",
             "fts5corruptB-4.1",
             "sessioncorrupt-1.2",
+            "fts5aux-19.2",
+            "fts5misc-34.9.2",
+            "fts5corruptD-1.2",
+            "test/c/unix-closerace1.c",
+            "timeout 45 ./closerace",
+            "grep -Fx \"$case_id... Ok\"",
         ] {
-            assert!(build.contains(case));
+            assert!(regression.contains(marker), "missing SQLite proof {marker}");
         }
-        assert!(build.contains(r#"grep -Fx "$case_id... Ok""#));
-        assert!(install.contains("install_checked libsqlite3-0 3.46.1-7+deb13u2"));
-        assert!(install.contains("install_checked libxml2 2.12.7+dfsg+really2.9.14-2.1+deb13u3"));
-        assert!(install.contains("dpkg-query -W"));
-        assert!(install.contains("$version+apollo1"));
-        assert!(install.contains("cmp before.sorted after.sorted"));
+        assert!(install.contains("apk add --keys-dir /tmp/keys --no-cache --no-network"));
+        assert!(install.contains("for name in expat expatw; do"));
+        assert!(install.contains("diff -u expected actual"));
+        for marker in [
+            "XML_Parse64",
+            "-DXML_UNICODE",
+            "./narrow",
+            "./wide",
+            "libxml2-16=2.15.4-r6",
+            "CVE-2026-6653 regression failed",
+            "xorg-server=26.1.0-r0",
+            "XkbGetMap",
+            "XRecordQueryVersion",
+            "XIQueryVersion",
+            "sqlite-libs=3.55.0-r0",
+            "select sqlite_source_id()",
+            "ENABLE_SESSION",
+            "from=sqltests,source=/tmp/backport/verified",
+            "diff -u cli cli.after",
+            "diff -u py py.after",
+            "libsqlite3.a",
+            "priority_queues_erase_if.cc",
+            "ucnv_clone",
+            "libicuuc.a",
+            "only protocol screen zero",
+            "python-3.13-base=3.13.18_git20261215-r0",
+            "from=audit,source=/tmp/xml-build/result",
+        ] {
+            assert!(
+                install.contains(marker),
+                "missing installed-library check {marker}"
+            );
+        }
         assert!(!install.contains("--force"));
     }
 

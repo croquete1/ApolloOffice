@@ -64,6 +64,7 @@ pub struct Ask {
     pub ef: Option<&'static str>,
     pub t: u64,
     pub rn: Option<Rn>,
+    grant: Option<crate::repository::Grant>,
 }
 
 impl Ask {
@@ -79,6 +80,7 @@ impl Ask {
             ef: None,
             t: 1800,
             rn: None,
+            grant: None,
         }
     }
 }
@@ -108,10 +110,19 @@ pub fn mname(md: &str) -> String {
 
 const LIM: &str = r"(?i)usage limit|rate.?limit|limit reached|429|overloaded";
 
-pub async fn ask(a: &Ax, o: Ask) -> R<(String, Value)> {
+pub async fn ask(a: &Ax, mut o: Ask) -> R<(String, Value)> {
     // The scheduler owns retry deadlines and checkout checkpoints. Sleeping
     // here would keep a lane occupied by work that cannot dispatch.
     owner_admission(a, o.job, o.repo.as_deref())?;
+    let repo = match (o.job, o.repo.as_ref()) {
+        (_, Some(repo)) => repo.clone(),
+        (Some(id), None) => job_repo(a, id).map_err(X::Defer)?,
+        _ => return Err(X::Defer("Missing provider repository scope".into())),
+    };
+    if o.rn.as_ref().is_some_and(|run| run.repo != repo) {
+        return Err(X::Defer("Provider worker repository changed".into()));
+    }
+    o.grant = Some(crate::repository::Grant::read(&a.db, &repo, o.job).map_err(X::Defer)?);
     // Coding/reproduction retries are controlled by the pipeline, where actual
     // verification failures (rather than just provider errors) are available.
     if !crate::routing::enabled(a) || matches!(o.w, "fixer" | "repro" | "reviewer") {
@@ -589,7 +600,34 @@ fn codex_low_priority(a: &Ax, o: &Ask) -> R<bool> {
     crate::db::codex_job_classification(&raw).map_err(|_| unavailable())
 }
 
-pub async fn ask1(a: &Ax, mut o: Ask) -> R<(String, Value)> {
+pub(crate) async fn probe_model(a: &Ax, md: &str) -> R<String> {
+    let mut probe = Ask::new(
+        "test",
+        md.to_owned(),
+        "Answer with exactly one word.".into(),
+        "Say: ready".into(),
+    );
+    probe.t = 180;
+    Ok(ask1(a, probe).await?.0)
+}
+
+async fn verify_dispatch(a: &Ax, request: &Ask) -> R<()> {
+    if let Some(grant) = &request.grant {
+        if let Some(id) = request.job {
+            let job =
+                a.db.observe_retry(id)
+                    .map_err(|_| X::Defer("Provider job unavailable".into()))?
+                    .job;
+            grant.verify_job(&a.db, &job).await.map_err(X::Defer)?;
+        } else {
+            grant.verify(&a.db, None).await.map_err(X::Defer)?;
+        }
+        owner_admission(a, request.job, request.repo.as_deref())?;
+    }
+    Ok(())
+}
+
+async fn ask1(a: &Ax, mut o: Ask) -> R<(String, Value)> {
     owner_admission(a, o.job, o.repo.as_deref())?;
     crate::routing::validate(a, &o.md)?;
     if let Some(reason) = a.provider_limit(&o.md) {
@@ -857,6 +895,7 @@ async fn cc(a: &Ax, o: Ask, dispatched: &mut bool) -> R<(String, Value)> {
         Ok(None) => {}
         Err(e) => return Err(e),
     }
+    verify_dispatch(a, &o).await?;
     let receipt = reserve_cost(a, &o)?;
     let _ = std::fs::create_dir_all(&e0);
     let _ = std::fs::create_dir_all(&rd);
@@ -1064,6 +1103,7 @@ async fn codex(a: &Ax, o: Ask, dispatched: &mut bool, class: Option<bool>) -> R<
             _ => {}
         }
     };
+    verify_dispatch(a, &o).await?;
     let receipt = reserve_cost_with_class(a, &o, class)?;
     let _ = std::fs::create_dir_all(&rd);
     if let Some(rn) = &o.rn {
@@ -1260,6 +1300,7 @@ async fn post_accounted(
         post_request.body,
         post_request.timeout,
     )?;
+    verify_dispatch(a, request).await?;
     let receipt = reserve_cost(a, request)?;
     match post(&client, prepared, post_request.timeout, dispatched).await {
         Ok(response) => {
@@ -1648,6 +1689,7 @@ mod t {
         let cooldown = json!({"kind":"network","at":at,"count":1,"until":at+600_000});
         a.db.ks(key, &cooldown);
         a.db.run("insert into rp(full,bud) values('o/r',1.0)", vec![]);
+        crate::test_support::approve_fixture(&a.db);
         let job = a.db.jnew(
             "o/r",
             1,
@@ -2056,6 +2098,18 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":10,"output_token
             1,
             "apollo-office".into(),
         ));
+        crate::test_support::approve_fixture(&app.db);
+        let _github = crate::test_support::github_fixture(&directory);
+        let request = |role, model, sys, prompt| {
+            let mut scoped = Ask::new(role, model, sys, prompt);
+            scoped.repo = Some("o/r".into());
+            scoped
+        };
+        assert!(
+            matches!(ask(&app, Ask::new("guard", "codex:m-guard".into(), "s".into(), "p".into())).await,
+            Err(X::Defer(message)) if message.contains("repository scope"))
+        );
+        assert!(!marker.exists());
         let dispatched = || -> Vec<String> {
             std::fs::read_to_string(&marker)
                 .unwrap_or_default()
@@ -2076,7 +2130,7 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":10,"output_token
         app.db.ks("set", &json!({"md": md}));
         for role in ROLES {
             let before = dispatched().len();
-            ask(&app, Ask::new(role, app.md(role), "s".into(), "p".into()))
+            ask(&app, request(role, app.md(role), "s".into(), "p".into()))
                 .await
                 .unwrap_or_else(|e| panic!("{role}: {e:?}"));
             assert_eq!(dispatched()[before..], [format!("m-{role}")], "{role}");
@@ -2107,7 +2161,7 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":10,"output_token
             let before = dispatched().len();
             ask(
                 &app,
-                Ask::new(role, "cc:haiku".into(), "s".into(), "p".into()),
+                request(role, "cc:haiku".into(), "s".into(), "p".into()),
             )
             .await
             .unwrap_or_else(|e| panic!("{role}: {e:?}"));
@@ -2129,7 +2183,7 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":10,"output_token
         let before = dispatched().len();
         assert!(ask(
             &app,
-            Ask::new("hunter", "cc:haiku".into(), "s".into(), "p".into())
+            request("hunter", "cc:haiku".into(), "s".into(), "p".into())
         )
         .await
         .is_err());
@@ -2139,7 +2193,7 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":10,"output_token
             let before = dispatched().len();
             assert!(ask(
                 &app,
-                Ask::new(role, "cc:haiku".into(), "s".into(), "p".into())
+                request(role, "cc:haiku".into(), "s".into(), "p".into())
             )
             .await
             .is_err());
@@ -2155,7 +2209,7 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":10,"output_token
         let before = dispatched().len();
         assert!(ask(
             &app,
-            Ask::new("guard", "cc:haiku".into(), "s".into(), "p".into())
+            request("guard", "cc:haiku".into(), "s".into(), "p".into())
         )
         .await
         .is_err());
@@ -2173,7 +2227,7 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":10,"output_token
         );
         let before = dispatched().len();
         assert!(matches!(
-            ask(&app, Ask::new("guard", "cc:haiku".into(), "s".into(), "p".into())).await,
+            ask(&app, request("guard", "cc:haiku".into(), "s".into(), "p".into())).await,
             Err(X::Defer(reason)) if reason.contains("decision not recorded")
         ));
         assert_eq!(dispatched().len(), before);

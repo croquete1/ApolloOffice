@@ -1,6 +1,6 @@
 # Apollo Office pronto para produção
 
-Preparar o Apollo Office para executar trabalhos em produção com segurança e recuperar de uma instalação falhada. A última comparação Trivy registada encontrou 5 vulnerabilidades críticas e 141 altas em ambas as imagens.
+Preparar o Apollo Office para executar trabalhos em produção com segurança e recuperar de uma instalação falhada. A [nova captura da imagem](worker-security.md) passou o Trivy integral. A validação independente e a aceitação nas instalações continuam abertas.
 
 ## Âmbito
 
@@ -28,7 +28,7 @@ Cada repositório pode definir o seu comando de CI. O [worker atual](../src/work
 
 ## Plano de execução aprovado
 
-Na última consulta da [PR #689](https://github.com/croquete1/ApolloOffice/pull/689), ainda em rascunho, o [CI de e9983c8](https://github.com/croquete1/ApolloOffice/actions/runs/51874490082) tinha passado no Windows e estava em execução no Ubuntu. As cinco etapas aplicam-se a ambas as instalações.
+Acompanhar a [PR #689](https://github.com/croquete1/ApolloOffice/pull/689) e a prova por SHA no [roadmap operacional](operational-roadmap.md). As cinco etapas aplicam-se a ambas as instalações.
 
 ### 1. Corrigir dependências e validar imagens
 

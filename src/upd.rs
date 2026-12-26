@@ -1433,8 +1433,11 @@ mod t {
         let db = crate::db::Db::open(&data.join("office.db")).unwrap();
         {
             let c = db.0.lock().unwrap();
-            c.execute("insert into rp(full,trust) values('o/r','untrusted')", [])
-                .unwrap();
+            c.execute(
+                "insert into rp(on_,full,trust) values(1,'o/r','untrusted')",
+                [],
+            )
+            .unwrap();
             c.pragma_update(None, "user_version", 17).unwrap();
         }
         let a = std::sync::Arc::new(crate::app::App::new(db, data.clone(), 1, me.clone()));
@@ -1803,9 +1806,10 @@ mod t {
         ));
         a.db.run("insert into hs(id,on_) values('local',1)", crate::pa![]);
         a.db.run(
-            "insert or ignore into rp(full,ci) values('sample/repo','true'),('other/repo','true')",
+            "insert or ignore into rp(on_,full,ci) values(1,'sample/repo','true'),(1,'other/repo','true')",
             crate::pa![],
         );
+        crate::test_support::bind_scheduler_fixtures(&a.db);
         let timestamp = now();
         a.db.run(
             "insert into jobs(id,repo,kind,st,t0,t1) values(42,'sample/repo','fix','ready',?,?)",
@@ -1842,9 +1846,10 @@ mod t {
         cancel_watcher_drain(&a);
         assert!(!a.drain.load(std::sync::atomic::Ordering::SeqCst));
         a.db.run(
-            "insert or ignore into rp(full,ci) values('sample/repo','true')",
+            "insert or ignore into rp(on_,full,ci) values(1,'sample/repo','true')",
             crate::pa![],
         );
+        crate::test_support::bind_scheduler_fixtures(&a.db);
         let timestamp = now();
         a.db.run(
             "insert into jobs(id,repo,kind,st,t0,t1) values(42,'sample/repo','fix','ready',?,?)",
@@ -1875,7 +1880,10 @@ mod t {
             47300,
             PathBuf::from("/tmp/apollo-vet-test/apollo-office"),
         ));
-        a.db.run("insert into rp(full) values('sample/repo')", crate::pa![]);
+        a.db.run(
+            "insert into rp(on_,full) values(1,'sample/repo')",
+            crate::pa![],
+        );
         a.db.run(
             "insert into jobs(id,repo,st) values(42,'sample/repo','vet'),(43,'sample/repo','drop'),(44,'missing/repo','vet')",
             crate::pa![],

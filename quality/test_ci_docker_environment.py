@@ -99,6 +99,8 @@ class DockerEnvironmentTests(unittest.TestCase):
             "preflight", "sh::t::real_docker_worker_lifecycle",
             "sh::t::real_docker_untrusted_repositories_are_isolated",
             "quality/worker_node_acceptance.py",
+            "quality/worker_security_gate.py",
+            "quality/worker_advisories.py",
             "quality/worker_build_failure_acceptance.py",
             "sh::t::real_docker_image_migration_preserves_worker_data",
             "sh::t::real_docker_jobs_get_no_credentials_and_stop_with_their_transport",
@@ -107,6 +109,16 @@ class DockerEnvironmentTests(unittest.TestCase):
 
     def test_preflight_failure_never_arms_daemon_cleanup(self):
         self.assertEqual(self.run_gate("preflight"), (7, ["preflight"]))
+
+    def test_security_gate_failure_stops_worker_replacement_and_runs_cleanup(self):
+        stage = "quality/worker_security_gate.py"
+        status, stages = self.run_gate(stage)
+        self.assertEqual(status, 7)
+        self.assertEqual(stages[-3:], ["quality/worker_node_acceptance.py", stage, "cleanup"])
+        secondary = "quality/worker_advisories.py"
+        status, stages = self.run_gate(secondary)
+        self.assertEqual(status, 7)
+        self.assertEqual(stages[-3:], [stage, secondary, "cleanup"])
 
     def test_gate_failure_preserves_status_even_if_cleanup_fails(self):
         gate = "sh::t::real_docker_worker_lifecycle"

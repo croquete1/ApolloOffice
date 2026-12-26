@@ -1311,6 +1311,7 @@ fn checkout_head(value: String) -> R<String> {
 
 async fn prep(a: &Ax, j: &mut Job) -> R<()> {
     job_network_probe(a, j).await?;
+    let grant=crate::repository::Grant::for_job(&a.db,j).await.map_err(X::Defer)?;
     if j.d["rp"] == true {
         if restore_prepared_checkout(a, j).await? {
             a.say(
@@ -1378,6 +1379,9 @@ async fn prep(a: &Ax, j: &mut Job) -> R<()> {
     .await;
     let config = checkout_inventory_result(&inventory, &marker)?;
     kill(a, j)?;
+    if !grant.current(&a.db,Some(j.id)) {
+        return Err(X::Defer("Checkout authorization changed".into()));
+    }
     if let Some(config) = config.as_deref() {
         checkout_reuse(Some(config), &url)?;
         let reset = crate::sh::hx_repo(
@@ -1424,6 +1428,7 @@ async fn prep(a: &Ax, j: &mut Job) -> R<()> {
             )));
         }
     }
+    grant.verify_job(&a.db,j).await.map_err(X::Defer)?;
     pull(a, j, &url, &mn, &format!("refs/remotes/origin/{mn}")).await?;
     let me = crate::gh::me(a).await.map_err(X::E)?;
     kill(a, j)?;
@@ -1463,6 +1468,10 @@ async fn prep(a: &Ax, j: &mut Job) -> R<()> {
         )
         .await?;
     } else {
+        if !j.s("head").eq_ignore_ascii_case(&grant.full) {
+            return Err(X::Defer("Foreign PR checkout forbidden".into()));
+        }
+        grant.verify_job(&a.db,j).await.map_err(X::Defer)?;
         let src = format!("{}{}.git", gitb(), j.s("head"));
         pull(a, j, &src, &br, "refs/ao/head").await?;
         let actual = checkout_head(
@@ -5394,19 +5403,8 @@ async fn taken(a: &Ax, j: &Job) -> R<String> {
         j,
         || crate::gh::login(a),
         || async {
-            ghj(
-                &[
-                    "issue",
-                    "view",
-                    &j.num.to_string(),
-                    "-R",
-                    &j.repo,
-                    "--json",
-                    "state,assignees,comments",
-                ],
-                60,
-            )
-            .await
+            let grant=crate::repository::Grant::authorized(&a.db,&j.repo,Some(j.id)).await?;
+            grant.thread(&a.db,j).await
         },
         || crate::gh::refs(&j.repo, j.num),
     )
@@ -6422,20 +6420,38 @@ fn submission_intent_current(a: &Ax, j: &Job) -> R<()> {
     Ok(())
 }
 
-async fn fix_publication_destination(a: &Ax, j: &mut Job, allow_create: bool) -> R<String> {
-    if let Some(target) = resolve_publication_destination(a,j,allow_create).await? {
+struct PublicationAuthority<'a> {
+    login: &'a str,
+    actor_id: i64,
+    source_id: i64,
+    owner_id: i64,
+}
+
+async fn fix_publication_destination(a:&Ax,j:&mut Job,allow_create:bool)->R<String> {
+    let grant=crate::repository::Grant::for_job(&a.db,j).await.map_err(X::Defer)?;
+    let login=grant.full.split_once('/').ok_or_else(||X::Defer("Missing approved owner".into()))?.0;
+    let authority=PublicationAuthority{login,actor_id:grant.owner_id,source_id:grant.repository_id,owner_id:grant.owner_id};
+    let destination=verified_destination(a,j,allow_create,&authority).await?;
+    if !grant.current(&a.db,Some(j.id)) || !destination.eq_ignore_ascii_case(&grant.full) {
+        return Err(X::Defer("Publication authorization changed".into()));
+    }
+    Ok(destination)
+}
+
+async fn verified_destination(a: &Ax, j: &mut Job, allow_create: bool,authority:&PublicationAuthority<'_>) -> R<String> {
+    if let Some(target) = resolve_publication_destination(a,j,allow_create,authority).await? {
         return Ok(target);
     }
     // A successful POST is only a hint to repeat the read-only checks once.
     // Revalidate the actor, source, permissions and durable intent before push.
-    let target = resolve_publication_destination(a,j,false).await?
+    let target = resolve_publication_destination(a,j,false,authority).await?
         .ok_or_else(|| X::Defer("Fork still awaiting confirmation; no resend".into()))?;
     submission_intent_current(a,j)?;
     Ok(target)
 }
 
 // None indicates a newly acknowledged fork, never an authorized destination.
-async fn resolve_publication_destination(a: &Ax, j: &mut Job, allow_create: bool) -> R<Option<String>> {
+async fn resolve_publication_destination(a: &Ax, j: &mut Job, allow_create: bool,authority:&PublicationAuthority<'_>) -> R<Option<String>> {
     submission_intent_current(a,j)?;
     let actor = ghj(&["api","user"],60).await.map_err(X::Defer)?;
     let login = actor["login"].as_str().unwrap_or("");
@@ -6449,7 +6465,9 @@ async fn resolve_publication_destination(a: &Ax, j: &mut Job, allow_create: bool
     let source = ghj(&["api",&format!("repos/{}",j.repo)],60).await.map_err(X::Defer)?;
     let source_id = source["id"].as_i64().filter(|id| *id>0)
         .ok_or_else(|| X::Defer("Source repository identity unavailable".into()))?;
-    if !source["full_name"].as_str().is_some_and(|value| value.eq_ignore_ascii_case(&j.repo)) {
+    if !source["full_name"].as_str().is_some_and(|value| value.eq_ignore_ascii_case(&j.repo))
+        || source_id!=authority.source_id || actor_id!=authority.actor_id
+        || !login.eq_ignore_ascii_case(authority.login) || source["owner"]["id"]!=authority.owner_id {
         return Err(X::Defer("Source repository identity changed".into()));
     }
     let direct = source["permissions"]["push"].as_bool()
@@ -6601,6 +6619,10 @@ async fn finish_fix_publication(a: &Ax, j: &mut Job, title: &str, body: &str, pu
         }
     }
     submission_intent_current(a,j)?;
+    if existing.is_none() {
+        crate::repository::Grant::for_job(&a.db,j).await.map_err(X::Defer)?;
+        submission_intent_current(a,j)?;
+    }
     let mut checkpoint = begin_submit_publication(&a.db,j,title,publication,existing)
         .map_err(|error| X::Defer(format!("Could not persist PR publication intent: {error}")))?;
     if existing.is_none() {
@@ -6922,6 +6944,9 @@ async fn submit(a: &Ax, j: &mut Job) -> R<(String, i64)> {
     } else {
         j.s("head")
     };
+    if !hr.eq_ignore_ascii_case(&j.repo) {
+        return Err(X::Defer("Foreign publication destination forbidden".into()));
+    }
     let url = format!("{}{}.git", gitb(), hr);
     let br = j.s("br");
     let pr = format!("refs/ao/push/{}", j.id);
@@ -7040,6 +7065,7 @@ async fn submit(a: &Ax, j: &mut Job) -> R<(String, i64)> {
     } else { None };
     if lease.is_some() || update.is_some() {
         check_human_review_remote(j).await?;
+        crate::repository::Grant::for_job(&a.db,j).await.map_err(X::Defer)?;
         kill(a,j)?;
     }
     let update_checkpoint = if let Some(publication) = update.as_ref() {
@@ -7975,6 +8001,8 @@ async fn go(a: &Ax, id: i64, h: &str) {
             // Finalize locally; a later normal preparation handles cleanup.
             return Err(X::Back(String::new()));
         }
+        crate::repository::Grant::for_job(&a.db,&j).await.map_err(X::Defer)?;
+        kill(a,&j)?;
         if j.kind == "mergecheck" {
             mergecheck(a, &mut j).await?;
             return Ok(());
@@ -9350,6 +9378,7 @@ mod locked_job_admission_tests {
             "insert into rp(full,ci,on_,hunt,maxo,maxd) values('o/r','true',1,1,0,0)",
             crate::pa![],
         );
+        crate::test_support::bind_scheduler_fixtures(&db);
         let app = Arc::new(crate::app::App::new(
             db,
             std::env::temp_dir(),
@@ -9479,6 +9508,7 @@ mod locked_job_admission_tests {
             "insert into rp(full,ci,on_,hunt,maxo,maxd) values('o/r','true',1,1,0,0)",
             crate::pa![],
         );
+        crate::test_support::bind_scheduler_fixtures(&db);
         let hunter = new_job(&db, "o/r", "hunt");
         let candidate = db.jnew(
             "o/r",
@@ -9525,6 +9555,7 @@ pub(crate) fn admit(a: &Ax, repo: &str, host: &str, id: i64) -> bool {
     let _transition = a.update_transition.lock().unwrap();
     if a.drain.load(std::sync::atomic::Ordering::SeqCst)
         || crate::upd::manually_paused(a)
+        || crate::repository::Grant::read(&a.db, repo, Some(id)).is_err()
     {
         return false;
     }
@@ -10034,6 +10065,9 @@ fn queue_observation(a: &Ax, listing: Option<usize>) -> rusqlite::Result<Value> 
                 }
             }
         }
+        if crate::repository::Grant::read(&a.db, &repo, Some(id)).is_err() {
+            blocked.add("repository_approval_required");
+        }
         let eligible = !blocked.any;
         if eligible {
             eligible_total += 1;
@@ -10115,6 +10149,11 @@ where
         if j["kind"] == "hunt" && d.get("hunter_result").is_some() {
             continue;
         }
+        // Historical jobs without an identity receipt stay available for
+        // inspection. Never let a pinned checkout bypass individual consent.
+        let Ok(grant) = crate::repository::Grant::read(&a.db, &r, Some(id)) else {
+            continue;
+        };
         let pin = j["st"] == "submit"
             || d["rs"].as_bool().unwrap_or(false)
             || d["rp"].as_bool().unwrap_or(false);
@@ -10160,7 +10199,7 @@ where
         if !pin && remote_red(r.clone(), h.to_owned()).await {
             continue;
         }
-        if admit(a, &r, h, id) {
+        if grant.current(&a.db,Some(id)) && admit(a, &r, h, id) {
             return Some((id, r));
         }
         if a.drain.load(std::sync::atomic::Ordering::SeqCst) {
@@ -10814,6 +10853,7 @@ async fn idle_ci_recovery_with_quota_blocked_ready_fix() {
     let db = crate::db::Db::mem();
     db.run("insert into hs(id,ln,dk,on_) values('local',1,0,1)",pa![]);
     db.run("insert into rp(full,ci,on_,maxo,maxd) values('o/r','true',1,1,0)",pa![]);
+    crate::test_support::bind_scheduler_fixtures(&db);
     db.run("insert into prs(repo,num,st) values('o/r',99,'open')",pa![]);
     let id = db.jnew("o/r",1,"fix","fixture","","ready","",json!({}),None,0.0);
     let a = std::sync::Arc::new(crate::app::App::new(db,std::env::temp_dir(),1,"x".into()));
@@ -10846,6 +10886,7 @@ async fn empty_queue_ci_recovery_reuses_only_current_scoped_head_proof() {
         "insert into rp(full,ci,hunt,on_) values('o/r','true',1,1)",
         pa![],
     );
+    crate::test_support::bind_scheduler_fixtures(&db);
     let a = std::sync::Arc::new(crate::app::App::new(
         db,
         std::env::temp_dir(),
@@ -10868,6 +10909,10 @@ async fn empty_queue_ci_recovery_reuses_only_current_scoped_head_proof() {
         })
         .await);
         a.db.run(enable, pa![]);
+        if disable == "update rp set on_=0" {
+            assert!(crate::repository::Grant::read(&a.db,"o/r",None).is_err());
+            a.db.run("update repository_bindings set approved=1 where full='o/r'",pa![]);
+        }
     }
     assert!(!refresh_idle_ci_with(&a, "o/r", 0, || {
         std::future::ready(json!({"s":"a".repeat(40)}))

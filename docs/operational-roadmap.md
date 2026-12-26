@@ -1,11 +1,17 @@
 # Apollo Office — Roadmap operacional
 
-**Produção privada · PR #689 em rascunho · 26/12/2026**
+**Produção privada · [PR #689](https://github.com/croquete1/ApolloOffice/pull/689) em rascunho · 26/12/2026**
 
-Em `/api/repo`, a criação, deteção e ativação consultam a identidade GitHub atual e a propriedade do repositório. A criação e a importação deixam novos registos inativos. A gravação das definições confirma a ativação dentro da transação. No Windows, o teste de processo confirmou a recusa de um repositório alheio e a ativação individual do próprio. Com token válido, GET /v1/repos devolveu 200 e os POST /v1/report e /v1/hook devolveram 403 sem criar jobs por defeito.
+A main `7dba46173ca8c05ab8754bd379139646f9f3f51c` tem [CI de push aprovado](https://github.com/croquete1/ApolloOffice/actions/runs/51408885009). A checklist publicada tem 39 caixas marcadas nas 16 fases. Nenhum critério novo encerrado. Os requisitos adicionais do [plano de produção](plano-producao-apollo.md) continuam bloqueantes.
 
-Produção bloqueada. A prova de recuperação pública ainda usa um registo legado ativo. Falta vincular autorizações a IDs persistentes, revalidar o legado e impedir contribuições externas antes de qualquer análise ou efeito. Faltam também consulta de falhas por saída, coordenação, VPN, aceitação de instalação e reversão e resolução dos alertas da imagem. Nenhum critério novo encerrado.
+| Percurso | Condição e prova desta revisão local | Bloqueio |
+| --- | --- | --- |
+| Ativação, restauro e fila | Validar a conta e o repositório por ID, obter consentimento individual e confirmar a gravação no mesmo estado. Migração suspende entradas antigas. Cobertura de recusa de transferência, concorrência, alteração silenciosa de recibos e reativação explícita. | Confirmar cada instalação e restaurar uma cópia real em isolamento. |
+| Fornecedor, checkout, publicação e comentários | Os testes de processo com GitHub simulado recusam propriedade externa e comentários de identidade divergente. Recuperação pública e privada exercitada em projetos próprios. Relatórios recebidos desativados por defeito. | Concluir a verificação de origem nos restantes inventários e caminhos de recuperação, controlo manual e integração. |
+| Worker Linux | [Inventário e provas](worker-security.md) da imagem local, Trivy integral e segunda leitura Debian sem alertas. O inventário independente mantém nove avisos altos para revisão. Cargo audit rigoroso sem avisos e sem chrono no lockfile. | Validar correções e mitigação Xvfb, bibliotecas incorporadas, projetos reais, matriz remota e hosts. |
+| Duas instalações | Manter os dados e os trabalhos isolados em cada máquina. | Consulta de Actions por saída, coordenação no repositório privado, acesso HTTPS por VPN, distribuição assinada, instalação e reversão em ambas. |
 
+Verificação local do lote sobre `fda8abf` com Rust 1.100.1, Rustfmt, Clippy, builds release e RustSec. Em Windows passaram 898 testes unitários e sete de integração, com um unitário ignorado. Em Linux passaram 1 003 unitários e dez de integração, com dez unitários ignorados. Passaram 164 testes Node em Windows e 461 testes Python de qualidade e 71 do adaptador em Linux. Os testes POSIX completos exigem Linux. Os ensaios locais isolados não substituem o Docker, SSH e a matriz do CI no SHA publicado, nem a aceitação no equipamento real.
 
 **P4.11 — readiness Docker pelo snapshot de /api/state (PR #680; CI validado; A/B sem ganho robusto)**
 

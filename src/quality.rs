@@ -348,9 +348,10 @@ mod tests {
         );
         db.run("insert into hs(id,on_) values('local',1)", crate::pa![]);
         db.run("insert into rp(full,bud) values('o/r',0.0)", crate::pa![]);
+        crate::test_support::approve_fixture(&db);
         let id = db.jnew(
             "o/r",
-            0,
+            1,
             "fix",
             "value.py prints3 instead of13",
             "",
@@ -404,6 +405,7 @@ mod tests {
         let _codex_env =
             crate::test_support::EnvVarGuard::set("APOLLO_OFFICE_CODEX", cx.as_os_str());
         let (a, mut job) = planner_fixture(&dd);
+        let _github = crate::test_support::github_fixture(&dd);
         let result =
             tokio::time::timeout(std::time::Duration::from_secs(60), prepare(&a, &mut job)).await;
         result.expect("acceptance planner must complete").unwrap();
@@ -450,6 +452,7 @@ mod tests {
         let _codex_env =
             crate::test_support::EnvVarGuard::set("APOLLO_OFFICE_CODEX", cx.as_os_str());
         let (app, mut job) = planner_fixture(&dd);
+        let _github = crate::test_support::github_fixture(&dd);
 
         let result =
             tokio::time::timeout(std::time::Duration::from_secs(60), prepare(&app, &mut job))

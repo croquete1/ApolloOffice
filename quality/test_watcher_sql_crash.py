@@ -39,7 +39,7 @@ def seed(path):
         db.executescript(schema)
         if "source_head" not in {row[1] for row in db.execute("pragma table_info(watcher_outbox)")}:
             db.execute(extract("alter table watcher_outbox add column source_head"))
-        db.execute("insert into rp(full) values('o/r')")
+        db.execute("insert into rp(full,on_) values('o/r',1)")
         db.execute("insert into prs(repo,num,st,upd,d) values('o/r',1,'open','t',?)", (json.dumps({"watcher_head": HEAD}),))
         db.execute(extract("insert into watcher_inbox(repo,num,head,comment_id,snapshot,state,received_at,updated_at)"), ("o/r", 1, HEAD, "r1", "t", 1, 1))
         db.execute(extract("insert into watcher_retry(repo,num,head,snapshot,attempts,next_attempt_at)"), ("o/r", 1, HEAD, "t", 1))
