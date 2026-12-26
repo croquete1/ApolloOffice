@@ -1,18 +1,23 @@
 """Independent checks for the advisory inventory and its failure modes."""
 from datetime import datetime, timedelta, timezone
+from email.message import Message
 from email.utils import format_datetime
 from io import BytesIO
 import json
 from pathlib import Path
+from ssl import SSLCertVerificationError
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import call, patch
+from urllib.error import HTTPError, URLError
 from zipfile import ZipFile
 
 import worker_advisories as advisories
 
 
 CVE = "CVE-2026-1234"
+CVE_URL = ("https://raw.githubusercontent.com/CVEProject/cvelistV5/main/"
+           "cves/2026/1xxx/CVE-2026-1234.json")
 
 
 def affected(arch="x86_64", ecosystem="Wolfi", events=None):
@@ -31,6 +36,142 @@ class WorkerAdvisories(unittest.TestCase):
         self.root = Path(tmp.name)
         self.archive = self.root / "wolfi.zip"
         self.packages = [{"Name": "libexpat1", "SrcName": "expat", "ID": "libexpat1@1"}]
+
+    def reply(self, body=None, url=CVE_URL, headers=None):
+        data = json.dumps({
+            "cveMetadata": {"cveId": CVE, "state": "PUBLISHED"},
+            "containers": {"cna": score(8.7)},
+        }).encode() if body is None else body
+        reply = BytesIO(data)
+        reply.status = 200
+        reply.geturl = lambda: url
+        reply.headers = headers if headers is not None else {"Content-Length": str(len(data))}
+        return reply
+
+    @staticmethod
+    def failure(status, url=CVE_URL, retry=None):
+        headers = Message()
+        if retry is not None:
+            headers["Retry-After"] = retry
+        return HTTPError(url, status, "unavailable", headers, BytesIO(b"untrusted response"))
+
+    def test_gateway_outage_retries_only_the_same_read(self):
+        failed = [self.failure(503), self.failure(502, retry="3")]
+        with (patch("worker_advisories.build_opener") as opener, patch("time.sleep") as wait):
+            request = opener.return_value.open
+            request.side_effect = [*failed, self.reply()]
+            row = advisories.read_cve(self.root, CVE, False)
+            self.assertEqual(row["max_base_score"], 8.7)
+            self.assertEqual(request.call_args_list, [call(CVE_URL, timeout=30)] * 3)
+            self.assertEqual(wait.call_args_list, [call(1), call(3)])
+            self.assertTrue(all(error.closed for error in failed))
+            self.assertEqual(advisories.read_cve(self.root, CVE, True), row)
+            self.assertEqual(request.call_count, 3)
+
+    def test_retry_exhaustion_and_no_reclassification(self):
+        for errors, waits in (
+                ([self.failure(504) for _ in range(3)], [1, 2]),
+                ([self.failure(429, retry="60")], []),
+                ([self.failure(503, retry="1.5")], []),
+                ([self.failure(503, retry="9" * 5000)], []),
+                ([self.failure(502, url="other")], []),
+                ([self.failure(403)], []), ([self.failure(301)], []),
+                ([self.failure(404)], []),
+                ([URLError(SSLCertVerificationError())], [])):
+            with (self.subTest(error=type(errors[0]).__name__, waits=waits),
+                  patch("worker_advisories.build_opener") as opener, patch("time.sleep") as wait):
+                request = opener.return_value.open
+                request.side_effect = [*errors, self.reply()]
+                with self.assertRaises((ValueError, URLError)):
+                    advisories.read_cve(self.root, CVE, False)
+                self.assertEqual(request.call_count, len(errors))
+                self.assertEqual(wait.call_args_list, [call(t) for t in waits])
+                self.assertFalse((self.root / (CVE + ".json")).exists())
+
+    def test_never_retry_or_cache_untrusted_records(self):
+        def sample(score_value=2, identifier=CVE, state="PUBLISHED"):
+            return json.dumps({"cveMetadata": {"cveId": identifier, "state": state},
+                               "containers": {"cna": score(score_value)}}).encode()
+
+        bad_headers = Message()
+        bad_headers["Content-Length"] = bad_headers["Content-Length"] = str(len(sample()))
+        replies = [self.reply(sample(identifier="CVE-2026-1235")), self.reply(sample(11)),
+                   self.reply(sample(state="REJECTED")), self.reply(url="other"),
+                   self.reply(sample(), headers=bad_headers), self.reply(b'{"duplicate":1,"duplicate":2}'),
+                   self.reply(sample(), headers={"Content-Length": str(len(sample()) + 1)}),
+                   self.reply(sample(), headers={"Content-Encoding": "gzip"})]
+        for reply in replies:
+            with patch("worker_advisories.build_opener") as opener, patch("time.sleep") as wait:
+                request = opener.return_value.open
+                request.side_effect = [reply, self.reply()]
+                with self.assertRaises((ValueError, KeyError)):
+                    advisories.read_cve(self.root, CVE, False)
+                request.assert_called_once_with(CVE_URL, timeout=30)
+                wait.assert_not_called()
+                self.assertFalse((self.root / (CVE + ".json")).exists())
+
+    def test_archive_uses_same_retry_and_still_requires_fresh_complete_data(self):
+        failed = self.failure(503, advisories.WOLFI)
+        reply = self.reply(b"zip", advisories.WOLFI, {
+            "Content-Length": "3",
+            "Last-Modified": format_datetime(datetime.now(timezone.utc)),
+        })
+        with patch("worker_advisories.build_opener") as opener, patch("time.sleep") as wait:
+            request = opener.return_value.open
+            request.side_effect = [failed, reply]
+            advisories.download_archive(self.archive)
+            self.assertEqual(request.call_args_list, [call(advisories.WOLFI, timeout=90)] * 2)
+            wait.assert_called_once_with(1)
+            self.assertEqual(self.archive.read_bytes(), b"zip")
+
+    def test_rate_limit_dates_and_ambiguous_retry_headers(self):
+        now = datetime.now(timezone.utc).replace(microsecond=0)
+        with patch("worker_advisories.datetime") as clock:
+            clock.now.return_value = now
+            self.assertEqual(advisories.retry_delay({
+                "Retry-After": format_datetime(now + timedelta(seconds=12), usegmt=True)}, 1), 12)
+            self.assertEqual(advisories.retry_delay({
+                "Retry-After": format_datetime(now - timedelta(seconds=12), usegmt=True)}, 2), 2)
+        duplicate = self.failure(429, retry="1")
+        duplicate.headers["Retry-After"] = "2"
+        with patch("worker_advisories.build_opener") as opener, patch("time.sleep") as wait:
+            request = opener.return_value.open
+            request.side_effect = [duplicate, self.reply()]
+            with self.assertRaisesRegex(ValueError, "ambiguous"):
+                advisories.read_cve(self.root, CVE, False)
+            request.assert_called_once_with(CVE_URL, timeout=30)
+            wait.assert_not_called()
+
+    def test_complete_review_is_required_after_temporary_outage(self):
+        image = {"Metadata": {"ImageID": "config"}, "Results": [
+            {"Type": "wolfi", "Packages": self.packages}]}
+        source = {"image_id": "worker", "config": "config", "architecture": "amd64"}
+        hashes = {}
+        for name, value in (("image.json", image), ("source.json", source), ("xdo.json", {})):
+            advisories.write_json(self.root / name, value)
+            hashes[name] = advisories.sha256(self.root / name)
+        advisories.write_json(self.root / "result.json", {
+            "image_id": "worker", "wolfi": 1, "sha256": hashes})
+        with ZipFile(self.archive, "w") as archive:
+            archive.writestr("a.json", json.dumps({
+                "id": "a", "affected": [affected()], "aliases": [CVE]}))
+        output = self.root / "independent.json"
+        records = self.root / "cves"
+        args = (self.root, self.archive, records, output)
+        with patch("worker_advisories.build_opener") as opener, patch("time.sleep"):
+            request = opener.return_value.open
+            request.side_effect = [self.failure(503) for _ in range(3)] + [self.reply()]
+            with self.assertRaises(HTTPError):
+                advisories.review(*args, offline=False, expected_id="worker")
+            self.assertFalse(output.exists())
+            self.assertEqual(list(records.iterdir()), [])
+            advisories.review(*args, offline=False, expected_id="worker")
+            self.assertEqual(request.call_args_list, [call(CVE_URL, timeout=30)] * 4)
+        result = json.loads(output.read_text(encoding="utf-8"))
+        self.assertEqual(result["review_required"], [CVE])
+        self.assertEqual(result["cves"][CVE]["packages"], ["expat"])
+        self.assertEqual(result["cves"][CVE]["record_sha256"],
+                         advisories.sha256(records / (CVE + ".json")))
 
     def test_require_complete_fresh_download(self):
         now = datetime.now(timezone.utc)

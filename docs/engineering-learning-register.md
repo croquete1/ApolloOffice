@@ -1,5 +1,7 @@
 # Registo de aprendizagem de engenharia
 
+**KB-ADVISORY-AVAILABILITY · #689** — Distinguir um HTTP 503 antes do corpo de uma resposta recebida mas inválida. Repetir apenas a leitura idempotente no mesmo endereço com limites. Validar o registo completo antes de o guardar, confirmar os bytes e só emitir o inventário depois da última leitura. O artefacto parcial do [CI 51941684651](https://github.com/croquete1/ApolloOffice/actions/runs/51941684651) permite repetir a análise. A integração continua a exigir o CI completo.
+
 **KB-DIAGNOSTIC-ISOLATION · #689** — Os diagnósticos e as consultas de quota também lançam processos. Aplicar a mesma seleção explícita de variáveis do caminho normal antes de executar Git, gh, Bash, Docker e fornecedores. No ensaio de processo, marcar a primeira invocação com ambiente indevido, pedir o diagnóstico pelo painel e confirmar uma consulta autorizada sem marcadores de fuga. Verificar também a recusa da substituição do host de GitHub no arranque.
 
 **KB-PROVIDER-APPROVAL · #689** — Confirmar a autorização exata de modelo, destino e conta no despacho e revalidar as ferramentas no contexto do trabalho ativo. Os catálogos privados usam só a política local. Nos testes de tráfego, usar um destino local observável com controlo positivo, incluindo definições restauradas e os processos de quota. Separar limites por evento, por resposta e por invocação. Uma resposta em erro não prova que o fornecedor não consumiu quota.

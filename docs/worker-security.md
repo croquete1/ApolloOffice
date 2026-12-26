@@ -2,6 +2,14 @@
 
 O serviço Windows e o serviço Linux usam o mesmo [worker Linux](../src/worker.Dockerfile). Os testes descritos abaixo correram no Docker Desktop com Linux amd64. Cada instalação precisa de validar a sua imagem concreta, o motor, o kernel ativo, os volumes, os comandos dos projetos autorizados e a recuperação. Não há aprovação para produção.
 
+## Disponibilidade do inventário
+
+O [CI de 7e32f0d](https://github.com/croquete1/ApolloOffice/actions/runs/51941684651) passou em Windows. Em Ubuntu, o Trivy registou zero críticas e altas. A consulta do nono CVE devolveu HTTP 503 e impediu a conclusão. Os 12 ficheiros do [artefacto parcial](https://github.com/croquete1/ApolloOffice/actions/runs/51941684651/artifacts/17909428988) foram verificados, incluindo os oito CVE disponíveis. A leitura local integral do inventário desse artefacto com os dados obtidos novamente às 11h54 UTC coincidiu com a leitura local anterior em 55 CVE, nove altos e zero críticos. O CI desse SHA continua reprovado.
+
+O SHA-256 do arquivo parcial é `3590417a169e46184a4323540a877f5cf62083c6969b0443f4e767346f42e577`. A leitura independente foi repetida localmente com o inventário de `sha256:2d1b9da81a618bea75099f2185a3e476d3939dacaf8a3591af17ba16c7932b58` e um novo download de Wolfi. O arquivo OSV de 07h49 UTC tem SHA-256 `22e4ed3f45404cfe289106986b8e62225120eed9b1844d2f3b4c1f73d727ba09`. Conferidos os hashes dos registos, os 86 avisos abertos e a lista dos que exigem revisão.
+
+As leituras HTTPS de OSV e CVE admitem até duas repetições para 429, 502, 503 e 504 no mesmo destino, antes de consumir o corpo. As esperas mínimas são de um e dois segundos. Uma indicação [Retry-After](https://www.rfc-editor.org/rfc/rfc9110.html#section-10.2.3) acima de 30 segundos, ambígua ou inválida encerra a tentativa. Sem redirecionamentos ou proxy herdado. Falhas de certificado, identidade, integridade ou formato impedem o relatório. Os registos são validados antes de serem guardados e confirmados por leitura posterior.
+
 ## Dependências incorporadas
 
 O worker ainda exige correções nas bibliotecas incorporadas no Node e no pnpm. O Trivy e a auditoria do `Cargo.lock` do Apollo Office não cobrem por si só as cópias incorporadas nessas ferramentas.
