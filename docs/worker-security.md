@@ -29,18 +29,20 @@ O CI usa o ID observado no contentor de teste antes da substituição. Recusa re
 
 ## Captura de 26 de dezembro de 2026
 
+No [CI de 1640176](https://github.com/croquete1/ApolloOffice/actions/runs/51895622002), a transferência de X.Org terminou com o código 28 antes da análise. O build passou a obter o arquivo 26.1.0 diretamente de [X.Org](https://xorg.freedesktop.org/archive/individual/xserver/) por HTTPS. Se a origem estiver indisponível, tenta o [espelho Alpine](https://distfiles.alpinelinux.org/distfiles/edge/). Ambos devolveram exatamente 2 890 148 bytes com o SHA-256 fixado. O build rejeita erros de certificado, redirecionamentos e falhas de integridade. O teste offline executa o mesmo bloco de shell. A reconstrução local com cache preservou o digest da configuração e o inventário instalado.
+
 | Objeto | SHA-256 |
 | --- | --- |
-| Dockerfile, com LF | `510fcfee8a31780d2144ac1511dcd4e63add762667ecabb0733157e310434ff0` |
-| Imagem no motor local | `a134ff63de2b4b18beaf16dd241334b5b69b8f7a5338487b4b9b46c6c991d34b` |
+| Dockerfile, com LF | `d8e10cc8fedf076db90ff45eb4c7374b053f888d90c3a665a6378c6e6db5e047` |
+| Imagem no motor local | `ae71d2bcb8d94e1842f632cab861bf4c3cd6f97183c9daa6a3b46efc6308f3cc` |
 | Configuração linux/amd64 | `ac5a4c6ca3f8f16bb5b68db312fc08129bbfc6acbe6c0d7541ecee5c061425f4` |
-| Arquivo Docker | `809b82335cf07c4e09cdc8f98e86e5e067bf41153ede765bbadc99ba97e2b8ec` |
-| Relatório integral | `1b14dcb3a1ab04c6e7c245a4307a117cc7574d1b3501b339d006c24a0654134d` |
-| Relatório XDo | `38713b944dd888f3cf3c9495948eabcf755adb8e6f199a6befad1683696bfb0e` |
-| Relatório independente | `4e60dfac94f362c89d3c55481da89406a32b3b754f2bdc6855776e4b57a23281` |
+| Arquivo Docker | `b62fc623fd4d5f355b57325b5b84d240db98b554a4ce263c9eb01c85993a0417` |
+| Relatório integral | `d93216e19b561aa0a973385e3b5943210321c955914e73cb0ab1a17f80517cc1` |
+| Relatório XDo | `1a1bbf9932ce52bd022e5c0fe7f9f8354881a1ca89483efe1266bd8b3e02b35b` |
+| Relatório independente | `8d558e77dde75ef42c26cdc3ef03b525e1a393aa0d0dfe0df143f9e88aeb24ab` |
 | OSV Wolfi, 01h49m03 UTC | `ed16a6cedc8349cb24b852c98e8745683e39944795884f8b041b32acd31257f8` |
 
-A base do Trivy 0.77.0 foi atualizada às 01h21m17 UTC e descarregada às 04h13m36 UTC. Foram observados 361 pacotes Wolfi, 169 componentes Node, 10 binários Go e dois pacotes Debian 13.8. Zero alertas nas quatro gravidades. O aviso do Trivy sobre SBOM de terceiros exige conferir a cobertura contra o inventário e as fontes. A distribuição anterior baseada em Debian tinha 5 críticas e 141 altas numa análise anterior. Os ecossistemas, os pacotes e as fontes de avisos diferem.
+A base do Trivy 0.77.0 foi atualizada às 01h21m17 UTC e descarregada às 04h46m31 UTC. Foram observados 361 pacotes Wolfi, 169 componentes Node, 10 binários Go e dois pacotes Debian 13.8. Zero alertas nas quatro gravidades. O aviso do Trivy sobre SBOM de terceiros exige conferir a cobertura contra o inventário e as fontes. A distribuição anterior baseada em Debian tinha 5 críticas e 141 altas numa análise anterior. Os ecossistemas, os pacotes e as fontes de avisos diferem.
 
 O arquivo OSV continha 402 733 entradas. Foram encontradas 86 correspondências abertas para 55 CVE distintas, nove altas e zero críticas. A imagem contém as alterações abaixo, mantendo o nome, origem e versão originais nos metadados dos pacotes, com indicação da alteração local. As nove continuam no relatório para revisão. Não inferir que uma nova compilação com dependências diferentes herda estes resultados.
 

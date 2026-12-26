@@ -109,7 +109,9 @@ test("GitHub issue intake uses full paginated listing and atomic snapshot", () =
   assert.match(scout, /let scan_started = now\(\);\s*let ticket = match a\.db\.begin_issue_scan\(&r\)/);
   assert.match(scout, /scout1_with\(a, &me, &LiveScoutIo\(&a\.db\)\)\.await/);
   const transport = workers.slice(workers.indexOf("impl ScoutIo for LiveScoutIo"), workers.indexOf("async fn scout1("));
-  assert.match(transport, /async fn issues\(&self, repo: &str\)[\s\S]*?crate::gh::open_issues\(repo\)\.await/);
+  const issues = transport.slice(transport.indexOf("async fn issues("), transport.indexOf("async fn deltas("));
+  assert.match(issues, /async fn issues\(&self, repo: &str\)[\s\S]*?let grant = crate::repository::Grant::authorized\(self\.0, repo, None\)\.await\?;\s*let mut rows = crate::gh::open_issues\(&grant\)\.await\?;/);
+  assert.match(issues, /rows\.retain\(\|row\| grant\.issue\(row\)\);\s*if !grant\.current\(self\.0, None\)/);
   assert.match(scout, /let is = match io\.issues\(&r\)\.await/);
   assert.ok(scout.indexOf("begin_issue_scan(&r)") < scout.indexOf("io.issues(&r).await"));
   assert.ok(scout.indexOf("io.issues(&r).await") < scout.indexOf("replace_issue_snapshot_with_ticket("));
@@ -124,7 +126,9 @@ test("idle Scout applies fingerprinted issue deltas and keeps full reconciliatio
   const scout = workers.slice(workers.indexOf("async fn scout1("), workers.indexOf("pub async fn scout("));
   assert.match(scout, /begin_issue_delta_scan\(&r, now\(\)\)/);
   const transport = workers.slice(workers.indexOf("impl ScoutIo for LiveScoutIo"), workers.indexOf("async fn scout1("));
-  assert.match(transport, /async fn deltas\(&self, repo: &str, since: &str\)[\s\S]*?crate::gh::issue_deltas_since\(repo, since\)\.await/);
+  const deltas = transport.slice(transport.indexOf("async fn deltas("), transport.indexOf("async fn refs("));
+  assert.match(deltas, /async fn deltas\(&self, repo: &str, since: &str\)[\s\S]*?let grant = crate::repository::Grant::authorized\(self\.0, repo, None\)\.await\?;\s*let rows = crate::gh::issue_deltas_since\(&grant, since\)\.await\?;/);
+  assert.match(deltas, /if !grant\.current\(self\.0, None\) \|\| rows\.iter\(\)\.any\(\|row\| !grant\.issue\(row\)\)/);
   assert.match(scout, /io\.deltas\(&r, &since\)\.await/);
   assert.ok(scout.indexOf("begin_issue_delta_scan") < scout.indexOf("io.deltas(&r, &since).await"));
   assert.ok(scout.indexOf("io.deltas(&r, &since).await") < scout.indexOf("apply_issue_delta_with_ticket"));

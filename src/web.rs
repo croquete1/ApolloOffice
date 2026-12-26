@@ -43,6 +43,8 @@ fn wipe_office_data(db: &crate::db::Db) -> rusqlite::Result<()> {
          delete from seen;
          delete from cm;
          delete from rp;
+         delete from steward_closures;
+         delete from repository_replies;
          delete from repository_jobs;
          delete from repository_bindings;
          delete from hs;
@@ -72,6 +74,8 @@ fn wipe_office_data(db: &crate::db::Db) -> rusqlite::Result<()> {
            union all select 1 from seen
            union all select 1 from cm
            union all select 1 from rp
+           union all select 1 from steward_closures
+           union all select 1 from repository_replies
            union all select 1 from repository_jobs
            union all select 1 from repository_bindings
            union all select 1 from hs
@@ -4664,7 +4668,10 @@ async fn api(a: &Ax, m: &Method, p: &str, q: &str, b: Value) -> Response<Body> {
                     let Some(row) = rows.first() else {
                         return er(StatusCode::CONFLICT, "reply is no longer pending");
                     };
-                    match a.db.finish_watcher_reply_for_snapshot(row, "cancelled") {
+                    match a
+                        .db
+                        .finish_watcher_reply_for_snapshot(row, "cancelled", None)
+                    {
                         Ok(true) => {
                             a.say("watcher", "owner cancelled a pending reply", None);
                             js(json!({"ok":true,"state":"cancelled"}))
@@ -4689,31 +4696,22 @@ async fn api(a: &Ax, m: &Method, p: &str, q: &str, b: Value) -> Response<Body> {
                     let Some(row) = rows.first() else {
                         return er(StatusCode::CONFLICT, "reply is no longer uncertain");
                     };
-                    let (Some(repo), Some(number), Some(author), Some(body)) = (
-                        row["repo"].as_str(),
-                        row["num"].as_i64(),
-                        row["author"].as_str(),
-                        row["body"].as_str(),
-                    ) else {
-                        return er(StatusCode::INTERNAL_SERVER_ERROR, "invalid stored reply");
-                    };
-                    let comments = match crate::sh::apip_unique(&format!(
-                        "repos/{repo}/issues/{number}/comments?per_page=100"
-                    ))
-                    .await
-                    {
-                        Ok(rows) => rows,
+                    let origin = match crate::repository::ReplyOrigin::reconcile(&a.db, row).await {
+                        Ok(Some(origin)) => origin,
+                        Ok(None) => {
+                            return js(json!({"ok":true,"state":"uncertain","confirmed":false}))
+                        }
                         Err(_) => {
                             return er(
                                 StatusCode::BAD_GATEWAY,
-                                "could not obtain complete GitHub comments",
+                                "could not verify the exact GitHub reply",
                             )
                         }
                     };
-                    if !crate::wk::reply_confirmed(&comments, author, body) {
-                        return js(json!({"ok":true,"state":"uncertain","confirmed":false}));
-                    }
-                    match a.db.finish_watcher_reply_for_snapshot(row, "sent") {
+                    match a
+                        .db
+                        .finish_watcher_reply_for_snapshot(row, "sent", Some(&origin))
+                    {
                         Ok(true) => {
                             a.say("watcher", "owner verified reply delivery on GitHub", None);
                             js(json!({"ok":true,"state":"sent","confirmed":true}))

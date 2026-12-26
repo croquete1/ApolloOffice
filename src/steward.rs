@@ -1867,6 +1867,10 @@ async fn route_tracked_rebases(a: &Ax, repo: &str, listed: &[Value]) -> Result<(
               "number,state,mergeable,title,url,isDraft,headRefOid,baseRefOid,baseRefName,updatedAt,headRepositoryOwner,headRepository,headRefName"],
             60,
         ).await?;
+        let (grant, origin) = Grant::tracked_pr(&a.db, repo, number).await?;
+        if !grant.same_pr(&origin, &fresh) {
+            return Err("Rebase target changed during conflict review".into());
+        }
         let Some(request) = conflict_request(pr, &fresh, saved, login) else {
             continue;
         };
@@ -2039,10 +2043,17 @@ fn persist_scan_error(db: &crate::db::Db, repo: &str, error: &str) -> rusqlite::
 
 pub async fn scan(a: &Ax, repo: &str) -> Result<(), String> {
     let grant = Grant::authorized(&a.db, repo, None).await?;
+    let closure = crate::steward_close::reconcile(&a.db, &grant).await;
     let data = complete_open_prs(&grant).await?;
     grant.verify(&a.db, None).await?;
     let list = data.as_slice();
     let report = assess(list);
+    if let Err(error) = closure {
+        // Preserve read-only recovery for unrelated merge and update receipts.
+        // An unresolved closure cannot authorize fresh routing on this scan.
+        crate::steward_merge::run(a, repo, list, &report, false, &BTreeSet::new()).await;
+        return Err(error);
+    }
     let mut plan = change_plan(list);
     let policy = scan_policy(&a.db, repo)?;
     let key = format!("steward:{repo}");

@@ -599,7 +599,8 @@ fn reservation_current(
          and auto_merge=1 and merge_activation=?2 and (?3=0 or local_merge=1)
          and not exists(select 1 from jobs where repo=rp.full and pr=?4
            and kind in ('review','rebase','mergecheck') and st not in ('done','drop'))
-         and not exists(select 1 from watcher_retry where repo=rp.full and num=?4
+         and not exists(select 1 from steward_closures where repo=rp.full and num=?4)
+        and not exists(select 1 from watcher_retry where repo=rp.full and num=?4
            and analysis_ticket is not null)
          and exists(select 1 from kv where k=?5 and v=?6)
          and not exists(select 1 from kv where k=?7))",
@@ -662,6 +663,7 @@ fn reserve_branch_update(
         and (?3=0 or local_merge=1)
         and not exists(select 1 from jobs where repo=rp.full and pr=?4
           and kind in ('review','rebase','mergecheck') and st not in ('done','drop'))
+        and not exists(select 1 from steward_closures where repo=rp.full and num=?4)
         and not exists(select 1 from watcher_retry where repo=rp.full and num=?4
           and analysis_ticket is not null)
         and not exists(select 1 from kv where k in (
@@ -818,22 +820,25 @@ fn replace_branch_update_record_with_error(
 
 async fn submit_reserved_branch_update(
     a: &Ax,
-    repo: &str,
+    grant: &crate::repository::Grant,
     number: i64,
     local: bool,
     reservation: &Value,
 ) -> Result<(), String> {
+    let repo = &grant.full;
     let activation = reservation["merge_activation"]
         .as_str()
         .ok_or("missing reserved activation")?;
-    if !reserved_operation_allows(
-        a,
-        repo,
-        number,
-        local,
-        activation,
-        RemoteReservation::Branch(reservation),
-    )? {
+    if !grant.current(&a.db, None)
+        || !reserved_operation_allows(
+            a,
+            repo,
+            number,
+            local,
+            activation,
+            RemoteReservation::Branch(reservation),
+        )?
+    {
         return Err("Branch update reservation or authorization changed before dispatch".into());
     }
     let head = reservation["head"]
@@ -1088,7 +1093,11 @@ where
 
 async fn reconcile_branch_update(a: &Ax, repo: &str, number: i64) -> Result<(), String> {
     if reconcile_branch_update_with(&a.db, repo, number, |path| async move {
-        ghj(&["api", &path], 40).await
+        let response = ghj(&["api", &path], 40).await?;
+        if path == format!("repos/{repo}/pulls/{number}") {
+            crate::repository::recorded_pull(&a.db, repo, number, &response)?;
+        }
+        Ok(response)
     })
     .await?
     {
@@ -1560,6 +1569,7 @@ fn reserve_merge_attempt(
         and auto_merge=1 and merge_activation=?2 and (?3=0 or local_merge=1)
         and not exists(select 1 from jobs where repo=rp.full and pr=?4
           and kind in ('review','rebase','mergecheck') and st not in ('done','drop'))
+        and not exists(select 1 from steward_closures where repo=rp.full and num=?4)
         and not exists(select 1 from watcher_retry where repo=rp.full and num=?4
           and analysis_ticket is not null))";
     let authorized = || {
@@ -1737,6 +1747,7 @@ async fn reconcile_merge_attempts(a: &Ax, repo: &str) -> Result<bool, String> {
         };
         let path = format!("repos/{repo}/pulls/{}", expected.number);
         let confirm = ghj(&["api", &path], 40).await?;
+        crate::repository::recorded_pull(&a.db, repo, expected.number, &confirm)?;
         let merge_sha = confirm["merge_commit_sha"].as_str().unwrap_or_default();
         if !merge_confirmed(&confirm, &expected, merge_sha) {
             return Err(format!(
@@ -1825,6 +1836,22 @@ fn final_gate(
         ))
 }
 
+fn record_blocked_target(a: &Ax, repo: &str, number: i64, head: &str, current_base: &str) {
+    let reason = "a PR não é uma branch própria do repositório ou faltam permissões";
+    // A diagnostic must not erase a durable, possibly in-flight attempt.
+    crate::steward::record_diagnostic(
+        a,
+        &format!("steward:update_blocked:{repo}#{number}"),
+        &json!({
+            "status":"blocked",
+            "head":head,
+            "base":current_base,
+            "at":crate::db::now(),
+            "error":reason
+        }),
+    );
+}
+
 async fn try_one(a: &Ax, repo: &str, listed: &Value, assessed: &Value) -> Result<bool, String> {
     let policy =
         a.db.try_all(
@@ -1858,6 +1885,7 @@ async fn try_one(a: &Ax, repo: &str, listed: &Value, assessed: &Value) -> Result
     if a.hold("watcher") {
         return Ok(false);
     }
+    let grant = crate::repository::Grant::authorized(&a.db, repo, None).await?;
     let detail = ghj(&["api", &format!("repos/{repo}/pulls/{number}")], 45).await?;
     let Some(base) = detail["base"]["ref"].as_str() else {
         return Ok(false);
@@ -1874,12 +1902,20 @@ async fn try_one(a: &Ax, repo: &str, listed: &Value, assessed: &Value) -> Result
         return Ok(false);
     }
     let metadata = ghj(&["api", &format!("repos/{repo}")], 40).await?;
-    if metadata["default_branch"] != base || metadata["archived"] == true {
+    if !grant.repository(&metadata)
+        || metadata["default_branch"] != base
+        || metadata["archived"] != false
+        || metadata["disabled"] != false
+    {
         return Ok(false);
     }
     let branch = ghj(&["api", &format!("repos/{repo}/branches/{base}")], 40).await?;
     let current_base = branch["commit"]["sha"].as_str().unwrap_or("");
-    if current_base.is_empty() {
+    if !valid_sha(current_base) || !grant.current(&a.db, None) {
+        return Ok(false);
+    }
+    if !grant.pull_request(&detail, number) {
+        record_blocked_target(a, repo, number, &head, current_base);
         return Ok(false);
     }
     if current_base != base_sha {
@@ -1894,7 +1930,9 @@ async fn try_one(a: &Ax, repo: &str, listed: &Value, assessed: &Value) -> Result
         if can_update_branch(&detail, repo, base, current_base, &login) {
             let latest = ghj(&["api", &format!("repos/{repo}/pulls/{number}")], 40).await?;
             let fresh_base = ghj(&["api", &format!("repos/{repo}/branches/{base}")], 40).await?;
-            if !same_update_target(&detail, &latest, repo, base, &login)
+            if !grant.pull_request(&latest, number)
+                || !grant.current(&a.db, None)
+                || !same_update_target(&detail, &latest, repo, base, &login)
                 || !can_update_branch(&latest, repo, base, current_base, &login)
                 || fresh_base["commit"]["sha"] != current_base
                 || !update_policy_allows(a, repo, number, false, activation)?
@@ -1917,26 +1955,10 @@ async fn try_one(a: &Ax, repo: &str, listed: &Value, assessed: &Value) -> Result
                 return Ok(false);
             }
             let reservation = branch_update_reservation(activation, (&head, current_base), at);
-            submit_reserved_branch_update(a, repo, number, false, &reservation).await?;
+            submit_reserved_branch_update(a, &grant, number, false, &reservation).await?;
         } else {
-            let reason = "a PR não é uma branch própria do repositório ou faltam permissões";
-            // A diagnostic must not erase a durable, possibly in-flight attempt.
-            crate::steward::record_diagnostic(
-                a,
-                &format!("steward:update_blocked:{repo}#{number}"),
-                &json!({
-                    "status":"blocked",
-                    "head":head,
-                    "base":current_base,
-                    "at":crate::db::now(),
-                    "error":reason
-                }),
-            );
-            a.say(
-                "watcher",
-                &format!("{repo}#{number}: base avançou; {reason}"),
-                None,
-            );
+            record_blocked_target(a, repo, number, &head, current_base);
+            a.say("watcher", &format!("{repo}#{number} ficou bloqueada após a mudança da base. Verificar a origem e as permissões."), None);
         }
         return Ok(false);
     }
@@ -2025,7 +2047,9 @@ async fn try_one(a: &Ax, repo: &str, listed: &Value, assessed: &Value) -> Result
                 let latest = ghj(&["api", &format!("repos/{repo}/pulls/{number}")], 40).await?;
                 let fresh_base =
                     ghj(&["api", &format!("repos/{repo}/branches/{base}")], 40).await?;
-                if !same_update_target(&detail, &latest, repo, base, &login)
+                if !grant.pull_request(&latest, number)
+                    || !grant.current(&a.db, None)
+                    || !same_update_target(&detail, &latest, repo, base, &login)
                     || fresh_base["commit"]["sha"] != base_sha
                     || !update_policy_allows(a, repo, number, true, activation)?
                 {
@@ -2049,7 +2073,7 @@ async fn try_one(a: &Ax, repo: &str, listed: &Value, assessed: &Value) -> Result
                     return Ok(false);
                 }
                 let reservation = branch_update_reservation(activation, (&head, base_sha), at);
-                submit_reserved_branch_update(a, repo, number, true, &reservation).await?;
+                submit_reserved_branch_update(a, &grant, number, true, &reservation).await?;
             }
             return Ok(false);
         }
@@ -2092,6 +2116,12 @@ async fn try_one(a: &Ax, repo: &str, listed: &Value, assessed: &Value) -> Result
             return Err("PR commit tree unavailable or inconsistent before merge".into());
         }
         let pr = ghj(&["api", &format!("repos/{repo}/pulls/{number}")], 40).await?;
+        if !grant.pull_request(&pr, number) {
+            return Err("PR actor or repository changed before merge".into());
+        }
+        if !grant.current(&a.db, None) {
+            return Err("Repository approval changed before merge".into());
+        }
         if pr["changed_files"].as_u64() != Some(changed) {
             return Err("PR file count changed before merge".into());
         }
@@ -2138,7 +2168,7 @@ async fn try_one(a: &Ax, repo: &str, listed: &Value, assessed: &Value) -> Result
         activation,
         RemoteReservation::Merge(&reservation),
     );
-    if !matches!(&authorization, Ok(true)) {
+    if !grant.current(&a.db, None) || !matches!(&authorization, Ok(true)) {
         release_unsent_merge_attempt(&a.db, &expected, &reservation)
             .map_err(|error| format!("Unsent merge reservation release failed: {error}"))?;
         return authorization.map(|_| false);
@@ -2166,7 +2196,7 @@ async fn try_one(a: &Ax, repo: &str, listed: &Value, assessed: &Value) -> Result
         .filter(|sha| valid_sha(sha))
         .ok_or("GitHub merge response missing valid commit SHA")?;
     let confirm = ghj(&["api", &format!("repos/{repo}/pulls/{number}")], 40).await?;
-    if !merge_confirmed(&confirm, &expected, merge_sha) {
+    if !grant.pull_request(&confirm, number) || !merge_confirmed(&confirm, &expected, merge_sha) {
         return Err(format!(
             "Merge de {repo}#{number} não confirmado por leitura"
         ));

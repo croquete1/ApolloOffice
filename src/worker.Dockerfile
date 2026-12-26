@@ -784,11 +784,28 @@ ICU_BUILD
 FROM backports AS xbuild
 RUN <<'X_SOURCE'
 set -eu
-fetch() {
-    curl --proto '=https' --proto-redir '=https' -fsSL --retry 3 "$1" -o "$2"
-    echo "$3  $2" | sha256sum -c -
-}
-fetch https://www.x.org/releases/individual/xserver/xorg-server-26.1.0.tar.xz server.tar.xz c6733ccc95bef576112c8df23ad76284352e339fefbdf60758376522db835f1c
+file=xorg-server-26.1.0.tar.xz
+bytes=2890148
+digest=c6733ccc95bef576112c8df23ad76284352e339fefbdf60758376522db835f1c
+for base in https://xorg.freedesktop.org/archive/individual/xserver https://distfiles.alpinelinux.org/distfiles/edge; do
+    rm -f server.part
+    if http=$(curl -q --proto '=https' --proto-redir '=https' --connect-timeout 10 --max-time 60 \
+        --max-filesize "$bytes" --fail --silent --show-error --write-out '%{http_code}' \
+        "$base/$file" -o server.part); then
+        test "$http" = 200 && test "$(wc -c < server.part)" = "$bytes" && \
+            echo "$digest  server.part" | sha256sum -c - || { echo APOLLO_XSERVER_INTEGRITY_FAILED >&2; exit 1; }
+        mv server.part server.tar.xz
+        exit 0
+    else
+        rc=$?
+        case "$rc:$http" in
+            6:*|7:*|18:*|28:*|52:*|56:*|22:404|22:408|22:429|22:5??) echo "APOLLO_XSERVER_UNAVAILABLE $base $rc $http" >&2 ;;
+            *) echo "APOLLO_XSERVER_DOWNLOAD_FAILED $rc $http" >&2; exit 1 ;;
+        esac
+    fi
+done
+echo APOLLO_XSERVER_SOURCES_EXHAUSTED >&2
+exit 1
 X_SOURCE
 RUN --network=none <<'X_BUILD'
 set -eu

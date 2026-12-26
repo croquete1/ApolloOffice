@@ -139,6 +139,11 @@ create table if not exists ses(id text primary key, exp int);
 create table if not exists lnk(c text primary key, exp int);
 create table if not exists rp(id integer primary key, full text unique, iss int default 1, hunt int default 0, ci text default '', setup text default '', rules text default '', mode text default 'ask', merge int default 1, maxo int default 3, maxd int default 5, ai int default 1, on_ int not null default 0 check(on_ in (0,1)), t0 int, coderabbit_review int default 0, coderabbit_repair int default 0, coderabbit_epoch int default 0, coderabbit_review_since int default 0, coderabbit_free_confirmed int default 0);
 create table if not exists hs(id text primary key, ssh text default '', dk int default 0, ln int default 1, ci int default 1, gb int default 50, raw int default 0, on_ int default 1, t0 int);
+create table if not exists steward_closures(
+    repo text not null, num integer not null check(num>0), payload text not null check(json_valid(payload)),
+    state text not null check(state in ('uncertain','observed','comment_uncertain','complete')),
+    remote_at text not null, primary key(repo,num)
+) strict;
 create table if not exists jobs(id integer primary key autoincrement, repo text, num int, kind text default 'fix', title text, url text, st text, why text default '', d text default '{}', pr int, prio real default 0, t0 int, t1 int);
 create index if not exists jobs_st on jobs(st);
 create table if not exists ci_pr_budget(repo text not null, number integer not null check(number>0), job integer not null, charged integer not null check(typeof(charged)='integer' and charged between 0 and 3), primary key(repo,number,job));
@@ -172,17 +177,17 @@ create index if not exists coderabbit_findings_pr on coderabbit_findings(repo,nu
 create table if not exists coderabbit_cycles(repo text not null, number integer not null, cycles integer not null check(cycles>=0), primary key(repo,number));
 ";
 
-// Binaries predating durable repository identity must never resume this queue.
-pub(crate) const SCHEMA_VERSION: i64 = 18;
+// Binaries predating durable job and reply identities must never resume this queue.
+pub(crate) const SCHEMA_VERSION: i64 = 20;
 /// F12.1 rollback guard: while any trust policy exists that binaries without
 /// trust tiers would ignore (an untrusted repository, or a machine restricted
 /// to one tier) the database is marked with this version, which those
 /// binaries refuse to open.
-pub(crate) const UNTRUSTED_SCHEMA_VERSION: i64 = 19;
+pub(crate) const UNTRUSTED_SCHEMA_VERSION: i64 = 21;
 const MAX_SCHEMA_VERSION: i64 = UNTRUSTED_SCHEMA_VERSION;
 
 /// Marks the schema version from the current trust tiers, inside the caller's
-/// transaction (18 without trust policies, 19 with any untrusted repository
+/// transaction (20 without trust policies, 21 with any untrusted repository
 /// or any machine whose tier is not `any`).
 pub(crate) fn sync_trust_schema_version(tx: &rusqlite::Transaction) -> rusqlite::Result<()> {
     let untrusted: bool = tx.query_row(
@@ -743,6 +748,13 @@ fn init(c: &mut Connection) -> anyhow::Result<()> {
         after insert on rp
         begin
           update rp set steward_activation=lower(hex(randomblob(16))) where id=new.id;
+        end;
+        create trigger if not exists steward_close_change after update of steward_close on rp
+        when old.steward_close is not new.steward_close begin
+          update rp set steward_activation=lower(hex(randomblob(16))) where id=new.id;
+          select case when not exists(select 1 from rp where id=new.id and length(steward_activation)=32
+             and steward_activation not glob '*[^0-9a-f]*' and steward_activation is not old.steward_activation)
+             then raise(abort,'closure activation revocation failed') end;
         end;
         create trigger if not exists steward_activation_change
         after update of on_,steward_repair,full on rp
@@ -3894,7 +3906,14 @@ impl Db {
         )?;
         match rows.as_slice() {
             [] => Ok(false),
-            [row] => self.claim_watcher_reply_for_snapshot(row, author),
+            [row] => {
+                let Ok(grant) =
+                    crate::repository::Grant::read(self, row["repo"].as_str().unwrap(), None)
+                else {
+                    return Ok(false);
+                };
+                self.claim_watcher_reply_for_snapshot(row, author, &grant)
+            }
             _ => Err(rusqlite::Error::InvalidQuery),
         }
     }
@@ -3906,6 +3925,7 @@ impl Db {
         &self,
         expected: &Value,
         author: &str,
+        grant: &crate::repository::Grant,
     ) -> rusqlite::Result<bool> {
         let (Some(id), Some(repo), Some(number), Some(body), Some(head), Some(created)) = (
             expected["id"].as_str(),
@@ -3917,13 +3937,24 @@ impl Db {
         ) else {
             return Err(rusqlite::Error::InvalidQuery);
         };
-        if expected["author"].as_str() != Some(author) || expected["state"] != "pending" {
+        if expected["author"].as_str() != Some(author)
+            || expected["state"] != "pending"
+            || grant.full != repo
+            || !repo
+                .split_once('/')
+                .is_some_and(|(owner, _)| owner.eq_ignore_ascii_case(author))
+        {
             return Ok(false);
         }
         let mut c = self.0.lock().unwrap();
         let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         // Rotation intentionally changes updated; it is not payload identity.
         let matches = |state: &str| -> rusqlite::Result<bool> {
+            if !grant.current_in(&tx, None)?
+                || crate::repository::ReplyOrigin::load(&tx, expected)? != Some(grant.into())
+            {
+                return Ok(false);
+            }
             tx.query_row(
                 "select exists(select 1 from watcher_outbox where id=? and author=? and state=? and repo=? and num=? and body=? and source_head=? and created=? and exists(select 1 from rp where full=watcher_outbox.repo and on_=1) and source_head<>'' and exists(select 1 from prs where repo=watcher_outbox.repo and num=watcher_outbox.num and st='open' and case when json_valid(d) then json_extract(d,'$.watcher_head') end=watcher_outbox.source_head))",
                 rusqlite::params![id, author, state, repo, number, body, head, created],
@@ -4055,7 +4086,14 @@ impl Db {
         )?;
         match rows.as_slice() {
             [] => Ok(false),
-            [row] => self.finish_watcher_reply_for_snapshot(row, state),
+            [row] => {
+                let origin = if state == "sent" {
+                    crate::repository::ReplyOrigin::load(&self.0.lock().unwrap(), row)?
+                } else {
+                    None
+                };
+                self.finish_watcher_reply_for_snapshot(row, state, origin.as_ref())
+            }
             _ => Err(rusqlite::Error::InvalidQuery),
         }
     }
@@ -4064,10 +4102,11 @@ impl Db {
         &self,
         expected: &Value,
         state: &str,
+        origin: Option<&crate::repository::ReplyOrigin>,
     ) -> rusqlite::Result<bool> {
-        let source = match state {
-            "sent" => "uncertain",
-            "cancelled" => "pending",
+        let source = match (state, origin) {
+            ("sent", Some(_)) => "uncertain",
+            ("cancelled", None) => "pending",
             _ => return Err(rusqlite::Error::InvalidQuery),
         };
         let (
@@ -4096,6 +4135,11 @@ impl Db {
         // source state must be uncertain. Rotation may change updated.
         // Unlike claim, reconciliation must work after PR/repo retirement.
         let matches = |status: &str| -> rusqlite::Result<bool> {
+            if let Some(origin) = origin {
+                if crate::repository::ReplyOrigin::load(&tx, expected)?.as_ref() != Some(origin) {
+                    return Ok(false);
+                }
+            }
             tx.query_row(
                 "select exists(select 1 from watcher_outbox where id=? and state=? and repo=? and num=? and author=? and body=? and source_head=? and created=?)",
                 rusqlite::params![id, status, repo, number, author, body, head, created],
@@ -4121,6 +4165,19 @@ impl Db {
     // Read remote-effect fences inside the same transaction as job admission.
     // A corrupt pending branch record is an error, never permission.
     pub(crate) fn remote_pr_operation_pending(
+        tx: &rusqlite::Transaction<'_>,
+        repo: &str,
+        number: i64,
+    ) -> rusqlite::Result<bool> {
+        let close = tx.query_row(
+            "select exists(select 1 from steward_closures where repo=? and num=?)",
+            rusqlite::params![repo, number],
+            |r| r.get::<_, bool>(0),
+        )?;
+        Ok(close || Self::merge_or_update_pending(tx, repo, number)?)
+    }
+
+    pub(crate) fn merge_or_update_pending(
         tx: &rusqlite::Transaction<'_>,
         repo: &str,
         number: i64,
@@ -8487,14 +8544,14 @@ mod watcher_outbox_tests {
     #[test]
     fn reply_is_atomic_with_review_and_never_claimed_twice() {
         let db = Db::mem();
-        db.run("insert into rp(on_,full) values(1,'o/r')", vec![]);
+        crate::test_support::approve_fixture(&db);
         db.run(
             "insert into prs(repo,num,st,upd,d) values('o/r',1,'open','t',?)",
             crate::pa![
                 json!({"watcher_head":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}).to_string()
             ],
         );
-        let req = json!({"title":"Fix","url":"https://example.test","change":"Correct bug","data":{"source_head":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},"reply":{"author":"owner","body":"Acknowledged"}});
+        let req = json!({"title":"Fix","url":"https://example.test","change":"Correct bug","data":{"source_head":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},"reply":{"author":"o","body":"Acknowledged"}});
         assert!(db
             .queue_review_and_ack("o/r", 2, "t", &["r1".into()], &req)
             .is_err());
@@ -8509,11 +8566,11 @@ mod watcher_outbox_tests {
             .unwrap()
             .contains("apollo-office-reply:"));
         assert!(!db.claim_watcher_reply(id, "other").unwrap());
-        assert!(db.claim_watcher_reply(id, "owner").unwrap());
-        assert!(!db.claim_watcher_reply(id, "owner").unwrap());
+        assert!(db.claim_watcher_reply(id, "o").unwrap());
+        assert!(!db.claim_watcher_reply(id, "o").unwrap());
         assert!(!db.finish_watcher_reply(id, "cancelled").unwrap());
         assert!(db.finish_watcher_reply(id, "sent").unwrap());
-        assert!(!db.claim_watcher_reply(id, "owner").unwrap());
+        assert!(!db.claim_watcher_reply(id, "o").unwrap());
         db.run("update jobs set st='done'", vec![]);
         db.run("update prs set upd='next'", vec![]);
         assert!(db
@@ -8560,6 +8617,7 @@ mod watcher_outbox_tests {
     fn outbox_rotation_checks_exact_snapshot_and_persisted_timestamp() {
         for state in ["pending", "uncertain"] {
             let db = Db::mem();
+            crate::test_support::approve_fixture(&db);
             db.0.lock().unwrap().execute(
                 "insert into watcher_outbox(id,repo,num,author,body,state,created,updated,source_head) values('a','o/r',1,'owner','reply',?,1,1,'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa')",
                 [state],
@@ -8608,26 +8666,29 @@ mod watcher_outbox_tests {
     #[test]
     fn reply_claim_requires_durable_uncertain_state_before_post() {
         let db = Db::mem();
+        crate::test_support::approve_fixture(&db);
+        let grant = crate::repository::Grant::read(&db, "o/r", None).unwrap();
         let head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-        db.run("insert into rp(on_,full) values(1,'o/r')", vec![]);
         db.run(
             "insert into prs(repo,num,st,upd,d) values('o/r',1,'open','t',?)",
             crate::pa![json!({"watcher_head":head}).to_string()],
         );
         db.0.lock().unwrap().execute(
-            "insert into watcher_outbox(id,repo,num,author,body,state,created,updated,source_head) values('a','o/r',1,'owner','reply','pending',1,1,?)",
+            "insert into watcher_outbox(id,repo,num,author,body,state,created,updated,source_head) values('a','o/r',1,'o','reply','pending',1,1,?)",
             [head],
         ).unwrap();
         for fault in [
             "create trigger fail_claim before update on watcher_outbox when new.state='uncertain' begin select raise(ignore); end;",
             "create trigger fail_claim after update on watcher_outbox when new.state='uncertain' begin update watcher_outbox set state='pending' where id=new.id; end;",
             "create trigger fail_claim after update on watcher_outbox when new.state='uncertain' begin update watcher_outbox set body='replacement' where id=new.id; end;",
+            "create trigger fail_claim after update on watcher_outbox when new.state='uncertain' begin update repository_replies set owner_id=7; end;",
+            "create trigger fail_claim after update on watcher_outbox when new.state='uncertain' begin update repository_bindings set approved=0; end;",
             "create trigger fail_claim after update on watcher_outbox when new.state='uncertain' begin update prs set d=json_set(d,'$.watcher_head','bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb') where repo=new.repo and num=new.num; end;",
         ] {
             db.0.lock().unwrap().execute_batch(fault).unwrap();
-            assert!(!db.claim_watcher_reply("missing", "owner").unwrap());
+            assert!(!db.claim_watcher_reply("missing", "o").unwrap());
             assert!(!db.claim_watcher_reply("a", "other").unwrap());
-            assert!(db.claim_watcher_reply("a", "owner").is_err());
+            assert!(db.claim_watcher_reply("a", "o").is_err());
             let row = db.one("select * from watcher_outbox", vec![]).unwrap();
             assert_eq!(row["state"], "pending");
             assert_eq!(row["updated"], 1);
@@ -8641,7 +8702,7 @@ mod watcher_outbox_tests {
         let snapshot = db.one("select * from watcher_outbox", vec![]).unwrap();
         db.run("update watcher_outbox set body='replacement'", vec![]);
         assert!(!db
-            .claim_watcher_reply_for_snapshot(&snapshot, "owner")
+            .claim_watcher_reply_for_snapshot(&snapshot, "o", &grant)
             .unwrap());
         assert_eq!(
             db.one("select * from watcher_outbox", vec![]).unwrap()["state"],
@@ -8649,18 +8710,64 @@ mod watcher_outbox_tests {
         );
         db.run("update watcher_outbox set body='reply',updated=2", vec![]);
         assert!(db
-            .claim_watcher_reply_for_snapshot(&snapshot, "owner")
+            .claim_watcher_reply_for_snapshot(&snapshot, "o", &grant)
             .unwrap());
         assert_eq!(db.watcher_outbox_counts().unwrap()["uncertain"], 1);
-        assert!(!db.claim_watcher_reply("a", "owner").unwrap());
+        assert!(!db.claim_watcher_reply("a", "o").unwrap());
         assert!(db.finish_watcher_reply("a", "sent").unwrap());
-        assert!(!db.claim_watcher_reply("a", "owner").unwrap());
+        assert!(!db.claim_watcher_reply("a", "o").unwrap());
+    }
+
+    #[test]
+    fn reply_identity_is_atomic_and_legacy_delivery_cannot_acquire_a_new_origin() {
+        let db = Db::mem();
+        let insert="insert into watcher_outbox(id,repo,num,author,body,state,created,updated,source_head) values(?,'o/r',1,'o','reply',?,1,1,'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa')";
+        crate::test_support::approve_fixture(&db);
+        {
+            let c = db.0.lock().unwrap();
+            for fault in [
+                "create trigger broken before insert on repository_replies begin select raise(ignore); end",
+                "create trigger broken after insert on repository_replies begin update repository_replies set repository_id=777; end"
+            ] {
+                c.execute_batch(fault).unwrap();
+                assert!(c.execute(insert,["fixture","pending"]).is_err());
+                assert_eq!(c.query_row("select count(*) from watcher_outbox",[],|row|row.get::<_,i64>(0)).unwrap(),0);
+                c.execute_batch("drop trigger broken").unwrap();
+            }
+            c.execute(
+                "insert into prs(repo,num,st,upd,d) values('o/r',1,'open','t',?)",
+                [json!({"watcher_head":"a".repeat(40)}).to_string()],
+            )
+            .unwrap();
+            c.execute(insert, ["prior", "pending"]).unwrap();
+            c.execute(insert, ["possible", "uncertain"]).unwrap();
+            c.pragma_update(None, "user_version", 18).unwrap();
+        }
+        crate::db::init(&mut db.0.lock().unwrap()).unwrap();
+        assert_eq!(db.watcher_outbox_counts().unwrap()["cancelled"], 1);
+        assert_eq!(db.watcher_outbox_counts().unwrap()["uncertain"], 1);
+        assert_eq!(db.n("select count(*) from repository_replies", vec![]), 0);
+        assert!(!db.claim_watcher_reply("prior", "o").unwrap());
+        let row = db
+            .one("select * from watcher_outbox where id='possible'", vec![])
+            .unwrap();
+        assert!(
+            crate::repository::ReplyOrigin::load(&db.0.lock().unwrap(), &row)
+                .unwrap()
+                .is_none()
+        );
+        db.0.lock()
+            .unwrap()
+            .execute(insert, ["new", "pending"])
+            .unwrap();
+        assert!(db.claim_watcher_reply("new", "o").unwrap());
     }
 
     #[test]
     fn ignored_reply_finish_is_an_error_and_never_requeues_uncertain_delivery() {
         for (source, target) in [("uncertain", "sent"), ("pending", "cancelled")] {
             let db = Db::mem();
+            crate::test_support::approve_fixture(&db);
             {
                 let c = db.0.lock().unwrap();
                 c.execute(
@@ -8690,14 +8797,20 @@ mod watcher_outbox_tests {
     fn reply_finish_rejects_stale_or_silently_mutated_payload() {
         for (source, target) in [("uncertain", "sent"), ("pending", "cancelled")] {
             let db = Db::mem();
+            crate::test_support::approve_fixture(&db);
             db.0.lock().unwrap().execute(
                 "insert into watcher_outbox(id,repo,num,author,body,state,created,updated) values('a','o/r',1,'owner','reply',?,1,1)",
                 [source],
             ).unwrap();
             let snapshot = db.one("select * from watcher_outbox", vec![]).unwrap();
+            let origin = if target == "sent" {
+                crate::repository::ReplyOrigin::load(&db.0.lock().unwrap(), &snapshot).unwrap()
+            } else {
+                None
+            };
             db.run("update watcher_outbox set body='replacement'", vec![]);
             assert!(!db
-                .finish_watcher_reply_for_snapshot(&snapshot, target)
+                .finish_watcher_reply_for_snapshot(&snapshot, target, origin.as_ref())
                 .unwrap());
             let row = db.one("select * from watcher_outbox", vec![]).unwrap();
             assert_eq!(row["state"], source);
@@ -8712,7 +8825,7 @@ mod watcher_outbox_tests {
                 )
                 .unwrap();
             assert!(db
-                .finish_watcher_reply_for_snapshot(&snapshot, target)
+                .finish_watcher_reply_for_snapshot(&snapshot, target, origin.as_ref())
                 .is_err());
             let row = db.one("select * from watcher_outbox", vec![]).unwrap();
             assert_eq!(row["state"], source);
@@ -8720,10 +8833,10 @@ mod watcher_outbox_tests {
             assert_eq!(row["updated"], 2);
             db.run("drop trigger mutate_finish", vec![]);
             assert!(db
-                .finish_watcher_reply_for_snapshot(&snapshot, target)
+                .finish_watcher_reply_for_snapshot(&snapshot, target, origin.as_ref())
                 .unwrap());
             assert!(!db
-                .finish_watcher_reply_for_snapshot(&snapshot, target)
+                .finish_watcher_reply_for_snapshot(&snapshot, target, origin.as_ref())
                 .unwrap());
             assert_eq!(db.watcher_outbox_counts().unwrap()[target], 1);
         }
@@ -8786,6 +8899,7 @@ mod watcher_outbox_tests {
             "insert into rp(on_,full) values(1,'o/r'),(1,'other/r')",
             vec![],
         );
+        crate::test_support::bind_scheduler_fixtures(&db);
         db.run("insert into watcher_outbox(id,repo,num,author,body,state,created,updated) values('a','o/r',1,'owner','reply','pending',1,1),('b','o/r',1,'owner','reply','uncertain',1,1),('c','other/r',1,'owner','reply','pending',1,1)",vec![]);
         db.run("update rp set on_=0 where full='o/r'", vec![]);
         assert!(!db.claim_watcher_reply("a", "owner").unwrap());
@@ -8802,25 +8916,25 @@ mod watcher_outbox_tests {
     #[test]
     fn terminal_or_deleted_pr_cancels_only_pending_replies() {
         let db = Db::mem();
-        db.run("insert into rp(on_,full) values(1,'o/r')", vec![]);
+        crate::test_support::approve_fixture(&db);
         db.run("insert into prs(repo,num,st,upd,d) values('o/r',1,'open','t','{}'),('o/r',2,'open','t','{}'),('o/r',3,'open','t','{}')",vec![]);
         db.run(
             "update prs set d=json_object('watcher_head',?)",
             crate::pa!["a".repeat(40)],
         );
-        db.run("insert into watcher_outbox(id,repo,num,author,body,state,created,updated) values('a','o/r',1,'owner','reply','pending',1,1),('b','o/r',1,'owner','reply','uncertain',1,1),('c','o/r',2,'owner','reply','pending',1,1),('d','o/r',3,'owner','reply','pending',1,1),('e','o/r',99,'owner','reply','pending',1,1)",vec![]);
+        db.run("insert into watcher_outbox(id,repo,num,author,body,state,created,updated) values('a','o/r',1,'o','reply','pending',1,1),('b','o/r',1,'o','reply','uncertain',1,1),('c','o/r',2,'o','reply','pending',1,1),('d','o/r',3,'o','reply','pending',1,1),('e','o/r',99,'o','reply','pending',1,1)",vec![]);
         db.run(
             "update watcher_outbox set source_head=?",
             crate::pa!["a".repeat(40)],
         );
         db.run("update prs set st='merged' where num=1", vec![]);
-        assert!(!db.claim_watcher_reply("a", "owner").unwrap());
+        assert!(!db.claim_watcher_reply("a", "o").unwrap());
         db.run("update prs set st='open' where num=1", vec![]);
-        assert!(!db.claim_watcher_reply("a", "owner").unwrap());
+        assert!(!db.claim_watcher_reply("a", "o").unwrap());
         db.run("delete from prs where num=2", vec![]);
-        assert!(!db.claim_watcher_reply("c", "owner").unwrap());
-        assert!(!db.claim_watcher_reply("e", "owner").unwrap());
-        assert!(db.claim_watcher_reply("d", "owner").unwrap());
+        assert!(!db.claim_watcher_reply("c", "o").unwrap());
+        assert!(!db.claim_watcher_reply("e", "o").unwrap());
+        assert!(db.claim_watcher_reply("d", "o").unwrap());
         assert_eq!(db.watcher_outbox_counts().unwrap()["cancelled"], 2);
         assert_eq!(db.watcher_outbox_counts().unwrap()["uncertain"], 2);
         assert!(db.finish_watcher_reply("b", "sent").unwrap());
@@ -8831,12 +8945,12 @@ mod watcher_outbox_tests {
         let db = Db::mem();
         let head = "a".repeat(40);
         let next = "b".repeat(40);
-        db.run("insert into rp(on_,full) values(1,'o/r')", vec![]);
+        crate::test_support::approve_fixture(&db);
         db.run(
             "insert into prs(repo,num,st,upd,d) values('o/r',1,'open','t',?)",
             crate::pa![json!({"watcher_head":head}).to_string()],
         );
-        let reply = json!({"author":"owner","body":"Thanks"});
+        let reply = json!({"author":"o","body":"Thanks"});
         db.ack_pr_comments_with_reply("o/r", 1, "t", &head, &["r1".into()], &reply)
             .unwrap();
         let row = db.one("select * from watcher_outbox", vec![]).unwrap();
@@ -8852,7 +8966,7 @@ mod watcher_outbox_tests {
             "update prs set d=?",
             crate::pa![json!({"watcher_head":head}).to_string()],
         );
-        assert!(!db.claim_watcher_reply(id, "owner").unwrap());
+        assert!(!db.claim_watcher_reply(id, "o").unwrap());
     }
 
     #[test]
@@ -8925,7 +9039,7 @@ mod watcher_outbox_tests {
     #[test]
     fn owner_inventory_prioritizes_unresolved_and_cancel_cannot_race_claim() {
         let db = Db::mem();
-        db.run("insert into rp(on_,full) values(1,'o/r')", vec![]);
+        crate::test_support::approve_fixture(&db);
         db.run(
             "insert into prs(repo,num,st,upd,d) values('o/r',1,'open','t','{}')",
             vec![],
@@ -8935,7 +9049,7 @@ mod watcher_outbox_tests {
             crate::pa!["a".repeat(40)],
         );
         for (id, state, at) in [("a", "sent", 3), ("b", "pending", 1), ("c", "uncertain", 2)] {
-            db.run("insert into watcher_outbox(id,repo,num,author,body,state,created,updated) values(?,'o/r',1,'owner','reply',?,?,?)",crate::pa![id.to_string(),state.to_string(),at,at]);
+            db.run("insert into watcher_outbox(id,repo,num,author,body,state,created,updated) values(?,'o/r',1,'o','reply',?,?,?)",crate::pa![id.to_string(),state.to_string(),at,at]);
         }
         db.run(
             "update watcher_outbox set source_head=?",
@@ -8949,7 +9063,7 @@ mod watcher_outbox_tests {
             vec!["c", "b", "a"]
         );
         assert!(db.watcher_outbox_page(-1).is_err());
-        assert!(db.claim_watcher_reply("b", "owner").unwrap());
+        assert!(db.claim_watcher_reply("b", "o").unwrap());
         assert!(!db.finish_watcher_reply("b", "cancelled").unwrap());
         assert_eq!(db.watcher_outbox_counts().unwrap()["uncertain"], 2);
     }

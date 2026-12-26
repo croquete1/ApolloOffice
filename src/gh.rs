@@ -1,5 +1,6 @@
 use crate::app::App;
 use crate::db::{now, CiMarkerRow};
+use crate::repository::Grant;
 use crate::sh::{apip, ghj};
 use serde_json::{json, Value};
 use std::sync::atomic::Ordering;
@@ -543,8 +544,11 @@ fn compare_inventory<T: PartialEq>(before: T, after: T, drift: &str) -> Result<T
 /// Return every issue changed since a validated cursor. Stable creation-order
 /// pagination avoids page shifts as issues are updated; two equal observations
 /// are still required before the caller may advance its local cursor.
-pub async fn issue_deltas_since(repo: &str, since: &str) -> Result<Vec<Value>, String> {
-    issue_deltas_since_with(repo, since, |endpoint| async move { apip(&endpoint).await }).await
+pub async fn issue_deltas_since(grant: &Grant, since: &str) -> Result<Vec<Value>, String> {
+    issue_deltas_since_with(&grant.full, since, |endpoint| async move {
+        grant.issue_inventory(apip(&endpoint).await?, true)
+    })
+    .await
 }
 
 async fn issue_deltas_since_with<F, Fut>(
@@ -642,12 +646,13 @@ fn normalize_issue_deltas(rows: Vec<Value>) -> Result<Vec<Value>, String> {
 
 /// Fetch the complete open issue listing, excluding pull requests returned by REST.
 /// A second inventory detects changes that could otherwise remove a live issue.
-pub async fn open_issues(repo: &str) -> Result<Vec<Value>, String> {
+pub async fn open_issues(grant: &Grant) -> Result<Vec<Value>, String> {
+    let repo = &grant.full;
     let endpoint =
         format!("repos/{repo}/issues?state=open&sort=created&direction=asc&per_page=100");
     stable_inventory_with(
         endpoint,
-        |endpoint| async move { apip(&endpoint).await },
+        |endpoint| async move { grant.issue_inventory(apip(&endpoint).await?, false) },
         normalize_open_issues,
         "Open issue inventory changed during scan; retry before reconciliation",
     )
@@ -664,11 +669,14 @@ fn reconcile_open_issues(before: Vec<Value>, after: Vec<Value>) -> Result<Vec<Va
 }
 
 /// Complete timestamp inventory for the Watcher's polling optimization.
-pub async fn open_pr_updates(repo: &str) -> Result<std::collections::HashMap<i64, String>, String> {
+pub async fn open_pr_updates(
+    grant: &Grant,
+) -> Result<std::collections::HashMap<i64, String>, String> {
+    let repo = &grant.full;
     let endpoint = format!("repos/{repo}/pulls?state=open&sort=created&direction=asc&per_page=100");
     stable_inventory_with(
         endpoint,
-        |endpoint| async move { apip(&endpoint).await },
+        |endpoint| async move { grant.pull_inventory(apip(&endpoint).await?) },
         normalize_open_pr_updates,
         "Open PR timestamp inventory changed during scan",
     )
@@ -710,8 +718,11 @@ fn reconcile_open_pr_updates(
 }
 
 /// Complete lightweight inventory for Hunter. Do not use capped CLI lists.
-pub async fn open_pr_summaries(repo: &str) -> Result<Vec<Value>, String> {
-    open_pr_summaries_with(repo, |endpoint| async move { apip(&endpoint).await }).await
+pub async fn open_pr_summaries(grant: &Grant) -> Result<Vec<Value>, String> {
+    open_pr_summaries_with(&grant.full, |endpoint| async move {
+        grant.pull_inventory(apip(&endpoint).await?)
+    })
+    .await
 }
 
 pub(crate) async fn open_pr_summaries_with<F, Fut>(
@@ -1536,13 +1547,21 @@ fn timeline_refs(rows: Vec<Value>) -> Result<Vec<Rf>, String> {
     Ok(out)
 }
 
-pub async fn refs(r: &str, n: i64) -> Result<Vec<Rf>, String> {
-    refs_with(
-        r,
-        n,
-        |endpoint| async move { observed_api(&endpoint).await },
-    )
-    .await
+async fn related_rows(grant: &Grant, endpoint: String) -> Result<Vec<Value>, String> {
+    let rows = observed_api(&endpoint).await?;
+    if endpoint.starts_with(&format!("repos/{}/pulls?", grant.full)) {
+        grant.pull_inventory(rows)
+    } else if endpoint.starts_with(&format!("repos/{}/issues/", grant.full))
+        && endpoint.ends_with("/timeline?per_page=100")
+    {
+        grant.timeline(rows)
+    } else {
+        Err("Unexpected related PR inventory request".into())
+    }
+}
+
+pub async fn refs(grant: &Grant, n: i64) -> Result<Vec<Rf>, String> {
+    refs_with(&grant.full, n, |endpoint| related_rows(grant, endpoint)).await
 }
 
 async fn refs_with<F, Fut>(repo: &str, number: i64, mut read: F) -> Result<Vec<Rf>, String>
@@ -1672,9 +1691,9 @@ where
     Ok(result)
 }
 
-pub(crate) async fn refs_batch(repo: &str, numbers: &[i64]) -> Result<IssueRefs, String> {
-    refs_batch_with(repo, numbers, |endpoint| async move {
-        observed_api(&endpoint).await
+pub(crate) async fn refs_batch(grant: &Grant, numbers: &[i64]) -> Result<IssueRefs, String> {
+    refs_batch_with(&grant.full, numbers, |endpoint| {
+        related_rows(grant, endpoint)
     })
     .await
 }
@@ -2192,10 +2211,14 @@ fn cached_overlap_paths(entry: &Value, identity: &Value, at: i64) -> Option<Vec<
     Some(paths.clone())
 }
 
-async fn fetch_overlap_paths(r: &str, p: &Value) -> Result<Vec<Value>, String> {
+async fn fetch_overlap_paths(a: &App, grant: &Grant, p: &Value) -> Result<Vec<Value>, String> {
+    let r = &grant.full;
     let number = p["number"].as_i64().ok_or("Invalid PR number")?;
     let endpoint = format!("repos/{r}/pulls/{number}");
     let detail = observed_detail(&endpoint).await?;
+    if !grant.pull_request(&detail, number) || !grant.current(&a.db, None) {
+        return Err("PR origin or approval changed before overlap scan".into());
+    }
     let count = detail["changed_files"]
         .as_u64()
         .ok_or("Missing PR file count")?;
@@ -2217,7 +2240,8 @@ async fn fetch_overlap_paths(r: &str, p: &Value) -> Result<Vec<Value>, String> {
     let rows = observed_api(&format!("{endpoint}/files?per_page=100")).await?;
     let paths = overlap_paths(rows, count)?;
     let after = observed_detail(&endpoint).await?;
-    if after["number"] != number
+    if !grant.pull_request(&after, number)
+        || !grant.current(&a.db, None)
         || after["state"] != "open"
         || after["head"]["sha"] != head
         || after["base"]["sha"] != detail["base"]["sha"]
@@ -2409,12 +2433,19 @@ fn indexed_overlap_paths_preserve_suffix_and_boundary_semantics() {
 }
 
 pub async fn twins(a: &App, r: &str, w: &str) -> Result<(Vec<Value>, Vec<Value>), String> {
+    let grant = &Grant::read(&a.db, r, None)?;
     twins_with(
         a,
         r,
         w,
-        |endpoint| async move { observed_api(&endpoint).await },
-        |identity| async move { fetch_overlap_paths(r, &identity).await },
+        |endpoint| async move {
+            let rows = observed_api(&endpoint).await?;
+            if !grant.current(&a.db, None) {
+                return Err("Approval changed during overlap inventory".into());
+            }
+            grant.pull_inventory(rows)
+        },
+        |identity| async move { fetch_overlap_paths(a, grant, &identity).await },
     )
     .await
 }

@@ -4,7 +4,7 @@ use crate::db::{now, Job};
 use crate::net::need;
 use crate::pa;
 use crate::pipe::{fix_queue_capacity, fix_queue_room, rp, FixQueueScope};
-use crate::repository::Grant;
+use crate::repository::{Grant, ReplyOrigin};
 use crate::sh::{apip_unique, gh_input, ghj};
 use regex::Regex;
 use serde_json::{json, Value};
@@ -731,7 +731,7 @@ struct LiveScoutIo<'a>(&'a crate::db::Db);
 impl ScoutIo for LiveScoutIo<'_> {
     async fn issues(&self, repo: &str) -> Result<Vec<Value>, String> {
         let grant = crate::repository::Grant::authorized(self.0, repo, None).await?;
-        let mut rows = crate::gh::open_issues(repo).await?;
+        let mut rows = crate::gh::open_issues(&grant).await?;
         rows.retain(|row| grant.issue(row));
         if !grant.current(self.0, None) {
             return Err("Approval revoked during issue scan".into());
@@ -741,7 +741,7 @@ impl ScoutIo for LiveScoutIo<'_> {
 
     async fn deltas(&self, repo: &str, since: &str) -> Result<Vec<Value>, String> {
         let grant = crate::repository::Grant::authorized(self.0, repo, None).await?;
-        let rows = crate::gh::issue_deltas_since(repo, since).await?;
+        let rows = crate::gh::issue_deltas_since(&grant, since).await?;
         // A changed issue that is no longer ours must also leave the local
         // index. Rebuild the authorized inventory instead of skipping a delta.
         if !grant.current(self.0, None) || rows.iter().any(|row| !grant.issue(row)) {
@@ -751,7 +751,12 @@ impl ScoutIo for LiveScoutIo<'_> {
     }
 
     async fn refs(&self, repo: &str, numbers: &[i64]) -> Result<ScoutRefs, String> {
-        crate::gh::refs_batch(repo, numbers).await
+        let grant = Grant::authorized(self.0, repo, None).await?;
+        let results = crate::gh::refs_batch(&grant, numbers).await?;
+        if !grant.current(self.0, None) {
+            return Err("Approval changed during related PR scan".into());
+        }
+        Ok(results)
     }
 
     async fn verdict(&self, a: &Ax, request: Ask) -> R<(String, Value)> {
@@ -2542,7 +2547,7 @@ async fn vet1(a: &Ax, observed: &VetJobObservation) -> R<()> {
         observed,
         || crate::gh::login(a),
         || async { grant.thread(&a.db, &j).await.map_err(X::Defer) },
-        || crate::gh::refs(&j.repo, j.num),
+        || crate::gh::refs(&grant, j.num),
     )
     .await?
     else {
@@ -3650,7 +3655,8 @@ async fn watch_pr(
         && poll_recent()
     {
         if !lu.contains_key(&r) {
-            let m = match crate::gh::open_pr_updates(&r).await {
+            grant.verify(&a.db, None).await.map_err(X::Defer)?;
+            let m = match crate::gh::open_pr_updates(&grant).await {
                 Ok(updates) => updates,
                 Err(error) => {
                     // No partial inventory may suppress a per-PR observation.
@@ -3674,7 +3680,7 @@ async fn watch_pr(
             .map(|u| Some(u.as_str()) != p["upd"].as_str())
             .unwrap_or(true);
         // The deadline may have expired while fetching the inventory.
-        if !ch && poll_recent() {
+        if !ch && poll_recent() && grant.current(&a.db, None) {
             return Ok(());
         }
     }
@@ -3784,12 +3790,6 @@ async fn watch_pr(
     // cursor/receipts are the work source, including after process restart.
     a.steward_review_wake.notify_one();
     Ok(())
-}
-
-pub(crate) fn reply_confirmed(rows: &[Value], author: &str, body: &str) -> bool {
-    rows.iter().any(|row| {
-        row["user"]["login"].as_str() == Some(author) && row["body"].as_str() == Some(body)
-    })
 }
 
 // None means remote evidence is incomplete; defer without changing delivery state.
@@ -3954,19 +3954,13 @@ async fn deliver_watcher_outbox(a: &Ax, me: &str, cursor: &mut WatcherDeliveryCu
         }
         if state == "uncertain" {
             // Positive confirmation only: absence is not evidence that a POST failed.
-            if let Ok(comments) = apip_unique(&format!(
-                "repos/{repo}/issues/{number}/comments?per_page=100"
-            ))
-            .await
-            {
-                if reply_confirmed(&comments, author, body)
-                    && watcher_outbox_step(
-                        a,
-                        &tag,
-                        "reconciliation",
-                        a.db.finish_watcher_reply_for_snapshot(&row, "sent"),
-                    )
-                {
+            if let Ok(Some(origin)) = ReplyOrigin::reconcile(&a.db, &row).await {
+                if watcher_outbox_step(
+                    a,
+                    &tag,
+                    "reconciliation",
+                    a.db.finish_watcher_reply_for_snapshot(&row, "sent", Some(&origin)),
+                ) {
                     a.say(
                         "watcher",
                         &format!("{tag}: previously uncertain reply confirmed"),
@@ -3989,7 +3983,7 @@ async fn deliver_watcher_outbox(a: &Ax, me: &str, cursor: &mut WatcherDeliveryCu
                 a,
                 &tag,
                 "expiration",
-                a.db.finish_watcher_reply_for_snapshot(&row, "cancelled"),
+                a.db.finish_watcher_reply_for_snapshot(&row, "cancelled", None),
             ) {
                 a.say(
                     "watcher",
@@ -4029,7 +4023,7 @@ async fn deliver_watcher_outbox(a: &Ax, me: &str, cursor: &mut WatcherDeliveryCu
                     a,
                     &tag,
                     "cancellation",
-                    a.db.finish_watcher_reply_for_snapshot(&row, "cancelled"),
+                    a.db.finish_watcher_reply_for_snapshot(&row, "cancelled", None),
                 ) {
                     a.say(
                         "watcher",
@@ -4055,7 +4049,7 @@ async fn deliver_watcher_outbox(a: &Ax, me: &str, cursor: &mut WatcherDeliveryCu
             a,
             &tag,
             "claim",
-            a.db.claim_watcher_reply_for_snapshot(&row, me),
+            a.db.claim_watcher_reply_for_snapshot(&row, me, &grant),
         ) {
             continue;
         }
@@ -4079,7 +4073,11 @@ async fn deliver_watcher_outbox(a: &Ax, me: &str, cursor: &mut WatcherDeliveryCu
                     a,
                     &tag,
                     "completion",
-                    a.db.finish_watcher_reply_for_snapshot(&row, "sent"),
+                    a.db.finish_watcher_reply_for_snapshot(
+                        &row,
+                        "sent",
+                        Some(&ReplyOrigin::from(&grant)),
+                    ),
                 ) {
                     a.db.ks(&format!("wr:{tag}"), &json!(now()));
                     a.say("watcher", &format!("{tag}: queued reply delivered"), None);
@@ -6169,23 +6167,48 @@ mod t {
 
     #[test]
     fn uncertain_reply_requires_exact_body_and_author_confirmation() {
+        let db = crate::db::Db::mem();
+        crate::test_support::approve_fixture(&db);
+        let grant = Grant::read(&db, "o/r", None).unwrap();
         let body = "reply\n\n<!-- apollo-office-reply:abc -->";
-        assert!(reply_confirmed(
-            &[json!({"user":{"login":"owner"},"body":body})],
-            "owner",
-            body
-        ));
-        assert!(!reply_confirmed(
-            &[json!({"user":{"login":"other"},"body":body})],
-            "owner",
-            body
-        ));
-        assert!(!reply_confirmed(
-            &[json!({"user":{"login":"owner"},"body":"different"})],
-            "owner",
-            body
-        ));
-        assert!(!reply_confirmed(&[], "owner", body));
+        let pending = json!({"repo":"o/r","num":42,"author":"o","body":body,"state":"uncertain"});
+        let remote = crate::gh::OwnedRepository {
+            full: "o/r".into(),
+            owner_id: 1,
+            repository_id: 2,
+            default_branch: "main".into(),
+        };
+        let origin = ReplyOrigin::from(&grant);
+        let valid = json!({"id":33,"user":{"login":"o","id":1},"body":body,
+            "issue_url":"https://api.github.com/repos/o/r/issues/42"});
+        let check = |rows: &[Value]| origin.confirmed(&remote, &pending, rows);
+        assert!(check(std::slice::from_ref(&valid)));
+        assert!(!check(&[]));
+        for (path, bad) in [
+            ("/user/login", json!("other")),
+            ("/user/id", json!(31)),
+            ("/body", json!("different")),
+            (
+                "/issue_url",
+                json!("https://api.github.com/repos/o/r/issues/43"),
+            ),
+            ("/id", json!(0)),
+        ] {
+            let mut row = valid.clone();
+            *row.pointer_mut(path).unwrap() = bad;
+            assert!(!check(&[row]), "{path}");
+        }
+        let mut duplicate = valid.clone();
+        duplicate["id"] = json!(34);
+        assert!(!check(&[valid.clone(), duplicate]));
+        for (owner_id, repository_id) in [(1, 4), (3, 2)] {
+            let changed = crate::gh::OwnedRepository {
+                owner_id,
+                repository_id,
+                ..remote.clone()
+            };
+            assert!(!origin.confirmed(&changed, &pending, std::slice::from_ref(&valid)));
+        }
     }
 
     #[test]

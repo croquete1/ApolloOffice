@@ -123,7 +123,7 @@ def fake_gh():
             rows = []
             if scout_phase == "probe-changed":
                 changed = {"number": 1, "state": "open", "title": "Issue 1 delta", "body": None,
-                           "html_url": "https://github.com/o/r/issues/1", "user": {"login": "o", "id": 1},
+                           "repository_url": "https://api.github.com/repos/o/r", "html_url": "https://github.com/o/r/issues/1", "user": {"login": "o", "id": 1},
                            "updated_at": "2026-02-01T00:00:00Z", "created_at": "2026-01-01T00:00:00Z",
                            "labels": [], "assignees": []}
                 closed = {"number": 2, **{key: value for key, value in changed.items() if key != "number"},
@@ -135,7 +135,7 @@ def fake_gh():
                         {"number": 502, "state": "closed", "pull_request": {"url": "fixture"}}]
             elif scout_phase == "delta-page-failure" and previous == 0:
                 partial = {"number": 1, "state": "open", "title": "Partial delta must not apply", "body": None,
-                           "html_url": "https://github.com/o/r/issues/1", "user": {"login": "o", "id": 1},
+                           "repository_url": "https://api.github.com/repos/o/r", "html_url": "https://github.com/o/r/issues/1", "user": {"login": "o", "id": 1},
                            "updated_at": "2026-02-01T00:00:00Z", "created_at": "2026-01-01T00:00:00Z",
                            "labels": [], "assignees": []}
                 print(json.dumps([partial]))
@@ -144,7 +144,7 @@ def fake_gh():
             elif scout_phase == "delta-drift":
                 title = "First delta pass" if previous == 0 else "Different delta pass"
                 rows = [{"number": 1, "state": "open", "title": title, "body": None,
-                         "html_url": "https://github.com/o/r/issues/1", "user": {"login": "o", "id": 1},
+                         "repository_url": "https://api.github.com/repos/o/r", "html_url": "https://github.com/o/r/issues/1", "user": {"login": "o", "id": 1},
                          "updated_at": "2026-02-01T00:00:00Z", "created_at": "2026-01-01T00:00:00Z",
                          "labels": [], "assignees": []}]
             print(json.dumps(rows))
@@ -154,7 +154,7 @@ def fake_gh():
             previous = len(list(root.glob(f"scout-{scout_phase}-scan-*")))
             (root / f"scout-{scout_phase}-scan-{uuid.uuid4().hex}").touch()
             rows = [{"number": n, "state": "open", "title": f"Issue {n}", "body": None,
-                     "html_url": f"https://github.com/o/r/issues/{n}", "user": {"login": "o", "id": 1},
+                     "repository_url": "https://api.github.com/repos/o/r", "html_url": f"https://github.com/o/r/issues/{n}", "user": {"login": "o", "id": 1},
                      "updated_at": "2026-01-01T00:00:00Z", "created_at": "2026-01-01T00:00:00Z",
                      "labels": [], "assignees": []} for n in range(1, 502)]
             # REST issues includes PRs; the PR must not be published as an issue.
@@ -198,7 +198,8 @@ def fake_gh():
             previous = len(list(root.glob(f"pagination-{phase}-scan-*")))
             (root / f"pagination-{phase}-scan-{uuid.uuid4().hex}").touch()
             old = fixture["pr"]["updatedAt"]
-            rows = [{"number": n, "state": "open", "updated_at": old} for n in range(1, 1002)]
+            rows = [{"number": n, "state": "open", "updated_at": old, "user": owner,
+                     "base": {"repo": repo}, "head": {"repo": repo}} for n in range(1, 1002)]
             if phase == "drift" and previous % 2 == 1:
                 rows[-1]["updated_at"] = "2020-01-02T00:00:00Z"
             if phase == "duplicate" and previous % 2 == 1:
@@ -510,6 +511,23 @@ def scenario(source_binary, accepted, cursor_restart=False):
         with closing(db_connection(root)) as db, db:
             assert db.execute("update watcher_outbox set updated=0 where id='fixture' and state='uncertain'").rowcount == 1
         if accepted and not cursor_restart:
+            # A matching login and payload do not identify an account or a
+            # thread. Reconcile through the release daemon, never issue a POST.
+            genuine = json.loads((root / "remote.json").read_text())
+            for label, change in (
+                    ("wrong-account", {"user": {"login": "o", "id": 41}}),
+                    ("wrong-target", {"issue_url": "https://api.github.com/repos/o/r/issues/2"})):
+                (root / "remote.json").write_text(json.dumps([{**genuine[0], **change}]))
+                with running(binary, root, {**env, "WATCHER_DELIVERY_PHASE": label}) as process:
+                    wait_for(root, process, lambda row: row[0] != "uncertain" or (
+                        row[1] > 0 and any(root.glob(f"reconcile-read-{label}-*"))
+                    ), label)
+                assert read_state(root)[0] == "uncertain", label
+                assert len(list(root.glob("post-*"))) == 1, label
+                with closing(db_connection(root)) as db, db:
+                    assert db.execute("update watcher_outbox set updated=0 where id='fixture' "
+                                      "and state='uncertain'").rowcount == 1
+            (root / "remote.json").write_text(json.dumps(genuine))
             # The remote comment already exists. Reject a silent mutation
             # during reconciliation, without permitting a second POST.
             with closing(db_connection(root)) as db, db:

@@ -2,7 +2,9 @@
 //! A ação é opt-in por repositório e revalida o estado no GitHub imediatamente antes de fechar.
 use crate::app::Ax;
 use crate::pa;
-use crate::sh::{gh, ghj};
+use crate::sh::{gh_input, ghj};
+mod receipt;
+pub(crate) use receipt::reconcile;
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
 
@@ -24,7 +26,10 @@ fn valid_merged_replacement(
 ) -> bool {
     pr["number"].as_i64() == Some(number)
         && pr["state"] == "closed"
-        && pr["merged_at"].is_string()
+        && pr["merged"] == true
+        && pr["merged_at"]
+            .as_str()
+            .is_some_and(|at| crate::clock::remote_time(at).is_ok())
         && pr["user"]["login"]
             .as_str()
             .is_some_and(|user| user.eq_ignore_ascii_case(login))
@@ -43,7 +48,8 @@ fn valid_open_target(
 ) -> bool {
     pr["number"].as_i64() == Some(number)
         && pr["state"] == "open"
-        && pr["merged_at"].is_null()
+        && pr.get("merged_at").is_some_and(Value::is_null)
+        && pr["merged"] == false
         && pr["user"]["login"]
             .as_str()
             .is_some_and(|user| user.eq_ignore_ascii_case(login))
@@ -55,30 +61,42 @@ fn valid_open_target(
         && issue_refs(pr).eq(issues)
 }
 
-const CLOSED_BY_QUERY: &str = "query=query($o:String!,$n:String!,$i:Int!){repository(owner:$o,name:$n){nameWithOwner issue(number:$i){number timelineItems(last:20,itemTypes:[CLOSED_EVENT]){nodes{... on ClosedEvent{closer{__typename ... on PullRequest{number merged repository{nameWithOwner}}}}}}}}}";
+const CLOSED_BY_QUERY: &str = "query=query($o:String!,$n:String!,$i:Int!){repository(owner:$o,name:$n){id nameWithOwner issue(number:$i){id number closed timelineItems(last:1,itemTypes:[CLOSED_EVENT]){pageInfo{hasNextPage} nodes{... on ClosedEvent{closer{__typename ... on PullRequest{id number merged repository{id nameWithOwner}}}}}}}}}";
 
-/// True only when the queried repository and issue are exactly the expected
-/// ones and the latest close event was performed by the given merged pull
-/// request of that same repository (PR numbers are not globally unique).
-fn closed_by_pr(response: &Value, repo: &str, issue: &str, number: i64) -> bool {
+/// Match the last event to the REST objects, including their global IDs.
+/// A copied name or a number shared by two repositories is not proof.
+fn closed_by_pr(response: &Value, repo: &str, issue: &Value, pr: &Value) -> bool {
     let repository = &response["data"]["repository"];
-    let same_repo = |name: &Value| name.as_str().is_some_and(|n| n.eq_ignore_ascii_case(repo));
-    same_repo(&repository["nameWithOwner"])
-        && repository["issue"]["number"]
-            .as_i64()
-            .map(|n| n.to_string())
-            .as_deref()
-            == Some(issue)
-        && repository["issue"]["timelineItems"]["nodes"]
-            .as_array()
-            .and_then(|nodes| nodes.last())
-            .is_some_and(|event| {
-                let closer = &event["closer"];
-                closer["__typename"] == "PullRequest"
-                    && closer["number"].as_i64() == Some(number)
-                    && closer["merged"] == true
-                    && same_repo(&closer["repository"]["nameWithOwner"])
-            })
+    let remote_issue = &repository["issue"];
+    let timeline = &remote_issue["timelineItems"];
+    let matches_node = |node: &Value, expected: &Value| {
+        expected["node_id"]
+            .as_str()
+            .is_some_and(|id| !id.is_empty() && node["id"] == id)
+    };
+    let same_repo = |node: &Value| {
+        matches_node(node, &pr["base"]["repo"])
+            && node["nameWithOwner"]
+                .as_str()
+                .is_some_and(|n| n.eq_ignore_ascii_case(repo))
+    };
+    response.get("errors").is_none()
+        && same_repo(repository)
+        && matches_node(remote_issue, issue)
+        && remote_issue["number"] == issue["number"]
+        && remote_issue["closed"] == true
+        && timeline["pageInfo"]["hasNextPage"] == false
+        && timeline["nodes"].as_array().is_some_and(|events| {
+            let [event] = events.as_slice() else {
+                return false;
+            };
+            let closer = &event["closer"];
+            closer["__typename"] == "PullRequest"
+                && matches_node(closer, pr)
+                && closer["number"] == pr["number"]
+                && closer["merged"] == true
+                && same_repo(&closer["repository"])
+        })
 }
 
 /// A PR that resolves several issues is not superseded because one of them
@@ -103,6 +121,41 @@ fn close_enabled(a: &Ax, repo: &str) -> Result<bool, String> {
     }
 }
 
+async fn post_comment(
+    a: &Ax,
+    grant: &crate::repository::Grant,
+    intent: &receipt::Closure,
+    at: &str,
+) -> Result<(), String> {
+    let path = format!("repos/{}/issues/{}", grant.full, intent.number);
+    let response = gh_input(
+        &[
+            "api",
+            "-X",
+            "POST",
+            &format!("{path}/comments"),
+            "--input",
+            "-",
+        ],
+        60,
+        Some(json!({"body":intent.comment}).to_string()),
+    )
+    .await
+    .map_err(|_| "Closure comment delivery uncertain")?;
+    let row = crate::codex_usage::unique_json(&response)
+        .map_err(|_| "Invalid closure comment receipt")?;
+    if !grant.owner(&row["user"])
+        || row["body"] != intent.comment
+        || row["issue_url"] != format!("https://api.github.com/{path}")
+        || !row["id"].as_i64().is_some_and(|id| id > 0)
+    {
+        return Err("Unconfirmed closure comment identity".into());
+    }
+    intent
+        .comment_recorded(&a.db, at)
+        .map_err(|_| "Closure comment receipt unavailable".into())
+}
+
 /// Fecha no máximo uma PR por ciclo, para poder reconciliar novamente após cada alteração.
 pub async fn run(a: &Ax, repo: &str, open: &[Value]) -> Result<(), String> {
     if a.hold("watcher") || !close_enabled(a, repo)? {
@@ -113,9 +166,15 @@ pub async fn run(a: &Ax, repo: &str, open: &[Value]) -> Result<(), String> {
     if login.is_empty() {
         return Ok(());
     }
-    let metadata = crate::gh::meta(a, repo).await?;
-    let base = metadata["main"].as_str().unwrap_or("");
-    if base.is_empty() || metadata["arch"] == true {
+    let grant = crate::repository::Grant::read(&a.db, repo, None)?;
+    let epoch = receipt::epoch(&a.db, repo).map_err(|_| "Closure authorization unavailable")?;
+    let metadata = grant.verify(&a.db, None).await?;
+    let base = metadata.default_branch.as_str();
+    if base.is_empty()
+        || !repo
+            .split_once('/')
+            .is_some_and(|(owner, _)| owner.eq_ignore_ascii_case(&login))
+    {
         return Ok(());
     }
 
@@ -142,7 +201,25 @@ pub async fn run(a: &Ax, repo: &str, open: &[Value]) -> Result<(), String> {
             continue;
         };
         let head = head.as_str();
+        let initial = grant.check_pr(number).await?;
+        if !valid_open_target(&initial, number, repo, &login, base, &issue_set)
+            || initial["head"]["sha"] != head
+            || !grant.current(&a.db, None)
+        {
+            continue;
+        }
         for issue in &issue_set {
+            let Some(issue_number) = issue
+                .parse::<i64>()
+                .ok()
+                .filter(|n| *n > 0 && n.to_string() == *issue)
+            else {
+                continue;
+            };
+            let issue_data = ghj(&["api", &format!("repos/{repo}/issues/{issue}")], 40).await?;
+            if !grant.remote_issue(&issue_data, issue_number) || issue_data["state"] != "closed" {
+                continue;
+            }
             // Targeted lookup per issue instead of a capped list of every
             // merged PR; every hit is revalidated through REST below.
             let merged = ghj(
@@ -162,7 +239,7 @@ pub async fn run(a: &Ax, repo: &str, open: &[Value]) -> Result<(), String> {
                     "--limit",
                     "100",
                     "--json",
-                    "number,title,body,url,author,baseRefName,mergedAt",
+                    "number",
                 ],
                 90,
             )
@@ -176,42 +253,43 @@ pub async fn run(a: &Ax, repo: &str, open: &[Value]) -> Result<(), String> {
                 // Ambiguous search result: skip this candidate, keep the others.
                 continue;
             }
-            let replacement = merged.iter().find(|pr| {
-                pr["number"].as_i64() != Some(number)
-                    && author(pr).eq_ignore_ascii_case(&login)
-                    && pr["baseRefName"] == base
-                    && pr["mergedAt"].is_string()
-                    && issue_refs(pr).contains(issue)
-            });
-            let Some(replacement) = replacement else {
-                continue;
-            };
-            let Some(replacement_number) = replacement["number"].as_i64().filter(|n| *n > 0) else {
-                continue;
-            };
-            let issue_data = ghj(&["api", &format!("repos/{repo}/issues/{issue}")], 40).await?;
-            if issue_data["state"] != "closed" || !issue_data["pull_request"].is_null() {
-                continue;
+            let mut selected = None;
+            let mut checked = BTreeSet::new();
+            for entry in merged {
+                let n = entry["number"]
+                    .as_i64()
+                    .filter(|n| *n > 0 && *n != number)
+                    .ok_or("Invalid replacement PR number")?;
+                if !checked.insert(n) {
+                    return Err("Duplicate replacement PR".into());
+                }
+                let candidate = grant.check_pr(n).await?;
+                if valid_merged_replacement(&candidate, n, repo, &login, base, issue)
+                    && selected.replace(n).is_some()
+                {
+                    return Err("Multiple possible replacements".into());
+                }
             }
+            let Some(replacement_number) = selected else {
+                continue;
+            };
 
             // Revalida a PR substituta e a issue: a listagem pode estar desatualizada.
-            let replacement_now = ghj(
-                &["api", &format!("repos/{repo}/pulls/{replacement_number}")],
-                40,
-            )
-            .await?;
-            if !valid_merged_replacement(
-                &replacement_now,
-                replacement_number,
-                repo,
-                &login,
-                base,
-                issue,
-            ) {
+            let replacement_now = grant.check_pr(replacement_number).await?;
+            if !grant.owner(&replacement_now["merged_by"])
+                || !valid_merged_replacement(
+                    &replacement_now,
+                    replacement_number,
+                    repo,
+                    &login,
+                    base,
+                    issue,
+                )
+            {
                 continue;
             }
             let issue_now = ghj(&["api", &format!("repos/{repo}/issues/{issue}")], 40).await?;
-            if issue_now["state"] != "closed" || !issue_now["pull_request"].is_null() {
+            if !grant.remote_issue(&issue_now, issue_number) || issue_now["state"] != "closed" {
                 continue;
             }
 
@@ -234,21 +312,61 @@ pub async fn run(a: &Ax, repo: &str, open: &[Value]) -> Result<(), String> {
                 40,
             )
             .await?;
-            if !closed_by_pr(&closers, repo, issue, replacement_number) {
+            if !closed_by_pr(&closers, repo, &issue_now, &replacement_now) {
                 continue;
             }
 
             // Última leitura do alvo e da configuração antes da alteração remota.
-            let target_now = ghj(&["api", &format!("repos/{repo}/pulls/{number}")], 40).await?;
+            if grant.verify(&a.db, None).await?.default_branch != base {
+                return Err("Default branch changed before closure".into());
+            }
+            let target_now = grant.check_pr(number).await?;
             if !valid_open_target(&target_now, number, repo, &login, base, &issue_set)
                 || target_now["head"]["sha"].as_str() != Some(head)
                 || a.hold("watcher")
                 || !close_enabled(a, repo)?
+                || !grant.current(&a.db, None)
             {
                 continue;
             }
 
-            ghj(
+            let replacement_url = format!("https://github.com/{repo}/pull/{replacement_number}");
+            let comment = if crate::pipe::rp(a, repo)["lang"] == "pt-PT" {
+                format!(
+                    "A fechar esta PR porque a issue #{issue} já foi fechada pela PR #{replacement_number}, integrada em `{base}`. PR que a substitui: {replacement_url}"
+                )
+            } else {
+                format!(
+                    "Closing this PR because issue #{issue} was closed by merged PR #{replacement_number} into `{base}`. Replacement PR: {replacement_url}"
+                )
+            };
+            let intent = receipt::Closure {
+                repo: repo.to_owned(),
+                number,
+                owner_id: grant.owner_id,
+                repository_id: grant.repository_id,
+                epoch: epoch.clone(),
+                head: head.to_owned(),
+                base: base.to_owned(),
+                issue: issue_number,
+                updated: target_now["updated_at"]
+                    .as_str()
+                    .ok_or("Missing PR snapshot")?
+                    .to_owned(),
+                replacement: replacement_number,
+                comment: format!(
+                    "{comment}\n\n<!-- apollo-office-closure:{:032x} -->",
+                    rand::random::<u128>()
+                ),
+            };
+            if a.drain.load(std::sync::atomic::Ordering::SeqCst)
+                || !intent
+                    .reserve(&a.db, &grant)
+                    .map_err(|_| "Closure reservation failed")?
+            {
+                continue;
+            }
+            let receipt = ghj(
                 &[
                     "api",
                     "-X",
@@ -260,68 +378,28 @@ pub async fn run(a: &Ax, repo: &str, open: &[Value]) -> Result<(), String> {
                 60,
             )
             .await?;
-            let closed = ghj(&["api", &format!("repos/{repo}/pulls/{number}")], 40).await?;
-            if closed["state"] != "closed" || closed["merged_at"].is_string() {
-                return Err(format!("GitHub não confirmou o fecho de {repo}#{number}"));
+            if !grant.pull_request(&receipt, number) || !intent.confirmed(&receipt) {
+                return Err("PR closure response did not confirm the requested identity".into());
             }
-
-            let replacement_url = replacement_now["html_url"]
+            let closed = grant.check_pr(number).await?;
+            let at = closed["updated_at"]
                 .as_str()
-                .or_else(|| replacement["url"].as_str())
-                .unwrap_or("");
-            let comment = if crate::pipe::rp(a, repo)["lang"] == "pt-PT" {
-                format!(
-                    "A fechar esta PR porque a issue #{issue} já foi fechada pela PR #{replacement_number}, integrada em `{base}`. PR que a substitui: {replacement_url}"
-                )
-            } else {
-                format!(
-                    "Closing this PR because issue #{issue} was closed by merged PR #{replacement_number} into `{base}`. Replacement PR: {replacement_url}"
-                )
-            };
-            let comment_error = gh(
-                &[
-                    "pr",
-                    "comment",
-                    &number.to_string(),
-                    "-R",
-                    repo,
-                    "--body",
-                    &comment,
-                ],
-                60,
-            )
-            .await
-            .err();
-            // The remote close is confirmed; a local tracking failure must be
-            // visible, but cannot undo or repeat it.
-            let tracked = a.db.0.lock().unwrap().execute(
-                "update prs set st='closed',upd=? where repo=? and num=?",
-                rusqlite::params![closed["updated_at"].as_str().unwrap_or(""), repo, number],
-            );
-            let tracked = tracked.and_then(|rows| {
-                if rows == 1 {
-                    Ok(rows)
-                } else {
-                    Err(rusqlite::Error::StatementChangedRows(rows))
-                }
-            });
-            match tracked {
-                Ok(_) => {
-                    crate::steward::record_diagnostic(
-                        a,
-                        &format!("steward:close_error:{repo}"),
-                        &Value::Null,
-                    );
-                }
-                Err(error) => {
-                    crate::steward::record_diagnostic(
-                        a,
-                        &format!("steward:close_error:{repo}"),
-                        &json!({"at":crate::db::now(),"pr":number,
-                            "error":format!("PR fechada no GitHub; registo local falhou: {error}")}),
-                    );
-                }
+                .ok_or("Missing closure timestamp")?;
+            if !intent
+                .finish(&a.db, &closed, Some(&grant))
+                .map_err(|_| "Closure receipt unavailable. Verify GitHub before retrying.")?
+            {
+                return Err("Closure observed. No new comment authorized.".into());
             }
+            if a.hold("watcher")
+                || a.drain.load(std::sync::atomic::Ordering::SeqCst)
+                || !intent
+                    .comment_authorized(&a.db, &grant, at)
+                    .unwrap_or(false)
+            {
+                return Err("Closure confirmed but comment authorization changed".into());
+            }
+            let comment_error = post_comment(a, &grant, &intent, at).await.err();
             let message = format!(
                 "Fechada {repo}#{number}: substituída pela PR #{replacement_number} integrada; issue #{issue} fechada"
             );
@@ -330,7 +408,7 @@ pub async fn run(a: &Ax, repo: &str, open: &[Value]) -> Result<(), String> {
                 "PR substituída fechada",
                 &format!(
                     "{message}\n{}",
-                    target_now["html_url"].as_str().unwrap_or("")
+                    format_args!("https://github.com/{repo}/pull/{number}")
                 ),
                 3,
             );
@@ -358,6 +436,68 @@ pub async fn run(a: &Ax, repo: &str, open: &[Value]) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn closure_writes_are_reserved_and_never_repeated_after_reopen() {
+        use crate::db::Db;
+        use crate::test_support::{
+            approve_fixture, lock_provider_command_env, EnvVarGuard, TempDirGuard,
+        };
+        use std::{fs, os::unix::fs::PermissionsExt, sync::Arc};
+
+        let _lock = lock_provider_command_env().await;
+        for (case, expected, patches, posts) in [
+            ("foreign", "", 0, 0),
+            ("lost-patch", "observed", 1, 0),
+            ("lost-post", "complete", 1, 1),
+            ("success", "complete", 1, 1),
+        ] {
+            let root =
+                std::env::temp_dir().join(format!("apollo-close-{:032x}", rand::random::<u128>()));
+            fs::create_dir(&root).unwrap();
+            let _clean = TempDirGuard::new(root.clone());
+            let path = root.join("gh");
+            fs::write(&path, include_str!("../tests/fixtures/steward-close-gh.py")).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+            let _cli = EnvVarGuard::set("APOLLO_OFFICE_GH", path.as_os_str());
+            fs::write(root.join("case"), case).unwrap();
+            let db_path = root.join("store.db");
+            let db = Db::open(&db_path).unwrap();
+            approve_fixture(&db);
+            db.run("update rp set steward_close=1", pa![]);
+            let head = "a".repeat(40);
+            db.run("insert into prs(repo,num,st,upd,d) values('o/r',8,'open','2026-02-01T00:00:00Z',?)",
+                pa![json!({"watcher_head":head}).to_string()]);
+            let open = [
+                json!({"number":8,"author":{"login":"o"},"body":"Closes #1","headRefOid":head,"baseRefName":"main"}),
+            ];
+            let app = |db| Arc::new(crate::app::App::new(db, root.clone(), 1, "x".into()));
+            let a = app(db);
+            let first = run(&a, "o/r", &open).await;
+            assert_eq!(first.is_err(), case == "lost-patch", "{case}: {first:?}");
+            drop(a);
+            let a = app(Db::open(&db_path).unwrap());
+            let grant = crate::repository::Grant::authorized(&a.db, "o/r", None)
+                .await
+                .unwrap();
+            reconcile(&a.db, &grant).await.unwrap();
+            reconcile(&a.db, &grant).await.unwrap();
+            run(&a, "o/r", &open).await.unwrap();
+            let state:String = a.db.0.lock().unwrap().query_row(
+                "select coalesce((select state from steward_closures where repo='o/r' and num=8),'')",
+                [],|r|r.get(0)).unwrap();
+            let calls = fs::read_to_string(root.join("calls")).unwrap();
+            assert!(calls.contains("graphql"), "{case}: {calls}");
+            assert_eq!(state, expected, "{case}: {calls}");
+            assert_eq!(
+                calls.matches("\"PATCH\"").count(),
+                patches,
+                "{case}: {calls}"
+            );
+            assert_eq!(calls.matches("\"POST\"").count(), posts, "{case}: {calls}");
+        }
+    }
 
     #[test]
     fn close_policy_distinguishes_disabled_from_unavailable() {
@@ -419,59 +559,82 @@ mod tests {
 
     #[test]
     fn issue_must_be_closed_by_the_replacement_pull_request() {
-        let wrap = |repo: &str, issue: i64, nodes: Value| json!({"data":{"repository":{"nameWithOwner":repo,"issue":{"number":issue,"timelineItems":{"nodes":nodes}}}}});
-        let by = |n: i64, repo: &str, merged: bool| json!({"closer":{"__typename":"PullRequest","number":n,"merged":merged,"repository":{"nameWithOwner":repo}}});
+        let issue = json!({"number":12,"node_id":"I_12"});
+        let pr = json!({"number":7,"node_id":"PR_7","base":{"repo":{"node_id":"R_1"}}});
+        let wrap = |repo: &str, issue: i64, nodes: Value| json!({"data":{"repository":{"id":"R_1","nameWithOwner":repo,"issue":{"id":"I_12","closed":true,"number":issue,"timelineItems":{"pageInfo":{"hasNextPage":false},"nodes":nodes}}}}});
+        let by = |n: i64, repo: &str, merged: bool| json!({"closer":{"__typename":"PullRequest","id":"PR_7","number":n,"merged":merged,"repository":{"id":"R_1","nameWithOwner":repo}}});
         let ok = by(7, "o/r", true);
+        let valid = wrap("o/r", 12, json!([ok.clone()]));
+        for path in [
+            "/data/repository/id",
+            "/data/repository/issue/id",
+            "/data/repository/issue/closed",
+            "/data/repository/issue/timelineItems/pageInfo/hasNextPage",
+            "/data/repository/issue/timelineItems/nodes/0/closer/id",
+            "/data/repository/issue/timelineItems/nodes/0/closer/repository/id",
+        ] {
+            let mut other = valid.clone();
+            *other.pointer_mut(path).unwrap() = json!("foreign");
+            assert!(!closed_by_pr(&other, "o/r", &issue, &pr), "{path}");
+        }
+        let mut partial = valid;
+        partial["errors"] = json!([{}]);
+        assert!(!closed_by_pr(&partial, "o/r", &issue, &pr));
         assert!(closed_by_pr(
             &wrap("o/r", 12, json!([ok.clone()])),
             "o/r",
-            "12",
-            7
+            &issue,
+            &pr
         ));
         // Same number in another repository (e.g. a fork) is not the replacement.
         assert!(!closed_by_pr(
             &wrap("o/r", 12, json!([by(7, "fork/r", true)])),
             "o/r",
-            "12",
-            7
+            &issue,
+            &pr
         ));
         assert!(!closed_by_pr(
             &wrap("o/r", 12, json!([by(7, "o/r", false)])),
             "o/r",
-            "12",
-            7
+            &issue,
+            &pr
         ));
         assert!(!closed_by_pr(
             &wrap("other/r", 12, json!([ok.clone()])),
             "o/r",
-            "12",
-            7
+            &issue,
+            &pr
         ));
         assert!(!closed_by_pr(
             &wrap("o/r", 13, json!([ok.clone()])),
             "o/r",
-            "12",
-            7
+            &issue,
+            &pr
         ));
         assert!(!closed_by_pr(
             &wrap("o/r", 12, json!([by(8, "o/r", true)])),
             "o/r",
-            "12",
-            7
+            &issue,
+            &pr
         ));
         assert!(!closed_by_pr(
             &wrap("o/r", 12, json!([ok, by(8, "o/r", true)])),
             "o/r",
-            "12",
-            7
+            &issue,
+            &pr
         ));
         assert!(!closed_by_pr(
             &wrap("o/r", 12, json!([{"closer":{"__typename":"Commit"}}])),
             "o/r",
-            "12",
-            7
+            &issue,
+            &pr
         ));
-        assert!(!closed_by_pr(&wrap("o/r", 12, json!([])), "o/r", "12", 7));
-        assert!(!closed_by_pr(&json!({}), "o/r", "12", 7));
+        assert!(!closed_by_pr(
+            &wrap("o/r", 12, json!([])),
+            "o/r",
+            &issue,
+            &pr
+        ));
+        assert!(!closed_by_pr(&json!({}), "o/r", &issue, &pr));
     }
 }

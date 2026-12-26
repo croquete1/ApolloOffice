@@ -5406,7 +5406,10 @@ async fn taken(a: &Ax, j: &Job) -> R<String> {
             let grant=crate::repository::Grant::authorized(&a.db,&j.repo,Some(j.id)).await?;
             grant.thread(&a.db,j).await
         },
-        || crate::gh::refs(&j.repo, j.num),
+        || async {
+            let grant=crate::repository::Grant::authorized(&a.db,&j.repo,Some(j.id)).await?;
+            crate::gh::refs(&grant,j.num).await
+        },
     )
     .await
 }
@@ -7528,7 +7531,11 @@ async fn hunt(a: &Ax, j: &mut Job) -> R<i64> {
     let mut ti: Vec<String> = a.db.try_all("select id, json_extract(d,'$.title') t, coalesce(json_extract(d,'$.hunt.where'),json_extract(d,'$.ext.where'),'') w from jobs where repo=? and num=0 and kind='fix' and st not in ('drop') order by id desc", pa![j.repo.clone()])
         .map_err(|_| X::Defer("Hunter: local finding inventory unavailable".into()))?
         .iter().map(|x| format!("office find #{}: {}\n  where: {}", x["id"], x["t"].as_str().unwrap_or(""), x["w"].as_str().unwrap_or(""))).collect();
-    let (prs,issues)=tokio::join!(crate::gh::open_pr_summaries(&j.repo),crate::gh::open_issues(&j.repo));
+    let grant=crate::repository::Grant::for_job(&a.db,j).await.map_err(X::Defer)?;
+    let (prs,issues)=tokio::join!(crate::gh::open_pr_summaries(&grant),crate::gh::open_issues(&grant));
+    if !grant.current(&a.db, Some(j.id)) {
+        return Err(X::Defer("Hunter: approval changed during inventory".into()));
+    }
     for x in prs.map_err(|_|X::Defer("Hunter: complete PR inventory unavailable".into()))? {
         ti.push(format!("pr #{}: {}\n  {}",x["number"],x["title"].as_str().unwrap_or(""),
             crate::sh::head(&x["body"].as_str().unwrap_or("").split_whitespace().collect::<Vec<_>>().join(" "),250)));

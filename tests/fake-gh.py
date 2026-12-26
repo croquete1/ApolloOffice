@@ -118,6 +118,7 @@ if a[0] == "api":
               "author_association": "COLLABORATOR", "issue_url": f"https://api.github.com/repos/{R}/issues/1"}])
     if p.startswith(f"repos/{R}/issues?"):
         out([{**i, "state": "open", "html_url": i["url"], "user": i.get("author"),
+              "repository_url": f"https://api.github.com/repos/{R}",
               "created_at": i.get("createdAt", i["updatedAt"]), "updated_at": i["updatedAt"]}
              for i in ld("issues.json", [])])
     if p.startswith(f"repos/{R}/pulls?state=all&"):
@@ -125,7 +126,7 @@ if a[0] == "api":
             sys.stderr.write("expected paginated related PR inventory")
             sys.exit(1)
         out([{**rest_pr(pr), "merged_at": pr.get("merged_at"),
-              "user": pr.get("user", {"login": "tester"})}
+              "user": pr.get("user", {"id": 1, "login": "o"})}
              for pr in ld("prs.json", [])])
     if p.startswith(f"repos/{R}/pulls?state=open&"):
         rows = [rest_pr(pr) for pr in ld("prs.json", []) if pr.get("state", "open") == "open"]
