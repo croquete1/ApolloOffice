@@ -4,6 +4,7 @@ use crate::db::{now, Job};
 use crate::net::need;
 use crate::pa;
 use crate::pipe::{fix_queue_capacity, fix_queue_room, rp, FixQueueScope};
+use crate::repository::{Grant, ReplyOrigin};
 use crate::sh::{apip_unique, gh_input, ghj};
 use regex::Regex;
 use serde_json::{json, Value};
@@ -725,19 +726,37 @@ trait ScoutIo: Sync {
     ) -> impl Future<Output = R<Value>> + Send;
 }
 
-struct LiveScoutIo;
+struct LiveScoutIo<'a>(&'a crate::db::Db);
 
-impl ScoutIo for LiveScoutIo {
+impl ScoutIo for LiveScoutIo<'_> {
     async fn issues(&self, repo: &str) -> Result<Vec<Value>, String> {
-        crate::gh::open_issues(repo).await
+        let grant = crate::repository::Grant::authorized(self.0, repo, None).await?;
+        let mut rows = crate::gh::open_issues(&grant).await?;
+        rows.retain(|row| grant.issue(row));
+        if !grant.current(self.0, None) {
+            return Err("Approval revoked during issue scan".into());
+        }
+        Ok(rows)
     }
 
     async fn deltas(&self, repo: &str, since: &str) -> Result<Vec<Value>, String> {
-        crate::gh::issue_deltas_since(repo, since).await
+        let grant = crate::repository::Grant::authorized(self.0, repo, None).await?;
+        let rows = crate::gh::issue_deltas_since(&grant, since).await?;
+        // A changed issue that is no longer ours must also leave the local
+        // index. Rebuild the authorized inventory instead of skipping a delta.
+        if !grant.current(self.0, None) || rows.iter().any(|row| !grant.issue(row)) {
+            return Err("Issue ownership requires full reconciliation".into());
+        }
+        Ok(rows)
     }
 
     async fn refs(&self, repo: &str, numbers: &[i64]) -> Result<ScoutRefs, String> {
-        crate::gh::refs_batch(repo, numbers).await
+        let grant = Grant::authorized(self.0, repo, None).await?;
+        let results = crate::gh::refs_batch(&grant, numbers).await?;
+        if !grant.current(self.0, None) {
+            return Err("Approval changed during related PR scan".into());
+        }
+        Ok(results)
     }
 
     async fn verdict(&self, a: &Ax, request: Ask) -> R<(String, Value)> {
@@ -753,7 +772,7 @@ async fn scout1(a: &Ax) -> R<()> {
     need(a, "scout", &["gh"]).await?;
     a.st("scout", "work", None, "");
     let me = crate::gh::login(a).await;
-    scout1_with(a, &me, &LiveScoutIo).await
+    scout1_with(a, &me, &LiveScoutIo(&a.db)).await
 }
 
 async fn scout1_with(a: &Ax, me: &str, io: &impl ScoutIo) -> R<()> {
@@ -1027,7 +1046,18 @@ async fn scout1_with(a: &Ax, me: &str, io: &impl ScoutIo) -> R<()> {
                 match related.remove(&n) {
                     Some(Ok(refs)) => {
                         if crate::gh::live(refs).is_empty() {
-                            batch.push(issue.clone());
+                            match crate::coordination::claim_issue(a, &r, n).await {
+                                Ok(true) => batch.push(issue.clone()),
+                                Ok(false) => continue,
+                                Err(_) => {
+                                    a.say(
+                                        "scout",
+                                        &format!("{r}#{n}: task ownership unavailable"),
+                                        None,
+                                    );
+                                    continue 'repository;
+                                }
+                            }
                         } else {
                             complete &=
                                 scout_skip(a, &r, scan_started, issue, SCOUT_RELATED_PR, true);
@@ -1304,23 +1334,6 @@ pub async fn scout(a: Ax) {
             _ = a.sw.notified() => {}
         }
     }
-}
-
-async fn thread(r: &str, n: i64) -> R<Value> {
-    ghj(
-        &[
-            "issue",
-            "view",
-            &n.to_string(),
-            "-R",
-            r,
-            "--json",
-            "title,body,author,state,comments,assignees,labels",
-        ],
-        60,
-    )
-    .await
-    .map_err(X::E)
 }
 
 fn vet_classification(d: &mut Value, opt: bool) {
@@ -2312,10 +2325,21 @@ fn validate_vet_context(issue: &Value) -> R<()> {
 
 async fn vet1(a: &Ax, observed: &VetJobObservation) -> R<()> {
     let id = observed.job.id;
+    let grant =
+        crate::repository::Grant::read(&a.db, &observed.job.repo, Some(id)).map_err(X::Defer)?;
     if resume_vet_ready(a, observed)? {
         return Ok(());
     }
     need(a, "vet", &["gh"]).await?;
+    // Finalizing a previously reserved local decision and quarantining a
+    // malformed intent must both work before consulting GitHub.
+    grant
+        .verify_job(&a.db, &observed.job)
+        .await
+        .map_err(X::Defer)?;
+    crate::coordination::ensure_job(a, &grant, &observed.job)
+        .await
+        .map_err(X::Defer)?;
     let j = observed.job.clone();
     let rl = rp(a, &j.repo)["rules"]
         .as_str()
@@ -2536,8 +2560,8 @@ async fn vet1(a: &Ax, observed: &VetJobObservation) -> R<()> {
         a,
         observed,
         || crate::gh::login(a),
-        || thread(&j.repo, j.num),
-        || crate::gh::refs(&j.repo, j.num),
+        || async { grant.thread(&a.db, &j).await.map_err(X::Defer) },
+        || crate::gh::refs(&grant, j.num),
     )
     .await?
     else {
@@ -2713,6 +2737,9 @@ async fn vetl(a: Ax) {
             }
             let id = x["id"].as_i64().unwrap_or(0);
             let r = x["repo"].as_str().unwrap_or("").to_string();
+            if Grant::read(&a.db, &r, Some(id)).is_err() {
+                continue;
+            }
             let capacity_reached = if let Some(reached) = fu.get(&r) {
                 *reached
             } else {
@@ -2841,8 +2868,14 @@ pub fn pending(cs: Vec<Value>, last: &str) -> Vec<Value> {
         .collect()
 }
 
-pub(crate) async fn comments(r: &str, n: i64, me: &str) -> R<Vec<Value>> {
-    let bot = Regex::new(r"(?i)\[bot\]$|^github-actions$|^dependabot").unwrap();
+pub(crate) async fn comments(db: &crate::db::Db, r: &str, n: i64, me: &str) -> R<Vec<Value>> {
+    let (grant, _) = Grant::tracked_pr(db, r, n).await.map_err(X::Defer)?;
+    if !r
+        .split_once('/')
+        .is_some_and(|(owner, _)| owner.eq_ignore_ascii_case(me))
+    {
+        return Err(X::Defer("Comment account changed".into()));
+    }
     let (u1, u2, u3) = (
         format!("repos/{r}/issues/{n}/comments?per_page=100"),
         format!("repos/{r}/pulls/{n}/reviews?per_page=100"),
@@ -2851,18 +2884,14 @@ pub(crate) async fn comments(r: &str, n: i64, me: &str) -> R<Vec<Value>> {
     let (a, b, c) = tokio::join!(apip_unique(&u1), apip_unique(&u2), apip_unique(&u3));
     let mut o = vec![];
     for x in a.map_err(X::E)? {
-        if !x["id"].as_i64().is_some_and(|id| id > 0) {
-            return Err(X::E(
-                "GitHub comment/review is missing a numeric identifier".into(),
-            ));
+        if !grant.comment(&x, n, true).map_err(X::E)? {
+            continue;
         }
         o.push(json!({"id": format!("i{}", x["id"]), "by": x["user"]["login"], "as": x["author_association"], "t": x["body"].as_str().unwrap_or(""), "k": "comment", "at": x["created_at"], "edited_at": x["updated_at"], "actor_id": x["user"]["id"]}));
     }
     for x in b.map_err(X::E)? {
-        if !x["id"].as_i64().is_some_and(|id| id > 0) {
-            return Err(X::E(
-                "GitHub comment/review is missing a numeric identifier".into(),
-            ));
+        if !grant.comment(&x, n, false).map_err(X::E)? {
+            continue;
         }
         if x["body"].as_str().map(|s| !s.is_empty()).unwrap_or(false)
             || x["state"] == "CHANGES_REQUESTED"
@@ -2871,10 +2900,8 @@ pub(crate) async fn comments(r: &str, n: i64, me: &str) -> R<Vec<Value>> {
         }
     }
     for x in c.map_err(X::E)? {
-        if !x["id"].as_i64().is_some_and(|id| id > 0) {
-            return Err(X::E(
-                "GitHub comment/review is missing a numeric identifier".into(),
-            ));
+        if !grant.comment(&x, n, false).map_err(X::E)? {
+            continue;
         }
         let dh = x["diff_hunk"]
             .as_str()
@@ -2882,14 +2909,10 @@ pub(crate) async fn comments(r: &str, n: i64, me: &str) -> R<Vec<Value>> {
             .unwrap_or_default();
         o.push(json!({"id": format!("c{}", x["id"]), "by": x["user"]["login"], "as": x["author_association"], "t": format!("[on {}:{}]\n{dh}{}", x["path"].as_str().unwrap_or(""), x["line"].as_i64().or(x["original_line"].as_i64()).map(|l| l.to_string()).unwrap_or("?".into()), x["body"].as_str().unwrap_or("")), "k": "line", "at": x["created_at"], "edited_at": x["updated_at"], "commit": x["commit_id"], "actor_id": x["user"]["id"]}));
     }
-    Ok(o.into_iter()
-        .filter(|x| {
-            x["by"]
-                .as_str()
-                .map(|b| b != me && !bot.is_match(b))
-                .unwrap_or(false)
-        })
-        .collect())
+    if !grant.current(db, None) {
+        return Err(X::Defer("Comment approval revoked".into()));
+    }
+    Ok(o)
 }
 
 #[derive(Default)]
@@ -2981,13 +3004,14 @@ pub(crate) async fn pushers(r: &str, n: i64) -> Result<Vec<String>, String> {
 }
 
 async fn recheck_merged_evidence(
+    db: &crate::db::Db,
     repo: &str,
     number: i64,
     me: &str,
     original: &Value,
     observed: &[Value],
 ) -> R<()> {
-    let current = comments(repo, number, me).await?;
+    let current = comments(db, repo, number, me).await?;
     if !same_comment_inventory(observed, &current) {
         return Err(X::E(
             "Merged PR comments changed during analysis; comments remain pending".into(),
@@ -3032,7 +3056,7 @@ async fn late(a: &Ax, r: &str, n: i64, me: &str, v: &Value) -> R<()> {
         .ok_or_else(|| X::E("missing merged PR update timestamp".into()))?;
     let mut ids = Vec::new();
     let mut nw: Vec<Value> = vec![];
-    let observed = comments(r, n, me).await?;
+    let observed = comments(&a.db, r, n, me).await?;
     for c in observed.iter().cloned() {
         let id = c["id"]
             .as_str()
@@ -3063,10 +3087,17 @@ async fn late(a: &Ax, r: &str, n: i64, me: &str, v: &Value) -> R<()> {
         );
     }
     if nw.is_empty() {
-        recheck_merged_evidence(r, n, me, v, &observed).await?;
+        recheck_merged_evidence(&a.db, r, n, me, v, &observed).await?;
         a.db.ack_merged_comments(r, n, updated, &ids, complete)
             .map_err(|e| X::E(e.to_string()))?;
         return Ok(());
+    }
+    if a.coordinator.is_some() {
+        let grant = Grant::read(&a.db, r, None).map_err(X::Defer)?;
+        crate::coordination::ensure_pull(a, &grant, n, None)
+            .await
+            .map_err(X::Defer)?;
+        recheck_merged_evidence(&a.db, r, n, me, v, &observed).await?;
     }
     let g = guard_repo(
         a,
@@ -3091,7 +3122,7 @@ async fn late(a: &Ax, r: &str, n: i64, me: &str, v: &Value) -> R<()> {
         })
         .collect();
     if ok.is_empty() {
-        recheck_merged_evidence(r, n, me, v, &observed).await?;
+        recheck_merged_evidence(&a.db, r, n, me, v, &observed).await?;
         a.db.ack_merged_comments(r, n, updated, &ids, complete)
             .map_err(|e| X::E(e.to_string()))?;
         return Ok(());
@@ -3126,7 +3157,7 @@ async fn late(a: &Ax, r: &str, n: i64, me: &str, v: &Value) -> R<()> {
         .as_bool()
         .ok_or_else(|| X::E("Watcher gave no readable follow-up verdict".into()))?;
     if !act {
-        recheck_merged_evidence(r, n, me, v, &observed).await?;
+        recheck_merged_evidence(&a.db, r, n, me, v, &observed).await?;
         a.db.ack_merged_comments(r, n, updated, &ids, complete)
             .map_err(|e| X::E(e.to_string()))?;
         return Ok(());
@@ -3139,7 +3170,7 @@ async fn late(a: &Ax, r: &str, n: i64, me: &str, v: &Value) -> R<()> {
     let ti = format!("Follow-up to #{n}: {}", v["title"].as_str().unwrap_or(""));
     let body = format!("{ch}\n\nRequested after #{n} was merged ({}). Open a new pull request from the default branch that references #{n}.\n\nMaintainer comment:\n{}", v["url"].as_str().unwrap_or(""), crate::sh::head(&ok.iter().map(|c| format!("{}: {}", c["by"].as_str().unwrap_or(""), c["t"].as_str().unwrap_or(""))).collect::<Vec<_>>().join("\n\n"), 6000));
     let request = json!({"title":ti,"body":body,"url":v["url"],"why":format!("follow-up requested by {by} after merge")});
-    recheck_merged_evidence(r, n, me, v, &observed).await?;
+    recheck_merged_evidence(&a.db, r, n, me, v, &observed).await?;
     if !a
         .db
         .queue_followup_and_ack(r, n, updated, &ids, &request, complete)
@@ -3444,6 +3475,7 @@ fn same_comment_inventory(before: &[Value], after: &[Value]) -> bool {
 }
 
 pub(crate) async fn recheck_review_evidence(
+    db: &crate::db::Db,
     repo: &str,
     number: i64,
     me: &str,
@@ -3451,7 +3483,7 @@ pub(crate) async fn recheck_review_evidence(
     observed: &[Value],
     authorized_review_ids: &[String],
 ) -> R<()> {
-    let current = comments(repo, number, me).await?;
+    let current = comments(db, repo, number, me).await?;
     if !same_comment_inventory(observed, &current) {
         return Err(X::E(
             "PR comment inventory changed during analysis; receipts remain pending".into(),
@@ -3593,11 +3625,14 @@ async fn watch_pr(
         .as_i64()
         .filter(|n| *n > 0)
         .ok_or_else(|| X::E("tracked PR without number".into()))?;
+    let grant = Grant::read(&a.db, &r, None).map_err(X::Defer)?;
     if p["st"] == "merged" {
         let wk = format!("wm:{r}#{n}");
         if watcher_poll_recent(now(), a.db.kg(&wk).as_i64(), 1_800_000) {
             return Ok(());
         }
+        grant.verify(&a.db, None).await.map_err(X::Defer)?;
+        let origin = grant.check_pr(&a.db, n).await.map_err(X::Defer)?;
         let v = ghj(
             &[
                 "pr",
@@ -3612,7 +3647,7 @@ async fn watch_pr(
         )
         .await
         .map_err(X::E)?;
-        if n <= 0 || v["number"] != n || v["state"] != "MERGED" {
+        if !grant.current(&a.db, None) || !grant.same_pr(&origin, &v) || v["state"] != "MERGED" {
             return Err(X::E("merged PR identity changed".into()));
         }
         let up = valid_pr_timestamp(&v)?;
@@ -3641,7 +3676,8 @@ async fn watch_pr(
         && poll_recent()
     {
         if !lu.contains_key(&r) {
-            let m = match crate::gh::open_pr_updates(&r).await {
+            grant.verify(&a.db, None).await.map_err(X::Defer)?;
+            let m = match crate::gh::open_pr_updates(&grant).await {
                 Ok(updates) => updates,
                 Err(error) => {
                     // No partial inventory may suppress a per-PR observation.
@@ -3665,14 +3701,18 @@ async fn watch_pr(
             .map(|u| Some(u.as_str()) != p["upd"].as_str())
             .unwrap_or(true);
         // The deadline may have expired while fetching the inventory.
-        if !ch && poll_recent() {
+        if !ch && poll_recent() && grant.current(&a.db, None) {
             return Ok(());
         }
     }
     let fields = watcher_fields(&p);
     let observed = match prefetched.and_then(|read| read.take_if_fresh(&r, n, fields)) {
         Some(result) => result,
-        None => crate::gh::observed_pr_view(&r, n, fields).await,
+        None => {
+            grant.verify(&a.db, None).await.map_err(X::Defer)?;
+            grant.check_pr(&a.db, n).await.map_err(X::Defer)?;
+            crate::gh::observed_pr_view(&r, n, fields).await
+        }
     };
     let v = match observed {
         Ok(v) => v,
@@ -3685,7 +3725,9 @@ async fn watch_pr(
             return Ok(());
         }
     };
-    if n <= 0 || v["number"] != n {
+    grant.verify(&a.db, None).await.map_err(X::Defer)?;
+    let origin = grant.check_pr(&a.db, n).await.map_err(X::Defer)?;
+    if !grant.current(&a.db, None) || !grant.same_pr(&origin, &v) {
         return Err(X::E("PR identity changed".into()));
     }
     let up = valid_pr_timestamp(&v)?;
@@ -3769,12 +3811,6 @@ async fn watch_pr(
     // cursor/receipts are the work source, including after process restart.
     a.steward_review_wake.notify_one();
     Ok(())
-}
-
-pub(crate) fn reply_confirmed(rows: &[Value], author: &str, body: &str) -> bool {
-    rows.iter().any(|row| {
-        row["user"]["login"].as_str() == Some(author) && row["body"].as_str() == Some(body)
-    })
 }
 
 // None means remote evidence is incomplete; defer without changing delivery state.
@@ -3885,6 +3921,43 @@ fn watcher_outbox_step(a: &Ax, tag: &str, operation: &str, result: rusqlite::Res
     }
 }
 
+fn watcher_operation(grant: &Grant, row: &Value) -> Result<crate::coordination::Operation, String> {
+    let number = row["num"].as_i64().ok_or("Missing reply target")?;
+    let part = |key: &str| row[key].as_str().ok_or("Incomplete reply identity");
+    if part("repo")? != grant.full {
+        return Err("Reply repository changed".into());
+    }
+    crate::coordination::Operation::pull(
+        grant,
+        number,
+        &[
+            "watcher-comment",
+            part("id")?,
+            part("author")?,
+            part("source_head")?,
+            part("body")?,
+        ],
+    )
+}
+
+pub(crate) async fn confirm_watcher_delivery(
+    a: &Ax,
+    row: &Value,
+) -> Result<Option<ReplyOrigin>, String> {
+    let Some(origin) = ReplyOrigin::reconcile(&a.db, row).await? else {
+        return Ok(None);
+    };
+    if a.coordinator.is_some() {
+        let repo = row["repo"].as_str().ok_or("Missing reply repository")?;
+        let grant = Grant::for_receipt(&a.db, repo).map_err(|_| "Reply binding unavailable")?;
+        if origin != ReplyOrigin::from(&grant) {
+            return Err("Reply binding changed".into());
+        }
+        watcher_operation(&grant, row)?.observed(a).await?;
+    }
+    Ok(Some(origin))
+}
+
 async fn deliver_watcher_outbox(a: &Ax, me: &str, cursor: &mut WatcherDeliveryCursor) -> R<()> {
     if let Err(error) = cursor.restore(&a.db, me) {
         a.say(
@@ -3939,19 +4012,13 @@ async fn deliver_watcher_outbox(a: &Ax, me: &str, cursor: &mut WatcherDeliveryCu
         }
         if state == "uncertain" {
             // Positive confirmation only: absence is not evidence that a POST failed.
-            if let Ok(comments) = apip_unique(&format!(
-                "repos/{repo}/issues/{number}/comments?per_page=100"
-            ))
-            .await
-            {
-                if reply_confirmed(&comments, author, body)
-                    && watcher_outbox_step(
-                        a,
-                        &tag,
-                        "reconciliation",
-                        a.db.finish_watcher_reply_for_snapshot(&row, "sent"),
-                    )
-                {
+            if let Ok(Some(origin)) = confirm_watcher_delivery(a, &row).await {
+                if watcher_outbox_step(
+                    a,
+                    &tag,
+                    "reconciliation",
+                    a.db.finish_watcher_reply_for_snapshot(&row, "sent", Some(&origin)),
+                ) {
                     a.say(
                         "watcher",
                         &format!("{tag}: previously uncertain reply confirmed"),
@@ -3974,7 +4041,7 @@ async fn deliver_watcher_outbox(a: &Ax, me: &str, cursor: &mut WatcherDeliveryCu
                 a,
                 &tag,
                 "expiration",
-                a.db.finish_watcher_reply_for_snapshot(&row, "cancelled"),
+                a.db.finish_watcher_reply_for_snapshot(&row, "cancelled", None),
             ) {
                 a.say(
                     "watcher",
@@ -3984,6 +4051,9 @@ async fn deliver_watcher_outbox(a: &Ax, me: &str, cursor: &mut WatcherDeliveryCu
             }
             continue;
         }
+        let Ok((grant, origin)) = Grant::tracked_pr(&a.db, repo, number).await else {
+            continue;
+        };
         // Recheck the remote state before publishing previously queued content.
         let Ok(pr) = ghj(
             &[
@@ -4001,6 +4071,9 @@ async fn deliver_watcher_outbox(a: &Ax, me: &str, cursor: &mut WatcherDeliveryCu
         else {
             continue;
         };
+        if !grant.current(&a.db, None) || !grant.same_pr(&origin, &pr) {
+            continue;
+        }
         match watcher_reply_remote_matches(number, &pr, row["source_head"].as_str().unwrap_or("")) {
             Some(true) => {}
             Some(false) => {
@@ -4008,7 +4081,7 @@ async fn deliver_watcher_outbox(a: &Ax, me: &str, cursor: &mut WatcherDeliveryCu
                     a,
                     &tag,
                     "cancellation",
-                    a.db.finish_watcher_reply_for_snapshot(&row, "cancelled"),
+                    a.db.finish_watcher_reply_for_snapshot(&row, "cancelled", None),
                 ) {
                     a.say(
                         "watcher",
@@ -4021,18 +4094,48 @@ async fn deliver_watcher_outbox(a: &Ax, me: &str, cursor: &mut WatcherDeliveryCu
             None => continue,
         }
         let identity = ghj(&["api", "user"], 45).await.map_err(X::E)?;
-        if identity["login"].as_str() != Some(author) {
+        if !grant.owner(&identity)
+            || !grant.current(&a.db, None)
+            || identity["login"].as_str() != Some(author)
+        {
             return Err(X::E("GitHub identity changed; delivery deferred".into()));
         }
         if a.hold("watcher") {
             break;
         }
-        if !watcher_outbox_step(
-            a,
-            &tag,
-            "claim",
-            a.db.claim_watcher_reply_for_snapshot(&row, me),
-        ) {
+        let operation = watcher_operation(&grant, &row).map_err(X::Defer)?;
+        let effect = match operation.begin(a).await {
+            Ok(effect) => effect,
+            Err(error) => {
+                a.say("watcher", &format!("{tag}: {error}"), None);
+                continue;
+            }
+        };
+        if effect.is_some() {
+            let current = Grant::tracked_pr(&a.db, repo, number).await;
+            if !current.is_ok_and(|(active, fresh)| {
+                active == grant
+                    && fresh["state"] == "open"
+                    && fresh["head"]["sha"] == row["source_head"]
+            }) {
+                crate::coordination::finish(a, effect, false)
+                    .await
+                    .map_err(X::Defer)?;
+                continue;
+            }
+        }
+        if a.hold("watcher")
+            || !crate::coordination::dispatch_current(a, effect.as_ref())
+            || !watcher_outbox_step(
+                a,
+                &tag,
+                "claim",
+                a.db.claim_watcher_reply_for_snapshot(&row, me, &grant),
+            )
+        {
+            crate::coordination::finish(a, effect, false)
+                .await
+                .map_err(X::Defer)?;
             continue;
         }
         match gh_input(
@@ -4051,11 +4154,29 @@ async fn deliver_watcher_outbox(a: &Ax, me: &str, cursor: &mut WatcherDeliveryCu
         .await
         {
             Ok(_) => {
+                if effect.is_some() {
+                    let mut dispatched = row.clone();
+                    dispatched["state"] = json!("uncertain");
+                    if !matches!(confirm_watcher_delivery(a,&dispatched).await,
+                        Ok(Some(observed)) if observed==ReplyOrigin::from(&grant))
+                    {
+                        a.say(
+                            "watcher",
+                            &format!("{tag}: delivery not confirmed. Do not resend."),
+                            None,
+                        );
+                        continue;
+                    }
+                }
                 if watcher_outbox_step(
                     a,
                     &tag,
                     "completion",
-                    a.db.finish_watcher_reply_for_snapshot(&row, "sent"),
+                    a.db.finish_watcher_reply_for_snapshot(
+                        &row,
+                        "sent",
+                        Some(&ReplyOrigin::from(&grant)),
+                    ),
                 ) {
                     a.db.ks(&format!("wr:{tag}"), &json!(now()));
                     a.say("watcher", &format!("{tag}: queued reply delivered"), None);
@@ -4084,6 +4205,7 @@ async fn watch1(a: &Ax, cursor: &mut WatcherDeliveryCursor) -> R<()> {
     for group in rows.chunks(crate::gh::GH_READ_BATCH) {
         a.held("watcher").await;
         let reads = prefetch_watcher_group(group, now(), |repo, number, fields| async move {
+            Grant::tracked_pr(&a.db, &repo, number).await?;
             crate::gh::observed_pr_view(&repo, number, fields).await
         })
         .await;
@@ -4495,7 +4617,7 @@ mod t {
         let file = path.join("state.db");
         {
             let db = crate::db::Db::open(&file).unwrap();
-            db.run("insert into rp(full) values('o/r')", pa![]);
+            db.run("insert into rp(on_,full) values(1,'o/r')", pa![]);
             db.run(
                 "insert into prs(repo,num,st,upd,d) values('o/r',1,'open','t',?)",
                 pa![json!({"watcher_head":"a".repeat(40)}).to_string()],
@@ -4583,7 +4705,7 @@ mod t {
             "x".into(),
         ));
         assert!(!scout_repo_enabled(&a, "o/r"));
-        a.db.run("insert into rp(full,ci) values('o/r','test')", pa![]);
+        a.db.run("insert into rp(on_,full,ci) values(1,'o/r','test')", pa![]);
         assert!(scout_repo_enabled(&a, "o/r"));
         a.db.run("update rp set iss=0 where full='o/r'", pa![]);
         assert!(!scout_repo_enabled(&a, "o/r"));
@@ -4606,7 +4728,7 @@ mod t {
             "labels": [], "assignees": []
         });
         let issues = std::slice::from_ref(&issue);
-        a.db.run("insert into rp(full,ci) values('o/r','test')", pa![]);
+        a.db.run("insert into rp(on_,full,ci) values(1,'o/r','test')", pa![]);
         a.db.replace_issue_snapshot("o/r", issues, 10).unwrap();
         assert!(scout_issue_current(&a, "o/r", 10, &issue));
         a.db.record_issue_scan_failure("o/r", "newer failure", 20)
@@ -4637,7 +4759,7 @@ mod t {
             "labels": [], "assignees": []
         });
         let issues = std::slice::from_ref(&issue);
-        a.db.run("insert into rp(full,ci) values('o/r','test')", pa![]);
+        a.db.run("insert into rp(on_,full,ci) values(1,'o/r','test')", pa![]);
         let ticket = a.db.begin_issue_scan("o/r").unwrap();
         a.db.replace_issue_snapshot_with_ticket("o/r", issues, 10, Some(&ticket))
             .unwrap();
@@ -4672,7 +4794,7 @@ mod t {
             "labels": [], "assignees": []
         });
         let issues = std::slice::from_ref(&issue);
-        a.db.run("insert into rp(full,ci) values('o/r','test')", pa![]);
+        a.db.run("insert into rp(on_,full,ci) values(1,'o/r','test')", pa![]);
         a.db.replace_issue_snapshot("o/r", issues, 10).unwrap();
         record_scout_skip(&a, "o/r", 10, &issue, "assigned", false).unwrap();
         assert_eq!(a.db.n("select count(*) from seen", pa![]), 0);
@@ -4732,7 +4854,7 @@ mod t {
         });
         let issues = std::slice::from_ref(&issue);
         let data = json!({"source_updated_at": issue["updatedAt"]});
-        a.db.run("insert into rp(full,ci) values('o/r','test')", pa![]);
+        a.db.run("insert into rp(on_,full,ci) values(1,'o/r','test')", pa![]);
         a.db.replace_issue_snapshot("o/r", issues, 10).unwrap();
         let admit = |scan_at, capacity| {
             admit_scout_issue(
@@ -4801,7 +4923,7 @@ mod t {
         });
         let issues = std::slice::from_ref(&issue);
         let data = json!({"source_updated_at":updated});
-        a.db.run("insert into rp(full,ci) values('o/r','test')", pa![]);
+        a.db.run("insert into rp(on_,full,ci) values(1,'o/r','test')", pa![]);
         a.db.replace_issue_snapshot("o/r", issues, 10).unwrap();
         let id =
             a.db.jnew("o/r", 1, "fix", "", "", "drop", "", json!({}), None, 0.0);
@@ -4870,7 +4992,7 @@ mod t {
             })
         };
         let issues = [issue(1), issue(2)];
-        a.db.run("insert into rp(full,ci) values('o/r','test')", pa![]);
+        a.db.run("insert into rp(on_,full,ci) values(1,'o/r','test')", pa![]);
         a.db.replace_issue_snapshot("o/r", &issues, 10).unwrap();
         let left = open();
         let right = open();
@@ -6144,23 +6266,48 @@ mod t {
 
     #[test]
     fn uncertain_reply_requires_exact_body_and_author_confirmation() {
+        let db = crate::db::Db::mem();
+        crate::test_support::approve_fixture(&db);
+        let grant = Grant::read(&db, "o/r", None).unwrap();
         let body = "reply\n\n<!-- apollo-office-reply:abc -->";
-        assert!(reply_confirmed(
-            &[json!({"user":{"login":"owner"},"body":body})],
-            "owner",
-            body
-        ));
-        assert!(!reply_confirmed(
-            &[json!({"user":{"login":"other"},"body":body})],
-            "owner",
-            body
-        ));
-        assert!(!reply_confirmed(
-            &[json!({"user":{"login":"owner"},"body":"different"})],
-            "owner",
-            body
-        ));
-        assert!(!reply_confirmed(&[], "owner", body));
+        let pending = json!({"repo":"o/r","num":42,"author":"o","body":body,"state":"uncertain"});
+        let remote = crate::gh::OwnedRepository {
+            full: "o/r".into(),
+            owner_id: 1,
+            repository_id: 2,
+            default_branch: "main".into(),
+        };
+        let origin = ReplyOrigin::from(&grant);
+        let valid = json!({"id":33,"user":{"login":"o","id":1},"body":body,
+            "issue_url":"https://api.github.com/repos/o/r/issues/42"});
+        let check = |rows: &[Value]| origin.confirmed(&remote, &pending, rows);
+        assert!(check(std::slice::from_ref(&valid)));
+        assert!(!check(&[]));
+        for (path, bad) in [
+            ("/user/login", json!("other")),
+            ("/user/id", json!(31)),
+            ("/body", json!("different")),
+            (
+                "/issue_url",
+                json!("https://api.github.com/repos/o/r/issues/43"),
+            ),
+            ("/id", json!(0)),
+        ] {
+            let mut row = valid.clone();
+            *row.pointer_mut(path).unwrap() = bad;
+            assert!(!check(&[row]), "{path}");
+        }
+        let mut duplicate = valid.clone();
+        duplicate["id"] = json!(34);
+        assert!(!check(&[valid.clone(), duplicate]));
+        for (owner_id, repository_id) in [(1, 4), (3, 2)] {
+            let changed = crate::gh::OwnedRepository {
+                owner_id,
+                repository_id,
+                ..remote.clone()
+            };
+            assert!(!origin.confirmed(&changed, &pending, std::slice::from_ref(&valid)));
+        }
     }
 
     #[test]
@@ -6303,7 +6450,7 @@ mod t {
     fn repositories_default_auto_merge_on_for_new_bug_fixes() {
         let db = crate::db::Db::mem();
         db.run(
-            "insert into rp(full) values(?)",
+            "insert into rp(on_,full) values(1,?)",
             pa!["owner/repo".to_string()],
         );
         assert_eq!(
@@ -6447,6 +6594,8 @@ mod watcher_evidence_inventory_tests {
             "apollo-office".into(),
         ));
         let repo = "fixture/metadata";
+        a.db.run("insert into rp(full,on_) values(?,1)", pa![repo]);
+        crate::test_support::bind_scheduler_fixtures(&a.db);
         let old = "2020-01-01T00:00:00Z";
         // Preseed the process cache so a regression of the eager lookup
         // does not access the network. The per-cycle map exposes that lookup.

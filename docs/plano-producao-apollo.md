@@ -1,0 +1,87 @@
+# Apollo Office pronto para produção
+
+Preparar o Apollo Office para executar trabalhos em produção com segurança e recuperar de uma instalação falhada. A [nova captura da imagem](worker-security.md) passou o Trivy integral. A validação independente e a aceitação nas instalações continuam abertas.
+
+## Âmbito
+
+- Disponibilizar a aplicação completa e autónoma em Windows e Linux. Cada instalação mantém o seu painel, credenciais, base de dados, fila e execução de trabalhos. Deve funcionar com a outra máquina desligada.
+- Permitir que Windows e Linux processem trabalhos diferentes do mesmo repositório autorizado em simultâneo. Uma tarefa só pode ter um responsável ativo.
+- Todos os repositórios do proprietário são elegíveis. Cada um fica inativo até receber autorização individual explícita. A criação de novos repositórios não lhes dá acesso automático.
+- Manter o servidor privado. O Apollo Office inicia todas as ligações ao GitHub e consulta periodicamente as alterações e falhas de CI dos repositórios autorizados. O [fluxo de notificações recebidas](../README.md#report-failed-ci-runs) fica fora desta instalação.
+- Permitir acesso local ao painel e acesso remoto direto pelo navegador depois de ligar a VPN privada, sem túnel SSH adicional. Exigir sessão autenticada em ambos os casos e impedir acesso direto pela Internet ou pela rede local fora da VPN.
+- Bloquear completamente as contribuições externas, incluindo pedidos de forks. Ler apenas os metadados necessários para decidir a autorização. Se a origem não for verificável, bloquear antes de descarregar código, iniciar análise, executar trabalhos ou publicar respostas.
+- Eliminar os alertas críticos e altos em todas as imagens usadas, com análise integral e sem supressões.
+- Preservar os trabalhos existentes, confirmar a correção de chrono com RustSec e validar a imagem final e o CI no mesmo código.
+- Ensaiar a instalação e a recuperação no servidor Linux dedicado já instalado na rede do proprietário. Partir da instalação existente e validar o kernel em execução, sem depender de Ubuntu Pro. Se a produção usar outro servidor, repetir aí as verificações que dependem do equipamento e da rede.
+- Verificar assinatura Ed25519 com chave independente, cópia de segurança, conclusão dos trabalhos em curso, instalação e reversão antes de autorizar produção.
+- Limpar artefactos temporários e preservar a evidência no [roadmap operacional](operational-roadmap.md).
+
+## Compatibilidade dos trabalhos
+
+O [worker privado](instalacoes-privadas.md#worker-privado-por-autorização) exige Docker local e imagem fixada, com volume independente por autorização, validação do kernel do contentor e rede desligada. Cada repositório pode definir o seu comando de CI. O [worker atual](../src/worker.Dockerfile) inclui compiladores e ferramentas gráficas. Separar imagens exige verificar os comandos reais e impedir que a [cache de resultados](../src/pipe_impl.rs) reutilize provas de outra imagem. Todas as imagens usadas terão de cumprir os mesmos critérios Trivy.
+
+A [política de fornecedores](instalacoes-privadas.md#autorizar-modelos) exige autorização por instalação, modelo, tipo de acesso e prazo. As ferramentas MCP verificam o lote antes do primeiro efeito e a autorização durante o trabalho. A validação com contas, custos, prazos e destinos reais continua pendente.
+
+## Adaptações aprovadas
+
+- O [painel](../src/web.rs) verifica o Host e a origem. O [acesso remoto](../src/vpn.rs) é opcional, exige instalação privada e usa HTTPS com endereço, interface WireGuard e clientes individuais definidos pelo proprietário. Confirmar no navegador real o funcionamento com sessão válida e a recusa após expiração, revogação, origem indevida e perda da VPN.
+- Para substituir a receção de falhas de CI, consultar o GitHub Actions na branch predefinida. Confirmar repositório, proprietário, autor, origem e SHA antes de obter logs. Evitar duplicações por execução e tentativa, incluindo após reinício.
+- Rever a ativação por defeito na [base de dados](../src/db.rs), as importações e os restauros. Bloquear trabalhos sem autorização comprovada, incluindo pedidos antigos em fila e instruções de comentários externos.
+
+## Plano de execução aprovado
+
+Acompanhar a [PR #689](https://github.com/croquete1/ApolloOffice/pull/689) e a prova por SHA no [roadmap operacional](operational-roadmap.md). As cinco etapas aplicam-se a ambas as instalações.
+
+### 1. Corrigir dependências e validar imagens
+
+Reconciliar a PR com a main e confirmar o resultado do CI. Reproduzir a análise por imagem, versão e arquitetura. Priorizar pacotes corrigidos com suporte. Comparar alternativas com as mesmas ferramentas e base Trivy. Só separar perfis se os comandos reais continuarem a funcionar, com isolamento de volumes e cache vinculada à imagem.
+
+**Aprovação.** Exigir zero alertas críticos e altos em cada imagem sem filtros, exclusões ou VEX. Guardar o digest, o inventário, a versão e data da base Trivy e o hash do relatório. Exigir `cargo audit --deny warnings`, regressões CPython e Expat por consumidor, compatibilidade binária e compilação de projetos representativos. Se um alerta persistir, manter a produção bloqueada e prosseguir com as etapas independentes.
+
+### 2. Aplicar a autorização em todo o percurso
+
+O [controlo da origem](instalacoes-privadas.md#origem-do-código) vincula o checkout privado a SHAs verificados e recusa transferências incompletas. Vincular a autorização individual aos identificadores do proprietário e do repositório. Verificar a origem antes de ler conteúdo, iniciar trabalhos ou produzir efeitos externos. Revalidar após esperas e antes da publicação. Preservar recibos de operações anteriores para evitar duplicações.
+
+**Aprovação.** Demonstrar que um trabalho autorizado termina e que um fork, comentário externo, transferência de propriedade, restauro sem autorização ou revogação durante a espera não inicia novos trabalhos nem publicações. Verificar também a ausência de credenciais nos workers e de acesso entre repositórios.
+
+### 3. Consultar o GitHub apenas por saída
+
+A [consulta de Actions](../src/actions.rs) inclui paginação, limites de pedidos e retoma persistente. O [perfil privado](instalacoes-privadas.md) impede a receção de relatórios e vincula a base à instalação. Só avançar o cursor após guardar os resultados válidos. Confirmar a operação nos dois equipamentos com as credenciais de serviço.
+
+**Aprovação.** Uma falha autorizada gera um único registo por tentativa. Simular páginas incompletas, limite de quota, indisponibilidade, reinício e eventos repetidos. Confirmar recuperação sem perdas nem duplicações e recusa de relatórios recebidos.
+
+### 4. Validar o painel e preparar a recuperação
+
+O [guia de instalações](instalacoes-privadas.md#painel-local-e-https-pela-vpn) inclui o acesso local e HTTPS pela VPN. Os testes cobrem códigos de uso único, identidade do cliente, TLS e WebSocket em loopback. Ensaiar a perda da interface e o acesso com o navegador real em Windows e Linux. A [distribuição privada](distribuicao-privada.md) valida os executáveis e o serviço conserva uma cópia consistente da base, do executável e das provas assinadas. Validar a [migração das credenciais e permissões](instalacoes-privadas.md#armazenamento-e-migração) com a conta de serviço. A confirmação de um segredo exige correspondência do fornecedor e instalação, leitura privada e rejeição de chaves de substituição incompatíveis. Ensaiar a recuperação das configurações e dos cofres externos nas instalações.
+
+**Aprovação.** Confirmar acesso autorizado e recusa fora da VPN em dispositivos remotos. Rejeitar assinaturas inválidas e artefactos alterados antes de instalar. Restaurar a cópia e comparar integridade, permissões, fila e recibos sem repetir efeitos externos.
+
+### 5. Ensaiar no equipamento real e decidir a entrada em produção
+
+Inventariar o servidor em modo de leitura. Verificar suporte da distribuição, correções do kernel carregado, motor de contentores, isolamento e rede. Suspender novas admissões, concluir trabalhos ativos e confirmar a cópia antes da instalação de ensaio. Exercitar reinício e reversão para uma versão compatível com os dados. Se falhar, manter admissões suspensas até confirmar a recuperação.
+
+**Aprovação.** Registar resultados por plataforma e por artefacto. Exigir a matriz de CI aplicável no SHA exato, revisão dos problemas materiais, proteções da main, CI após integração e provas no servidor. Qualquer validação obrigatória indisponível permanece pendente. A entrada em produção requer autorização própria.
+
+## Aceitação das instalações autónomas
+
+O [workflow antigo](../.github/workflows/release.yml) continua limitado ao repositório de origem. O [canal próprio](distribuicao-privada.md) exige Windows e Linux x64 emparelhados. A prova local usa dois pacotes de ensaio. A produção depende de versões finais autorizadas, custódia independente, acesso pelas contas de serviço e recuperação em cada máquina.
+
+Na etapa 5, desligar a outra máquina e demonstrar em cada sistema instalação, autenticação, deteção de falhas, execução isolada, reinício, restauro e reversão. Depois ligar as duas máquinas e verificar que o mesmo evento não origina trabalhos ou publicações duplicadas.
+
+### Coordenação pelo GitHub na etapa 3
+
+**Decisão.** Usar um repositório privado dedicado no GitHub, excluído da automação. Guardar apenas identificadores, estados e referências de confirmação, sem credenciais, código dos projetos ou logs. Validar identidade, proprietário e visibilidade privada antes de confiar no registo. Usar permissões mínimas distintas por instalação.
+
+**Implementação em validação.** Os bloqueios de [processo](../src/main.rs) e [SQLite](../src/db.rs) são locais. A [coordenação](../src/coordination.rs) usa criação exclusiva por tarefa e commits de pai único sobre o SHA observado, sem forçar atualizações. O [ensaio de concorrência](instalacoes-privadas.md) na API de referências do GitHub confirmou uma única criação e um único avanço entre pedidos concorrentes. Concluir o ensaio com as duas instalações antes de aceitar o mecanismo.
+
+Registar e confirmar a intenção antes de chamar um fornecedor ou publicar. Guardar o resultado por operação. A reserva e a publicação de uma PR são pedidos distintos. Se o resultado for incerto, bloquear a repetição até reconciliar o efeito. Não reatribuir por silêncio da máquina.
+
+As duas instalações consultam um registo comum independente de ambas por ligações de saída. Antes de iniciar um trabalho, exigir uma reserva atómica por repositório e tarefa. Se ambas detetarem a mesma falha, só a instalação que obtiver a reserva pode iniciar a correção. A outra pode tratar uma falha distinta. Serializar alterações incompatíveis à mesma branch.
+
+Se a reserva não puder ser confirmada, suspender novos trabalhos e publicações afetados. Antes de reatribuir, impedir que a instância anterior volte a publicar e reconciliar efeitos incertos com o GitHub. Um prazo expirado, por si só, não autoriza repetir um envio.
+
+**Aprovação.** Testar concorrência sobre a mesma falha, tarefas distintas em paralelo, perda de ligação após publicação, reinício com dados antigos e recuperação sem duplicar PRs ou comentários. Com uma máquina desligada, a outra deve continuar a aceitar tarefas livres enquanto conseguir consultar o registo comum.
+
+## Dados pendentes para a etapa 5
+
+- O proprietário ainda não tem acesso ao servidor nesta sessão. Quando estiver no Linux, confirmar distribuição, versão, arquitetura, kernel ativo e disponibilidade e versão de Docker ou Podman. Estes dados são necessários para validar a instalação e a recuperação. A preparação do código, das imagens e dos testes de CI pode avançar antes disso.

@@ -1,0 +1,247 @@
+//! Fixed-origin transport for private GitHub operations. Keep credentials
+//! out of process arguments, error strings and automatically replayed writes.
+use reqwest::{header, Client, Method, StatusCode, Url};
+use serde_json::Value;
+use std::time::Duration;
+
+const MAX_BODY: usize = 8 * 1024 * 1024;
+const QUOTA_RESERVE: u64 = 20;
+const DEFAULT_PAUSE_MS: i64 = 3_600_000;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Error {
+    Invalid,
+    Unavailable,
+    Missing,
+    Conflict,
+    Quota(i64),
+    Storage,
+    Revoked,
+}
+
+impl From<rusqlite::Error> for Error {
+    fn from(_: rusqlite::Error) -> Self {
+        Error::Storage
+    }
+}
+
+pub(crate) type Result<T> = std::result::Result<T, Error>;
+
+pub(crate) trait Api {
+    fn call(
+        &mut self,
+        method: Method,
+        path: &str,
+        data: Option<Value>,
+    ) -> impl std::future::Future<Output = Result<Value>> + Send;
+
+    fn get(&mut self, path: &str) -> impl std::future::Future<Output = Result<Value>> + Send {
+        self.call(Method::GET, path, None)
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct GitHub {
+    client: Client,
+    remaining: u32,
+}
+
+fn url(path: &str) -> Result<Url> {
+    if !(path == "user" || path.starts_with("repos/"))
+        || !path.is_ascii()
+        || path.len() > 4096
+        || path.contains(['\\', '#'])
+        || path.contains("//")
+        || path.bytes().any(|b| b.is_ascii_control() || b == b' ')
+    {
+        return Err(Error::Invalid);
+    }
+    let full = format!("https://api.github.com/{path}");
+    let target = Url::parse(&full).map_err(|_| Error::Invalid)?;
+    if target.as_str() != full {
+        return Err(Error::Invalid);
+    }
+    Ok(target)
+}
+
+impl GitHub {
+    pub(crate) async fn operator(limit: u32) -> Result<Self> {
+        let token = crate::sh::gh(&["auth", "token", "--hostname", "github.com"], 30)
+            .await
+            .map_err(|_| Error::Unavailable)?;
+        Self::new(token.trim_end_matches(['\r', '\n']), limit)
+    }
+
+    pub(crate) fn valid_token(token: &str) -> bool {
+        (20..=512).contains(&token.len())
+            && token
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+    }
+
+    pub(crate) fn new(token: &str, limit: u32) -> Result<Self> {
+        if !Self::valid_token(token) {
+            return Err(Error::Invalid);
+        }
+        let mut auth = header::HeaderValue::from_str(&format!("Bearer {token}"))
+            .map_err(|_| Error::Invalid)?;
+        auth.set_sensitive(true);
+        let mut headers = header::HeaderMap::new();
+        headers.insert(header::AUTHORIZATION, auth);
+        headers.insert(
+            header::ACCEPT,
+            header::HeaderValue::from_static("application/vnd.github+json"),
+        );
+        let client = Client::builder()
+            .https_only(true)
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never())
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(30))
+            .user_agent(concat!("ApolloOffice/", env!("CARGO_PKG_VERSION")))
+            .default_headers(headers)
+            .build()
+            .map_err(|_| Error::Unavailable)?;
+        Ok(Self {
+            client,
+            remaining: limit,
+        })
+    }
+}
+
+fn number(headers: &header::HeaderMap, key: &str) -> Result<Option<u64>> {
+    let mut values = headers.get_all(key).iter();
+    let Some(value) = values.next() else {
+        return Ok(None);
+    };
+    if values.next().is_some() {
+        return Err(Error::Invalid);
+    }
+    let s = value.to_str().map_err(|_| Error::Invalid)?;
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(Error::Invalid);
+    }
+    s.parse().map(Some).map_err(|_| Error::Invalid)
+}
+
+fn response_status(status: StatusCode, headers: &header::HeaderMap, now: i64) -> Result<()> {
+    let remaining = number(headers, "x-ratelimit-remaining")?;
+    let retry = number(headers, "retry-after")?;
+    if remaining.is_some_and(|n| n <= QUOTA_RESERVE)
+        || retry.is_some()
+        || matches!(
+            status,
+            StatusCode::TOO_MANY_REQUESTS | StatusCode::FORBIDDEN
+        )
+    {
+        let ms = |s: u64| {
+            i64::try_from(s)
+                .ok()
+                .and_then(|s| s.checked_mul(1000))
+                .ok_or(Error::Invalid)
+        };
+        let reset = number(headers, "x-ratelimit-reset")?
+            .map(ms)
+            .transpose()?
+            .unwrap_or(0);
+        let wait = retry.map(ms).transpose()?.unwrap_or(DEFAULT_PAUSE_MS);
+        let until = now
+            .checked_add(wait.max(60_000))
+            .ok_or(Error::Invalid)?
+            .max(reset);
+        return Err(Error::Quota(until));
+    }
+    match status {
+        StatusCode::OK | StatusCode::CREATED if remaining.is_some() => Ok(()),
+        StatusCode::NOT_FOUND => Err(Error::Missing),
+        StatusCode::CONFLICT | StatusCode::UNPROCESSABLE_ENTITY => Err(Error::Conflict),
+        _ => Err(Error::Unavailable),
+    }
+}
+
+fn parse_body(bytes: &[u8]) -> Result<Value> {
+    let raw = std::str::from_utf8(bytes).map_err(|_| Error::Invalid)?;
+    crate::codex_usage::unique_json(raw).map_err(|_| Error::Invalid)
+}
+
+impl Api for GitHub {
+    async fn call(&mut self, method: Method, path: &str, data: Option<Value>) -> Result<Value> {
+        self.remaining = self.remaining.checked_sub(1).ok_or(Error::Unavailable)?;
+        let target = url(path)?;
+        #[cfg(test)]
+        if let Some(value) = crate::pipe::private_flow::api(&method, path, data.as_ref()) {
+            return Ok(value);
+        }
+        let mut req = self.client.request(method.clone(), target.clone());
+        if let Some(value) = data {
+            req = req.json(&value);
+        }
+        let mut response = req.send().await.map_err(|_| Error::Unavailable)?;
+        if response.url() != &target {
+            return Err(Error::Invalid);
+        }
+        response_status(response.status(), response.headers(), crate::db::now())?;
+        let expected = if method == Method::POST {
+            StatusCode::CREATED
+        } else {
+            StatusCode::OK
+        };
+        if response.status() != expected
+            || response
+                .content_length()
+                .is_some_and(|n| n > MAX_BODY as u64)
+        {
+            return Err(Error::Invalid);
+        }
+        let mut bytes = Vec::new();
+        while let Some(part) = response.chunk().await.map_err(|_| Error::Unavailable)? {
+            if part.len() > MAX_BODY - bytes.len() {
+                return Err(Error::Invalid);
+            }
+            bytes.extend_from_slice(&part);
+        }
+        parse_body(&bytes)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn exact_origin_unique_json_and_quota_are_required() {
+        for path in [
+            "https://other.invalid",
+            "//other.invalid",
+            "repos/a/b#x",
+            "repos/a/../user",
+            "repos/a/%2e%2e/user",
+            "repos/a/b\\c",
+            "user\n",
+        ] {
+            assert_eq!(url(path), Err(Error::Invalid));
+        }
+        assert_eq!(
+            url("repos/o/r/actions/runs?page=1").unwrap().host_str(),
+            Some("api.github.com")
+        );
+        assert_eq!(parse_body(br#"{"id":1,"id":2}"#), Err(Error::Invalid));
+        assert_eq!(parse_body(&[255]), Err(Error::Invalid));
+        let mut headers = header::HeaderMap::new();
+        assert!(response_status(StatusCode::OK, &headers, 1000).is_err());
+        headers.insert("x-ratelimit-remaining", "30".parse().unwrap());
+        assert_eq!(response_status(StatusCode::OK, &headers, 1000), Ok(()));
+        assert!(response_status(StatusCode::MOVED_PERMANENTLY, &headers, 1000).is_err());
+        headers.insert("retry-after", "70".parse().unwrap());
+        headers.insert("x-ratelimit-reset", "101".parse().unwrap());
+        assert_eq!(
+            response_status(StatusCode::TOO_MANY_REQUESTS, &headers, 1000),
+            Err(Error::Quota(101000))
+        );
+        headers.append("x-ratelimit-remaining", "0".parse().unwrap());
+        assert_eq!(
+            response_status(StatusCode::OK, &headers, 1000),
+            Err(Error::Invalid)
+        );
+    }
+}

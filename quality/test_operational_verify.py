@@ -1,4 +1,5 @@
 """Round-trip the real evidence writer and verifier; no live daemon required."""
+from contextlib import closing
 import hashlib
 import json
 from pathlib import Path
@@ -176,7 +177,7 @@ class EvidenceVerificationTests(unittest.TestCase):
     def test_round_trip_and_aligned_snapshot(self):
         self.assertEqual(self.generate(), 0)
         db = self.root / "snapshot.sqlite"
-        with sqlite3.connect(db) as conn:
+        with closing(sqlite3.connect(db)) as conn, conn:
             conn.execute("create table job_phase_log(id integer primary key,job integer,st text,t integer,origin text)")
             conn.executemany("insert into job_phase_log values(?,?,?,?,?)", [
                 (1,1,"ready",START-20,"insert"), (2,1,"fix",START+10,"update"),

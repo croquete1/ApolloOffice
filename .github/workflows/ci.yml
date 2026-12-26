@@ -93,14 +93,17 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          cargo install cargo-audit --version 0.23.0 --locked
+          cargo install cargo-audit --version 0.23.0 --locked --features binary-scanning
           # Query the installed executable's top-level version, not the
           # cargo subcommand parser. Print it even when validation fails.
           audit_bin="$CARGO_HOME/bin/cargo-audit"
           audit_version="$("$audit_bin" --version)"
           printf '%s\n' "$audit_version"
           [[ "$audit_version" == 'cargo-audit 0.23.0' ]]
+          "$audit_bin" audit bin --help >/dev/null
           cargo audit --deny warnings
+          cargo audit --deny warnings --file src/worker/auditable.lock
+          cargo audit --deny warnings --file src/worker/fnm.lock
       - name: Clippy
         if: runner.os == 'Linux'
         timeout-minutes: 20
@@ -109,9 +112,21 @@ jobs:
         timeout-minutes: 20
         run: cargo test --locked
       - name: Release build
-        if: runner.os == 'Linux'
         timeout-minutes: 30
-        run: cargo build --release --locked
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$(git rev-parse --verify HEAD)" == "$GITHUB_SHA" ]]
+          git diff --exit-code HEAD --
+          # A pull request exercises its synthetic merge commit. These are
+          # validation binaries only, never signed or published here.
+          export APOLLO_OFFICE_BUILD_COMMIT="$GITHUB_SHA"
+          cargo build --release --locked
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            python quality/check_release_identity.py target/release/apollo-office.exe "$GITHUB_SHA"
+          else
+            python3 quality/check_release_identity.py target/release/apollo-office "$GITHUB_SHA"
+          fi
       - name: Process acceptance (seven isolated Linux suites)
         if: runner.os == 'Linux'
         timeout-minutes: 25
@@ -135,7 +150,7 @@ jobs:
           retention-days: 30
       - name: Real Docker worker lifecycle (isolated hosted runner)
         if: runner.os == 'Linux'
-        timeout-minutes: 35
+        timeout-minutes: 240
         env:
           APOLLO_OFFICE_CONTAINER: apollo-ci-${{ github.run_id }}-${{ github.run_attempt }}
           APOLLO_OFFICE_REAL_DOCKER: "1"
@@ -178,9 +193,18 @@ jobs:
           python3 quality/ci_docker_cleanup.py --preflight
           export APOLLO_OFFICE_CI_DOCKER_PREFLIGHT="$name"
           preflight_ok=1
+          # Compile Node and its embedded SQLite/ICU from the same recipe
+          # before the parallel worker stages. Do not tag or import a worker.
+          DOCKER_BUILDKIT=1 docker build --progress plain --target nodebuild \
+            --output type=cacheonly --file src/worker.Dockerfile src/worker
           bash quality/run_required_rust_test.sh sh::t::real_docker_worker_lifecycle
           bash quality/run_required_rust_test.sh sh::t::real_docker_untrusted_repositories_are_isolated
+          bash quality/run_required_rust_test.sh sh::t::real_docker_private_workers
           python3 quality/worker_node_acceptance.py
+          # Analyze the exact image of the disposable worker before replacement.
+          python3 quality/worker_security_gate.py
+          # Wolfi unfixed advisories require a separate inventory and review.
+          python3 quality/worker_advisories.py
           python3 quality/worker_build_failure_acceptance.py
           # F12.2: last, because the migration proof replaces the worker container
           # (Node versions installed by fnm live in its filesystem, not a volume).
@@ -195,6 +219,16 @@ jobs:
         if: runner.os == 'Linux'
         timeout-minutes: 10
         run: bash quality/ci_ssh_acceptance.sh
+
+      - name: Retain Docker security evidence
+        if: always() && runner.os == 'Linux'
+        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+        timeout-minutes: 5
+        with:
+          name: worker-trivy-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/worker-trivy/**/*.json
+          if-no-files-found: error
+          retention-days: 30
 
       # Optional representative comparison; keep all existing gates unchanged.
       - name: P4 release A/B acceptance (isolated network)

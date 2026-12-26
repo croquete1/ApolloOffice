@@ -1,6 +1,10 @@
+mod access;
+mod auth;
+mod google;
 use crate::app::{Ax, WS};
 use crate::db::now;
 use crate::pa;
+use crate::session::Audience;
 use axum::body::{to_bytes, Body};
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{FromRequestParts, State};
@@ -19,7 +23,25 @@ fn wipe_office_data(db: &crate::db::Db) -> rusqlite::Result<()> {
     let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     // An empty live worker inventory cannot prove that an outstanding
     // provider call has finished or that its usage has been reconciled.
-    if crate::db::has_unresolved_provider_usage(&tx)? {
+    // A wipe cannot invalidate a shared claim or prove that a pending
+    // delivery failed. Keep its local counterpart and the installation ID.
+    if crate::db::has_unresolved_provider_usage(&tx)? || tx.query_row(
+        "select exists(
+            select 1 from private_installation
+            union all select 1 from coordination_state
+            union all select 1 from coordination_completed
+            union all select 1 from watcher_outbox where state='uncertain'
+            union all select 1 from steward_closures where state not in ('complete','observed')
+            union all select 1 from kv where k glob 'submit_publication:*'
+               or k glob 'steward:merge_attempt:*'
+               or (k glob 'steward:update:*' and case when json_valid(v)
+                  then coalesce(json_extract(v,'$.status'),'') not in ('observed','updated','blocked')
+                  else 1 end)
+            union all select 1 from jobs where st<>'done' and case when json_valid(d)
+                then json_type(d,'$.fix_push_intent') is not null or json_type(d,'$.fork_intent') is not null
+                else 1 end
+            union all select 1 from actions_quota where resume>?
+         )", [crate::db::now()], |row| row.get::<_,bool>(0))? {
         return Err(rusqlite::Error::InvalidQuery);
     }
     tx.execute_batch(
@@ -43,6 +65,13 @@ fn wipe_office_data(db: &crate::db::Db) -> rusqlite::Result<()> {
          delete from seen;
          delete from cm;
          delete from rp;
+         delete from steward_closures;
+         delete from actions_failures;
+         delete from actions_cursor;
+         delete from actions_quota;
+         delete from repository_replies;
+         delete from repository_jobs;
+         delete from repository_bindings;
          delete from hs;
          delete from lnk;
          delete from kv;
@@ -70,6 +99,13 @@ fn wipe_office_data(db: &crate::db::Db) -> rusqlite::Result<()> {
            union all select 1 from seen
            union all select 1 from cm
            union all select 1 from rp
+           union all select 1 from steward_closures
+           union all select 1 from actions_failures
+           union all select 1 from actions_cursor
+           union all select 1 from actions_quota
+           union all select 1 from repository_replies
+           union all select 1 from repository_jobs
+           union all select 1 from repository_bindings
            union all select 1 from hs
            union all select 1 from lnk
          )",
@@ -297,16 +333,14 @@ fn owner_job_transition(
         if st != "approve" || publication_pending {
             return Err(rusqlite::Error::QueryReturnedNoRows);
         }
-        let mut d: Value = serde_json::from_str(&raw).map_err(|_| rusqlite::Error::InvalidQuery)?;
-        if !d.is_object() {
-            return Err(rusqlite::Error::InvalidQuery);
-        }
+        let mut d = metadata;
         for k in ["pt", "pb"] {
             if let Some(t) = b[k].as_str().filter(|s| !s.trim().is_empty()) {
                 d[k] = json!(t.trim());
             }
         }
         d["ap"] = json!(true);
+        let job = crate::pipe::approval::approve(&tx, id, b, &mut d)?;
         let data = d.to_string();
         let at = now();
         let changed = tx.execute(
@@ -319,7 +353,7 @@ fn owner_job_transition(
             rusqlite::params![id, data, at],
             |row| row.get(0),
         )?;
-        if changed != 1 || !retained {
+        if changed != 1 || !retained || !crate::pipe::approval::retained(&tx, job.as_ref(), &d)? {
             return Err(rusqlite::Error::InvalidQuery);
         }
     } else if !publication_pending
@@ -416,16 +450,54 @@ fn repository_removal_idle(a: &Ax, repo: &str) -> bool {
     })
 }
 
-fn save_repo_settings(db: &crate::db::Db, repo: &str, b: &Value) -> rusqlite::Result<()> {
+fn add_inactive_repo(
+    db: &crate::db::Db,
+    repo: &str,
+    ci: &str,
+    setup: &str,
+) -> rusqlite::Result<()> {
+    let mut conn = db.0.lock().unwrap();
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let inserted = tx.execute(
+        "insert into rp(full,ci,setup,mode,t0,on_) select ?1,?2,?3,'ask',?4,0
+         where not exists(select 1 from rp where full=?1 collate nocase)",
+        rusqlite::params![repo, ci, setup, now()],
+    )?;
+    if inserted != 1
+        || !tx.query_row(
+            "select on_=0 and mode='ask' and ci=?2 and setup=?3 from rp where full=?1",
+            [repo, ci, setup],
+            |row| row.get::<_, bool>(0),
+        )?
+    {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
+    tx.commit()?;
+    crate::app::chg();
+    Ok(())
+}
+
+fn save_repo_settings(
+    db: &crate::db::Db,
+    repo: &str,
+    b: &Value,
+    approval: Option<&crate::repository::Activation>,
+) -> rusqlite::Result<()> {
     let mut c = db.0.lock().unwrap();
     let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    let exists: bool = tx.query_row(
-        "select exists(select 1 from rp where full=?)",
-        [repo],
-        |row| row.get(0),
-    )?;
-    if !exists {
-        return Err(rusqlite::Error::QueryReturnedNoRows);
+    let active: i64 = tx.query_row("select on_ from rp where full=?", [repo], |row| row.get(0))?;
+    let expected = match b.get("on_") {
+        None => active,
+        Some(Value::Bool(value)) => i64::from(*value),
+        Some(value) => value
+            .as_i64()
+            .filter(|v| matches!(v, 0 | 1))
+            .ok_or(rusqlite::Error::InvalidQuery)?,
+    };
+    match (approval, b.get("on_"), expected) {
+        (Some(grant), Some(_), 1) => grant.save(&tx, repo)?,
+        (None, None, _) | (None, Some(_), 0) => {}
+        _ => return Err(rusqlite::Error::InvalidQuery),
     }
     for (k, kind) in [
         ("iss", 0),
@@ -507,6 +579,15 @@ fn save_repo_settings(db: &crate::db::Db, repo: &str, b: &Value) -> rusqlite::Re
         rusqlite::params![format!("cired:{repo}"), format!("cired:{repo}@%")],
     )?;
     crate::db::sync_trust_schema_version(&tx)?;
+    if tx.query_row("select on_ from rp where full=?", [repo], |row| {
+        row.get::<_, i64>(0)
+    })? != expected
+    {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
+    if let Some(grant) = approval {
+        grant.confirm(&tx, repo)?;
+    }
     tx.commit()?;
     crate::app::chg();
     Ok(())
@@ -829,13 +910,20 @@ fn complete_host_setup(db: &crate::db::Db, expected: &HostRecord) -> rusqlite::R
     if setup_value != expected.setup_receipt() {
         return Err(rusqlite::Error::InvalidQuery);
     }
-    if expected.dk == 1 {
+    let disabled_private = expected.on == 0
+        && transaction.query_row(
+            "select exists(select 1 from private_installation)",
+            [],
+            |row| row.get::<_, bool>(0),
+        )?;
+    let ready = expected.dk == 1 && !disabled_private;
+    if ready {
         write_host_readiness(&transaction, &expected.id)?;
     }
     clear_host_setup(&transaction, &expected.id, Some(&setup_value))?;
     if host_record(&transaction, &expected.id)? != Some(expected.clone())
         || host_setup_exists(&transaction, &expected.id)?
-        || !host_readiness_matches(&transaction, &expected.id, expected.dk == 1)?
+        || !host_readiness_matches(&transaction, &expected.id, ready)?
     {
         return Err(rusqlite::Error::InvalidQuery);
     }
@@ -843,7 +931,7 @@ fn complete_host_setup(db: &crate::db::Db, expected: &HostRecord) -> rusqlite::R
 
     let verified = host_record(&connection, &expected.id)? == Some(expected.clone())
         && !host_setup_exists(&connection, &expected.id)?
-        && host_readiness_matches(&connection, &expected.id, expected.dk == 1)?;
+        && host_readiness_matches(&connection, &expected.id, ready)?;
     if !verified {
         drop(connection);
         preserve_host_setup_pending(db, expected)?;
@@ -962,7 +1050,6 @@ fn rs(c: StatusCode, ct: &str, b: impl Into<Body>) -> Response<Body> {
         .header("x-content-type-options", "nosniff")
         .header("x-frame-options", "DENY")
         .header("referrer-policy", "same-origin")
-        .header("content-security-policy", "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self' ws://127.0.0.1:* ws://localhost:*; frame-ancestors 'none'; form-action 'self'; base-uri 'none'")
         .body(b.into())
         .unwrap()
 }
@@ -988,94 +1075,15 @@ fn query_value(query: &str, name: &str) -> String {
         .unwrap_or_default()
 }
 
-fn ck(h: &HeaderMap, n: &str) -> Option<String> {
-    h.get_all("cookie")
-        .iter()
-        .filter_map(|v| v.to_str().ok())
-        .flat_map(|s| s.split(';'))
-        .map(|s| s.trim())
-        .find_map(|s| s.strip_prefix(&format!("{n}=")).map(String::from))
-}
-
-fn host_ok(a: &Ax, h: &HeaderMap) -> bool {
-    let hs = h.get("host").and_then(|v| v.to_str().ok()).unwrap_or("");
-    hs == format!("127.0.0.1:{}", a.port)
-        || hs == format!("localhost:{}", a.port)
-        || hs == format!("[::1]:{}", a.port)
-}
-
-fn origin_ok(a: &Ax, h: &HeaderMap) -> bool {
-    match h.get("origin").and_then(|v| v.to_str().ok()) {
-        None => h
-            .get("sec-fetch-site")
-            .and_then(|v| v.to_str().ok())
-            .map(|s| s == "same-origin" || s == "none")
-            .unwrap_or(true),
-        Some(o) => {
-            o == format!("http://127.0.0.1:{}", a.port)
-                || o == format!("http://localhost:{}", a.port)
-                || o == format!("http://[::1]:{}", a.port)
-        }
-    }
-}
-
-fn authed(a: &Ax, h: &HeaderMap) -> bool {
-    ck(h, "ao")
-        .map(|s| {
-            a.db.n(
-                "select count(*) from ses where id=? and exp>?",
-                pa![s, now()],
-            ) > 0
-        })
-        .unwrap_or(false)
-}
-
 pub fn link_new(db: &crate::db::Db) -> rusqlite::Result<String> {
-    let code = hex::encode(rand::random::<[u8; 16]>());
-    let mut c = db.0.lock().unwrap();
-    let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    let at = now();
-    tx.execute("delete from lnk where exp<?", [at])?;
-    tx.execute(
-        "insert into lnk(c,exp) values(?,?)",
-        rusqlite::params![code, at + 600_000],
-    )?;
-    tx.commit()?;
-    Ok(code)
+    Audience::Local.issue_code(db)
 }
 
-// Consume the link only if its new session can be persisted. Concurrent
-// redemptions are serialized by SQLite, including across processes.
 fn redeem_login_link(db: &crate::db::Db, code: &str) -> rusqlite::Result<Option<String>> {
-    let mut c = db.0.lock().unwrap();
-    let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    let at = now();
-    if tx.execute(
-        "delete from lnk where c=? and exp>?",
-        rusqlite::params![code, at],
-    )? != 1
-    {
-        return Ok(None);
-    }
-    let session = hex::encode(rand::random::<[u8; 32]>());
-    tx.execute("delete from ses where exp<?", [at])?;
-    tx.execute(
-        "insert into ses(id,exp) values(?,?)",
-        rusqlite::params![session, at + 30 * 86_400_000],
-    )?;
-    tx.commit()?;
-    Ok(Some(session))
+    Audience::Local.redeem(db, code)
 }
 
 const LP: &str = "<!doctype html><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'><title>ApolloOffice</title><style>body{margin:0;min-height:100vh;display:grid;place-items:center;background:#0b0c0e;color:#ecebe6;font:14px/1.5 ui-monospace,Menlo,Consolas,monospace}div{max-width:420px;padding:24px}button{font:inherit;color:#0b0c0e;background:#ecebe6;border:0;border-radius:6px;padding:8px 16px;cursor:pointer}code{color:#4fb3e0}</style><div>";
-
-fn esc(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-        .replace('\'', "&#39;")
-}
 
 fn page(b: &str) -> Response<Body> {
     rs(
@@ -2321,8 +2329,36 @@ fn try_state(a: &Ax) -> rusqlite::Result<Value> {
 fn state(a: &Ax) -> Value {
     try_state(a).expect("state fixtures read successfully")
 }
+async fn provider_version(a: &Ax, id: &str) -> crate::sh::Out {
+    let Ok(program) = crate::routing::policy::cli(a, id) else {
+        return crate::sh::Out {
+            c: -1,
+            ..Default::default()
+        };
+    };
+    let private = a.coordinator.is_some();
+    let mut result = crate::sh::run(
+        &program,
+        &["--version".into()],
+        crate::sh::Rq {
+            t: 30,
+            private_helper: private,
+            ..Default::default()
+        },
+    )
+    .await;
+    if private {
+        if !crate::routing::policy::enabled(a, id) {
+            result.c = -1;
+        }
+        result.o = "Authorized CLI is available".into();
+    }
+    result
+}
+
 async fn checks(a: &Ax) -> Value {
     use crate::sh::{run, tool, Rq};
+    let private = a.coordinator.is_some();
     let v = |p: &str, x: &[&str]| {
         let p = p.to_string();
         let x: Vec<String> = x.iter().map(|s| s.to_string()).collect();
@@ -2332,27 +2368,45 @@ async fn checks(a: &Ax) -> Value {
                 &x,
                 Rq {
                     t: 30,
+                    private_helper: private,
                     ..Default::default()
                 },
             )
             .await
         }
     };
+    let github = async {
+        if private {
+            let ok = crate::gh::authenticated_owner().await;
+            json!({"ok":ok,"m":if ok { "GitHub owner authenticated" } else { "GitHub owner unavailable" }})
+        } else {
+            let h = v(&tool("gh"), &["api", "user", "--jq", ".login"]).await;
+            json!({"ok":h.c == 0,"m":if h.c == 0 { format!("logged in as {}",h.o.trim()) } else { "Install the GitHub CLI and run: gh auth login".into() }})
+        }
+    };
+    let docker = async {
+        if private {
+            let ok = crate::sh::private::local_engine().await;
+            json!({"ok":ok,"m":if ok { "Local Linux engine available" } else { "Local Linux engine required for private jobs" }})
+        } else {
+            let d = v(&tool("docker"), &["info", "--format", "{{.ServerVersion}}"]).await;
+            json!({"ok":d.c == 0,"m":if d.c == 0 {format!("Docker {}",d.o.trim())} else { "Docker is not running (optional, recommended)".into() }})
+        }
+    };
     let (g, h, c, d, b, codex) = tokio::join!(
         v(&tool("git"), &["--version"]),
-        v(&tool("gh"), &["api", "user", "--jq", ".login"]),
-        v(&tool("claude"), &["--version"]),
-        v(&tool("docker"), &["info", "--format", "{{.ServerVersion}}"]),
+        github,
+        provider_version(a, "cc"),
+        docker,
         v(&crate::sh::bash(), &["-c", "echo ok"]),
-        v(&tool("codex"), &["--version"])
+        provider_version(a, "codex")
     );
-    let _ = a;
     json!({
-        "git": {"ok": g.c == 0, "m": if g.c == 0 { g.o.trim().to_string() } else { "Install git: https://git-scm.com".into() }},
-        "gh": {"ok": h.c == 0, "m": if h.c == 0 { format!("logged in as {}", h.o.trim()) } else { "Install the GitHub CLI and run: gh auth login".into() }},
-        "claude": {"ok": c.c == 0, "m": if c.c == 0 { c.o.trim().to_string() } else { "Install Claude Code and log in: https://claude.com/claude-code".into() }},
-        "codex": {"ok": codex.c == 0, "m": if codex.c == 0 { codex.o.trim().to_string() } else { "Install the Codex CLI and log in with codex login".into() }},
-        "docker": {"ok": d.c == 0, "m": if d.c == 0 { format!("Docker {}", d.o.trim()) } else { "Docker is not running (optional, recommended)".into() }},
+        "git": {"ok": g.c == 0, "m": if g.c != 0 { "Install git: https://git-scm.com".into() } else if private { "Git available".into() } else { g.o.trim().to_string() }},
+        "gh": h,
+        "claude": {"ok": c.c == 0, "m": if c.c == 0 { c.o.trim().to_string() } else if private { "CLI unavailable or not authorized".into() } else { "Install Claude Code and log in: https://claude.com/claude-code".into() }},
+        "codex": {"ok": codex.c == 0, "m": if codex.c == 0 { codex.o.trim().to_string() } else if private { "CLI unavailable or not authorized".into() } else { "Install the Codex CLI and log in with codex login".into() }},
+        "docker": d,
         "bash": {"ok": b.c == 0, "m": if b.c == 0 { "bash ok".to_string() } else { "bash not found (on Windows it comes with Git for Windows)".to_string() }},
     })
 }
@@ -2389,14 +2443,15 @@ fn try_cfg(a: &Ax) -> rusqlite::Result<Value> {
     Ok(json!({
         "repos": rs,
         "hosts": hosts,
-        "set": a.set(),
+        "set": public_settings(a,a.set()),
+        "private_installation": a.coordinator.is_some(),
         "data": a.dd.display().to_string(),
         "auto": crate::sys::autostart_on(&a.dd),
         "prov": crate::prov::status(a),
         "google": crate::goog::linked(a)["email"],
         "upd": crate::upd::info(a),
         "asset": crate::upd::asset(),
-        "api": {"on": api["h"].is_string(), "t0": api["t0"], "last": api["last"], "port": a.port},
+        "api": {"on": api["h"].is_string(), "t0": api["t0"], "last": api["last"], "port": a.port, "inbound_reports": access::inbound(a), "actions_poll":a.actions_poll},
         "hook": {"on": hook["h"].is_string(), "t0": hook["t0"]}
     }))
 }
@@ -2891,7 +2946,45 @@ fn save_settings(tx: &rusqlite::Transaction<'_>, b: &Value) -> rusqlite::Result<
     Ok(())
 }
 
+fn public_settings(a: &Ax, mut settings: Value) -> Value {
+    if a.coordinator.is_some() {
+        if let Some(fields) = settings.as_object_mut() {
+            for name in ["ntfy", "discord", "prov"] {
+                fields.remove(name);
+            }
+        }
+    }
+    settings
+}
+
+fn private_settings(a: &Ax, b: &Value) -> rusqlite::Result<()> {
+    if a.coordinator.is_none() {
+        return Ok(());
+    }
+    if ["ntfy", "discord", "ollama", "cckc", "octx", "prov", "auto"]
+        .iter()
+        .any(|key| b.get(*key).is_some())
+        || b.get("test").is_some_and(|v| v != false)
+    {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
+    if let Some(md) = b.get("md") {
+        let defaults = crate::app::dset();
+        for (role, value) in md.as_object().ok_or(rusqlite::Error::InvalidQuery)? {
+            let model = value.as_str().ok_or(rusqlite::Error::InvalidQuery)?;
+            if defaults["md"].get(role).is_none()
+                || model.len() > 120
+                || crate::routing::validate(a, model).is_err()
+            {
+                return Err(rusqlite::Error::InvalidQuery);
+            }
+        }
+    }
+    Ok(())
+}
+
 fn sets(a: &Ax, b: &Value) -> rusqlite::Result<()> {
+    private_settings(a, b)?;
     {
         let _transition = a.update_transition.lock().unwrap();
         if a.drain.load(std::sync::atomic::Ordering::SeqCst) {
@@ -2943,7 +3036,7 @@ const HSF: &[&str] = &[
 ];
 
 fn export(a: &Ax) -> Value {
-    let mut s = a.db.kg("set");
+    let mut s = public_settings(a, a.db.kg("set"));
     if let Some(o) = s.as_object_mut() {
         o.remove("ntfy");
         o.remove("discord");
@@ -2989,6 +3082,7 @@ fn import(a: &Ax, b: &Value) -> Result<String, String> {
 }
 
 fn import_config(a: &Ax, b: &Value, x: &Value) -> rusqlite::Result<(usize, usize)> {
+    private_settings(a, x)?;
     let _transition = a.update_transition.lock().unwrap();
     if a.drain.load(std::sync::atomic::Ordering::SeqCst) || !a.host_setup.lock().unwrap().is_empty()
     {
@@ -3008,20 +3102,25 @@ fn import_config(a: &Ax, b: &Value, x: &Value) -> rusqlite::Result<(usize, usize
         let Some(f) = rid(r["full"].as_str().unwrap_or("")) else {
             continue;
         };
-        if tx.query_row("select count(*) from rp where full=?", [&f], |row| {
-            row.get::<_, i64>(0)
-        })? > 0
+        if crate::gh::reserved_repository(&f) {
+            continue;
+        }
+        if tx.query_row(
+            "select count(*) from rp where full=? collate nocase",
+            [&f],
+            |row| row.get::<_, i64>(0),
+        )? > 0
         {
             continue;
         }
         tx.execute(
-            "insert into rp(full,t0) values(?,?)",
+            "insert into rp(full,t0,on_) values(?,?,0)",
             rusqlite::params![f, now()],
         )?;
         for k in RPF {
             // Automatic closing must be enabled explicitly on each
             // installation after importing a backup.
-            if *k == "steward_close" {
+            if matches!(*k, "steward_close" | "on_") {
                 continue;
             }
             let v = &r[*k];
@@ -3069,6 +3168,11 @@ fn import_config(a: &Ax, b: &Value, x: &Value) -> rusqlite::Result<(usize, usize
                 }
                 _ => {}
             }
+        }
+        if !tx.query_row("select on_=0 from rp where full=?", [&f], |row| {
+            row.get::<_, bool>(0)
+        })? {
+            return Err(rusqlite::Error::InvalidQuery);
         }
         nr += 1;
     }
@@ -3128,7 +3232,7 @@ fn import_config(a: &Ax, b: &Value, x: &Value) -> rusqlite::Result<(usize, usize
 }
 
 async fn health(a: &Ax, f: bool) -> Value {
-    if let Some(v) = crate::gh::cg(a, "health", 300_000).filter(|_| !f) {
+    if let Some(v) = crate::gh::cg(a, "health", 300_000).filter(|_| !f && a.coordinator.is_none()) {
         return v;
     }
     let ck = checks(a).await;
@@ -3151,7 +3255,18 @@ async fn health(a: &Ax, f: bool) -> Value {
             .cloned()
             .unwrap_or(json!({}));
         let nm = st["nm"].as_str().unwrap_or(p).to_string();
+        let authorized = a.coordinator.is_none()
+            || s["md"].as_object().is_some_and(|rows| {
+                rows.values()
+                    .filter_map(Value::as_str)
+                    .filter(|md| crate::prov::parse(md).0 == *p)
+                    .all(|md| crate::routing::validate(a, md).is_ok())
+            });
         let (ok, m) = match *p {
+            _ if !authorized => (
+                false,
+                "Model not authorized for this installation".to_owned(),
+            ),
             "cc" => (
                 ck["claude"]["ok"].as_bool().unwrap_or(false),
                 if ck["claude"]["ok"] == true {
@@ -3160,26 +3275,14 @@ async fn health(a: &Ax, f: bool) -> Value {
                     "Claude Code is not installed or not on PATH. Install it and log in with claude.".to_string()
                 },
             ),
-            "codex" => {
-                let r = crate::sh::run(
-                    &crate::sh::tool("codex"),
-                    &["--version".to_string()],
-                    crate::sh::Rq {
-                        t: 20,
-                        ..Default::default()
-                    },
-                )
-                .await;
-                (
-                    r.c == 0,
-                    if r.c == 0 {
-                        "Codex CLI found".to_string()
-                    } else {
-                        "Codex CLI is not installed. Install it and log in with codex login."
-                            .to_string()
-                    },
-                )
-            }
+            "codex" => (
+                ck["codex"]["ok"] == true,
+                if ck["codex"]["ok"] == true {
+                    "Codex CLI found".to_owned()
+                } else {
+                    "Codex CLI unavailable or not authorized".to_owned()
+                },
+            ),
             "ollama" => (true, "local, checked when used".to_string()),
             _ => (
                 st["has"] == true,
@@ -3212,29 +3315,6 @@ fn th(t: &str) -> String {
     hex::encode(Sha256::digest(t.as_bytes()))
 }
 
-fn tok_ok(a: &Ax, h: &HeaderMap) -> bool {
-    let t = h
-        .get("authorization")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.strip_prefix("Bearer "))
-        .unwrap_or("")
-        .trim()
-        .to_string();
-    if t.len() < 20 {
-        return false;
-    }
-    // Match and update the current token in a single statement. An old
-    // request must never recreate a revoked token or overwrite a rotation.
-    let c = a.db.0.lock().unwrap();
-    matches!(
-        c.execute(
-            "update kv set v=json_set(v,'$.last',?) where k='api' and json_extract(v,'$.h')=?",
-            rusqlite::params![now(), th(&t)],
-        ),
-        Ok(1)
-    )
-}
-
 fn cut(s: &str, n: usize) -> String {
     if s.len() <= n {
         return s.to_string();
@@ -3250,6 +3330,7 @@ fn cut(s: &str, n: usize) -> String {
 // Serialize report admission, including deduplication and the global cap.
 fn admit_report(
     db: &crate::db::Db,
+    proof: &access::Proof,
     repo: &str,
     issue: i64,
     title: &str,
@@ -3270,6 +3351,9 @@ fn admit_report(
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .map_err(storage)?;
     let enabled = || {
+        if !proof.current(&tx) {
+            return Err((StatusCode::UNAUTHORIZED, "report credential changed".into()));
+        }
         tx.query_row(
             "select exists(select 1 from rp where full=? and on_=1)",
             [repo],
@@ -3312,7 +3396,7 @@ fn admit_report(
         None
     };
     if let Some((id, raw, state, created, pr)) = duplicate {
-        let mut current: Value = serde_json::from_str(&raw).map_err(|_| conflict())?;
+        let mut current = crate::codex_usage::unique_json(&raw).map_err(|_| conflict())?;
         // A report token cannot obtain the identity of an unrelated internal job.
         if current["api"] != 1 {
             return Err(conflict());
@@ -3385,7 +3469,7 @@ fn admit_report(
     Ok((id, true))
 }
 
-fn rep(a: &Ax, b: &Value) -> Result<Value, (StatusCode, String)> {
+fn rep(a: &Ax, proof: &access::Proof, b: &Value) -> Result<Value, (StatusCode, String)> {
     let bad = |m: &str| Err((StatusCode::BAD_REQUEST, m.to_string()));
     let Some(r) = rid(b["repo"].as_str().unwrap_or("")) else {
         return bad("repo must be owner/name");
@@ -3413,6 +3497,7 @@ fn rep(a: &Ax, b: &Value) -> Result<Value, (StatusCode, String)> {
         );
         let (id, new) = admit_report(
             &a.db,
+            proof,
             &r,
             n,
             &format!("Issue #{n}"),
@@ -3474,7 +3559,7 @@ fn rep(a: &Ax, b: &Value) -> Result<Value, (StatusCode, String)> {
         }
     );
     let data = json!({"api":1,"ext":{"src":if src.is_empty() {"an external tool".to_string()} else {src.clone()},"where":wh,"fp":fp},"title":ti,"body":body});
-    let (id, new) = admit_report(&a.db, &r, 0, &ti, &why, &data)?;
+    let (id, new) = admit_report(&a.db, proof, &r, 0, &ti, &why, &data)?;
     if !new {
         return Ok(json!({"id":id,"new":false}));
     }
@@ -3671,31 +3756,23 @@ pub fn trk(v: &Value) -> Option<Value> {
 }
 
 async fn hook(a: &Ax, q: &str, hd: &HeaderMap, b: Body) -> Response<Body> {
-    let qv = |k: &str| {
-        q.split('&')
-            .find_map(|x| x.strip_prefix(&format!("{k}=")))
-            .unwrap_or("")
-            .to_string()
-    };
-    let k = a.db.kg("hook");
-    let hk = hd
-        .get("x-hook-key")
-        .or(hd.get("authorization"))
-        .and_then(|v| v.to_str().ok())
-        .map(|s| s.trim_start_matches("Bearer ").trim().to_string())
-        .unwrap_or_default();
-    let t = if hk.is_empty() { qv("key") } else { hk };
-    if t.len() < 20 || k["h"].as_str() != Some(&th(&t)) {
+    let Some(proof) = access::hook(&a.db, hd, q) else {
         return er(
             StatusCode::UNAUTHORIZED,
             "missing or wrong key (Settings → Error trackers)",
         );
-    }
+    };
+    let Ok(Some(repo)) = access::parameter(q, "repo") else {
+        return er(StatusCode::BAD_REQUEST, "expected one repository");
+    };
     let Ok(by) = to_bytes(b, 1 << 20).await else {
         return er(StatusCode::PAYLOAD_TOO_LARGE, "body larger than 1 MB");
     };
-    let Ok(v) = serde_json::from_slice::<Value>(&by) else {
-        return er(StatusCode::BAD_REQUEST, "body must be JSON");
+    let Some(v) = access::report(&by) else {
+        return er(
+            StatusCode::BAD_REQUEST,
+            "body must be an unambiguous JSON object",
+        );
     };
     if v["action"]
         .as_str()
@@ -3706,43 +3783,48 @@ async fn hook(a: &Ax, q: &str, hd: &HeaderMap, b: Body) -> Response<Body> {
     let Some(mut r) = trk(&v) else {
         return js(json!({"ok": true, "skip": "no error in payload"}));
     };
-    r["repo"] = json!(qv("repo").replace("%2F", "/").replace("%2f", "/"));
-    match rep(a, &r) {
+    r["repo"] = json!(repo.replace("%2F", "/").replace("%2f", "/"));
+    match rep(a, &proof, &r) {
         Ok(x) => js(x),
         Err((c, e)) => er(c, &e),
     }
 }
 
 async fn v1(a: &Ax, m: &Method, p: &str, q: &str, hd: &HeaderMap, b: Body) -> Response<Body> {
+    if !access::inbound(a) && m == Method::POST && matches!(p, "/v1/report" | "/v1/hook") {
+        return er(StatusCode::FORBIDDEN, "inbound reports disabled");
+    }
     if m == Method::POST && p == "/v1/hook" {
         return hook(a, q, hd, b).await;
     }
-    if !tok_ok(a, hd) {
+    let Some(proof) = access::api(&a.db, hd) else {
         return er(
             StatusCode::UNAUTHORIZED,
             "missing or wrong API token (Settings → API)",
         );
-    }
-    let qv = |k: &str| {
-        q.split('&')
-            .find_map(|x| x.strip_prefix(&format!("{k}=")))
-            .unwrap_or("")
-            .to_string()
     };
     match (m.as_str(), p) {
         ("POST", "/v1/report") => {
             let Ok(by) = to_bytes(b, 1 << 20).await else {
                 return er(StatusCode::PAYLOAD_TOO_LARGE, "body larger than 1 MB");
             };
-            let Ok(v) = serde_json::from_slice::<Value>(&by) else {
-                return er(StatusCode::BAD_REQUEST, "body must be JSON");
+            let Some(v) = access::report(&by) else {
+                return er(
+                    StatusCode::BAD_REQUEST,
+                    "body must be an unambiguous JSON object",
+                );
             };
-            match rep(a, &v) {
+            match rep(a, &proof, &v) {
                 Ok(r) => js(r),
                 Err((c, e)) => er(c, &e),
             }
         }
-        ("GET", "/v1/report") => match repst(a, qv("id").parse().unwrap_or(0)) {
+        ("GET", "/v1/report") => match access::parameter(q, "id")
+            .ok()
+            .flatten()
+            .and_then(|id| id.parse().ok())
+            .and_then(|id| repst(a, id))
+        {
             Some(v) => js(v),
             None => er(StatusCode::NOT_FOUND, "no report with this id"),
         },
@@ -3893,30 +3975,50 @@ async fn dashboard_frames(a: Ax, sender: std::sync::Arc<DashboardSender>) {
     }
 }
 
-async fn ws(a: Ax, mut s: WebSocket) {
+async fn ws(
+    a: Ax,
+    mut s: WebSocket,
+    session: crate::session::Session,
+    tunnel: Option<tokio::sync::watch::Receiver<bool>>,
+) {
+    use std::time::Duration;
+    let active = || session.active(&a.db) && tunnel.as_ref().is_none_or(auth::tunnel_online);
+    if !active() {
+        return;
+    }
     let quit = a.quit.notified();
     tokio::pin!(quit);
     quit.as_mut().enable();
     let mut frames = a.dashboard_stream.subscribe(&a);
+    let mut check = tokio::time::interval(Duration::from_secs(1));
+    check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
-        // Release the watch borrow before network I/O. A slow connection only
-        // keeps its own in-flight frame and observes the newest version next.
+        // Release the watch borrow before network I/O. Only the in-flight
+        // frame can outlive the session check that authorized it.
         let frame = frames.borrow_and_update().clone();
         if let Some(frame) = frame {
+            if !active() {
+                return;
+            }
             tokio::select! {
-                result = s.send(frame) => if result.is_err() { return },
+                result = tokio::time::timeout(Duration::from_secs(5), s.send(frame)) => {
+                    if !matches!(result, Ok(Ok(()))) { return; }
+                },
                 _ = &mut quit => return,
             }
         }
         loop {
             tokio::select! {
                 result = frames.changed() => {
-                    if result.is_err() {
+                    if result.is_err() { return; }
+                    break;
+                },
+                _ = check.tick() => if !active() { return; },
+                m = s.recv() => {
+                    if !matches!(m, Some(Ok(Message::Ping(_) | Message::Pong(_) | Message::Text(_) | Message::Binary(_)))) {
                         return;
                     }
-                    break;
-                }
-                m = s.recv() => if !matches!(m, Some(Ok(Message::Ping(_) | Message::Pong(_) | Message::Text(_) | Message::Binary(_)))) { return },
+                },
                 _ = &mut quit => return,
             }
         }
@@ -3929,8 +4031,7 @@ fn rid(s: &str) -> Option<String> {
         .trim_start_matches("https://github.com/")
         .trim_end_matches('/')
         .trim_end_matches(".git");
-    let re = regex::Regex::new(r"^[A-Za-z0-9-]+/[A-Za-z0-9._-]+$").unwrap();
-    if re.is_match(s) {
+    if crate::repository::valid_name(s) {
         Some(s.to_string())
     } else {
         None
@@ -4066,6 +4167,16 @@ async fn api(a: &Ax, m: &Method, p: &str, q: &str, b: Value) -> Response<Body> {
             }
         }
         ("GET", "/api/cfg") => cfg_response(a),
+        ("GET", "/api/actions") => match crate::actions::status(&a.db, &qv("repo")) {
+            Ok(value) => js(value),
+            Err(crate::github_http::Error::Revoked) => {
+                er(StatusCode::FORBIDDEN, "repository not authorized")
+            }
+            Err(_) => er(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Actions inventory unavailable",
+            ),
+        },
         ("GET", "/api/check") => js(checks(a).await),
         ("GET", "/api/queue") => match crate::pipe::queue_explain(a, 50) {
             Ok(value) => js(value),
@@ -4103,6 +4214,7 @@ async fn api(a: &Ax, m: &Method, p: &str, q: &str, b: Value) -> Response<Body> {
                 .into_iter()
                 .map(|job| {
                     json!({"id": job.id, "repo": job.repo, "num": job.num, "kind": job.kind,
+                        "revision": crate::pipe::approval::revision(&job),
                         "title": job.title, "url": job.url, "st": job.st, "why": job.why,
                         "d": job.d, "pr": job.pr, "t0": job.t0})
                 })
@@ -4122,7 +4234,7 @@ async fn api(a: &Ax, m: &Method, p: &str, q: &str, b: Value) -> Response<Body> {
                         }
                     };
                     js(
-                        json!({"id": j["id"], "repo": j["repo"], "num": j["num"], "kind": j["kind"], "work_class": work_class(j), "title": j["title"], "url": j["url"], "st": j["st"], "why": j["why"], "schedule": a.db.one("select manual_priority,retry_after,retry_reason from job_schedule where job=?",pa![id]), "adaptive_route": route, "adaptive_route_status": route_status, "schedule_editable": j["st"]=="ready" && j["kind"]=="fix" && j["d"]["rs"]!=true && j["d"]["rp"]!=true && !a.lk.lock().unwrap().contains(&id), "dependencies": a.db.all("select d.prerequisite,j.st,p.st pr_state from job_dependencies d left join jobs j on j.id=d.prerequisite left join prs p on p.repo=j.repo and p.num=j.pr where d.job=? order by d.prerequisite",pa![id]), "failure": j["d"]["failure"], "pt": j["d"]["pt"], "pb": j["d"]["pb"], "df": j["d"]["df"], "proof": j["d"]["proof"], "known": j["d"]["known"], "h": j["d"]["h"], "ext": external_job_source(j), "cost": a.db.one("select sum(case when sub=0 then usd end) usd, sum(case when sub=1 then usd end) val, sum(tin+tcw+tcr) ti, sum(tout) tou, count(*) n from cost where job=?", pa![id]), "ev": a.db.all("select t,w,m from ev where j=? order by id desc limit 80", pa![id])}),
+                        json!({"id": j["id"], "repo": j["repo"], "num": j["num"], "kind": j["kind"], "work_class": work_class(j), "title": j["title"], "url": j["url"], "st": j["st"], "why": j["why"], "schedule": a.db.one("select manual_priority,retry_after,retry_reason from job_schedule where job=?",pa![id]), "adaptive_route": route, "adaptive_route_status": route_status, "schedule_editable": j["st"]=="ready" && j["kind"]=="fix" && j["d"]["rs"]!=true && j["d"]["rp"]!=true && !a.lk.lock().unwrap().contains(&id), "dependencies": a.db.all("select d.prerequisite,j.st,p.st pr_state from job_dependencies d left join jobs j on j.id=d.prerequisite left join prs p on p.repo=j.repo and p.num=j.pr where d.job=? order by d.prerequisite",pa![id]), "failure": j["d"]["failure"], "pt": j["d"]["pt"], "pb": j["d"]["pb"], "df": j["d"]["df"], "revision": j["revision"], "proof": j["d"]["proof"], "known": j["d"]["known"], "h": j["d"]["h"], "ext": external_job_source(j), "cost": a.db.one("select sum(case when sub=0 then usd end) usd, sum(case when sub=1 then usd end) val, sum(tin+tcw+tcr) ti, sum(tout) tou, count(*) n from cost where job=?", pa![id]), "ev": a.db.all("select t,w,m from ev where j=? order by id desc limit 80", pa![id])}),
                     )
                 }
                 _ => er(StatusCode::NOT_FOUND, "no such job"),
@@ -4258,28 +4370,37 @@ async fn api(a: &Ax, m: &Method, p: &str, q: &str, b: Value) -> Response<Body> {
             };
             match op {
                 "add" => {
-                    let mt = match crate::gh::meta(a, &r).await {
-                        Ok(v) => v,
-                        Err(e) => {
-                            return er(StatusCode::BAD_REQUEST, &format!("cannot read {r}: {e}"))
-                        }
+                    let Ok(identity) = crate::gh::verify_owned_repository(&r).await else {
+                        return er(StatusCode::FORBIDDEN, "repository ownership not confirmed");
                     };
-                    if mt["arch"].as_bool().unwrap_or(false) {
-                        return er(StatusCode::BAD_REQUEST, "repository is archived");
-                    }
-                    let r = mt["full"].as_str().unwrap_or(&r).to_string();
+                    let r = identity.full;
                     let (c, s) = crate::gh::detect(&r).await;
-                    if a.db.run(
-                        "insert or ignore into rp(full,ci,setup,mode,t0) values(?,?,?,?,?)",
-                        pa![r.clone(), c.clone(), s.clone(), "ask".to_string(), now()],
-                    ) < 0
-                    {
+                    if add_inactive_repo(&a.db, &r, &c, &s).is_err() {
                         return er(StatusCode::CONFLICT, "repository was not added");
                     }
                     a.sw.notify_one();
                     cfg_json_response(a, json!({"full": r, "ci": c, "setup": s}))
                 }
                 "set" => {
+                    let mut approval = None;
+                    if let Some(enabled) = b.get("on_") {
+                        match (enabled.as_bool(), enabled.as_i64()) {
+                            (Some(false), _) | (_, Some(0)) => {}
+                            (Some(true), _) | (_, Some(1)) => {
+                                let Ok(verified) = crate::repository::activation(&a.db, &r).await
+                                else {
+                                    return er(
+                                        StatusCode::FORBIDDEN,
+                                        "repository ownership not confirmed",
+                                    );
+                                };
+                                approval = Some(verified);
+                            }
+                            _ => {
+                                return er(StatusCode::BAD_REQUEST, "invalid repository activation")
+                            }
+                        }
+                    }
                     // Never move a repository between worker containers while
                     // one of its jobs is running. The check and the write share
                     // the admission mutex, so no job can be admitted in between.
@@ -4301,7 +4422,7 @@ async fn api(a: &Ax, m: &Method, p: &str, q: &str, b: Value) -> Response<Body> {
                         {
                             return Saved::Busy;
                         }
-                        if save_repo_settings(&a.db, &r, &b).is_ok() {
+                        if save_repo_settings(&a.db, &r, &b, approval.as_ref()).is_ok() {
                             Saved::Ok
                         } else {
                             Saved::Failed
@@ -4324,7 +4445,10 @@ async fn api(a: &Ax, m: &Method, p: &str, q: &str, b: Value) -> Response<Body> {
                     cfg_response(a)
                 }
                 "detect" => {
-                    let (c, s) = crate::gh::detect(&r).await;
+                    let Ok(identity) = crate::gh::verify_owned_repository(&r).await else {
+                        return er(StatusCode::FORBIDDEN, "repository ownership not confirmed");
+                    };
+                    let (c, s) = crate::gh::detect(&identity.full).await;
                     js(json!({"ci": c, "setup": s}))
                 }
                 "del" => {
@@ -4370,6 +4494,27 @@ async fn api(a: &Ax, m: &Method, p: &str, q: &str, b: Value) -> Response<Body> {
                         );
                     }
                     let dk = b["dk"].as_bool().unwrap_or(false);
+                    if a.coordinator.is_some() {
+                        let invalid_ssh = b.get("ssh").is_some_and(|s| s.as_str() != Some(""));
+                        let invalid_raw = b.get("raw").is_some_and(|v| v.as_bool() != Some(false));
+                        if id != "local"
+                            || !dk
+                            || invalid_ssh
+                            || invalid_raw
+                            || b.get("on").is_some_and(|v| !v.is_boolean())
+                        {
+                            return er(
+                                StatusCode::BAD_REQUEST,
+                                "private workers require local Docker",
+                            );
+                        }
+                        if b["on"] != false && a.private_image.is_none() {
+                            return er(
+                                StatusCode::CONFLICT,
+                                "configure a pinned worker image before enabling local Docker",
+                            );
+                        }
+                    }
                     if !dk && !b["raw"].as_bool().unwrap_or(false) {
                         return er(StatusCode::BAD_REQUEST, "without Docker the workers run repository code directly on this machine; confirm that first");
                     }
@@ -4430,7 +4575,7 @@ async fn api(a: &Ax, m: &Method, p: &str, q: &str, b: Value) -> Response<Body> {
                             let finalized = {
                                 let _transition = a.update_transition.lock().unwrap();
                                 complete_host_setup(&a.db, &host).map(|()| {
-                                    if host.dk == 1 {
+                                    if host.dk == 1 && (a.coordinator.is_none() || host.on == 1) {
                                         a.host_ens
                                             .lock()
                                             .unwrap()
@@ -4454,7 +4599,11 @@ async fn api(a: &Ax, m: &Method, p: &str, q: &str, b: Value) -> Response<Body> {
                                     "machine readiness could not be confirmed; verify before retrying",
                                 );
                             }
-                            a.lv.lock().unwrap().o.net.insert(host.id.clone(), true);
+                            a.lv.lock()
+                                .unwrap()
+                                .o
+                                .net
+                                .insert(host.id.clone(), a.coordinator.is_none() || host.on == 1);
                             cfg_json_response(a, json!({"ok": true}))
                         }
                         Err(m) => cfg_json_response(a, json!({"ok": false, "m": m})),
@@ -4499,16 +4648,17 @@ async fn api(a: &Ax, m: &Method, p: &str, q: &str, b: Value) -> Response<Body> {
         }
         ("POST", "/api/prov") => {
             let id = b["id"].as_str().unwrap_or("");
-            let Some(p) = crate::prov::pv(id) else {
+            if crate::prov::pv(id).is_none() {
                 return er(StatusCode::BAD_REQUEST, "unknown provider");
+            }
+            if !crate::vault::accepts(id, "") {
+                return er(StatusCode::BAD_REQUEST, "this provider has no API key");
+            }
+            let Some(key) = b["key"].as_str().filter(|v| crate::vault::accepts(id, v)) else {
+                return er(StatusCode::BAD_REQUEST, "invalid provider credential");
             };
-            if let Some(k) = b["key"].as_str() {
-                if !p.key && id != "cc" {
-                    return er(StatusCode::BAD_REQUEST, "this provider has no API key");
-                }
-                if let Err(e) = crate::vault::put(a, id, k.trim()) {
-                    return er(StatusCode::INTERNAL_SERVER_ERROR, &e);
-                }
+            if let Err(e) = crate::vault::put(a, id, key) {
+                return er(StatusCode::INTERNAL_SERVER_ERROR, &e);
             }
             cfg_response(a)
         }
@@ -4589,7 +4739,10 @@ async fn api(a: &Ax, m: &Method, p: &str, q: &str, b: Value) -> Response<Body> {
                     let Some(row) = rows.first() else {
                         return er(StatusCode::CONFLICT, "reply is no longer pending");
                     };
-                    match a.db.finish_watcher_reply_for_snapshot(row, "cancelled") {
+                    match a
+                        .db
+                        .finish_watcher_reply_for_snapshot(row, "cancelled", None)
+                    {
                         Ok(true) => {
                             a.say("watcher", "owner cancelled a pending reply", None);
                             js(json!({"ok":true,"state":"cancelled"}))
@@ -4614,31 +4767,22 @@ async fn api(a: &Ax, m: &Method, p: &str, q: &str, b: Value) -> Response<Body> {
                     let Some(row) = rows.first() else {
                         return er(StatusCode::CONFLICT, "reply is no longer uncertain");
                     };
-                    let (Some(repo), Some(number), Some(author), Some(body)) = (
-                        row["repo"].as_str(),
-                        row["num"].as_i64(),
-                        row["author"].as_str(),
-                        row["body"].as_str(),
-                    ) else {
-                        return er(StatusCode::INTERNAL_SERVER_ERROR, "invalid stored reply");
-                    };
-                    let comments = match crate::sh::apip_unique(&format!(
-                        "repos/{repo}/issues/{number}/comments?per_page=100"
-                    ))
-                    .await
-                    {
-                        Ok(rows) => rows,
+                    let origin = match crate::wk::confirm_watcher_delivery(a, row).await {
+                        Ok(Some(origin)) => origin,
+                        Ok(None) => {
+                            return js(json!({"ok":true,"state":"uncertain","confirmed":false}))
+                        }
                         Err(_) => {
                             return er(
                                 StatusCode::BAD_GATEWAY,
-                                "could not obtain complete GitHub comments",
+                                "could not verify the exact GitHub reply",
                             )
                         }
                     };
-                    if !crate::wk::reply_confirmed(&comments, author, body) {
-                        return js(json!({"ok":true,"state":"uncertain","confirmed":false}));
-                    }
-                    match a.db.finish_watcher_reply_for_snapshot(row, "sent") {
+                    match a
+                        .db
+                        .finish_watcher_reply_for_snapshot(row, "sent", Some(&origin))
+                    {
                         Ok(true) => {
                             a.say("watcher", "owner verified reply delivery on GitHub", None);
                             js(json!({"ok":true,"state":"sent","confirmed":true}))
@@ -4705,7 +4849,7 @@ async fn api(a: &Ax, m: &Method, p: &str, q: &str, b: Value) -> Response<Body> {
             let op = b["op"].as_str().unwrap_or("");
             match op {
                 "logout" => {
-                    if a.db.run("delete from ses", pa![]) < 0 {
+                    if crate::goog::logout(a).is_err() {
                         return er(StatusCode::CONFLICT, "sessions were not revoked");
                     }
                     a.say("scout", "signed out everywhere", None);
@@ -4743,6 +4887,10 @@ async fn api(a: &Ax, m: &Method, p: &str, q: &str, b: Value) -> Response<Body> {
                     if b["sure"].as_str() != Some("delete") {
                         return er(StatusCode::BAD_REQUEST, "type delete to confirm");
                     }
+                    if a.coordinator.is_some() {
+                        return er(StatusCode::CONFLICT,
+                            "private installation history must be retained for shared task recovery");
+                    }
                     let _transition = a.update_transition.lock().unwrap();
                     if a.drain.load(std::sync::atomic::Ordering::SeqCst)
                         || !crate::upd::manually_paused(a)
@@ -4758,7 +4906,7 @@ async fn api(a: &Ax, m: &Method, p: &str, q: &str, b: Value) -> Response<Body> {
                     if wipe_office_data(&a.db).is_err() {
                         return er(
                             StatusCode::CONFLICT,
-                            "data deletion blocked or failed; reconcile pending provider receipts before retrying; office remains paused",
+                            "data deletion blocked or failed. Reconcile pending provider receipts and remote operations first. Office remains paused.",
                         );
                     }
                     crate::net::forget_all_hosts(a);
@@ -4775,68 +4923,8 @@ async fn api(a: &Ax, m: &Method, p: &str, q: &str, b: Value) -> Response<Body> {
             }
             js(json!({"ok": true}))
         }
-        ("POST", "/api/hooktok") => match b["op"].as_str().unwrap_or("") {
-            "new" => {
-                let t = hex::encode(rand::random::<[u8; 24]>());
-                if a.db.run(
-                    "insert into kv(k,v) values('hook',?) on conflict(k) do update set v=excluded.v",
-                    pa![json!({"h": th(&t), "t0": now()}).to_string()],
-                ) < 0 {
-                    return er(StatusCode::CONFLICT, "token was not saved");
-                }
-                a.say("scout", "new error tracker link created", None);
-                js(json!({"ok": true, "tok": t}))
-            }
-            "off" => {
-                if a.db.run("delete from kv where k='hook'", pa![]) < 0 {
-                    return er(StatusCode::CONFLICT, "token was not revoked");
-                }
-                a.say("scout", "error tracker link revoked", None);
-                js(json!({"ok": true}))
-            }
-            _ => er(StatusCode::BAD_REQUEST, "op"),
-        },
-        ("POST", "/api/apitok") => match b["op"].as_str().unwrap_or("") {
-            "new" => {
-                let t = format!("ao_{}", hex::encode(rand::random::<[u8; 24]>()));
-                if a.db.run(
-                    "insert into kv(k,v) values('api',?) on conflict(k) do update set v=excluded.v",
-                    pa![json!({"h": th(&t), "t0": now()}).to_string()],
-                ) < 0
-                {
-                    return er(StatusCode::CONFLICT, "token was not saved");
-                }
-                a.say("scout", "new API token created", None);
-                js(json!({"ok": true, "tok": t}))
-            }
-            "off" => {
-                if a.db.run("delete from kv where k='api'", pa![]) < 0 {
-                    return er(StatusCode::CONFLICT, "token was not revoked");
-                }
-                a.say("scout", "API token revoked", None);
-                js(json!({"ok": true}))
-            }
-            _ => er(StatusCode::BAD_REQUEST, "op"),
-        },
-        ("POST", "/api/google") => match b["op"].as_str().unwrap_or("") {
-            "link" => {
-                if !crate::goog::available() {
-                    er(
-                        StatusCode::CONFLICT,
-                        "Configure APOLLO_OFFICE_GOOGLE_SECRET before linking Google",
-                    )
-                } else {
-                    js(json!({"url": crate::goog::start(a, "link")}))
-                }
-            }
-            "unlink" => {
-                if a.db.run("delete from kv where k='google'", pa![]) < 0 {
-                    return er(StatusCode::CONFLICT, "Google account was not unlinked");
-                }
-                cfg_response(a)
-            }
-            _ => er(StatusCode::BAD_REQUEST, "unknown op"),
-        },
+        ("POST", "/api/hooktok") => access::Purpose::Hook.manage(a, &b),
+        ("POST", "/api/apitok") => access::Purpose::Api.manage(a, &b),
         ("POST", "/api/star") => match b["op"].as_str().unwrap_or("") {
             "star" => match crate::star::star(a).await {
                 Ok(()) => state_response(a),
@@ -4885,20 +4973,95 @@ async fn api(a: &Ax, m: &Method, p: &str, q: &str, b: Value) -> Response<Body> {
 }
 
 pub async fn h(State(a): State<Ax>, req: Request<Body>) -> Response<Body> {
+    serve_dashboard(a, req, Audience::Local, None).await
+}
+
+pub(crate) async fn serve_dashboard(
+    a: Ax,
+    req: Request<Body>,
+    scope: Audience,
+    tunnel: Option<tokio::sync::watch::Receiver<bool>>,
+) -> Response<Body> {
+    use axum::http::HeaderValue;
+    let vpn = matches!(scope, Audience::Vpn { .. });
+    if req.uri().authority().is_some() || !auth::host(&a, &scope, req.headers()) {
+        return er(StatusCode::MISDIRECTED_REQUEST, "unrecognized address");
+    }
+    if vpn
+        && (!tunnel.as_ref().is_some_and(auth::tunnel_online)
+            || req.headers().keys().any(|k| {
+                k.as_str().starts_with("x-forwarded-")
+                    || matches!(k.as_str(), "forwarded" | "x-real-ip")
+            }))
+    {
+        return er(StatusCode::FORBIDDEN, "forbidden");
+    }
+    let host = auth::single(req.headers(), "host").unwrap_or_default();
+    let protocol = if vpn { "wss" } else { "ws" };
+    let policy = format!("default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self' {protocol}://{host}; frame-ancestors 'none'; form-action 'self'; base-uri 'none'; object-src 'none'");
+    let mut res = dashboard(a, req, scope, tunnel).await;
+    let headers = res.headers_mut();
+    headers.insert(
+        "content-security-policy",
+        HeaderValue::from_str(&policy).expect("validated IP or localhost"),
+    );
+    headers.insert("referrer-policy", HeaderValue::from_static("same-origin"));
+    headers.insert("x-frame-options", HeaderValue::from_static("DENY"));
+    headers.insert(
+        "x-content-type-options",
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert("cache-control", HeaderValue::from_static("no-store"));
+    if vpn {
+        headers.insert(
+            "strict-transport-security",
+            HeaderValue::from_static("max-age=31536000"),
+        );
+    }
+    res
+}
+
+async fn dashboard(
+    a: Ax,
+    req: Request<Body>,
+    scope: Audience,
+    tunnel: Option<tokio::sync::watch::Receiver<bool>>,
+) -> Response<Body> {
     let (mut pt, b) = req.into_parts();
-    if pt.uri.path() == "/api/ws" {
-        if !host_ok(&a, &pt.headers) || !authed(&a, &pt.headers) {
-            return er(StatusCode::UNAUTHORIZED, "login");
+    let vpn = matches!(scope, Audience::Vpn { .. });
+    let path = pt.uri.path();
+    if vpn {
+        if path == "/auth/vpn" && pt.uri.query().is_none() {
+            let Some(signal) = tunnel.as_ref() else {
+                return er(StatusCode::FORBIDDEN, "forbidden");
+            };
+            return auth::vpn_login(&a, &scope, &pt.method, &pt.headers, b, signal).await;
         }
-        if !origin_ok(&a, &pt.headers) {
+        if path.starts_with("/v1/")
+            || path.starts_with("/int/")
+            || path.starts_with("/auth/")
+            || matches!(
+                path,
+                "/api/apitok" | "/api/hooktok" | "/api/google" | "/api/star"
+            )
+        {
+            return er(StatusCode::FORBIDDEN, "forbidden");
+        }
+    }
+    if path == "/api/ws" {
+        let Some(session) = auth::session(&a, &scope, &pt.headers) else {
+            return er(StatusCode::UNAUTHORIZED, "login");
+        };
+        if !auth::origin(&scope, &pt.headers, true) || pt.uri.query().is_some() {
             return er(StatusCode::FORBIDDEN, "forbidden");
         }
         return match WebSocketUpgrade::from_request_parts(&mut pt, &a).await {
-            Ok(u) => {
-                let a2 = a.clone();
-                u.on_upgrade(move |s| ws(a2, s)).into_response()
-            }
-            Err(e) => e.into_response(),
+            Ok(u) => u
+                .max_message_size(64 * 1024)
+                .max_frame_size(64 * 1024)
+                .on_upgrade(move |s| ws(a, s, session, tunnel))
+                .into_response(),
+            Err(_) => er(StatusCode::BAD_REQUEST, "upgrade failed"),
         };
     }
     if pt.uri.path().starts_with("/v1/") {
@@ -4914,132 +5077,101 @@ pub async fn h(State(a): State<Ax>, req: Request<Body>) -> Response<Body> {
     let q = pt.uri.query().unwrap_or("").to_string();
     let hd = pt.headers;
     if p == "/int/mcp" && m == Method::POST {
-        let t = hd
-            .get("x-run")
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("")
-            .to_string();
-        let Ok(by) = to_bytes(b, 16 << 20).await else {
+        let Some(t) = auth::single(&hd, "x-run").filter(|t| crate::mcp::active(&a, t)) else {
+            return er(StatusCode::UNAUTHORIZED, "invalid session");
+        };
+        if pt.uri.query().is_some()
+            || hd.contains_key("origin")
+            || hd.contains_key("content-encoding")
+            || auth::single(&hd, "content-type") != Some("application/json")
+            || auth::single(&hd, "host") != Some(format!("127.0.0.1:{}", a.port).as_str())
+        {
+            return er(StatusCode::FORBIDDEN, "forbidden");
+        }
+        let Ok(Ok(by)) = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            to_bytes(b, crate::mcp::REQUEST_LIMIT),
+        )
+        .await
+        else {
             return er(StatusCode::BAD_REQUEST, "body");
         };
-        let v: Value = serde_json::from_slice(&by).unwrap_or(Value::Null);
-        return js(crate::mcp::handle(&a, &t, &v).await);
-    }
-    if !host_ok(&a, &hd) {
-        return er(StatusCode::MISDIRECTED_REQUEST, "use http://127.0.0.1");
+        let Some(v) = crate::mcp::request(&by) else {
+            return er(StatusCode::BAD_REQUEST, "body");
+        };
+        return js(crate::mcp::handle(&a, t, &v).await);
     }
     if p == "/auth/google" && m == Method::GET {
-        if !crate::goog::available() {
-            return page("Google sign-in is disabled until APOLLO_OFFICE_GOOGLE_SECRET is configured. Use <code>apollo-office login-link</code> instead.");
-        }
-        if crate::goog::linked(&a)["sub"].is_null() {
-            return page("No Google account is connected yet. Log in with <code>apollo-office login-link</code>, then connect Google in Settings.");
-        }
-        return Response::builder()
-            .status(StatusCode::SEE_OTHER)
-            .header("location", crate::goog::start(&a, "login"))
-            .header("cache-control", "no-store")
-            .body(Body::empty())
-            .unwrap();
+        return google::login(&a, &hd);
     }
     if p == "/auth/google/cb" && m == Method::GET {
-        let qv = |k: &str| query_value(&q, k);
-        if !qv("error").is_empty() {
-            return page("Google sign-in was cancelled. <a href='/'>Back</a>");
-        }
-        return match crate::goog::back(&a, &qv("code"), &qv("state")).await {
-            Ok((md, sub, em)) if md == "link" => {
-                if crate::goog::link(&a, &sub, &em).is_err() {
-                    return er(
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        "Google account was not saved",
-                    );
-                }
-                a.say(
-                    "scout",
-                    &format!("Google account {em} connected for sign-in"),
-                    None,
-                );
-                rs(StatusCode::OK, "text/html; charset=utf-8", format!("{LP}<meta http-equiv=refresh content='1;url=/'><p>Connected <b>{}</b>. You can now sign in with this Google account.</p></div>", esc(&em)))
-            }
-            Ok((_, sub, em)) => {
-                if !crate::goog::ok(&a, &sub) {
-                    return page(&format!("<b>{}</b> is not the Google account connected to this ApolloOffice. <a href='/'>Back</a>", esc(&em)));
-                }
-                let s = match crate::goog::session(&a.db, &sub) {
-                    Ok(Some(s)) => s,
-                    Ok(None) => {
-                        return er(
-                            StatusCode::UNAUTHORIZED,
-                            "Google account is no longer linked",
-                        )
-                    }
-                    Err(_) => return er(StatusCode::SERVICE_UNAVAILABLE, "session was not saved"),
-                };
-                Response::builder().status(StatusCode::OK).header("content-type", "text/html; charset=utf-8").header("cache-control", "no-store").header("set-cookie", format!("ao={s}; HttpOnly; SameSite=Strict; Path=/; Max-Age={}", 30 * 86400)).body(Body::from(format!("{LP}<meta http-equiv=refresh content='0;url=/'><p>Signed in as {}.</p></div>", esc(&em)))).unwrap()
-            }
-            Err(e) => page(&format!("{} <a href='/'>Back</a>", esc(&e))),
-        };
+        return google::callback(&a, &hd, &q).await;
     }
     if p == "/auth/link" {
-        let c = q
-            .split('&')
-            .find_map(|x| x.strip_prefix("c="))
-            .unwrap_or("")
-            .to_string();
-        if !c.chars().all(|x| x.is_ascii_hexdigit()) || c.len() != 32 {
+        let c = q.strip_prefix("c=").unwrap_or_default();
+        if !crate::session::valid_code(c) {
             return page("This login link is not valid. Run <code>apollo-office login-link</code> for a new one.");
         }
         if m == Method::GET {
             return page(&format!("<p>Log in to ApolloOffice on this computer?</p><form method=post action='/auth/link?c={c}'><button>Log in</button></form>"));
         }
-        if m == Method::POST && origin_ok(&a, &hd) {
-            let s = match redeem_login_link(&a.db, &c) {
+        if m == Method::POST && auth::origin(&scope, &hd, true) {
+            let s = match redeem_login_link(&a.db, c) {
                 Ok(Some(s)) => s,
                 Ok(None) => return page("This login link was already used or has expired. Run <code>apollo-office login-link</code> for a new one."),
                 Err(_) => return er(StatusCode::SERVICE_UNAVAILABLE, "login could not be saved; retry the link"),
             };
-            return Response::builder()
-                .status(StatusCode::SEE_OTHER)
-                .header("location", "/")
-                .header(
-                    "set-cookie",
-                    format!(
-                        "ao={s}; HttpOnly; SameSite=Strict; Path=/; Max-Age={}",
-                        30 * 86400
-                    ),
-                )
-                .body(Body::empty())
-                .unwrap();
+            return auth::signed_in(&s, &scope);
         }
         return er(StatusCode::FORBIDDEN, "forbidden");
     }
     if p.starts_with("/api/") {
-        if !authed(&a, &hd) {
+        let Some(session) = auth::session(&a, &scope, &hd) else {
             return er(StatusCode::UNAUTHORIZED, "login");
-        }
-        if m != Method::GET && (!origin_ok(&a, &hd) || hd.get("x-ao").is_none()) {
+        };
+        if !auth::origin(&scope, &hd, m != Method::GET)
+            || (m != Method::GET && (m != Method::POST || !auth::json(&hd)))
+        {
             return er(StatusCode::FORBIDDEN, "forbidden");
         }
-        let b: Value = if m == Method::POST {
-            match to_bytes(b, 1 << 20).await {
-                Ok(by) => serde_json::from_slice(&by).unwrap_or(json!({})),
-                Err(_) => return er(StatusCode::BAD_REQUEST, "body"),
+        let b = if m == Method::POST {
+            let Ok(Ok(bytes)) =
+                tokio::time::timeout(std::time::Duration::from_secs(10), to_bytes(b, 1 << 20))
+                    .await
+            else {
+                return er(StatusCode::BAD_REQUEST, "body");
+            };
+            let Some(value) = std::str::from_utf8(&bytes)
+                .ok()
+                .and_then(|raw| crate::codex_usage::unique_json(raw).ok())
+                .filter(Value::is_object)
+            else {
+                return er(StatusCode::BAD_REQUEST, "body");
+            };
+            if !session.active(&a.db) || !tunnel.as_ref().is_none_or(auth::tunnel_online) {
+                return er(StatusCode::UNAUTHORIZED, "login");
             }
+            value
         } else {
             Value::Null
         };
+        if p == "/api/google" && m == Method::POST {
+            return google::configure(&a, &hd, &b, session);
+        }
         return api(&a, &m, &p, &q, b).await;
-    }
-    if p == "/api/wait" {
-        return er(StatusCode::NOT_FOUND, "");
     }
     let f = if p == "/" {
         "index.html".to_string()
     } else {
         p.trim_start_matches('/').to_string()
     };
-    if f == "index.html" && !authed(&a, &hd) {
+    if (vpn || f == "index.html") && auth::session(&a, &scope, &hd).is_none() {
+        if vpn {
+            if m == Method::GET && f == "index.html" {
+                return auth::vpn_form();
+            }
+            return er(StatusCode::UNAUTHORIZED, "login");
+        }
         let g = if crate::goog::linked(&a)["sub"].is_string() {
             "<p><a href='/auth/google'><button>Sign in with Google</button></a></p><p>or, in a terminal, run</p>"
         } else {
@@ -5061,7 +5193,7 @@ pub async fn h(State(a): State<Ax>, req: Request<Body>) -> Response<Body> {
 mod t {
     use super::*;
 
-    async fn dashboard_socket(
+    pub(super) async fn dashboard_socket(
         port: u16,
         cookie: &str,
         origin: &str,
@@ -5383,12 +5515,8 @@ mod t {
         dashboard_name(&mut restarted, "third").await;
     }
 
-    #[cfg(unix)]
     fn host_setup_pending(a: &Ax, id: &str) -> bool {
-        a.db.n(
-            "select exists(select 1 from kv where k=?)",
-            pa![host_setup_key(id)],
-        ) == 1
+        host_setup_exists(&a.db.0.lock().unwrap(), id).unwrap()
     }
 
     fn host_config(a: &Ax, id: &str) -> Value {
@@ -5401,6 +5529,38 @@ mod t {
 
     async fn post_host(a: &Ax, body: Value) -> Response<Body> {
         api(a, &Method::POST, "/api/host", "", body).await
+    }
+
+    #[tokio::test]
+    async fn private_host_configuration_rejects_before_writing_and_can_disable_without_docker() {
+        let ((a, _), _) = crate::coordination::tests::two_installations();
+        let base = json!({"op":"add","id":"local","dk":true});
+        for invalid in [
+            json!({"op":"add","id":"local","dk":false,"raw":true}),
+            json!({"op":"add","id":"remote","dk":true,"ssh":"host"}),
+            json!({"op":"set","id":"local","dk":true,"ssh":"ignored"}),
+            json!({"op":"set","id":"local","dk":true,"raw":true}),
+            json!({"op":"set","id":"local","dk":true,"on":"false"}),
+        ] {
+            assert_eq!(
+                post_host(&a, invalid).await.status(),
+                StatusCode::BAD_REQUEST
+            );
+        }
+        assert_eq!(
+            post_host(&a, base.clone()).await.status(),
+            StatusCode::CONFLICT
+        );
+        assert_eq!(a.db.try_n("select count(*) from hs", pa![]), Ok(0));
+        assert!(!host_setup_pending(&a, "local"));
+        let mut off = base;
+        off["on"] = json!(false);
+        a.db.try_ks("up:local", &json!(true)).unwrap();
+        assert_eq!(post_host(&a, off).await.status(), StatusCode::OK);
+        assert_eq!(host_config(&a, "local")["on_"], 0);
+        assert!(!host_setup_pending(&a, "local"));
+        assert!(a.db.try_kg("up:local").unwrap().is_none());
+        assert!(!a.net("local"));
     }
 
     #[tokio::test]
@@ -5807,6 +5967,7 @@ mod t {
                  insert into rp(full,ci,on_) values('o/r','true',1);",
             )
             .unwrap();
+        crate::test_support::bind_scheduler_fixtures(&db);
         let job = db.jnew(
             "o/r",
             1,
@@ -6555,7 +6716,7 @@ mod t {
             .lock()
             .unwrap()
             .execute_batch(
-                "insert into rp(full) values('o/r');
+                "insert into rp(on_,full) values(1,'o/r');
                  insert into jobs(id,repo,st) values(1,'o/r','done'),(2,'o/r','drop');
                  insert into job_schedule(job) values(1),(2);",
             )
@@ -6874,7 +7035,7 @@ mod t {
     #[test]
     fn owner_cancellation_and_repository_removal_preserve_publication_intents() {
         let db = crate::db::Db::mem();
-        db.run("insert into rp(full) values('o/r')", pa![]);
+        db.run("insert into rp(on_,full) values(1,'o/r')", pa![]);
         for (id, key) in [
             (1, "fork_intent"),
             (2, "fix_push_intent"),
@@ -6899,7 +7060,7 @@ mod t {
     fn repository_removal_is_atomic_and_cancels_parked_jobs() {
         let db = crate::db::Db::mem();
         db.0.lock().unwrap().execute_batch(
-            "insert into rp(full) values('o/r'),('other/r');
+            "insert into rp(on_,full) values(1,'o/r'),(1,'other/r');
              insert into jobs(repo,st) values('o/r','ready'),('o/r','park'),('other/r','ready');
              create trigger fail_drop before update of st on jobs begin select raise(abort,'injected'); end;",
         ).unwrap();
@@ -6940,7 +7101,7 @@ mod t {
             with_update_transition(&settings_app, || {
                 entered_tx.send(()).unwrap();
                 release_rx.recv().unwrap();
-                save_repo_settings(&settings_app.db, "o/r", &json!({"on_": false}))
+                save_repo_settings(&settings_app.db, "o/r", &json!({"on_": false}), None)
             })
         });
         entered_rx.recv().unwrap();
@@ -6991,7 +7152,7 @@ mod t {
         let settings = std::thread::spawn(move || {
             started_tx.send(()).unwrap();
             let result = with_update_transition(&settings_app, || {
-                save_repo_settings(&settings_app.db, "o/r", &json!({"on_": false}))
+                save_repo_settings(&settings_app.db, "o/r", &json!({"on_": false}), None)
             });
             saved_tx.send(result.is_ok()).unwrap();
             result
@@ -7015,7 +7176,10 @@ mod t {
     #[tokio::test]
     async fn repository_removal_blocks_reserved_work_and_cancels_queued_submission() {
         let db = crate::db::Db::mem();
-        db.run("insert into rp(full) values('o/r'),('other/r')", pa![]);
+        db.run(
+            "insert into rp(on_,full) values(1,'o/r'),(1,'other/r')",
+            pa![],
+        );
         db.run(
             "insert into jobs(id,repo,st) values(1,'o/r','ready'),(2,'o/r','vet'),(3,'o/r','submit'),(4,'other/r','ready')",
             pa![],
@@ -7289,7 +7453,7 @@ mod t {
         let db = crate::db::Db::mem();
         db.0.lock()
             .unwrap()
-            .execute("insert into rp(full) values('o/r')", [])
+            .execute("insert into rp(on_,full) values(1,'o/r')", [])
             .unwrap();
         db.0.lock()
             .unwrap()
@@ -7541,7 +7705,7 @@ mod t {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn trust_change_and_admission_are_serialized_by_the_admission_mutex() {
         let db = crate::db::Db::mem();
-        db.run("insert into rp(full) values('o/r')", pa![]);
+        db.run("insert into rp(on_,full) values(1,'o/r')", pa![]);
         let a = std::sync::Arc::new(crate::app::App::new(
             db,
             std::env::temp_dir(),
@@ -7633,19 +7797,22 @@ mod t {
     #[test]
     fn untrusted_repositories_lock_out_binaries_without_trust_tiers() {
         let db = crate::db::Db::mem();
-        db.run("insert into rp(full) values('o/r')", pa![]);
-        assert_eq!(db.n("pragma user_version", pa![]), 16);
-        save_repo_settings(&db, "o/r", &json!({"trust":"untrusted"})).unwrap();
+        db.run("insert into rp(on_,full) values(1,'o/r')", pa![]);
+        assert_eq!(
+            db.n("pragma user_version", pa![]),
+            crate::db::SCHEMA_VERSION
+        );
+        save_repo_settings(&db, "o/r", &json!({"trust":"untrusted"}), None).unwrap();
         assert_eq!(
             db.n("pragma user_version", pa![]),
             crate::db::UNTRUSTED_SCHEMA_VERSION,
             "a binary that supports only schema 16 refuses this database"
         );
-        save_repo_settings(&db, "o/r", &json!({"trust":"trusted"})).unwrap();
+        save_repo_settings(&db, "o/r", &json!({"trust":"trusted"}), None).unwrap();
         assert_eq!(
             db.n("pragma user_version", pa![]),
-            16,
-            "no untrusted repository, rollback allowed again"
+            crate::db::SCHEMA_VERSION,
+            "no untrusted repository, current single-tier schema restored"
         );
     }
 
@@ -7681,13 +7848,16 @@ mod t {
         );
         host.trust = "any".into();
         save_host_config(&db, host).unwrap();
-        assert_eq!(db.n("pragma user_version", pa![]), 16);
+        assert_eq!(
+            db.n("pragma user_version", pa![]),
+            crate::db::SCHEMA_VERSION
+        );
     }
 
     #[tokio::test]
     async fn repository_trust_is_validated_and_never_moved_under_a_running_job() {
         let db = crate::db::Db::mem();
-        db.run("insert into rp(full) values('o/r')", pa![]);
+        db.run("insert into rp(on_,full) values(1,'o/r')", pa![]);
         let a = std::sync::Arc::new(crate::app::App::new(
             db,
             std::env::temp_dir(),
@@ -7844,7 +8014,7 @@ mod t {
     #[tokio::test]
     async fn reset_hunt_reports_conflict_and_keeps_hold_when_delete_fails() {
         let db = crate::db::Db::mem();
-        db.run("insert into rp(full) values('o/r')", pa![]);
+        db.run("insert into rp(on_,full) values(1,'o/r')", pa![]);
         db.ks("hunt-fail:o/r", &json!({"failures":1,"until":0}));
         let a = std::sync::Arc::new(crate::app::App::new(
             db,
@@ -7942,7 +8112,7 @@ mod t {
     async fn wipe_requires_pause_and_idle_workers() {
         let db = crate::db::Db::mem();
         db.ks("hold", &json!({"fixer":true}));
-        db.run("insert into rp(full) values('o/r')", pa![]);
+        db.run("insert into rp(on_,full) values(1,'o/r')", pa![]);
         db.run(
             "insert into hs(id,ssh,dk,ln,ci,gb,raw,on_,t0,no,cpu,trust)
              values('wipe-worker','',0,1,1,50,1,1,1,'',0,'any')",
@@ -8035,7 +8205,7 @@ mod t {
         let cleanup = crate::test_support::TempDirGuard::new(root.clone());
         let database = root.join("office.db");
         let db = crate::db::Db::open(&database).unwrap();
-        db.run("insert into rp(full) values('o/r')", pa![]);
+        db.run("insert into rp(on_,full) values(1,'o/r')", pa![]);
         db.ks("set", &json!({"tokday":10,"budday":0}));
         let receipt = db
             .reserve_provider_usage(
@@ -8084,7 +8254,7 @@ mod t {
         let database = root.join("office.db");
         let writer = crate::db::Db::open(&database).unwrap();
         let reader = crate::db::Db::open(&database).unwrap();
-        writer.run("insert into rp(full) values('o/r')", pa![]);
+        writer.run("insert into rp(on_,full) values(1,'o/r')", pa![]);
         writer.run(
             "insert into cost(state,usage_complete,tin) values('settled',0,1)",
             pa![],
@@ -8203,10 +8373,33 @@ mod t {
     }
 
     #[test]
+    fn wipe_retains_shared_ownership_and_unresolved_effects() {
+        for fault in [
+            "insert into private_installation(slot,instance) values(1,'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa')",
+            "insert into watcher_outbox(id,repo,num,author,body,state,created,updated)
+             values('reply','o/r',1,'owner','receipt','uncertain',1,1)",
+            "insert into kv(k,v) values('steward:update:o/r#1','invalid')",
+            "insert into kv(k,v) values('steward:update:o/r#1','{}')",
+            "insert into kv(k,v) values('steward:merge_attempt:o/r#1','{}')",
+            "insert into kv(k,v) values('submit_publication:1','{}')",
+            "insert into actions_quota(slot,resume) values(1,9223372036854775807)",
+        ] {
+            let db = crate::db::Db::mem();
+            db.0.lock().unwrap().execute_batch("insert into rp(on_,full) values(1,'o/r');").unwrap();
+            db.0.lock().unwrap().execute_batch(fault).unwrap();
+            assert!(wipe_office_data(&db).is_err(),"{fault}");
+            assert_eq!(db.n("select count(*) from rp where full='o/r'",pa![]),1);
+        }
+        let db = crate::db::Db::mem();
+        db.run("insert into actions_quota(slot,resume) values(1,1)", pa![]);
+        wipe_office_data(&db).unwrap();
+    }
+
+    #[test]
     fn full_wipe_rolls_back_and_does_not_restore_old_coderabbit_history() {
         let db = crate::db::Db::mem();
         db.0.lock().unwrap().execute_batch(
-            "insert into rp(full) values('o/r');
+            "insert into rp(on_,full) values(1,'o/r');
              insert into jobs(id,repo,kind,pr,d) values(7,'o/r','review',1,'{\"coderabbit_source\":\"coderabbit\"}');
              insert into jobs(id,repo,num,kind,title,url,st,why,d,prio,t0,t1)
                values(8,'o/r',1,'fix','Issue','url','vet','','{}',0,1,1);
@@ -8249,7 +8442,7 @@ mod t {
             .execute_batch("drop trigger ignore_wipe")
             .unwrap();
         wipe_office_data(&db).unwrap();
-        db.run("insert into rp(full) values('o/r')", pa![]);
+        db.run("insert into rp(on_,full) values(1,'o/r')", pa![]);
         for table in [
             "jobs",
             "vet_ready_intents",
@@ -8269,9 +8462,9 @@ mod t {
     #[test]
     fn removed_coderabbit_settings_cannot_be_enabled() {
         let db = crate::db::Db::mem();
-        db.run("insert into rp(full) values('o/r')", pa![]);
+        db.run("insert into rp(on_,full) values(1,'o/r')", pa![]);
         let changes = json!({"coderabbit_free_confirmed":true,"coderabbit_review":true,"coderabbit_repair":true,"lang":"pt-PT"});
-        save_repo_settings(&db, "o/r", &changes).unwrap();
+        save_repo_settings(&db, "o/r", &changes, None).unwrap();
         let state = db.one("select * from rp where full='o/r'", pa![]).unwrap();
         assert_eq!(state["lang"], "pt-PT");
         assert_eq!(state["coderabbit_free_confirmed"], 0);
@@ -8281,12 +8474,24 @@ mod t {
     #[test]
     fn repository_language_and_steward_close_are_saved() {
         let db = crate::db::Db::mem();
-        db.run("insert into rp(full) values('o/r')", pa![]);
-        save_repo_settings(&db, "o/r", &json!({"lang":"pt-PT","steward_close":true})).unwrap();
+        db.run("insert into rp(on_,full) values(1,'o/r')", pa![]);
+        save_repo_settings(
+            &db,
+            "o/r",
+            &json!({"lang":"pt-PT","steward_close":true}),
+            None,
+        )
+        .unwrap();
         let state = db.one("select * from rp where full='o/r'", pa![]).unwrap();
         assert_eq!(state["lang"], "pt-PT");
         assert_eq!(state["steward_close"], 1);
-        save_repo_settings(&db, "o/r", &json!({"lang":"invalid","steward_close":false})).unwrap();
+        save_repo_settings(
+            &db,
+            "o/r",
+            &json!({"lang":"invalid","steward_close":false}),
+            None,
+        )
+        .unwrap();
         let state = db.one("select * from rp where full='o/r'", pa![]).unwrap();
         assert_eq!(state["lang"], "en");
         assert_eq!(state["steward_close"], 0);
@@ -8296,7 +8501,7 @@ mod t {
     fn repository_auto_merge_setting_is_configurable_and_exported() {
         let db = crate::db::Db::mem();
         db.run(
-            "insert into rp(full) values(?)",
+            "insert into rp(on_,full) values(1,?)",
             pa!["owner/repo".to_string()],
         );
         let a = std::sync::Arc::new(crate::app::App::new(
@@ -8597,10 +8802,19 @@ mod t {
         .is_empty());
     }
 
+    fn report_proof(db: &crate::db::Db) -> access::Proof {
+        let token = "fixture_report_admission";
+        db.try_ks("api", &json!({"h":th(token),"t0":1})).unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert("authorization", format!("Bearer {token}").parse().unwrap());
+        access::api(db, &headers).unwrap()
+    }
+
     #[test]
     fn report_admission_rolls_back_silent_writes_and_enforces_cap() {
         let db = crate::db::Db::mem();
         db.run("insert into rp(full,on_) values('o/r',1)", pa![]);
+        let proof = report_proof(&db);
         let data = json!({"api":1,"ext":{"fp":"event"}});
         for trigger in [
             "create trigger fault before insert on jobs begin select raise(ignore); end",
@@ -8608,34 +8822,42 @@ mod t {
             "create trigger fault after insert on jobs begin update rp set on_=0 where full='o/r'; end",
         ] {
             db.0.lock().unwrap().execute_batch(trigger).unwrap();
-            assert!(admit_report(&db,"o/r",0,"t","reported",&data).is_err());
+            assert!(admit_report(&db, &proof,"o/r",0,"t","reported",&data).is_err());
             assert_eq!(db.n("select count(*) from jobs",pa![]),0);
             assert_eq!(db.n("select on_ from rp where full='o/r'",pa![]),1);
             db.run("drop trigger fault",pa![]);
         }
-        let (id, new) = admit_report(&db, "o/r", 0, "t", "reported", &data).unwrap();
+        let (id, new) = admit_report(&db, &proof, "o/r", 0, "t", "reported", &data).unwrap();
         assert!(new);
         db.0.lock().unwrap().execute_batch(
             "create trigger fault after update on jobs begin update jobs set d=old.d where id=new.id; end"
         ).unwrap();
-        assert!(admit_report(&db, "o/r", 0, "t", "reported", &data).is_err());
+        assert!(admit_report(&db, &proof, "o/r", 0, "t", "reported", &data).is_err());
         assert_eq!(db.jg(id).unwrap().d, data);
         db.run("drop trigger fault", pa![]);
         for issue in 1..20 {
             assert!(
-                admit_report(&db, "o/r", issue, "t", "reported", &json!({"api":1}))
-                    .unwrap()
-                    .1
+                admit_report(
+                    &db,
+                    &proof,
+                    "o/r",
+                    issue,
+                    "t",
+                    "reported",
+                    &json!({"api":1})
+                )
+                .unwrap()
+                .1
             );
         }
         assert_eq!(
-            admit_report(&db, "o/r", 20, "t", "reported", &json!({"api":1}))
+            admit_report(&db, &proof, "o/r", 20, "t", "reported", &json!({"api":1}))
                 .unwrap_err()
                 .0,
             StatusCode::TOO_MANY_REQUESTS
         );
         assert_eq!(
-            admit_report(&db, "o/r", 0, "t", "reported", &data).unwrap(),
+            admit_report(&db, &proof, "o/r", 0, "t", "reported", &data).unwrap(),
             (id, false)
         );
         assert_eq!(db.jg(id).unwrap().d["ext"]["n"], 2);
@@ -8646,8 +8868,9 @@ mod t {
     fn report_dedup_rejects_mutated_identity_and_invalid_counters() {
         let db = crate::db::Db::mem();
         db.run("insert into rp(full,on_) values('o/r',1)", pa![]);
+        let proof = report_proof(&db);
         let data = json!({"api":1,"ext":{"fp":"event"}});
-        let (id, _) = admit_report(&db, "o/r", 0, "t", "reported", &data).unwrap();
+        let (id, _) = admit_report(&db, &proof, "o/r", 0, "t", "reported", &data).unwrap();
         for trigger in [
             "create trigger fault after update on jobs begin update jobs set st='review' where id=new.id; end",
             "create trigger fault after update on jobs begin update jobs set t1=-1 where id=new.id; end",
@@ -8659,7 +8882,7 @@ mod t {
             db.0.lock().unwrap().execute_batch(trigger).unwrap();
             let before = db.one("select * from jobs where id=?", pa![id]).unwrap();
             assert_eq!(
-                admit_report(&db, "o/r", 0, "t", "reported", &data).unwrap_err().0,
+                admit_report(&db, &proof, "o/r", 0, "t", "reported", &data).unwrap_err().0,
                 StatusCode::CONFLICT
             );
             assert_eq!(db.one("select * from jobs where id=?", pa![id]).unwrap(), before);
@@ -8678,7 +8901,7 @@ mod t {
                 pa![malformed.to_string(), id],
             );
             assert_eq!(
-                admit_report(&db, "o/r", 0, "t", "reported", &data)
+                admit_report(&db, &proof, "o/r", 0, "t", "reported", &data)
                     .unwrap_err()
                     .0,
                 StatusCode::CONFLICT
@@ -8687,7 +8910,7 @@ mod t {
         }
         db.run("update jobs set d=? where id=?", pa![data.to_string(), id]);
         assert_eq!(
-            admit_report(&db, "o/r", 0, "t", "reported", &data).unwrap(),
+            admit_report(&db, &proof, "o/r", 0, "t", "reported", &data).unwrap(),
             (id, false)
         );
         assert_eq!(db.jg(id).unwrap().d["ext"]["n"], 2);
@@ -8701,9 +8924,10 @@ mod t {
         let file = path.join("state.db");
         let db = crate::db::Db::open(&file).unwrap();
         db.run("insert into rp(full,on_) values('o/r',1)", pa![]);
+        let proof = report_proof(&db);
         let data = json!({"api":1});
         for issue in 1..20 {
-            admit_report(&db, "o/r", issue, "t", "reported", &data).unwrap();
+            admit_report(&db, &proof, "o/r", issue, "t", "reported", &data).unwrap();
         }
         let left = crate::db::Db::open(&file).unwrap();
         let right = crate::db::Db::open(&file).unwrap();
@@ -8719,7 +8943,7 @@ mod t {
                 .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
                 .unwrap();
             assert_eq!(
-                admit_report(&right, "o/r", 20, "t", "reported", &data)
+                admit_report(&right, &proof, "o/r", 20, "t", "reported", &data)
                     .unwrap_err()
                     .0,
                 StatusCode::SERVICE_UNAVAILABLE
@@ -8737,11 +8961,11 @@ mod t {
         let (a, b) = std::thread::scope(|scope| {
             let first = scope.spawn(|| {
                 barrier.wait();
-                admit_report(&left, "o/r", 20, "t", "reported", &data)
+                admit_report(&left, &proof, "o/r", 20, "t", "reported", &data)
             });
             let second = scope.spawn(|| {
                 barrier.wait();
-                admit_report(&right, "o/r", 21, "t", "reported", &data)
+                admit_report(&right, &proof, "o/r", 21, "t", "reported", &data)
             });
             (first.join().unwrap(), second.join().unwrap())
         });
@@ -8764,6 +8988,7 @@ mod t {
     fn dedup() {
         let db = crate::db::Db::mem();
         db.run("insert into rp(full,on_) values('o/r',1)", pa![]);
+        let proof = report_proof(&db);
         let a = std::sync::Arc::new(crate::app::App::new(
             db,
             std::env::temp_dir(),
@@ -8771,17 +8996,159 @@ mod t {
             "x".into(),
         ));
         let b = json!({"repo": "o/r", "title": "t", "body": "b", "fp": "sentry:1"});
-        let x = rep(&a, &b).unwrap();
-        let y = rep(&a, &b).unwrap();
+        let x = rep(&a, &proof, &b).unwrap();
+        let y = rep(&a, &proof, &b).unwrap();
         assert_eq!(x["id"], y["id"]);
         assert_eq!(y["new"], false);
         assert_eq!(a.db.jg(x["id"].as_i64().unwrap()).unwrap().d["ext"]["n"], 2);
         let z = rep(
             &a,
+            &proof,
             &json!({"repo": "o/r", "title": "t", "body": "b", "fp": "sentry:2"}),
         )
         .unwrap();
         assert_ne!(x["id"], z["id"]);
+    }
+
+    fn fixture_activation(
+        db: &crate::db::Db,
+        repo: &str,
+        owner_id: i64,
+        repository_id: i64,
+    ) -> crate::repository::Activation {
+        crate::repository::Activation {
+            observed: crate::repository::observe(&db.0.lock().unwrap(), repo).unwrap(),
+            remote: crate::gh::OwnedRepository {
+                full: repo.into(),
+                owner_id,
+                repository_id,
+                default_branch: "main".into(),
+            },
+        }
+    }
+
+    #[test]
+    fn repository_grants_survive_reopen_but_cannot_be_replayed_or_transferred() {
+        use crate::repository::{secure_start, Grant};
+        let dir = std::env::temp_dir().join(format!("apollo-grant-{}", rand::random::<u128>()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("office.db");
+        let db = crate::db::Db::open(&path).unwrap();
+        db.0.lock()
+            .unwrap()
+            .execute_batch(
+                "insert into rp(full) values('o/r');
+            insert into jobs(id,repo,kind,st) values(1,'o/r','fix','ready');",
+            )
+            .unwrap();
+        assert_eq!(db.n("select on_ from rp", pa![]), 0);
+        secure_start(&db).unwrap();
+        let activate = json!({"on_":true});
+        assert!(save_repo_settings(&db, "o/r", &activate, None).is_err());
+        let first = fixture_activation(&db, "o/r", 11, 22);
+        save_repo_settings(&db, "o/r", &activate, Some(&first)).unwrap();
+        assert!(Grant::read(&db, "o/r", Some(1)).is_err());
+        db.0.lock()
+            .unwrap()
+            .execute(
+                "insert into jobs(id,repo,kind,st) values(2,'o/r','fix','ready')",
+                [],
+            )
+            .unwrap();
+        let ticket = Grant::read(&db, "o/r", Some(2)).unwrap();
+        assert!(ticket.matches(&first.remote));
+        assert!(ticket.issue(&json!({"author":{"login":"o","id":11},"number":3,"url":"https://github.com/o/r/issues/3"})));
+        assert!(!ticket.issue(&json!({"author":{"login":"o","id":12},"number":3,"url":"https://github.com/o/r/issues/3"})));
+        assert!(!ticket.issue(&json!({"author":{"login":"o","id":11},"number":3,"url":"https://github.com/o/else/issues/3"})));
+        drop(db);
+        let db = crate::db::Db::open(&path).unwrap();
+        secure_start(&db).unwrap();
+        assert!(ticket.current(&db, Some(2)));
+        let pending = fixture_activation(&db, "o/r", 11, 22);
+        save_repo_settings(&db, "o/r", &json!({"on_":false}), None).unwrap();
+        assert!(!ticket.current(&db, Some(2)));
+        for invalid in [
+            pending,
+            fixture_activation(&db, "o/r", 12, 22),
+            fixture_activation(&db, "o/r", 11, 23),
+        ] {
+            assert!(save_repo_settings(&db, "o/r", &activate, Some(&invalid)).is_err());
+            assert_eq!(db.n("select on_ from rp", pa![]), 0);
+        }
+        let second = fixture_activation(&db, "o/r", 11, 22);
+        save_repo_settings(&db, "o/r", &activate, Some(&second)).unwrap();
+        assert!(!ticket.current(&db, Some(2)));
+        assert!(Grant::read(&db, "o/r", Some(2)).is_ok());
+        assert_eq!(db.n("select count(*) from jobs where st='ready'", pa![]), 2);
+        remove_repository(&db, "o/r").unwrap();
+        add_inactive_repo(&db, "o/r", "true", "").unwrap();
+        let substitute = fixture_activation(&db, "o/r", 11, 33);
+        assert!(save_repo_settings(&db, "o/r", &activate, Some(&substitute)).is_err());
+        drop(db);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn repository_grant_and_revocation_require_atomic_readback() {
+        let db = crate::db::Db::mem();
+        crate::repository::secure_start(&db).unwrap();
+        add_inactive_repo(&db, "o/r", "true", "").unwrap();
+        let proof = fixture_activation(&db, "o/r", 11, 22);
+        let settings = json!({"on_":1,"ci":"changed"});
+        for trigger in [
+            "create trigger corrupt before insert on repository_bindings begin select raise(ignore); end",
+            "create trigger corrupt after insert on repository_bindings begin update repository_bindings set repository_id=23; end",
+            "create trigger corrupt after update of ci on rp begin update repository_bindings set owner_id=12; end",
+        ] {
+            db.0.lock().unwrap().execute_batch(trigger).unwrap();
+            assert!(save_repo_settings(&db,"o/r",&settings,Some(&proof)).is_err());
+            assert_eq!(db.n("select count(*) from rp where on_=0 and ci='true'",pa![]),1);
+            assert_eq!(db.n("select count(*) from repository_bindings",pa![]),0);
+            db.0.lock().unwrap().execute_batch("drop trigger corrupt").unwrap();
+        }
+        save_repo_settings(&db, "o/r", &settings, Some(&proof)).unwrap();
+        db.0.lock().unwrap().execute_batch("create trigger corrupt before update on repository_bindings begin select raise(ignore); end").unwrap();
+        assert!(save_repo_settings(&db, "o/r", &json!({"on_":false}), None).is_err());
+        assert!(crate::repository::Grant::read(&db, "o/r", None).is_ok());
+        db.0.lock()
+            .unwrap()
+            .execute_batch("drop trigger corrupt")
+            .unwrap();
+        save_repo_settings(&db, "o/r", &json!({"on_":false}), None).unwrap();
+        assert!(crate::repository::Grant::read(&db, "o/r", None).is_err());
+    }
+
+    #[test]
+    fn repository_settings_reject_silent_activation_changes() {
+        let db = crate::db::Db::mem();
+        add_inactive_repo(&db, "o/r", "true", "").unwrap();
+        db.0.lock().unwrap().execute_batch("create trigger activate after update of ci on rp begin update rp set on_=1 where full=new.full; end;").unwrap();
+        assert!(save_repo_settings(&db, "o/r", &json!({"ci":"false"}), None).is_err());
+        assert_eq!(
+            db.n("select count(*) from rp where on_=0 and ci='true'", pa![]),
+            1
+        );
+        let approval = fixture_activation(&db, "o/r", 1, 2);
+        save_repo_settings(&db, "o/r", &json!({"on_":true}), Some(&approval)).unwrap();
+        assert!(save_repo_settings(&db, "o/r", &json!({"on_":false,"ci":"false"}), None).is_err());
+        assert_eq!(
+            db.n("select count(*) from rp where on_=1 and ci='true'", pa![]),
+            1
+        );
+    }
+
+    #[test]
+    fn repository_addition_requires_inactive_readback() {
+        let db = crate::db::Db::mem();
+        add_inactive_repo(&db, "owner/one", "true", "").unwrap();
+        assert!(add_inactive_repo(&db, "Owner/One", "false", "").is_err());
+        db.0.lock().unwrap().execute_batch("create trigger activate after insert on rp begin update rp set on_=1 where full=new.full; end;").unwrap();
+        assert!(add_inactive_repo(&db, "owner/two", "true", "").is_err());
+        assert_eq!(db.n("select count(*) from rp", pa![]), 1);
+        assert_eq!(
+            db.n("select count(*) from rp where on_=0 and ci='true'", pa![]),
+            1
+        );
     }
 
     #[test]
@@ -8799,7 +9166,8 @@ mod t {
         let backup = json!({
             "apollo_office": "0.10.0",
             "set": {"hunters":4,"wh":{"on":true,"from":"08:00","to":"18:00"}},
-            "repos": [{"full":"owner/repo","coderabbit_review":1,"coderabbit_free_confirmed":1}],
+            "repos": [{"full":"owner/repo","on_":1,"coderabbit_review":1,"coderabbit_free_confirmed":1},
+                      {"full":"croquete1/ApolloOffice-coordination","on_":1}],
             "hosts": [{"id":"worker1"}]
         });
         assert!(import(&a, &backup).is_err());
@@ -8815,6 +9183,13 @@ mod t {
         assert_eq!(a.db.kg("set")["hunters"], 4);
         assert_eq!(a.db.kg("set")["wh"]["from"], "08:00");
         assert_eq!(a.db.n("select count(*) from rp", pa![]), 1);
+        assert_eq!(
+            a.db.n(
+                "select count(*) from rp where full='owner/repo' and on_=0",
+                pa![]
+            ),
+            1
+        );
         assert_eq!(a.db.n("select count(*) from hs where on_=0", pa![]), 1);
         assert_eq!(
             a.db.n(
@@ -9033,6 +9408,293 @@ mod t {
         );
     }
 
+    fn reports_enabled() -> Ax {
+        let mut a = crate::app::App::new(
+            crate::db::Db::mem(),
+            std::env::temp_dir(),
+            47302,
+            "test".into(),
+        );
+        a.inbound_reports = true;
+        a.db.run("insert into rp(full,on_) values('o/r',1)", pa![]);
+        std::sync::Arc::new(a)
+    }
+
+    #[tokio::test]
+    async fn report_token_management_requires_exact_storage() {
+        let a = reports_enabled();
+        for (route, key) in [("/api/apitok", "api"), ("/api/hooktok", "hook")] {
+            let change = |op: &str| api(&a, &Method::POST, route, "", json!({"op":op}));
+            let seed = json!({"h":th("old_fixture_only_for_test"),"t0":1});
+            for (fault, op, existing) in [
+                (
+                    "before insert on kv begin select raise(ignore); end",
+                    "new",
+                    false,
+                ),
+                (
+                    "before update on kv begin select raise(ignore); end",
+                    "new",
+                    true,
+                ),
+                (
+                    "after update on kv begin update kv set v=old.v where k=old.k; end",
+                    "new",
+                    true,
+                ),
+                (
+                    "before delete on kv begin select raise(ignore); end",
+                    "off",
+                    true,
+                ),
+                (
+                    "after delete on kv begin insert into kv(k,v) values(old.k,old.v); end",
+                    "off",
+                    true,
+                ),
+            ] {
+                if existing {
+                    a.db.try_ks(key, &seed).unwrap();
+                }
+                a.db.0
+                    .lock()
+                    .unwrap()
+                    .execute_batch(&format!("create trigger fault {fault}"))
+                    .unwrap();
+                let result = change(op).await;
+                assert_eq!(result.status(), StatusCode::CONFLICT, "{route} {fault}");
+                assert!(!String::from_utf8_lossy(
+                    &to_bytes(result.into_body(), 1024).await.unwrap()
+                )
+                .contains("\"tok\""));
+                assert_eq!(
+                    a.db.try_kg_strict(key).unwrap(),
+                    existing.then(|| seed.clone())
+                );
+                a.db.0
+                    .lock()
+                    .unwrap()
+                    .execute_batch("drop trigger fault")
+                    .unwrap();
+            }
+            let response = change("new").await;
+            assert_eq!(response.status(), StatusCode::OK);
+            let payload: Value =
+                serde_json::from_slice(&to_bytes(response.into_body(), 1024).await.unwrap())
+                    .unwrap();
+            assert_eq!(a.db.kg(key)["h"], th(payload["tok"].as_str().unwrap()));
+            assert_eq!(change("off").await.status(), StatusCode::OK);
+            assert!(a.db.try_kg_strict(key).unwrap().is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn report_token_revoked_while_reading_body_prevents_admission() {
+        for (route, key, query, body) in [
+            ("/v1/report", "api", "", r#"{"repo":"o/r","issue":41}"#),
+            (
+                "/v1/hook",
+                "hook",
+                "repo=o%2Fr",
+                r#"{"data":{"event":{"title":"oops"}}}"#,
+            ),
+        ] {
+            let a = reports_enabled();
+            let token = "test_fixture_inflight_report";
+            let seed = json!({"h":th(token),"t0":1});
+            let mut headers = HeaderMap::new();
+            headers.insert("authorization", format!("Bearer {token}").parse().unwrap());
+            for rotate in [false, true] {
+                a.db.try_ks(key, &seed).unwrap();
+                let app = a.clone();
+                let pending = Body::from_stream(futures::stream::once(async move {
+                    if rotate {
+                        app.db.try_ks(key, &json!({"h":th(token),"t0":2})).unwrap();
+                    } else {
+                        app.db.try_kd(key).unwrap();
+                    }
+                    Ok::<_, std::convert::Infallible>(body)
+                }));
+                assert_eq!(
+                    v1(&a, &Method::POST, route, query, &headers, pending)
+                        .await
+                        .status(),
+                    StatusCode::UNAUTHORIZED
+                );
+                assert_eq!(
+                    a.db.kg(key)["t0"],
+                    if rotate { json!(2) } else { Value::Null }
+                );
+                assert_eq!(a.db.n("select count(*) from jobs", pa![]), 0);
+            }
+            a.db.try_ks(key, &seed).unwrap();
+            a.db.0.lock().unwrap().execute_batch("create trigger revoke after insert on jobs begin delete from kv where k in ('api','hook'); end").unwrap();
+            assert_eq!(
+                v1(&a, &Method::POST, route, query, &headers, Body::from(body))
+                    .await
+                    .status(),
+                StatusCode::UNAUTHORIZED
+            );
+            assert_eq!(a.db.n("select count(*) from jobs", pa![]), 0);
+            assert_eq!(a.db.kg(key)["t0"], 1);
+            a.db.0
+                .lock()
+                .unwrap()
+                .execute_batch("drop trigger revoke")
+                .unwrap();
+            assert_eq!(
+                v1(&a, &Method::POST, route, query, &headers, Body::from(body))
+                    .await
+                    .status(),
+                StatusCode::OK
+            );
+            assert_eq!(a.db.n("select count(*) from jobs", pa![]), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn report_token_rejects_ambiguous_receipts_and_inputs() {
+        let a = reports_enabled();
+        let token = "test_fixture_only_ambiguous";
+        let hash = th(token);
+        let seed = json!({"h":hash,"t0":1});
+        let mut headers = HeaderMap::new();
+        headers.insert("authorization", format!("Bearer {token}").parse().unwrap());
+        for malformed in [
+            format!(r#"{{"h":"{hash}","t0":2,"t0":1}}"#),
+            json!({"h":hash}).to_string(),
+            json!({"h":hash,"t0":true}).to_string(),
+            json!({"h":hash,"t0":now()+3600000}).to_string(),
+            json!({"h":hash,"t0":1,"last":null}).to_string(),
+            json!({"h":hash,"t0":1,"other":"x"}).to_string(),
+        ] {
+            a.db.run(
+                "insert or replace into kv(k,v) values('api',?)",
+                pa![malformed.clone()],
+            );
+            assert_eq!(
+                v1(&a, &Method::GET, "/v1/repos", "", &headers, Body::empty())
+                    .await
+                    .status(),
+                StatusCode::UNAUTHORIZED
+            );
+            assert_eq!(
+                a.db.one("select v from kv where k='api'", pa![]).unwrap()["v"],
+                malformed
+            );
+        }
+        a.db.try_ks("api", &seed).unwrap();
+        a.db.try_ks("hook", &seed).unwrap();
+        a.db.0.lock().unwrap().execute_batch("create trigger replace_last after update on kv when old.k='api' begin update kv set v=old.v where k='api'; end").unwrap();
+        assert_eq!(
+            v1(&a, &Method::GET, "/v1/repos", "", &headers, Body::empty())
+                .await
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(a.db.kg("api"), seed);
+        a.db.0
+            .lock()
+            .unwrap()
+            .execute_batch("drop trigger replace_last")
+            .unwrap();
+        let mut duplicate = headers.clone();
+        duplicate.append("authorization", "Bearer another".parse().unwrap());
+        let mut mixed = headers.clone();
+        mixed.insert("x-hook-key", token.parse().unwrap());
+        assert!(access::api(&a.db, &mixed).is_none());
+        assert!(access::hook(&a.db, &mixed, "repo=o/r").is_none());
+        assert_eq!(
+            v1(&a, &Method::GET, "/v1/repos", "", &duplicate, Body::empty())
+                .await
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(a.db.kg("api"), seed);
+        let body = r#"{"data":{"event":{"title":"fault"}}}"#;
+        for (query, hd) in [
+            (
+                format!("repo=o/r&key={token}&key={token}"),
+                HeaderMap::new(),
+            ),
+            (format!("repo=o/r&key={token}"), headers.clone()),
+            ("repo=o/r".to_owned(), duplicate),
+        ] {
+            assert_eq!(
+                v1(&a, &Method::POST, "/v1/hook", &query, &hd, Body::from(body))
+                    .await
+                    .status(),
+                StatusCode::UNAUTHORIZED
+            );
+        }
+        assert_eq!(
+            v1(
+                &a,
+                &Method::POST,
+                "/v1/hook",
+                "repo=o/r&repo=x/y",
+                &headers,
+                Body::from(body)
+            )
+            .await
+            .status(),
+            StatusCode::BAD_REQUEST
+        );
+        for route in ["/v1/report", "/v1/hook"] {
+            for raw in [r#"{"repo":"a/b","repo":"o/r","issue":2}"#, "[]"] {
+                assert_eq!(
+                    v1(
+                        &a,
+                        &Method::POST,
+                        route,
+                        "repo=o/r",
+                        &headers,
+                        Body::from(raw)
+                    )
+                    .await
+                    .status(),
+                    StatusCode::BAD_REQUEST
+                );
+            }
+        }
+        assert_eq!(a.db.n("select count(*) from jobs", pa![]), 0);
+        let mut hook = HeaderMap::new();
+        hook.insert("x-hook-key", token.parse().unwrap());
+        assert_eq!(
+            v1(
+                &a,
+                &Method::POST,
+                "/v1/hook",
+                "repo=o/r",
+                &hook,
+                Body::from(body)
+            )
+            .await
+            .status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            v1(
+                &a,
+                &Method::POST,
+                "/v1/hook",
+                &format!("repo=o/r&key={token}"),
+                &HeaderMap::new(),
+                Body::from(body)
+            )
+            .await
+            .status(),
+            StatusCode::OK
+        );
+        assert_eq!(a.db.n("select count(*) from jobs", pa![]), 1);
+        assert_eq!(
+            v1(&a, &Method::GET, "/v1/repos", "", &headers, Body::empty())
+                .await
+                .status(),
+            StatusCode::OK
+        );
+    }
+
     #[tokio::test]
     async fn token_rotation_and_revocation_fail_closed() {
         let a = std::sync::Arc::new(crate::app::App::new(
@@ -9046,17 +9708,17 @@ mod t {
         let mut headers = HeaderMap::new();
         headers.insert("authorization", format!("Bearer {old}").parse().unwrap());
         a.db.ks("api", &json!({"h":th(old),"t0":1}));
-        assert!(tok_ok(&a, &headers));
+        assert!(access::api(&a.db, &headers).is_some());
         assert!(a.db.kg("api")["last"].is_i64());
         a.db.ks("api", &json!({"h":th(new),"t0":2}));
-        assert!(!tok_ok(&a, &headers));
+        assert!(access::api(&a.db, &headers).is_none());
         assert_eq!(a.db.kg("api")["h"], th(new));
         headers.insert("authorization", format!("Bearer {new}").parse().unwrap());
         a.db.0.lock().unwrap().execute_batch(
             "create trigger fail_token_update before update on kv when old.k='api' begin select raise(abort,'injected'); end;
              create trigger fail_token_delete before delete on kv when old.k='api' begin select raise(abort,'injected'); end;",
         ).unwrap();
-        assert!(!tok_ok(&a, &headers));
+        assert!(access::api(&a.db, &headers).is_none());
         assert_eq!(
             api(&a, &Method::POST, "/api/apitok", "", json!({"op":"new"}))
                 .await
@@ -9075,14 +9737,14 @@ mod t {
             .unwrap()
             .execute_batch("drop trigger fail_token_update; drop trigger fail_token_delete;")
             .unwrap();
-        assert!(tok_ok(&a, &headers));
+        assert!(access::api(&a.db, &headers).is_some());
         assert_eq!(
             api(&a, &Method::POST, "/api/apitok", "", json!({"op":"off"}))
                 .await
                 .status(),
             StatusCode::OK
         );
-        assert!(!tok_ok(&a, &headers));
+        assert!(access::api(&a.db, &headers).is_none());
         assert!(a.db.kg("api").is_null());
     }
 
@@ -9184,5 +9846,196 @@ mod t {
                 .status(),
             StatusCode::SERVICE_UNAVAILABLE
         );
+    }
+}
+
+#[cfg(test)]
+mod private_transport_tests {
+    use super::*;
+    use std::{sync::Arc, time::Duration};
+    use tokio::io::AsyncReadExt;
+
+    fn owner(port: u16) -> Ax {
+        let a = Arc::new(crate::app::App::new(
+            crate::db::Db::mem(),
+            std::env::temp_dir(),
+            port,
+            std::env::temp_dir(),
+        ));
+        a.db.run(
+            "insert into ses(id,exp) values('owner-test',?)",
+            pa![now() + 60_000],
+        );
+        a
+    }
+
+    #[tokio::test]
+    async fn malformed_browser_requests_fail_before_session_revocation() {
+        let a = owner(8181);
+        for (i, (origin, cookie, x, body)) in [
+            (
+                "http://localhost:8181",
+                "ao=owner-test",
+                "1",
+                r#"{"op":"logout"}"#,
+            ),
+            (
+                "http://127.0.0.1:8181",
+                "ao=owner-test; ao=other",
+                "1",
+                r#"{"op":"logout"}"#,
+            ),
+            (
+                "http://127.0.0.1:8181",
+                "ao=owner-test",
+                "0",
+                r#"{"op":"logout"}"#,
+            ),
+            (
+                "http://127.0.0.1:8181",
+                "ao=owner-test",
+                "1",
+                r#"{"op":"reset","op":"logout"}"#,
+            ),
+            (
+                "http://127.0.0.1:8181",
+                "ao=owner-test",
+                "1",
+                r#"{"op":"logout""#,
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let req = Request::post("/api/danger")
+                .header("host", "127.0.0.1:8181")
+                .header("origin", origin)
+                .header("cookie", cookie)
+                .header("x-ao", x)
+                .header("content-type", "application/json")
+                .body(Body::from(body))
+                .unwrap();
+            let result = h(State(a.clone()), req).await;
+            assert!(result.status().is_client_error(), "malformed request {i}");
+            assert_eq!(a.db.n("select count(*) from ses", pa![]), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn logout_rejects_partial_revocation_and_can_be_retried() {
+        let a = owner(8181);
+        let code = Audience::Local.issue_code(&a.db).unwrap();
+        let logout = || {
+            Request::post("/api/danger")
+                .header("host", "127.0.0.1:8181")
+                .header("origin", "http://127.0.0.1:8181")
+                .header("cookie", "ao=owner-test")
+                .header("x-ao", "1")
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"op":"logout"}"#))
+                .unwrap()
+        };
+        a.db.0
+            .lock()
+            .unwrap()
+            .execute_batch(
+                "create trigger keep_session before delete on ses begin select raise(ignore); end;",
+            )
+            .unwrap();
+        assert_eq!(
+            h(State(a.clone()), logout()).await.status(),
+            StatusCode::CONFLICT
+        );
+        assert!(Audience::Local.authenticate(&a.db, "owner-test").is_some());
+        assert_eq!(a.db.n("select count(*) from lnk", pa![]), 1);
+        a.db.0
+            .lock()
+            .unwrap()
+            .execute_batch("drop trigger keep_session")
+            .unwrap();
+        assert!(h(State(a.clone()), logout()).await.status().is_success());
+        assert_eq!(
+            h(State(a.clone()), logout()).await.status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert!(Audience::Local.redeem(&a.db, &code).unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn local_link_accepts_only_one_canonical_code() {
+        let a = owner(8181);
+        let code = Audience::Local.issue_code(&a.db).unwrap();
+        for (i, q) in [
+            format!("c={code}&c={code}"),
+            format!("x=1&c={code}"),
+            format!("c={code}"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let req = Request::post(format!("/auth/link?{q}"))
+                .header("host", "127.0.0.1:8181")
+                .header("origin", "http://127.0.0.1:8181")
+                .body(Body::empty())
+                .unwrap();
+            let res = h(State(a.clone()), req).await;
+            assert_eq!(res.headers().contains_key("set-cookie"), i == 2);
+            assert_eq!(a.db.n("select count(*) from lnk", pa![]), i64::from(i != 2));
+        }
+    }
+
+    #[tokio::test]
+    async fn revoked_or_expired_websocket_does_not_send_new_dashboard_state() {
+        for expire in [false, true] {
+            let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = l.local_addr().unwrap().port();
+            let a = owner(port);
+            let app = axum::Router::new().fallback(h).with_state(a.clone());
+            let server = tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+            let (status, mut socket) =
+                super::t::dashboard_socket(port, "owner-test", &format!("http://127.0.0.1:{port}"))
+                    .await;
+            assert!(status.starts_with("HTTP/1.1 101 "));
+            let length = begin_frame(&mut socket).await.unwrap();
+            let mut raw = vec![0; length];
+            socket.read_exact(&mut raw).await.unwrap();
+            assert!(serde_json::from_slice::<Value>(&raw).unwrap()["t"].is_number());
+            let sql = if expire {
+                "update ses set exp=0"
+            } else {
+                "delete from ses"
+            };
+            assert_eq!(a.db.run(sql, pa![]), 1);
+            a.db.ks("name", &json!("after-revocation"));
+            tokio::time::timeout(Duration::from_secs(5), async {
+                // Older frames may already be buffered before revocation.
+                while let Some(len) = begin_frame(&mut socket).await {
+                    let mut raw = vec![0; len];
+                    socket.read_exact(&mut raw).await.unwrap();
+                    assert_ne!(
+                        serde_json::from_slice::<Value>(&raw).unwrap()["me"],
+                        "after-revocation"
+                    );
+                }
+            })
+            .await
+            .expect("WebSocket stayed open after revocation");
+            server.abort();
+        }
+    }
+
+    async fn begin_frame(s: &mut (impl tokio::io::AsyncRead + Unpin)) -> Option<usize> {
+        let kind = s.read_u8().await.ok()?;
+        if kind == 0x88 {
+            return None;
+        }
+        assert_eq!(kind, 0x81);
+        let len = match s.read_u8().await.unwrap() {
+            126 => u64::from(s.read_u16().await.unwrap()),
+            127 => s.read_u64().await.unwrap(),
+            x => u64::from(x),
+        };
+        assert!(len <= 8 * 1024 * 1024);
+        Some(len as usize)
     }
 }

@@ -55,6 +55,8 @@ pub struct Lv {
 
 #[derive(Clone, Default)]
 pub struct Rn {
+    /// Captured by the controller when opening the model's worker session.
+    pub worker: Option<(i64, String)>,
     /// Repository whose code runs here; selects its trust-tier container.
     /// Empty only in fixtures without a configured repository.
     pub repo: String,
@@ -74,6 +76,11 @@ pub struct App {
     settings_unavailable: std::sync::atomic::AtomicBool,
     pub dd: PathBuf,
     pub port: u16,
+    pub inbound_reports: bool,
+    pub actions_poll: bool,
+    pub(crate) coordinator: Option<crate::coordination::Coordinator>,
+    pub(crate) provider_files: crate::routing::policy::Files,
+    pub(crate) private_image: Option<crate::sh::private::Image>,
     pub me: PathBuf,
     pub lv: Mutex<Lv>,
     pub(crate) probes: Arc<Mutex<crate::net::ProbeBook>>,
@@ -113,13 +120,13 @@ pub struct App {
     pub steward_wake: tokio::sync::Notify,
     pub(crate) steward_review_wake: tokio::sync::Notify,
     pub merge_in_progress: Mutex<HashSet<String>>,
-    pub vk: Mutex<Option<[u8; 32]>>,
+    pub vk: Mutex<Option<zeroize::Zeroizing<[u8; 32]>>>,
     pub quit: tokio::sync::Notify,
-    pub restart: Mutex<bool>,
+    pub(crate) restart: Mutex<Option<crate::upd::InstallRequest>>,
     pub drain: std::sync::atomic::AtomicBool,
     // Serializes new work/merge admission with the update shutdown decision.
     pub update_transition: Mutex<()>,
-    pub oa: Mutex<HashMap<String, (String, String, i64)>>,
+    pub oa: Mutex<HashMap<String, crate::goog::Pending>>,
     /// Test-only queue of scripted FIXER phase responses, so the staged state
     /// machine can be driven without a real model. Each entry may carry `_files`
     /// (a path->content map written to the run dir) and `_delete` (paths removed)
@@ -356,12 +363,20 @@ impl App {
             db,
             dd,
             port,
+            inbound_reports: false,
+            actions_poll: false,
+            coordinator: None,
+            provider_files: crate::routing::policy::Files::configured(),
+            private_image: None,
             me,
             lv: Mutex::new(lv),
             probes: Default::default(),
             probe_failures: Default::default(),
             dashboard_stream: crate::web::DashboardStream::default(),
             hc: reqwest::Client::builder()
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
+                .retry(reqwest::retry::never())
                 .user_agent(concat!("ApolloOffice/", env!("CARGO_PKG_VERSION")))
                 .timeout(std::time::Duration::from_secs(30))
                 .build()
@@ -394,7 +409,7 @@ impl App {
             merge_in_progress: Mutex::new(HashSet::new()),
             vk: Mutex::new(None),
             quit: tokio::sync::Notify::new(),
-            restart: Mutex::new(false),
+            restart: Mutex::new(None),
             drain: std::sync::atomic::AtomicBool::new(false),
             update_transition: Mutex::new(()),
             oa: Mutex::new(HashMap::new()),

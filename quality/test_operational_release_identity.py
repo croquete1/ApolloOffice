@@ -87,6 +87,38 @@ class ReleaseIdentityTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             reference(sha)
 
+    def test_paired_release_requires_expected_commit_and_complete_canonical_inventory(self):
+        from scripts.private_release import WINDOWS
+
+        sha = "d" * 40
+        manifest = {"format": "apollo-office.private/v1", "repository": "croquete1/ApolloOffice",
+                    "source_commit": sha, "v": "0.10.16",
+                    "files": {self.asset: self.expected, WINDOWS: "a" * 64},
+                    "sizes": {self.asset: Path("/proc/self/exe").stat().st_size, WINDOWS: 128}}
+
+        def verify(expected=sha):
+            return trusted_reference(self.root, self.public, self.asset, "0.10.16", expected)
+
+        self.sign(json.dumps(manifest).encode())
+        self.assertEqual(verify(), (self.expected, sha))
+        for expected in [None, "0" * 40, "a" * 40]:
+            with self.assertRaises(ValueError):
+                verify(expected)
+        for field, value in [("format", "other"), ("repository", "owner/other"), ("extra", True),
+                             ("source_commit", "A" * 40), ("files", {self.asset: self.expected}),
+                             ("files", {**manifest["files"], WINDOWS: "B" * 64}),
+                             ("sizes", {self.asset: 1}),
+                             *(("sizes", {**manifest["sizes"], WINDOWS: size})
+                               for size in [0, -1, True, 128.0, "128", 128 * 1024 * 1024 + 1])]:
+            self.sign(json.dumps({**manifest, field: value}).encode())
+            with self.subTest(field=field, value=value), self.assertRaises(ValueError):
+                verify()
+        self.sign(json.dumps(manifest).encode())
+        (self.root / "latest.json").rename(self.root / "target.json")
+        (self.root / "latest.json").symlink_to(self.root / "target.json")
+        with self.assertRaises(OSError):
+            verify()
+
     def test_other_signed_partial_or_unknown_inventories_are_rejected(self):
         for files in ({}, {self.asset: self.expected, "unknown": "0" * 64},
                       {self.asset: self.expected, "apollo-office-linux-arm64": "0" * 64},

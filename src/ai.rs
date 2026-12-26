@@ -1,7 +1,7 @@
 #[cfg(all(test, unix))]
 pub static CLI_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 use crate::app::{Ax, Rn, R, X};
-use crate::sh::{run, tool, Rq};
+use crate::sh::{run, Rq};
 use rust_embed::RustEmbed;
 use serde_json::{json, Value};
 use std::sync::Mutex;
@@ -35,7 +35,7 @@ pub fn pj(t: &str) -> Value {
     if b < a {
         return Value::Null;
     }
-    serde_json::from_str(&s[a..=b]).unwrap_or(Value::Null)
+    crate::codex_usage::unique_json(&s[a..=b]).unwrap_or(Value::Null)
 }
 
 pub fn by_id(js: &Value, ids: &[String]) -> Option<Value> {
@@ -64,6 +64,7 @@ pub struct Ask {
     pub ef: Option<&'static str>,
     pub t: u64,
     pub rn: Option<Rn>,
+    grant: Option<crate::repository::Grant>,
 }
 
 impl Ask {
@@ -79,6 +80,7 @@ impl Ask {
             ef: None,
             t: 1800,
             rn: None,
+            grant: None,
         }
     }
 }
@@ -108,10 +110,19 @@ pub fn mname(md: &str) -> String {
 
 const LIM: &str = r"(?i)usage limit|rate.?limit|limit reached|429|overloaded";
 
-pub async fn ask(a: &Ax, o: Ask) -> R<(String, Value)> {
+pub async fn ask(a: &Ax, mut o: Ask) -> R<(String, Value)> {
     // The scheduler owns retry deadlines and checkout checkpoints. Sleeping
     // here would keep a lane occupied by work that cannot dispatch.
     owner_admission(a, o.job, o.repo.as_deref())?;
+    let repo = match (o.job, o.repo.as_ref()) {
+        (_, Some(repo)) => repo.clone(),
+        (Some(id), None) => job_repo(a, id).map_err(X::Defer)?,
+        _ => return Err(X::Defer("Missing provider repository scope".into())),
+    };
+    if o.rn.as_ref().is_some_and(|run| run.repo != repo) {
+        return Err(X::Defer("Provider worker repository changed".into()));
+    }
+    o.grant = Some(crate::repository::Grant::read(&a.db, &repo, o.job).map_err(X::Defer)?);
     // Coding/reproduction retries are controlled by the pipeline, where actual
     // verification failures (rather than just provider errors) are available.
     if !crate::routing::enabled(a) || matches!(o.w, "fixer" | "repro" | "reviewer") {
@@ -589,9 +600,102 @@ fn codex_low_priority(a: &Ax, o: &Ask) -> R<bool> {
     crate::db::codex_job_classification(&raw).map_err(|_| unavailable())
 }
 
-pub async fn ask1(a: &Ax, mut o: Ask) -> R<(String, Value)> {
+pub(crate) async fn probe_model(a: &Ax, md: &str) -> R<String> {
+    let mut probe = Ask::new(
+        "test",
+        md.to_owned(),
+        "Answer with exactly one word.".into(),
+        "Say: ready".into(),
+    );
+    probe.t = 180;
+    Ok(ask1(a, probe).await?.0)
+}
+
+async fn verify_dispatch(a: &Ax, request: &Ask) -> R<()> {
+    if let Some(grant) = &request.grant {
+        if let Some(id) = request.job {
+            let job =
+                a.db.observe_retry(id)
+                    .map_err(|_| X::Defer("Provider job unavailable".into()))?
+                    .job;
+            crate::sh::private::verify_job(a, &job).map_err(X::Defer)?;
+            grant.verify_job(&a.db, &job).await.map_err(X::Defer)?;
+        } else {
+            grant.verify(&a.db, None).await.map_err(X::Defer)?;
+        }
+        owner_admission(a, request.job, request.repo.as_deref())?;
+    }
+    Ok(())
+}
+
+async fn start_dispatch(
+    a: &Ax,
+    request: &Ask,
+    class: Option<bool>,
+    fresh: impl Fn() -> R<()>,
+) -> R<(
+    crate::db::ProviderUsageReceipt,
+    Option<crate::coordination::Effect>,
+)> {
+    let authorize = || {
+        crate::routing::validate(a, &request.md)?;
+        fresh()
+    };
+    authorize()?;
+    verify_dispatch(a, request).await?;
+    let reserve = || {
+        // Coordination and GitHub authorization can perform network I/O.
+        // Do not admit a stale endpoint, account or local policy afterwards.
+        authorize()?;
+        match class {
+            Some(_) => reserve_cost_with_class(a, request, class),
+            None => reserve_cost(a, request),
+        }
+    };
+    if a.coordinator.is_none() {
+        return Ok((reserve()?, None));
+    }
+    let grant = request
+        .grant
+        .as_ref()
+        .ok_or_else(|| X::Defer("Private provider calls need a repository".into()))?;
+    let task = if let Some(id) = request.job {
+        let job =
+            a.db.observe_retry(id)
+                .map_err(|_| X::Defer("Provider job unavailable".into()))?
+                .job;
+        crate::coordination::Task::job(grant, &job)
+            .map_err(|_| X::Defer("Unknown provider job origin".into()))?
+    } else {
+        crate::coordination::Task::new(grant, request.w, &request.p)
+    };
+    let nonce = format!("{:032x}", rand::random::<u128>());
+    let effect = crate::coordination::begin(a, grant, &task, &["provider", request.w, &nonce])
+        .await
+        .map_err(X::Defer)?;
+    let admitted = verify_dispatch(a, request).await.and_then(|_| {
+        if a.hold(request.w) || !crate::coordination::dispatch_current(a, effect.as_ref()) {
+            return Err(X::Defer("Provider suspended while coordinating".into()));
+        }
+        reserve()
+    });
+    match admitted {
+        Ok(receipt) => Ok((receipt, effect)),
+        Err(error) => {
+            crate::coordination::finish(a, effect, false)
+                .await
+                .map_err(X::Defer)?;
+            Err(error)
+        }
+    }
+}
+
+async fn ask1(a: &Ax, mut o: Ask) -> R<(String, Value)> {
     owner_admission(a, o.job, o.repo.as_deref())?;
     crate::routing::validate(a, &o.md)?;
+    if a.coordinator.is_some() && o.grant.is_none() {
+        return Err(X::Defer("Private provider calls need a repository".into()));
+    }
     if let Some(reason) = a.provider_limit(&o.md) {
         return Err(X::Lim(reason));
     }
@@ -664,19 +768,16 @@ pub async fn ask1(a: &Ax, mut o: Ask) -> R<(String, Value)> {
     result
 }
 
-fn reg(a: &Ax, rn: &Rn) -> (String, std::path::PathBuf) {
-    let tk = hex::encode(rand::random::<[u8; 16]>());
-    a.runs.lock().unwrap().insert(tk.clone(), rn.clone());
-    let tf = a.dd.join("run").join(format!("{tk}.tok"));
-    let _ = std::fs::create_dir_all(tf.parent().unwrap());
-    let _ = std::fs::write(&tf, &tk);
-    (tk, tf)
-}
+mod session;
+mod tool_batch;
 
 pub async fn cctok(a: &Ax) -> R<Option<String>> {
     let t = crate::vault::get(a, "cc").map_err(X::E)?;
     if !t.is_empty() {
         return Ok(Some(t));
+    }
+    if a.coordinator.is_some() || !cfg!(target_os = "macos") {
+        return Ok(None);
     }
     let kc = a.set()["prov"]["cc"]["kc"]
         .as_str()
@@ -724,14 +825,13 @@ fn claude_result(
 ) -> R<(String, Value)> {
     if terminal != Some(true) || exit != 0 || txt.trim().is_empty() {
         if regex::Regex::new(LIM).unwrap().is_match(error) {
-            return Err(X::Lim(crate::sh::head(error.trim(), 200)));
+            return Err(X::Lim("provider usage limit".into()));
         }
         if crate::app::netish(error) {
-            return Err(X::Net(crate::sh::head(error.trim(), 200)));
+            return Err(X::Net("provider network error".into()));
         }
         return Err(X::E(format!(
-            "claude did not complete successfully (exit {exit}, terminal {terminal:?}): {}",
-            crate::sh::head(error.trim(), 300)
+            "claude did not complete successfully (exit {exit}, terminal {terminal:?})"
         )));
     }
     let js = pj(&txt);
@@ -739,9 +839,10 @@ fn claude_result(
 }
 
 async fn cc(a: &Ax, o: Ask, dispatched: &mut bool) -> R<(String, Value)> {
-    let e0 = a.dd.join("empty");
-    let rd = a.dd.join("run");
-    let sf = rd.join(format!("sys-{}.md", hex::encode(rand::random::<[u8; 8]>())));
+    let program = crate::routing::policy::cli(a, "cc")?;
+    let scratch = session::Scratch::create(a, "cc")?;
+    let e0 = scratch.empty()?;
+    let sf = scratch.path().join("system.md");
     let sfs = sf.display().to_string();
     let md = crate::prov::parse(&o.md).1;
     let mut av: Vec<String> = vec![
@@ -768,8 +869,6 @@ async fn cc(a: &Ax, o: Ask, dispatched: &mut bool) -> R<(String, Value)> {
     // etapa é ignorado aqui; os provedores não-cc mantêm o seu esforço próprio.
     let _ = o.ef;
     av.extend(["--effort".into(), "low".into()]);
-    let mut tk = String::new();
-    let mut mf = None;
     a.st(o.w, "work", o.job, "");
     let txt = Mutex::new(String::new());
     let err = Mutex::new(String::new());
@@ -846,7 +945,7 @@ async fn cc(a: &Ax, o: Ask, dispatched: &mut bool) -> R<(String, Value)> {
     .into_iter()
     .map(String::from)
     .collect();
-    let mut env = vec![
+    let mut env: Vec<(String, String)> = vec![
         ("CLAUDE_CODE_DISABLE_AUTO_MEMORY".into(), "1".into()),
         ("MCP_TOOL_TIMEOUT".into(), "3600000".into()),
         ("DISABLE_AUTOUPDATER".into(), "1".into()),
@@ -857,15 +956,12 @@ async fn cc(a: &Ax, o: Ask, dispatched: &mut bool) -> R<(String, Value)> {
         Ok(None) => {}
         Err(e) => return Err(e),
     }
-    let receipt = reserve_cost(a, &o)?;
-    let _ = std::fs::create_dir_all(&e0);
-    let _ = std::fs::create_dir_all(&rd);
-    let _ = std::fs::write(&sf, &o.sys);
-    if let Some(rn) = &o.rn {
-        let (t, tf) = reg(a, rn);
-        tk = t;
-        let f = a.dd.join("run").join(format!("{tk}.json"));
-        let _ = std::fs::write(&f, json!({"mcpServers": {"office": {"type": "stdio", "command": a.me.display().to_string(), "args": ["mcp", a.port.to_string(), format!("@{}", tf.display())]}}}).to_string());
+    let _prompt = scratch.write("system.md", &o.sys)?;
+    let session = scratch.prepare(o.rn.as_ref())?;
+    let _config = if let Some(current) = &session {
+        let f = scratch.path().join("office.json");
+        let body = json!({"mcpServers":{"office":{"type":"stdio","command":a.me.display().to_string(),"args":["mcp",a.port.to_string(),current.argument]}}});
+        let config = scratch.write("office.json", &body.to_string())?;
         av.extend([
             "--mcp-config".into(),
             f.display().to_string(),
@@ -874,12 +970,29 @@ async fn cc(a: &Ax, o: Ask, dispatched: &mut bool) -> R<(String, Value)> {
             "--allowedTools".into(),
             "mcp__office".into(),
         ]);
-        mf = Some((f, tf));
+        Some(config)
     } else {
         av.extend(["--tools".into(), "".into()]);
-    }
+        None
+    };
+    let (receipt, effect) = start_dispatch(a, &o, None, || {
+        if a.coordinator.is_some() {
+            let expected = env
+                .iter()
+                .find(|(k, _)| k == "CLAUDE_CODE_OAUTH_TOKEN")
+                .map_or("", |(_, v)| v.as_str());
+            if program != crate::routing::policy::cli(a, "cc")?
+                || crate::vault::get(a, "cc").map_err(X::E)? != expected
+            {
+                return Err(X::Defer("Claude account or executable changed".into()));
+            }
+        }
+        Ok(())
+    })
+    .await?;
+    let active = session.as_ref().map(|current| current.activate(a));
     let (r, spawned) = crate::sh::run_with_spawn(
-        &tool("claude"),
+        &program,
         &av,
         Rq {
             i: Some(o.p.clone()),
@@ -889,6 +1002,8 @@ async fn cc(a: &Ax, o: Ask, dispatched: &mut bool) -> R<(String, Value)> {
             cwd: Some(e0),
             ln: Some(&ln),
             keep: false,
+            private_helper: a.coordinator.is_some(),
+            provider_events: a.coordinator.is_some(),
             strip_provider_secrets: crate::routing::enabled(a),
             strip_worker_secrets: false,
             hold_stdin: false,
@@ -896,15 +1011,12 @@ async fn cc(a: &Ax, o: Ask, dispatched: &mut bool) -> R<(String, Value)> {
     )
     .await;
     *dispatched = spawned;
-    if !tk.is_empty() {
-        a.runs.lock().unwrap().remove(&tk);
-    }
-    let _ = std::fs::remove_file(&sf);
-    if let Some((f, tf)) = mf {
-        let _ = std::fs::remove_file(f);
-        let _ = std::fs::remove_file(tf);
-    }
-    let usage = *us.lock().unwrap();
+    drop(active);
+    let usage = if r.c == -1 && a.coordinator.is_some() {
+        observed_usage(None)
+    } else {
+        *us.lock().unwrap()
+    };
     let reported_usd = *reported_usd.lock().unwrap();
     let txt = txt.into_inner().unwrap();
     let er = format!(
@@ -915,10 +1027,7 @@ async fn cc(a: &Ax, o: Ask, dispatched: &mut bool) -> R<(String, Value)> {
     let result = if spawned {
         claude_result(txt, &er, terminal.into_inner().unwrap(), r.c)
     } else {
-        Err(X::E(format!(
-            "claude process could not start: {}",
-            crate::sh::head(er.trim(), 300)
-        )))
+        Err(X::E("claude process could not start".into()))
     };
     if spawned {
         if !usage.complete {
@@ -930,6 +1039,9 @@ async fn cc(a: &Ax, o: Ask, dispatched: &mut bool) -> R<(String, Value)> {
     } else {
         record_cost(a, &receipt, observed_usage(Some([0; 4])), None)?;
     }
+    crate::coordination::finish(a, effect, spawned)
+        .await
+        .map_err(X::Defer)?;
     result
 }
 
@@ -947,14 +1059,13 @@ fn record_codex_terminal(terminal: &mut Option<bool>, event: &Value) {
 fn codex_result(txt: String, error: &str, terminal: Option<bool>, exit: i32) -> R<(String, Value)> {
     if terminal != Some(true) || exit != 0 || txt.trim().is_empty() {
         if txt.trim().is_empty() && regex::Regex::new(LIM).unwrap().is_match(error) {
-            return Err(X::Lim(crate::sh::head(error.trim(), 200)));
+            return Err(X::Lim("provider usage limit".into()));
         }
         if crate::app::netish(error) {
-            return Err(X::Net(crate::sh::head(error.trim(), 200)));
+            return Err(X::Net("provider network error".into()));
         }
         return Err(X::E(format!(
-            "codex did not complete successfully (exit {exit}, terminal {terminal:?}): {}",
-            crate::sh::last(error.trim(), 300)
+            "codex did not complete successfully (exit {exit}, terminal {terminal:?})"
         )));
     }
     let js = pj(&txt);
@@ -963,9 +1074,9 @@ fn codex_result(txt: String, error: &str, terminal: Option<bool>, exit: i32) -> 
 
 async fn codex(a: &Ax, o: Ask, dispatched: &mut bool, class: Option<bool>) -> R<(String, Value)> {
     let md = crate::prov::parse(&o.md).1;
-    let rd =
-        a.dd.join("run")
-            .join(format!("cx-{}", hex::encode(rand::random::<[u8; 8]>())));
+    let program = crate::routing::policy::cli(a, "codex")?;
+    let scratch = session::Scratch::create(a, "cx")?;
+    let rd = scratch.path().to_owned();
     let mut av: Vec<String> = [
         "exec",
         "--json",
@@ -1003,7 +1114,6 @@ async fn codex(a: &Ax, o: Ask, dispatched: &mut bool, class: Option<bool>) -> R<
     }
     let lf = rd.join("last.txt");
     av.extend(["-o".into(), lf.display().to_string()]);
-    let mut tk = String::new();
     if !md.is_empty() {
         av.extend(["-m".into(), md]);
     }
@@ -1064,11 +1174,8 @@ async fn codex(a: &Ax, o: Ask, dispatched: &mut bool, class: Option<bool>) -> R<
             _ => {}
         }
     };
-    let receipt = reserve_cost_with_class(a, &o, class)?;
-    let _ = std::fs::create_dir_all(&rd);
-    if let Some(rn) = &o.rn {
-        let (t, tf) = reg(a, rn);
-        tk = t;
+    let session = scratch.prepare(o.rn.as_ref())?;
+    if let Some(current) = &session {
         av.extend([
             "-c".into(),
             format!(
@@ -1080,7 +1187,7 @@ async fn codex(a: &Ax, o: Ask, dispatched: &mut bool, class: Option<bool>) -> R<
             "-c".into(),
             format!(
                 "mcp_servers.office.args={}",
-                json!(["mcp", a.port.to_string(), format!("@{}", tf.display())])
+                json!(["mcp", a.port.to_string(), current.argument])
             ),
         ]);
         for c in [
@@ -1091,12 +1198,22 @@ async fn codex(a: &Ax, o: Ask, dispatched: &mut bool, class: Option<bool>) -> R<
         }
     }
     av.push("-".into());
+    let (receipt, effect) = start_dispatch(a, &o, class, || {
+        if a.coordinator.is_some() && program != crate::routing::policy::cli(a, "codex")? {
+            return Err(X::Defer("Codex executable changed".into()));
+        }
+        Ok(())
+    })
+    .await?;
+    let active = session.as_ref().map(|current| current.activate(a));
     let (r, spawned) = crate::sh::run_with_spawn(
-        &tool("codex"),
+        &program,
         &av,
         Rq {
             i: Some(format!("{}\n\n---\n\n{}", o.sys, o.p)),
             t: o.t,
+            private_helper: a.coordinator.is_some(),
+            provider_events: a.coordinator.is_some(),
             strip_provider_secrets: crate::routing::enabled(a),
             cwd: Some(rd.clone()),
             ln: Some(&ln),
@@ -1105,15 +1222,21 @@ async fn codex(a: &Ax, o: Ask, dispatched: &mut bool, class: Option<bool>) -> R<
     )
     .await;
     *dispatched = spawned;
-    if !tk.is_empty() {
-        a.runs.lock().unwrap().remove(&tk);
-    }
+    drop(active);
     let mut txt = txt.into_inner().unwrap();
     if txt.trim().is_empty() {
-        txt = std::fs::read_to_string(&lf).unwrap_or_default();
+        txt = if a.coordinator.is_some() {
+            crate::service_file::private_text(&lf, 1, crate::mcp::REQUEST_LIMIT as u64)
+                .unwrap_or_default()
+        } else {
+            std::fs::read_to_string(&lf).unwrap_or_default()
+        };
     }
-    let _ = std::fs::remove_dir_all(&rd);
-    let usage = *us.lock().unwrap();
+    let usage = if r.c == -1 && a.coordinator.is_some() {
+        observed_usage(None)
+    } else {
+        *us.lock().unwrap()
+    };
     let er = format!(
         "{} {}",
         err.into_inner().unwrap(),
@@ -1122,10 +1245,7 @@ async fn codex(a: &Ax, o: Ask, dispatched: &mut bool, class: Option<bool>) -> R<
     let result = if spawned {
         codex_result(txt, &er, terminal.into_inner().unwrap(), r.c)
     } else {
-        Err(X::E(format!(
-            "codex process could not start: {}",
-            crate::sh::head(er.trim(), 300)
-        )))
+        Err(X::E("codex process could not start".into()))
     };
     if spawned {
         if !usage.complete {
@@ -1137,6 +1257,9 @@ async fn codex(a: &Ax, o: Ask, dispatched: &mut bool, class: Option<bool>) -> R<
     } else {
         record_cost(a, &receipt, observed_usage(Some([0; 4])), None)?;
     }
+    crate::coordination::finish(a, effect, spawned)
+        .await
+        .map_err(X::Defer)?;
     result
 }
 
@@ -1150,17 +1273,12 @@ fn prepare_post(
     #[cfg(unix)]
     let bridge_client = if u == "unix://apollo-opencode/chat/completions" {
         // A private local socket avoids exposing an inference server over TCP.
-        let default = std::env::var_os("HOME")
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(std::env::temp_dir)
-            .join(".local/state/apollo-opencode/bridge.sock");
-        let socket = std::env::var_os("APOLLO_OFFICE_OPENCODE_SOCKET")
-            .map(std::path::PathBuf::from)
-            .unwrap_or(default);
+        let socket = crate::routing::policy::bridge_path();
         Some(
             reqwest::Client::builder()
                 .no_proxy()
                 .redirect(reqwest::redirect::Policy::none())
+                .retry(reqwest::retry::never())
                 .unix_socket(socket)
                 .build()
                 .map_err(|e| X::E(e.to_string()))?,
@@ -1179,12 +1297,7 @@ fn prepare_post(
     if bridge_client.is_some() {
         payload["timeout_seconds"] = json!(t.as_secs().clamp(1, 120));
     }
-    let mut q = client.post(url).timeout(t).json(&payload);
-    for (k, v) in h {
-        if !v.is_empty() {
-            q = q.header(*k, v);
-        }
-    }
+    let q = crate::prov::transport::headers(client.post(url).timeout(t).json(&payload), h)?;
     let request = q
         .build()
         .map_err(|_| X::E("could not construct provider request".into()))?;
@@ -1205,35 +1318,10 @@ async fn post(
         if e.is_timeout() {
             X::E(format!("request timed out after {} s", t.as_secs()))
         } else {
-            X::Net(crate::sh::head(&e.to_string(), 200))
+            X::Net("provider unavailable".into())
         }
     })?;
-    let st = r.status().as_u16();
-    let tx = r.text().await.unwrap_or_default();
-    let m = serde_json::from_str::<Value>(&tx)
-        .ok()
-        .and_then(|v| {
-            v["error"]["message"]
-                .as_str()
-                .or(v[0]["error"]["message"].as_str())
-                .map(String::from)
-        })
-        .unwrap_or_else(|| crate::sh::head(&tx, 300));
-    if st == 429
-        || st == 529
-        || st == 402
-        || m.to_lowercase().contains("quota")
-        || m.to_lowercase().contains("credit balance")
-    {
-        return Err(X::Lim(format!("{st} {}", crate::sh::head(&m, 200))));
-    }
-    if st >= 500 {
-        return Err(X::Net(format!("HTTP {st}: {}", crate::sh::head(&m, 200))));
-    }
-    if st >= 400 {
-        return Err(X::E(format!("HTTP {st}: {m}")));
-    }
-    serde_json::from_str(&tx).map_err(|e| X::E(format!("unreadable answer: {e}")))
+    crate::prov::transport::document(r, crate::prov::transport::INFERENCE).await
 }
 
 struct AccountedPost<'a> {
@@ -1243,6 +1331,32 @@ struct AccountedPost<'a> {
     headers: &'a [(&'static str, String)],
     body: &'a Value,
     timeout: Duration,
+}
+
+impl AccountedPost<'_> {
+    fn verify(&self, a: &Ax, request: &Ask) -> R<()> {
+        let (id, model) = crate::prov::parse(&request.md);
+        let provider = crate::prov::pv(id).ok_or_else(|| X::E("invalid provider".into()))?;
+        let base = crate::prov::endpoint(a, provider);
+        let url = inference_url(&base, provider.fmt);
+        if self.provider != id
+            || self.format != provider.fmt
+            || self.body["model"] != model
+            || self.url != url
+            || self.headers != crate::prov::hdr(a, id).map_err(X::E)?
+        {
+            return Err(X::Defer("Provider request authorization changed".into()));
+        }
+        Ok(())
+    }
+}
+
+fn inference_url(base: &str, fmt: &str) -> String {
+    match fmt {
+        "anthropic" => format!("{base}/v1/messages"),
+        "ollama" => format!("{base}/api/chat"),
+        _ => format!("{base}/chat/completions"),
+    }
 }
 
 async fn post_accounted(
@@ -1260,7 +1374,8 @@ async fn post_accounted(
         post_request.body,
         post_request.timeout,
     )?;
-    let receipt = reserve_cost(a, request)?;
+    let (receipt, effect) =
+        start_dispatch(a, request, None, || post_request.verify(a, request)).await?;
     match post(&client, prepared, post_request.timeout, dispatched).await {
         Ok(response) => {
             if response["usage_unavailable"] == true {
@@ -1276,6 +1391,9 @@ async fn post_accounted(
                 &response,
             ));
             record_cost(a, &receipt, usage, None)?;
+            crate::coordination::finish(a, effect, true)
+                .await
+                .map_err(X::Defer)?;
             Ok(response)
         }
         Err(error) => {
@@ -1318,9 +1436,12 @@ fn compact_tool_history(messages: &mut [Value]) {
 
 async fn api(a: &Ax, o: Ask, dispatched: &mut bool) -> R<(String, Value)> {
     let (id, md) = crate::prov::parse(&o.md);
-    let fmt = crate::prov::pv(id).map(|p| p.fmt).unwrap_or("openai");
+    crate::routing::validate(a, &o.md)?;
+    let provider = crate::prov::pv(id).ok_or_else(|| X::E("invalid provider".into()))?;
+    let fmt = provider.fmt;
+    let base = crate::prov::endpoint(a, provider);
+    let url = inference_url(&base, fmt);
     let h = crate::prov::hdr(a, id).map_err(X::E)?;
-    let base = crate::prov::base(a, id);
     if md.is_empty() {
         return Err(X::E(format!("no model set for {}", o.w)));
     }
@@ -1332,7 +1453,7 @@ async fn api(a: &Ax, o: Ask, dispatched: &mut bool) -> R<(String, Value)> {
     let defs = if o.rn.is_some() {
         crate::mcp::defs()
     } else {
-        vec![]
+        &[]
     };
     let mx = if defs.is_empty() { 1 } else { o.turns.max(1) };
     let dl = std::time::Instant::now() + Duration::from_secs(o.t);
@@ -1354,14 +1475,8 @@ async fn api(a: &Ax, o: Ask, dispatched: &mut bool) -> R<(String, Value)> {
     // This internal read does not count as the model's command verification.
     let bridge_workspace = if id == "opencode" {
         if let Some(rn) = &o.rn {
-            let out = crate::sh::hx_repo(
-                a,
-                &rn.h,
-                &rn.repo,
-                &format!("cd \"{}\" && pwd -P", rn.dir),
-                30,
-            )
-            .await;
+            let out =
+                crate::sh::hx_repo(a, &rn.h, rn, &format!("cd \"{}\" && pwd -P", rn.dir), 30).await;
             let path = out.o.trim();
             if out.c != 0
                 || !std::path::Path::new(path).is_absolute()
@@ -1412,7 +1527,6 @@ async fn api(a: &Ax, o: Ask, dispatched: &mut bool) -> R<(String, Value)> {
                 if !tools.is_empty() {
                     b["tools"] = json!(tools);
                 }
-                let url = format!("{base}/v1/messages");
                 let r = post_accounted(
                     a,
                     &o,
@@ -1435,16 +1549,18 @@ async fn api(a: &Ax, o: Ask, dispatched: &mut bool) -> R<(String, Value)> {
                 }
                 let uses: Vec<Value> = ct.iter().filter(|c| c["type"] == "tool_use").cloned().collect();
                 if uses.is_empty() {
+                    if r["stop_reason"]=="tool_use" {return Err(X::E("missing tool calls".into()));}
                     return Ok(txt);
                 }
+                let batch=tool_batch::decode(&uses,fmt)?;
                 ms.push(json!({"role": "assistant", "content": ct}));
                 let mut rs = vec![];
-                for x in uses {
-                    let (t, e) = match tool(x["name"].as_str().unwrap_or("").to_string(), x["input"].clone()).await {
+                for x in batch {
+                    let (t, e) = match tool(x.name, x.arguments).await {
                         Ok(t) => (t, false),
                         Err(e) => (format!("error: {e}"), true),
                     };
-                    rs.push(json!({"type": "tool_result", "tool_use_id": x["id"], "content": crate::sh::clip(&t, result_limit), "is_error": e}));
+                    rs.push(json!({"type": "tool_result", "tool_use_id": x.id, "content": crate::sh::clip(&t, result_limit), "is_error": e}));
                 }
                 ms.push(json!({"role": "user", "content": rs}));
             }
@@ -1482,11 +1598,6 @@ async fn api(a: &Ax, o: Ask, dispatched: &mut bool) -> R<(String, Value)> {
                     b["stream"] = json!(false);
                     b["options"] = json!({"num_ctx": a.set()["prov"]["ollama"]["ctx"].as_i64().unwrap_or(32768)});
                 }
-                let url = if ol {
-                    format!("{base}/api/chat")
-                } else {
-                    format!("{base}/chat/completions")
-                };
                 let r = post_accounted(
                     a,
                     &o,
@@ -1507,24 +1618,24 @@ async fn api(a: &Ax, o: Ask, dispatched: &mut bool) -> R<(String, Value)> {
                 if r["choices"][0]["finish_reason"] == "length" || r["done_reason"] == "length" {
                     return Err(X::E("answer was cut off (length)".into()));
                 }
-                let calls = m["tool_calls"].as_array().cloned().unwrap_or_default();
+                let calls=match &m["tool_calls"]{
+                    Value::Null=>vec![],
+                    Value::Array(items)=>items.clone(),
+                    _=>return Err(X::E("invalid tool calls".into())),
+                };
                 if calls.is_empty() {
+                    if r["choices"][0]["finish_reason"]=="tool_calls" {return Err(X::E("missing tool calls".into()));}
                     return Ok(unthink(&txt));
                 }
+                let batch=tool_batch::decode(&calls,fmt)?;
                 let mut am = json!({"role": "assistant", "content": txt, "tool_calls": calls});
                 if let Some(rc) = m.get("reasoning_content") {
                     am["reasoning_content"] = rc.clone();
                 }
                 ms.push(am);
-                for c in calls {
-                    let g: Value = match &c["function"]["arguments"] {
-                        Value::String(s) => serde_json::from_str(s).unwrap_or(json!({})),
-                        v if v.is_object() => v.clone(),
-                        _ => json!({}),
-                    };
-                    let n = c["function"]["name"].as_str().unwrap_or("").to_string();
+                for tool_batch::Invocation{id,name:n,arguments:g} in batch {
                     let t = tool(n.clone(), g).await.unwrap_or_else(|e| format!("error: {e}"));
-                    ms.push(if ol { json!({"role": "tool", "tool_name": n, "content": crate::sh::clip(&t, result_limit)}) } else { json!({"role": "tool", "tool_call_id": c["id"], "content": crate::sh::clip(&t, result_limit)}) });
+                    ms.push(if ol { json!({"role": "tool", "tool_name": n, "content": crate::sh::clip(&t, result_limit)}) } else { json!({"role": "tool", "tool_call_id": id, "content": crate::sh::clip(&t, result_limit)}) });
                 }
             }
         }
@@ -1648,6 +1759,7 @@ mod t {
         let cooldown = json!({"kind":"network","at":at,"count":1,"until":at+600_000});
         a.db.ks(key, &cooldown);
         a.db.run("insert into rp(full,bud) values('o/r',1.0)", vec![]);
+        crate::test_support::approve_fixture(&a.db);
         let job = a.db.jnew(
             "o/r",
             1,
@@ -2056,6 +2168,18 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":10,"output_token
             1,
             "apollo-office".into(),
         ));
+        crate::test_support::approve_fixture(&app.db);
+        let _github = crate::test_support::github_fixture(&directory);
+        let request = |role, model, sys, prompt| {
+            let mut scoped = Ask::new(role, model, sys, prompt);
+            scoped.repo = Some("o/r".into());
+            scoped
+        };
+        assert!(
+            matches!(ask(&app, Ask::new("guard", "codex:m-guard".into(), "s".into(), "p".into())).await,
+            Err(X::Defer(message)) if message.contains("repository scope"))
+        );
+        assert!(!marker.exists());
         let dispatched = || -> Vec<String> {
             std::fs::read_to_string(&marker)
                 .unwrap_or_default()
@@ -2076,7 +2200,7 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":10,"output_token
         app.db.ks("set", &json!({"md": md}));
         for role in ROLES {
             let before = dispatched().len();
-            ask(&app, Ask::new(role, app.md(role), "s".into(), "p".into()))
+            ask(&app, request(role, app.md(role), "s".into(), "p".into()))
                 .await
                 .unwrap_or_else(|e| panic!("{role}: {e:?}"));
             assert_eq!(dispatched()[before..], [format!("m-{role}")], "{role}");
@@ -2107,7 +2231,7 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":10,"output_token
             let before = dispatched().len();
             ask(
                 &app,
-                Ask::new(role, "cc:haiku".into(), "s".into(), "p".into()),
+                request(role, "cc:haiku".into(), "s".into(), "p".into()),
             )
             .await
             .unwrap_or_else(|e| panic!("{role}: {e:?}"));
@@ -2129,7 +2253,7 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":10,"output_token
         let before = dispatched().len();
         assert!(ask(
             &app,
-            Ask::new("hunter", "cc:haiku".into(), "s".into(), "p".into())
+            request("hunter", "cc:haiku".into(), "s".into(), "p".into())
         )
         .await
         .is_err());
@@ -2139,7 +2263,7 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":10,"output_token
             let before = dispatched().len();
             assert!(ask(
                 &app,
-                Ask::new(role, "cc:haiku".into(), "s".into(), "p".into())
+                request(role, "cc:haiku".into(), "s".into(), "p".into())
             )
             .await
             .is_err());
@@ -2155,7 +2279,7 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":10,"output_token
         let before = dispatched().len();
         assert!(ask(
             &app,
-            Ask::new("guard", "cc:haiku".into(), "s".into(), "p".into())
+            request("guard", "cc:haiku".into(), "s".into(), "p".into())
         )
         .await
         .is_err());
@@ -2173,7 +2297,7 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":10,"output_token
         );
         let before = dispatched().len();
         assert!(matches!(
-            ask(&app, Ask::new("guard", "cc:haiku".into(), "s".into(), "p".into())).await,
+            ask(&app, request("guard", "cc:haiku".into(), "s".into(), "p".into())).await,
             Err(X::Defer(reason)) if reason.contains("decision not recorded")
         ));
         assert_eq!(dispatched().len(), before);
@@ -2679,6 +2803,29 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":10,"output_token
     }
 
     #[test]
+    fn cli_failures_keep_classification_without_echoing_provider_data() {
+        for reason in [
+            "usage limit reached",
+            "connection reset",
+            "invalid cli result",
+        ] {
+            let detail = format!("{reason} private-provider-marker");
+            for result in [
+                claude_result(detail.clone(), &detail, Some(false), 2),
+                codex_result(String::new(), &detail, Some(false), 2),
+            ] {
+                let error = result.unwrap_err();
+                assert!(!error.to_string().contains("private-provider-marker"));
+                match reason {
+                    "usage limit reached" => assert!(matches!(error, X::Lim(_))),
+                    "connection reset" => assert!(matches!(error, X::Net(_))),
+                    _ => assert!(matches!(error, X::E(_))),
+                }
+            }
+        }
+    }
+
+    #[test]
     fn codex_requires_single_successful_terminal_and_zero_exit() {
         let text = r#"{"act":true,"change":"fixture"}"#;
         let completed = json!({"type":"turn.completed","usage":{
@@ -2817,7 +2964,6 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":10,"output_token
             std::env::temp_dir().join(format!("ao-t-{}", hex::encode(rand::random::<[u8; 6]>())));
         std::fs::create_dir_all(dd.join("repo")).unwrap();
         std::fs::write(dd.join("repo/marker.txt"), "x").unwrap();
-        std::env::set_var("APOLLO_OFFICE_VAULT", "file");
         let db = crate::db::Db::mem();
         db.run(
             "insert into hs(id,ssh,dk,raw,on_) values('local','',0,1,1)",
@@ -2830,6 +2976,7 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":10,"output_token
             1,
             "apollo-office".into(),
         ));
+        *a.vk.lock().unwrap() = Some(zeroize::Zeroizing::new([7; 32]));
         crate::vault::put(&a, "anthropic", "sk-test").unwrap();
         (a, seen, dd)
     }
@@ -2844,6 +2991,7 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":10,"output_token
             let mut o = Ask::new("fixer", md.into(), "sys".into(), "go".into());
             o.turns = 5;
             o.rn = Some(Rn {
+                worker: None,
                 repo: String::new(),
                 h: "local".into(),
                 dir: dd.join("repo").display().to_string(),
@@ -2945,6 +3093,7 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":10,"output_token
             "go".into(),
         );
         request.rn = Some(Rn {
+            worker: None,
             repo: String::new(),
             h: "local".into(),
             dir: dd.join("repo").display().to_string(),
@@ -3062,6 +3211,7 @@ print('9 frozen independent addition cases PASS')
         repro.turns = 24;
         repro.t = 240;
         repro.rn = Some(Rn {
+            worker: None,
             repo: String::new(),
             h: "local".into(),
             dir: repo.display().to_string(),
@@ -3090,6 +3240,7 @@ print('9 frozen independent addition cases PASS')
         fixer.turns = 24;
         fixer.t = 240;
         fixer.rn = Some(Rn {
+            worker: None,
             repo: String::new(),
             h: "local".into(),
             dir: repo.display().to_string(),
@@ -3196,6 +3347,7 @@ print('9 frozen independent addition cases PASS')
         ask.turns = 24;
         ask.t = 240;
         ask.rn = Some(Rn {
+            worker: None,
             repo: String::new(),
             h: "remote".into(),
             dir: dir.clone(),
@@ -3288,6 +3440,7 @@ print('7 frozen independent cases PASS')
         o.turns = 10;
         o.t = 240;
         o.rn = Some(Rn {
+            worker: None,
             repo: String::new(),
             h: "local".into(),
             dir: repo.display().to_string(),
@@ -3324,3 +3477,6 @@ print('7 frozen independent cases PASS')
         let _ = std::fs::remove_dir_all(&dd);
     }
 }
+
+#[cfg(test)]
+mod transport_tests;

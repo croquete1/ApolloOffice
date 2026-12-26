@@ -110,6 +110,9 @@ def provider():
     args = sys.argv[2:]
     prompt = Path(args[args.index('--system-prompt-file') + 1]).read_text()
     message = sys.stdin.read()
+    if 'EXTERNAL_COMMENT_REJECTED' in message or 'EXTERNAL_COMMENT_REJECTED' in prompt:
+        (root / 'external-leak').touch()
+        return 98
     if prompt.startswith('You are Guard'):
         role = 'guard'
         comment_id = 'i202' if stage == 'untrusted-author' else 'i201'
@@ -244,15 +247,16 @@ def scenario(source_binary):
         assert not (root / 'fixture-invalid-prompt-watcher').exists()
         timestamp = datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
         pr = {'number': 1, 'baseRefOid': 'b' * 40, 'state': 'OPEN', 'mergedAt': None, 'updatedAt': timestamp, 'title': 'Fixture', 'url': 'https://github.com/o/r/pull/1',
-              'mergeable': 'MERGEABLE', 'headRefName': 'fix', 'headRepositoryOwner': {'login': 'tester'}, 'headRepository': {'name': 'r'},
+              'mergeable': 'MERGEABLE', 'headRefName': 'fix', 'headRepositoryOwner': {'login': 'o'}, 'headRepository': {'name': 'r'},
               'baseRefName': 'main', 'reviewDecision': 'APPROVED', 'headRefOid': HEAD, 'body': 'Fixture', 'files': [{'path': 'fixture.txt'}], 'changedFiles': 1}
         (root / 'fixture.json').write_text(json.dumps({'accepted': False, 'pr': pr}))
-        (root / 'remote.json').write_text(json.dumps([{'id': 201, 'user': {'login': 'maintainer', 'id': 2}, 'author_association': 'MEMBER', 'body': 'Fixture requested change', 'created_at': timestamp, 'updated_at': timestamp}]))
+        (root / 'remote.json').write_text(json.dumps([{'id': 201, 'issue_url': 'https://api.github.com/repos/o/r/issues/1', 'user': {'login': 'o', 'id': 1}, 'author_association': 'MEMBER', 'body': 'Fixture requested change', 'created_at': timestamp, 'updated_at': timestamp}]))
         subprocess.run([str(binary), '--data', str(root / 'data'), 'status'], env=env, cwd=root, check=True, capture_output=True, timeout=20)
         with closing(db_connection(root)) as db, db:
             db.execute("insert into kv(k,v) values('hold',?)", (json.dumps({role: True for role in ('scout', 'vet', 'hunter', 'repro', 'fixer', 'ci', 'reviewer', 'submit')}),))
             db.execute('update hs set on_=0')
             db.execute("insert into rp(full,on_,hunt,auto_merge) values('o/r',1,0,0)")
+            db.execute("insert into repository_bindings(full,owner_id,repository_id,approved) values('o/r',1,2,1)")
             db.execute("insert into prs(repo,num,st,upd,d) values('o/r',1,'open',?,?)", (timestamp, json.dumps({'seen': True, 'comment_seen_at': 'previous', 'watcher_head': HEAD})))
         before_guard_snapshot = root / 'before-guard-snapshot'
         before_guard_snapshot.mkdir()
@@ -382,9 +386,14 @@ def scenario(source_binary):
         # The real Steward must not let an ordinary comment authorize a
         # repair or outbound reply even with an actionable provider verdict.
         comments = json.loads((root / 'remote.json').read_text())
-        comments.append({'id': 202, 'user': {'login': 'external', 'id': 3},
+        comments.append({'id': 202, 'issue_url': 'https://api.github.com/repos/o/r/issues/1', 'user': {'login': 'o', 'id': 1},
                          'author_association': 'NONE', 'body': 'Fixture requested change',
                          'created_at': timestamp, 'updated_at': timestamp})
+        # A forged association or matching account name does not authorize an external ID.
+        comments.append(dict(comments[0], id=203, user={'login': 'o', 'id': 3},
+                             author_association='OWNER', body='EXTERNAL_COMMENT_REJECTED'))
+        comments.append(dict(comments[0], id=204, user={'login': 'outside', 'id': 1},
+                             author_association='MEMBER', body='EXTERNAL_COMMENT_REJECTED'))
         (root / 'remote.json').write_text(json.dumps(comments))
         with closing(db_connection(root)) as db, db:
             db.execute("update jobs set st='done'")
@@ -438,6 +447,8 @@ def scenario(source_binary):
         assert query(root, 'select count(*) from cm') == [(2,)]
         assert query(root, 'select count(*) from watcher_outbox') == [(0,)]
         assert not list(root.glob('untrusted-replay-*'))
+        assert not (root / 'external-leak').exists()
+        assert query(root, "select count(*) from watcher_inbox where comment_id in ('i203','i204')") == [(0,)]
         assert not list(root.glob('post-*'))
         # A killed provider leaves its durable usage reservation unresolved, so
         # run this independent restart check from the initial database snapshot.

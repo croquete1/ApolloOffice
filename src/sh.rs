@@ -6,6 +6,10 @@ use std::process::Stdio;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
+pub(crate) mod bundle;
+pub(crate) mod private;
+mod provider_stream;
+
 #[derive(Debug, Clone, Default)]
 pub struct Out {
     pub c: i32,
@@ -20,6 +24,9 @@ impl Out {
 }
 
 const MAXO: usize = 400_000;
+// Debian source builds include the CPython test suite; measured full builds
+// can exceed one hour while remaining active and CPU-bound.
+const WORKER_CONFIGURE_TIMEOUT_SECONDS: u64 = 2 * 60 * 60;
 // GitHub observations must be complete, but an unbounded response must not
 // exhaust the daemon before JSON or inventory validation can reject it.
 const MAX_GH_STDOUT: usize = 32 * 1024 * 1024;
@@ -119,7 +126,7 @@ pub fn kill(pid: u32) {
     }
     #[cfg(windows)]
     {
-        let _ = std::process::Command::new("taskkill")
+        let _ = isolated_command("taskkill")
             .args(["/T", "/F", "/PID", &pid.to_string()])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -135,6 +142,8 @@ pub struct Rq<'a> {
     pub cwd: Option<PathBuf>,
     pub ln: Option<&'a (dyn Fn(&str) + Send + Sync)>,
     pub keep: bool,
+    pub private_helper: bool,
+    pub provider_events: bool,
     pub strip_provider_secrets: bool,
     pub strip_worker_secrets: bool,
     /// Keep stdin open after the input until the command ends, so that a
@@ -152,6 +161,8 @@ impl<'a> Default for Rq<'a> {
             cwd: None,
             ln: None,
             keep: false,
+            private_helper: false,
+            provider_events: false,
             strip_provider_secrets: false,
             strip_worker_secrets: false,
             hold_stdin: false,
@@ -159,11 +170,86 @@ impl<'a> Default for Rq<'a> {
     }
 }
 
-fn worker_secret(name: &str) -> bool {
+const SERVICE_SETTINGS: &[&str] = &[
+    "APOLLO_OFFICE_PROVIDER_APPROVALS",
+    "APOLLO_OFFICE_FREE_APPROVALS",
+    "APOLLO_OFFICE_GOOGLE_ID",
+    "APOLLO_OFFICE_GOOGLE_SECRET",
+    "APOLLO_OFFICE_PRIVATE_INSTALLATION",
+    "APOLLO_OFFICE_WORKER_IMAGE_ID",
+    "APOLLO_OFFICE_COORDINATION_TOKEN_FILE",
+    "APOLLO_OFFICE_VAULT",
+    "APOLLO_OFFICE_VAULT_RESET",
+    "APOLLO_OFFICE_VAULT_KEY_FILE",
+    "APOLLO_OFFICE_UPDATE_DIR",
+    "APOLLO_OFFICE_UPDATE_URL",
+    "APOLLO_OFFICE_UPDATE_PUBKEY",
+    "APOLLO_OFFICE_BUILD_COMMIT",
+    "APOLLO_SIGNING_KEY_FILE",
+];
+
+/// Keep only OS paths and locale for an authorized CLI. Pass the selected
+/// account token explicitly afterwards. Never inherit provider routing,
+/// proxy, plugin, development, Git or cloud credentials from the controller.
+pub(crate) fn private_helper_env(command: &mut std::process::Command) {
+    command.env_clear();
+    for key in [
+        "PATH",
+        "HOME",
+        "USERPROFILE",
+        "HOMEDRIVE",
+        "HOMEPATH",
+        "APPDATA",
+        "LOCALAPPDATA",
+        "SYSTEMROOT",
+        "WINDIR",
+        "PROGRAMDATA",
+        "PROGRAMFILES",
+        "TEMP",
+        "TMP",
+        "TMPDIR",
+        "LANG",
+        "LC_ALL",
+        "LC_CTYPE",
+    ] {
+        if let Some(value) = std::env::var_os(key) {
+            command.env(key, value);
+        }
+    }
+}
+
+fn remove_service_settings(command: &mut std::process::Command) {
+    for key in SERVICE_SETTINGS.iter().chain(crate::vpn::SETTINGS) {
+        command.env_remove(key);
+    }
+}
+
+/// For helper processes that need no ambient service or worker credentials.
+/// The daemon itself must retain its profile across an update or restart.
+pub(crate) fn isolated_command(program: &str) -> std::process::Command {
+    let mut command = std::process::Command::new(program);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x08000000);
+    }
+    for (name, _) in std::env::vars_os() {
+        if worker_secret(&name.to_string_lossy()) {
+            command.env_remove(name);
+        }
+    }
+    remove_service_settings(&mut command);
+    command
+}
+
+pub(crate) fn worker_secret(name: &str) -> bool {
     let name = name.to_ascii_uppercase();
     matches!(
         name.as_str(),
         "GH_TOKEN"
+            | "CLAUDE_CODE_OAUTH_TOKEN"
+            | "OPENAI_BASE_URL"
+            | "ANTHROPIC_BASE_URL"
             | "GITHUB_TOKEN"
             | "GH_ENTERPRISE_TOKEN"
             | "GITHUB_ENTERPRISE_TOKEN"
@@ -193,7 +279,10 @@ fn worker_secret(name: &str) -> bool {
             | "CLOUDSDK_AUTH_ACCESS_TOKEN"
             | "DOCKER_CONFIG"
             | "KUBECONFIG"
-    ) || name.starts_with("GIT_CONFIG_")
+    ) || SERVICE_SETTINGS.contains(&name.as_str())
+        || name.starts_with("APOLLO_OFFICE_VPN_")
+        || crate::vpn::SETTINGS.contains(&name.as_str())
+        || name.starts_with("GIT_CONFIG_")
         || name.starts_with("CARGO_REGISTRIES_") && name.ends_with("_TOKEN")
         || name.starts_with("MIGRATION_PROVIDER_")
         || name.ends_with("_API_KEY")
@@ -248,24 +337,40 @@ async fn read_github_stdout(
     String::from_utf8(bytes).map_err(|_| "GitHub stdout is not UTF-8")
 }
 
-async fn read_stderr_tail(mut reader: impl tokio::io::AsyncRead + Unpin) -> String {
+const MAX_KEPT_STDOUT: usize = 32 * 1024 * 1024;
+const MAX_JOB_LINE: usize = 4 * 1024 * 1024;
+const OMITTED_STDOUT: &str = "[earlier stdout omitted]\n";
+
+fn marked_tail(value: &str, marker: &str) -> String {
+    if value.len() <= MAXO {
+        return value.to_owned();
+    }
+    format!("{marker}{}", last(value, MAXO - marker.len()))
+}
+
+async fn read_log_tail(
+    mut reader: impl tokio::io::AsyncRead + Unpin,
+    marker: &str,
+) -> Result<String, &'static str> {
     let mut bytes = Vec::new();
-    // Keep the scratch buffer off nested async futures' stack frames.
     let mut chunk = vec![0; 8192];
-    while let Ok(n) = reader.read(&mut chunk).await {
+    loop {
+        let n = reader
+            .read(&mut chunk)
+            .await
+            .map_err(|_| "worker output read failed")?;
         if n == 0 {
             break;
         }
         bytes.extend_from_slice(&chunk[..n]);
         if bytes.len() > MAXO * 2 {
-            // Keep enough preceding bytes for a UTF-8 sequence at the
-            // boundary; only the final MAXO decoded bytes are returned.
+            // Retain a possible UTF-8 sequence spanning the final boundary.
             let start = bytes.len() - MAXO - 4;
             bytes.copy_within(start.., 0);
             bytes.truncate(MAXO + 4);
         }
     }
-    last(&String::from_utf8_lossy(&bytes), MAXO)
+    Ok(marked_tail(&String::from_utf8_lossy(&bytes), marker))
 }
 
 async fn read_stdout(
@@ -283,31 +388,52 @@ async fn read_stdout(
         }
         return Ok(if keep { text } else { tail(&text) });
     }
+    if !keep && line.is_none() {
+        return read_log_tail(reader, OMITTED_STDOUT).await;
+    }
     let mut reader = BufReader::new(reader);
     let mut output = String::new();
     let mut bytes = Vec::new();
     loop {
         bytes.clear();
-        match reader.read_until(b'\n', &mut bytes).await {
+        // Bare log consumers can stream a long line. A callback must only
+        // receive a complete record, and retained output has a total budget.
+        let mut limit = if line.is_some() {
+            MAX_JOB_LINE
+        } else {
+            MAX_KEPT_STDOUT
+        };
+        if keep {
+            limit = limit.min(MAX_KEPT_STDOUT - output.len());
+        }
+        let read = (&mut reader)
+            .take(limit as u64 + 1)
+            .read_until(b'\n', &mut bytes)
+            .await;
+        match read {
             Ok(0) => break,
-            Err(_) => break,
-            Ok(_) => {
-                let text = String::from_utf8_lossy(&bytes);
-                if let Some(callback) = line {
-                    callback(text.trim_end());
-                }
-                output.push_str(&text);
-                if !keep && output.len() > MAXO * 2 {
-                    let mut offset = output.len() - MAXO;
-                    while !output.is_char_boundary(offset) {
-                        offset += 1;
-                    }
-                    output = output.split_off(offset);
-                }
-            }
+            Err(_) if keep && line.is_none() => break, // Legacy plain-text prefix.
+            Err(_) => return Err("worker stdout read failed"),
+            Ok(n) if n > limit => return Err("worker stdout exceeds safe limit"),
+            Ok(_) => {}
+        }
+        let text = String::from_utf8_lossy(&bytes);
+        if keep && text.len() > MAX_KEPT_STDOUT - output.len() {
+            return Err("worker stdout exceeds safe limit");
+        }
+        if let Some(callback) = line {
+            callback(text.trim_end());
+        }
+        output.push_str(&text);
+        if !keep && output.len() > MAXO * 2 {
+            output = marked_tail(&output, OMITTED_STDOUT);
         }
     }
-    Ok(output)
+    Ok(if keep {
+        output
+    } else {
+        marked_tail(&output, OMITTED_STDOUT)
+    })
 }
 
 // Native Linux workers may create nested GNU timeout process groups. Killing
@@ -411,6 +537,17 @@ async fn run_with_spawn_priority(
     low_priority: bool,
     strict_stdout: bool,
 ) -> (Out, bool) {
+    run_command(p, a, r, low_priority, strict_stdout, None).await
+}
+
+async fn run_command(
+    p: &str,
+    a: &[String],
+    r: Rq<'_>,
+    low_priority: bool,
+    strict_stdout: bool,
+    transfer: Option<bundle::Transfer>,
+) -> (Out, bool) {
     let mut c = cmd(p, a);
     #[cfg(target_os = "linux")]
     let local_session = low_priority && r.hold_stdin && linux_session_cleanup_available();
@@ -449,7 +586,9 @@ async fn run_with_spawn_priority(
     .stderr(Stdio::piped())
     .kill_on_drop(true);
     // Worker code and subscription-only calls must not inherit provider secrets.
-    if r.strip_provider_secrets {
+    if r.private_helper {
+        private_helper_env(c.as_std_mut());
+    } else if r.strip_provider_secrets {
         for (k, _) in std::env::vars_os() {
             let name = k.to_string_lossy();
             if name.ends_with("_API_KEY")
@@ -475,6 +614,8 @@ async fn run_with_spawn_priority(
             c.env(k, v);
         }
     }
+    // Apply after explicit overrides, including for Git and provider CLIs.
+    remove_service_settings(c.as_std_mut());
     if let Some(d) = &r.cwd {
         c.current_dir(d);
     }
@@ -518,73 +659,88 @@ async fn run_with_spawn_priority(
         #[cfg(target_os = "linux")]
         session: local_session,
     };
-    // Dropped when this function returns (after exit or the watchdog kill),
-    // which releases a held stdin.
-    let (_release_stdin, mut stdin_released) = tokio::sync::oneshot::channel::<()>();
-    if let (Some(i), Some(mut si)) = (r.i, ch.stdin.take()) {
-        let hold = r.hold_stdin;
-        tokio::spawn(async move {
-            if hold {
-                // A cancelled transport must also stop a blocked script write,
-                // not keep dispatching bytes until write_all finally finishes.
-                tokio::select! {
-                    biased;
-                    _ = &mut stdin_released => {}
-                    result = async {
-                        si.write_all(i.as_bytes()).await?;
-                        si.flush().await
-                    } => {
-                        if result.is_ok() {
-                            let _ = stdin_released.await;
-                        }
-                    }
+    // The writer is owned by this invocation. Cancellation drops even a
+    // blocked write. Only the supervisor keeps stdin open after a full send.
+    let mut stdin = ch.stdin.take();
+    let (upload, download) = match transfer {
+        Some(bundle::Transfer::Upload(file)) => (Some(file), None),
+        Some(bundle::Transfer::Download(file)) => (None, Some(file)),
+        None => (None, None),
+    };
+    let required = r.hold_stdin || strict_stdout || r.provider_events || r.private_helper;
+    let write = Box::pin(async {
+        if let Some(input) = r.i {
+            let sink = stdin.as_mut().ok_or("command input unavailable")?;
+            let result = async {
+                sink.write_all(input.as_bytes()).await?;
+                if let Some(upload) = upload {
+                    upload.send(&mut *sink).await?;
                 }
-            } else {
-                let _ = si.write_all(i.as_bytes()).await;
-                let _ = si.shutdown().await;
+                sink.flush().await
             }
-        });
-    }
+            .await;
+            if !r.hold_stdin {
+                let _ = sink.shutdown().await;
+                drop(stdin.take());
+            }
+            if required {
+                result.map_err(|_| "command input incomplete")?;
+            }
+        }
+        Ok::<(), &'static str>(())
+    });
     let so = ch.stdout.take().unwrap();
     let se = ch.stderr.take().unwrap();
     let ln = r.ln;
     let kp = r.keep;
     // These futures are nested through several scheduler and web paths.
     // Box at the shared boundary to avoid amplifying their state sizes.
-    let rd = Box::pin(read_stdout(so, ln, kp, strict_stdout));
-    let re = Box::pin(read_stderr_tail(se));
+    let restricted = r.provider_events;
+    let rd = Box::pin(async move {
+        if let Some(download) = download {
+            return download.receive(so).await;
+        }
+        if let Some(callback) = ln.filter(|_| restricted) {
+            return provider_stream::events(so, callback).await;
+        }
+        if kp && !strict_stdout && (r.private_helper || r.hold_stdin) {
+            return read_github_stdout(so, MAX_KEPT_STDOUT)
+                .await
+                .map_err(|_| "worker receipt incomplete or invalid");
+        }
+        read_stdout(so, ln, kp, strict_stdout).await
+    });
+    let re = Box::pin(read_log_tail(se, "[earlier stderr omitted]\n"));
     let w = async {
-        let (o, e) = tokio::join!(rd, re);
+        let (o, e, ()) = tokio::try_join!(rd, re, write)?;
         let st = ch.wait().await;
-        (o, e, st)
+        Ok::<_, &'static str>((o, e, st))
     };
     let result = match tokio::time::timeout(Duration::from_secs(r.t), w).await {
-        Ok((o, e, st)) => {
+        Ok(Ok((o, e, st))) => {
             #[cfg(unix)]
             if st.is_ok() {
                 process_group.pid = 0;
             }
-            match o {
-                Ok(o) => Out {
-                    c: st.ok().and_then(|s| s.code()).unwrap_or(-1),
-                    o: if kp { o } else { tail(&o) },
-                    e,
-                },
-                Err(error) => Out {
-                    c: -1,
-                    o: String::new(),
-                    e: error.into(),
-                },
+            Out {
+                c: st.ok().and_then(|s| s.code()).unwrap_or(-1),
+                o: if kp { o } else { tail(&o) },
+                e,
             }
         }
-        Err(_) => {
-            // Unix uses the same ownership guard for timeout and cancellation.
+        failure => {
+            // Unix uses the same ownership guard for I/O errors, timeout and cancellation.
             #[cfg(not(unix))]
-            kill(pid);
+            if pid != 0 {
+                kill(pid);
+            }
             Out {
                 c: -1,
                 o: String::new(),
-                e: format!("timeout after {} s", r.t),
+                e: match failure {
+                    Ok(Err(reason)) => reason.into(),
+                    _ => format!("timeout after {} s", r.t),
+                },
             }
         }
     };
@@ -764,8 +920,11 @@ pub fn try_hosts(a: &App) -> rusqlite::Result<Vec<Ho>> {
 }
 
 pub fn try_ho(a: &App, id: &str) -> rusqlite::Result<Option<Ho>> {
-    let rows =
-        a.db.try_all("select * from hs where id=?", pa![id.to_string()])?;
+    configured_host(&a.db.0.lock().unwrap(), id)
+}
+
+fn configured_host(c: &rusqlite::Connection, id: &str) -> rusqlite::Result<Option<Ho>> {
+    let rows = crate::db::Db::strict_rows(c, "select * from hs where id=?", pa![id.to_string()])?;
     match rows.as_slice() {
         [] => Ok(None),
         [row] => {
@@ -809,7 +968,7 @@ pub fn im() -> String {
     use sha2::{Digest, Sha256};
     format!(
         "apollo-office-build:{}",
-        &hex::encode(Sha256::digest(DF.as_bytes()))[..10]
+        &hex::encode(Sha256::digest(worker_recipe().as_bytes()))[..10]
     )
 }
 
@@ -826,7 +985,9 @@ pub fn bp(p: &Path) -> String {
 }
 
 pub fn hb(a: &App, h: &Ho) -> String {
-    if h.dk {
+    if h.dk && a.coordinator.is_some() {
+        private::WORK.into()
+    } else if h.dk {
         "/work".into()
     } else if h.ssh.is_empty() {
         bp(&a.dd.join("work"))
@@ -1152,6 +1313,15 @@ pub async fn maintain_isolated_npm_caches(a: &App, h: &Ho) -> Out {
 }
 
 async fn maintain_isolated_npm_caches_with_limit(a: &App, h: &Ho, limit_kib: u64) -> Out {
+    if a.coordinator.is_some() {
+        return private::maintenance(a, h, limit_kib)
+            .await
+            .unwrap_or_else(|e| Out {
+                c: 1,
+                e,
+                ..Out::default()
+            });
+    }
     if !accepts(h, "untrusted") {
         return Out::default();
     }
@@ -1203,8 +1373,16 @@ async fn maintain_isolated_npm_caches_with_limit(a: &App, h: &Ho, limit_kib: u64
 
 /// Where a repository's command runs: `None` for the machine's shared
 /// worker (or directly on a non-Docker machine), or a dedicated container.
-async fn exec_target(a: &App, h: &Ho, repo: Option<&str>) -> Result<Option<String>, String> {
-    let Some(repo) = repo else {
+async fn exec_target(
+    a: &App,
+    h: &Ho,
+    repo: Option<private::Request<'_>>,
+) -> Result<Option<String>, String> {
+    if a.coordinator.is_some() {
+        let repo = repo.ok_or("Private jobs require an authorized repository")?;
+        return private::target(a, h, repo).await.map(Some);
+    }
+    let Some(repo) = repo.map(|request| request.repo) else {
         return Ok(None);
     };
     let tier = repo_trust(a, repo)?;
@@ -1246,24 +1424,85 @@ async fn exec_target(a: &App, h: &Ho, repo: Option<&str>) -> Result<Option<Strin
 }
 
 /// Runs a command of a repository's job on the right isolated target.
-pub async fn hx_repo(a: &App, id: &str, repo: &str, s: &str, t: u64) -> Out {
-    let repo = Some(repo).filter(|r| !r.is_empty());
-    hxr(a, id, repo, s, t, None, false, true).await
+pub async fn hx_repo<'a>(
+    a: &App,
+    id: &str,
+    repo: impl Into<private::Request<'a>>,
+    s: &str,
+    t: u64,
+) -> Out {
+    hx_repo_output(a, id, repo, s, t, false).await
+}
+
+pub(crate) async fn hx_repo_output<'a>(
+    a: &App,
+    id: &str,
+    repo: impl Into<private::Request<'a>>,
+    s: &str,
+    t: u64,
+    keep: bool,
+) -> Out {
+    let repo = Some(repo.into()).filter(|r| !r.repo.is_empty());
+    hxr(
+        a,
+        id,
+        repo,
+        s,
+        t,
+        JobIo {
+            keep,
+            ..Default::default()
+        },
+        true,
+    )
+    .await
 }
 
 pub async fn hxl_repo(
     a: &App,
     id: &str,
-    repo: &str,
+    repo: private::Request<'_>,
     s: &str,
     t: u64,
     ln: Option<&(dyn Fn(&str) + Send + Sync)>,
 ) -> Out {
-    hxr(a, id, Some(repo), s, t, ln, false, true).await
+    hxr(
+        a,
+        id,
+        Some(repo),
+        s,
+        t,
+        JobIo {
+            ln,
+            ..Default::default()
+        },
+        true,
+    )
+    .await
 }
 
-pub async fn hxk_repo(a: &App, id: &str, repo: &str, s: &str, t: u64) -> Out {
-    hxr(a, id, Some(repo), s, t, None, true, true).await
+pub(crate) async fn hx_bundle(
+    a: &App,
+    id: &str,
+    repo: private::Request<'_>,
+    s: &str,
+    t: u64,
+    transfer: bundle::Transfer,
+) -> Out {
+    hxr(
+        a,
+        id,
+        Some(repo),
+        s,
+        t,
+        JobIo {
+            ln: None,
+            keep: true,
+            transfer: Some(transfer),
+        },
+        true,
+    )
+    .await
 }
 
 async fn hxo(
@@ -1275,7 +1514,20 @@ async fn hxo(
     keep: bool,
     isolate_npm: bool,
 ) -> Out {
-    hxr(a, id, None, s, t, ln, keep, isolate_npm).await
+    hxr(
+        a,
+        id,
+        None,
+        s,
+        t,
+        JobIo {
+            ln,
+            keep,
+            transfer: None,
+        },
+        isolate_npm,
+    )
+    .await
 }
 
 /// F12.2: runs a job script under a transport watchdog. Bash parses the
@@ -1291,21 +1543,30 @@ async fn hxo(
 /// direct children are signalled (best effort). Background commands of a non-interactive shell
 /// read /dev/null by default, hence the explicit `<&0`.
 fn supervised_job(s: &str, t: u64) -> String {
+    supervised_shell(s, t, PRE)
+}
+
+fn supervised_shell(s: &str, t: u64, header: &str) -> String {
     let boundary = format!("APOLLO_JOB_{}", hex::encode(rand::random::<[u8; 16]>()));
     format!(
-        "{{\n_ao_gnu=; _ao_has_gnu_timeout && _ao_gnu=1\n( if [ -n \"$_ao_gnu\" ]; then exec timeout -k 5 {t}s bash -s; else exec bash -s; fi <<'{boundary}'\n{PRE}{NODE_PRE}{s}\n{boundary}\n) &\n_ao_job=$!\n( while IFS= read -r _ao_line; do :; done; if [ -n \"$_ao_gnu\" ]; then kill -TERM -- \"-$_ao_job\" 2>/dev/null || kill -TERM \"$_ao_job\" 2>/dev/null; ( sleep 6; kill -KILL -- \"-$_ao_job\" ) >/dev/null 2>&1 & else command -v pkill >/dev/null 2>&1 && pkill -TERM -P \"$_ao_job\" 2>/dev/null; kill -TERM \"$_ao_job\" 2>/dev/null; fi ) <&0 &\n_ao_watch=$!\nwait \"$_ao_job\"; _ao_rc=$?\nkill \"$_ao_watch\" 2>/dev/null\nexit \"$_ao_rc\"\n}}\n"
+        "{{\n_ao_gnu=; _ao_has_gnu_timeout && _ao_gnu=1\n( if [ -n \"$_ao_gnu\" ]; then exec timeout -k 5 {t}s bash -s; else exec bash -s; fi <<'{boundary}'\n{header}{NODE_PRE}{s}\n{boundary}\n) &\n_ao_job=$!\n( while IFS= read -r _ao_line; do :; done; if [ -n \"$_ao_gnu\" ]; then kill -TERM -- \"-$_ao_job\" 2>/dev/null || kill -TERM \"$_ao_job\" 2>/dev/null; ( sleep 6; kill -KILL -- \"-$_ao_job\" ) >/dev/null 2>&1 & else command -v pkill >/dev/null 2>&1 && pkill -TERM -P \"$_ao_job\" 2>/dev/null; kill -TERM \"$_ao_job\" 2>/dev/null; fi ) <&0 &\n_ao_watch=$!\nwait \"$_ao_job\"; _ao_rc=$?\nkill \"$_ao_watch\" 2>/dev/null\nexit \"$_ao_rc\"\n}}\n"
     )
 }
 
-#[allow(clippy::too_many_arguments)]
+#[derive(Default)]
+struct JobIo<'a> {
+    ln: Option<&'a (dyn Fn(&str) + Send + Sync)>,
+    keep: bool,
+    transfer: Option<bundle::Transfer>,
+}
+
 async fn hxr(
     a: &App,
     id: &str,
-    repo: Option<&str>,
+    repo: Option<private::Request<'_>>,
     s: &str,
     t: u64,
-    ln: Option<&(dyn Fn(&str) + Send + Sync)>,
-    keep: bool,
+    io: JobIo<'_>,
     isolate_npm: bool,
 ) -> Out {
     let Some(h) = ho(a, id) else {
@@ -1328,10 +1589,22 @@ async fn hxr(
     // Stream even large git bundles through stdin; never place a script in argv.
     // GNU timeout runs on compatible workers; the outer process watchdog remains
     // active everywhere, including Windows/macOS without GNU coreutils timeout.
-    let body = supervised_job(s, t);
+    let header = a.coordinator.as_ref().map(|_| private::command_header());
+    let body = match &header {
+        Some(header) => supervised_shell(s, t, header),
+        None => supervised_job(s, t),
+    };
+    let JobIo { ln, keep, transfer } = io;
+    let body = if let Some(bundle::Transfer::Upload(upload)) = &transfer {
+        upload.wrap(&body)
+    } else {
+        body
+    };
     // Separate npm exec/npx installations for each command. Only content-
     // addressed downloads are shared; the wrapper removes its private cache.
-    let npm_env = if h.dk && isolate_npm {
+    let npm_env = if a.coordinator.is_some() {
+        private::environment(isolate_npm)
+    } else if h.dk && isolate_npm {
         isolated_npm_cache_setup(NPM_DOWNLOAD_CACHE_DIR)
     } else {
         String::new()
@@ -1341,14 +1614,17 @@ async fn hxr(
         hex::encode(rand::random::<[u8; 16]>())
     );
     let priority = jobs(a, &h).replace("Apollo Office: worker ", &format!("{diagnostic} "));
-    let i = format!("{PRE}{priority}{npm_env}{body}");
+    let header = header.as_deref().unwrap_or(PRE);
+    let i = format!("{header}{priority}{npm_env}{body}");
     let mut command: Vec<String> = if h.dk {
         vec!["docker".into(), "exec".into(), "-i".into(), container]
     } else {
         vec![]
     };
     command.extend(["bash".into(), "-s".into()]);
-    let (p, v) = if h.ssh.is_empty() {
+    let (p, v) = if a.coordinator.is_some() {
+        private::command(&command[1..])
+    } else if h.ssh.is_empty() {
         let program = command.remove(0);
         (
             if program == "bash" {
@@ -1363,7 +1639,7 @@ async fn hxr(
         args.extend(command);
         (tool("ssh"), args)
     };
-    let mut r = run_with_spawn_priority(
+    let mut r = run_command(
         &p,
         &v,
         Rq {
@@ -1371,9 +1647,12 @@ async fn hxr(
             t,
             ln,
             keep,
+            private_helper: a.coordinator.is_some(),
             strip_provider_secrets: true,
             strip_worker_secrets: h.ssh.is_empty(),
-            rm: if h.ssh.is_empty() {
+            rm: if a.coordinator.is_some() {
+                private::remove_overrides()
+            } else if h.ssh.is_empty() {
                 vec![]
             } else {
                 ssh_client_secret_removals()
@@ -1383,6 +1662,7 @@ async fn hxr(
         },
         h.ssh.is_empty() && !h.dk,
         false,
+        transfer,
     )
     .await
     .0;
@@ -1421,59 +1701,31 @@ pub async fn hx_maintenance(a: &App, id: &str, s: &str, t: u64) -> Out {
     hxo(a, id, s, t, None, false, false).await
 }
 
-pub const DF: &str = r#"FROM rust:1-trixie
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    pkg-config libssl-dev clang cmake git curl ca-certificates procps xz-utils unzip libxdo-dev mesa-vulkan-drivers \
-    python3 python3-pip python3-venv python3-dev golang-go \
-    libasound2-dev libfontconfig1-dev libfreetype-dev libgl1-mesa-dev libgtk-3-dev libwayland-dev \
-    libx11-dev libxcursor-dev libxi-dev libxkbcommon-dev libxrandr-dev libudev-dev xvfb \
-    && rm -rf /var/lib/apt/lists/*
-RUN set -eux; \
-    case "$(dpkg --print-architecture)" in \
-        amd64) node_arch=x64; node_sha256=4f2b175a6d53a5c617a80dba2676238a0688cef28c6da4eba35c7d844e66fcfb ;; \
-        arm64) node_arch=arm64; node_sha256=6e51a2ada00f0011cc266f65d98922b403d7ad88f809ca2aa615a5fe1ce6e86c ;; \
-        ppc64el) node_arch=ppc64le; node_sha256=c4b446699171f64763304a0bc6fb972b0fb4acb1de5358e52b4c52a95883593a ;; \
-        s390x) node_arch=s390x; node_sha256=b5dbeb563ffb81946478fd765ae92efc21117e410e4e9b7d966bf59b00cee55d ;; \
-        *) echo "Unsupported Node.js worker architecture: $(dpkg --print-architecture)" >&2; exit 1 ;; \
-    esac; \
-    curl -fsSL "https://nodejs.org/dist/v24.22.3/node-v24.22.3-linux-${node_arch}.tar.xz" -o /tmp/node.tar.xz; \
-    printf '%s  %s\n' "$node_sha256" /tmp/node.tar.xz | sha256sum -c -; \
-    tar -xJf /tmp/node.tar.xz --strip-components=1 -C /usr/local; \
-    rm -f /tmp/node.tar.xz; \
-    test "$(node --version)" = v24.22.3; \
-    npm install --global npm@12.2.0 --cache /tmp/apollo-image-npm-cache; \
-    rm -rf /tmp/apollo-image-npm-cache; \
-    test "$(npm --version)" = 12.2.0
-# Pin and verify fnm without changing the existing pinned Node/npm toolchain.
-RUN set -eu; \
-    case "$(dpkg --print-architecture)" in \
-      amd64) asset=fnm-linux.zip; checksum=7807664f39d39fc518da1c35ba0181e4b3267603c4b1dedeb4b5fc6ae440a224 ;; \
-      arm64) asset=fnm-arm64.zip; checksum=4eaff58b2c5bf30d0934027572dd0b5bbb60d2a1af309230b53662d4b1d45599 ;; \
-      *) echo "fnm unavailable on this architecture; retaining pinned system Node"; exit 0 ;; \
-    esac; \
-    url="https://github.com/Schniz/fnm/releases/download/v1.39.0/$asset"; \
-    if http=$(curl --fail --location --retry 3 --retry-max-time 120 --connect-timeout 10 --max-time 60 --silent --show-error --write-out '%{http_code}' "$url" -o /tmp/fnm.zip); then :; \
-    else rc=$?; \
-      if [ "$rc" = 22 ] && [ "$http" = 618 ]; then \
-        rm -f /tmp/fnm.zip; \
-        echo 'APOLLO_FNM_REFRESH_618' >&2; \
-        if http=$(curl --fail --location --silent --show-error --connect-timeout 10 --max-time 60 --header 'Cache-Control: no-cache' --write-out '%{http_code}' "$url?apollo_refresh=$(date +%s%N)" -o /tmp/fnm.zip); then rc=0; else rc=$?; fi; \
-      fi; \
-      if [ "$rc" != 0 ]; then printf 'APOLLO_FNM_DOWNLOAD_FAILED curl=%s http=%s\n' "$rc" "$http" >&2; exit "$rc"; fi; \
-    fi; \
-    if ! echo "$checksum  /tmp/fnm.zip" | sha256sum --check --status; then echo 'APOLLO_FNM_CHECKSUM_FAILED' >&2; exit 1; fi; \
-    unzip -j /tmp/fnm.zip fnm -d /usr/local/bin; \
-    chmod 755 /usr/local/bin/fnm; \
-    rm /tmp/fnm.zip; \
-    fnm --version
-ENV FNM_DIR=/opt/apollo-fnm APOLLO_OFFICE_FNM=1
-RUN rustup component add rustfmt clippy && rustup target add wasm32-unknown-unknown \
-    && npm install -g pnpm yarn --cache /tmp/apollo-image-npm-cache \
-    && rm -rf /tmp/apollo-image-npm-cache \
-    && pip3 install --break-system-packages --no-cache-dir pytest
-ENV CARGO_TERM_COLOR=never CARGO_INCREMENTAL=0 PIP_BREAK_SYSTEM_PACKAGES=1
-WORKDIR /work
-"#;
+pub const DF: &str = include_str!("worker.Dockerfile");
+
+// The daemon sends the entire build over stdin, including over SSH. Use
+// literal BuildKit heredocs for the same audited inputs as a checkout build.
+const WORKER_INPUTS: &[(&str, &str)] = &[
+    ("auditable.lock", include_str!("worker/auditable.lock")),
+    ("fnm.lock", include_str!("worker/fnm.lock")),
+    ("fnm.patch", include_str!("worker/fnm.patch")),
+    ("pnpm.patch", include_str!("worker/pnpm.patch")),
+];
+
+fn worker_recipe() -> &'static str {
+    static RECIPE: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+        let mut recipe = DF.to_owned();
+        for &(name, source) in WORKER_INPUTS {
+            let copy = format!("COPY --chown=65534:65534 {name} ./{name}\n");
+            let inline = format!(
+                "COPY --chown=65534:65534 <<'APOLLO_WORKER_INPUT' ./{name}\n{source}APOLLO_WORKER_INPUT\n"
+            );
+            recipe = recipe.replacen(&copy, &inline, 1);
+        }
+        recipe
+    });
+    &RECIPE
+}
 
 /// Only verified npm download blobs persist in this new named volume.
 /// The old volume may contain _npx executables and is deliberately not reused.
@@ -1589,10 +1841,15 @@ echo ok {}"#,
         work = work,
         cargo = cargo,
         npm = npm,
+        DF = worker_recipe(),
         im = im()
     )
 }
 pub async fn orph(a: &Ax, id: &str) {
+    if a.coordinator.is_some() {
+        // Never address the legacy shared worker from the private profile.
+        return;
+    }
     let Some(h) = ho(a, id) else { return };
     if !h.dk {
         return;
@@ -1678,6 +1935,21 @@ async fn ensure_configured_inner(a: &Ax, h: &Ho, setup_authorized: bool) -> Resu
     if !ensure_allowed(a, h, setup_authorized) {
         return Err("machine configuration changed or setup is pending".into());
     }
+    if a.coordinator.is_some() {
+        if setup_authorized && !h.on {
+            return Ok(());
+        }
+        let cpu = private::check_host(a, h).await?;
+        if !ensure_allowed(a, h, setup_authorized) {
+            return Err("private machine configuration changed".into());
+        }
+        a.db.try_ks(&format!("cpu:{}", h.id), &serde_json::json!(cpu))
+            .map_err(|_| "private worker resource receipt unavailable")?;
+        if a.db.kg(&format!("cpu:{}", h.id)).as_i64() != Some(cpu) {
+            return Err("private worker resource receipt unavailable".into());
+        }
+        return Ok(());
+    }
     if !h.dk {
         let r = hraw(
             h,
@@ -1716,7 +1988,7 @@ async fn ensure_configured_inner(a: &Ax, h: &Ho, setup_authorized: bool) -> Resu
     let daemon = lines.next().and_then(|v| v.trim().parse::<i64>().ok());
     let cpu = cap_docker_cpu(host, daemon, h.cpu);
     a.db.ks(&format!("cpu:{}", h.id), &serde_json::json!(cpu));
-    let r = hraw(h, &dkup(h, cpu), 3600).await;
+    let r = hraw(h, &dkup(h, cpu), WORKER_CONFIGURE_TIMEOUT_SECONDS).await;
     // The real hosted test may observe the bounded build output, but never
     // print raw build logs on success or change the production image/command.
     #[cfg(all(test, target_os = "linux"))]
@@ -1825,21 +2097,47 @@ pub async fn gh_input_with_spawn(
     t: u64,
     input: Option<String>,
 ) -> Result<String, (String, bool)> {
+    #[cfg(test)]
+    if let Some(response) = crate::pipe::private_flow::cli(a, input.as_deref()) {
+        return response;
+    }
     gh_counters()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .begin(a);
     let v: Vec<String> = a.iter().map(|x| x.to_string()).collect();
+    let private = std::env::var_os("APOLLO_OFFICE_PRIVATE_INSTALLATION").is_some();
+    let mut env = vec![
+        ("GH_PROMPT_DISABLED".into(), "1".into()),
+        ("NO_COLOR".into(), "1".into()),
+    ];
+    if private {
+        env.push(("GH_HOST".into(), "github.com".into()));
+        for key in [
+            "GH_TOKEN",
+            "GITHUB_TOKEN",
+            "GH_CONFIG_DIR",
+            "XDG_CONFIG_HOME",
+        ] {
+            if let Some(value) = std::env::var_os(key) {
+                env.push((
+                    key.into(),
+                    value
+                        .into_string()
+                        .map_err(|_| ("invalid GitHub CLI configuration".to_string(), false))?,
+                ));
+            }
+        }
+    }
     let (r, started) = run_with_spawn_priority(
         &tool("gh"),
         &v,
         Rq {
             i: input,
             t,
-            env: vec![
-                ("GH_PROMPT_DISABLED".into(), "1".into()),
-                ("NO_COLOR".into(), "1".into()),
-            ],
+            private_helper: private,
+            strip_provider_secrets: true,
+            env,
             keep: true,
             ..Default::default()
         },
@@ -2105,7 +2403,7 @@ fn api_pages(output: &str) -> Result<(Vec<Value>, u64), String> {
 }
 
 // owner/name with GitHub's allowed characters; rejects paths and queries.
-fn valid_repo(repo: &str) -> bool {
+pub(crate) fn valid_repo(repo: &str) -> bool {
     let parts: Vec<_> = repo.split('/').collect();
     parts.len() == 2
         && parts.iter().all(|s| {
@@ -2142,8 +2440,262 @@ mod t {
     }
 
     #[test]
+    fn streamed_build_has_all_checked_inputs_and_an_image_specific_identity() {
+        use sha2::{Digest, Sha256};
+        let recipe = worker_recipe();
+        assert_eq!(
+            recipe.matches("<<'APOLLO_WORKER_INPUT'").count(),
+            WORKER_INPUTS.len()
+        );
+        assert!(!recipe.lines().any(|line| line == "DOCKERFILE"));
+        for &(name, source) in WORKER_INPUTS {
+            assert!(!source.contains('\r') && source.ends_with('\n'));
+            assert!(!source.lines().any(|line| line == "APOLLO_WORKER_INPUT"));
+            let digest = hex::encode(Sha256::digest(source.as_bytes()));
+            let check = format!("echo '{digest}  {name}' | sha256sum -c -");
+            assert_eq!(recipe.matches(&check).count(), 1);
+            assert_eq!(
+                recipe
+                    .matches(&format!(" ./{name}\n{source}APOLLO_WORKER_INPUT\n"))
+                    .count(),
+                1
+            );
+            assert!(!recipe.contains(&format!("COPY --chown=65534:65534 {name} ")));
+        }
+        assert_eq!(
+            im(),
+            format!(
+                "apollo-office-build:{}",
+                &hex::encode(Sha256::digest(recipe.as_bytes()))[..10]
+            )
+        );
+        for marker in [
+            "cargo auditable build --frozen --release --manifest-path fnm/Cargo.toml",
+            "cargo auditable build --frozen --release -p pnpm-cli",
+            "LIBSQLITE3_SYS_USE_PKG_CONFIG=1",
+            "readelf -d pnpm-built | grep -F 'Shared library: [libsqlite3.so.0]'",
+            "install -m 755 /tmp/verified-node /usr/local/bin/node",
+            "install -m 755 /tmp/cli/pnpm-built",
+            "install -m 755 /tmp/cli/fnm-built",
+            "ninja -C out/Release -j 4 node",
+            "RUN --network=none <<'NODE_CHECK'",
+            "RUN --network=none <<'RUST_COMPILE'",
+        ] {
+            assert!(recipe.contains(marker), "missing worker gate {marker}");
+        }
+    }
+
+    #[test]
+    fn worker_image_pins_all_bases_and_requires_complete_updates() {
+        let base = DF.lines().next().unwrap().strip_suffix(" AS sdk").unwrap();
+        let digest = base
+            .strip_prefix("FROM rust:1.100.1-slim-trixie@sha256:")
+            .unwrap();
+        assert_eq!(digest.len(), 64);
+        assert!(digest.bytes().all(|b| b.is_ascii_hexdigit()));
+        assert!(DF.contains("RUN apt-get -o APT::Update::Error-Mode=any update && apt-get upgrade -y --no-install-recommends && apt-get install"));
+        assert!(DF.contains("test ! -e /usr/bin/ssh && test ! -e /usr/bin/wget"));
+        assert!(!DF.contains("golang-go"));
+        let go = DF
+            .lines()
+            .find_map(|line| line.strip_prefix("COPY --from=golang:1.27.5-trixie@sha256:"))
+            .unwrap();
+        let digest = go.strip_suffix(" /usr/local/go/ /usr/local/go/").unwrap();
+        assert_eq!(digest.len(), 64);
+        assert!(digest.bytes().all(|b| b.is_ascii_hexdigit()));
+        assert!(!DF.contains("--allow-unauthenticated"));
+        assert!(!DF.contains("--allow-insecure-repositories"));
+        assert!(!DF.contains("--allow-untrusted"));
+        assert!(DF.contains("RUN apk upgrade --no-cache && apk add --no-cache"));
+        assert_eq!(
+            DF.lines()
+                .filter(|line| line.starts_with("FROM ") && line.contains('@'))
+                .count(),
+            3
+        );
+        for (prefix, name) in [
+            ("FROM cgr.dev/chainguard/wolfi-base@sha256:", " AS worker"),
+            ("FROM alpine:3.22@sha256:", " AS packages"),
+        ] {
+            let hash = DF
+                .lines()
+                .find_map(|line| line.strip_prefix(prefix))
+                .unwrap()
+                .strip_suffix(name)
+                .unwrap();
+            assert_eq!(hash.len(), 64);
+            assert!(hash.bytes().all(|b| b.is_ascii_hexdigit()));
+        }
+        assert!(DF.contains("COPY --from=xdosdk /xdo/ /opt/apollo-xdo/"));
+        assert!(DF.contains("cp -L /etc/debian_version"));
+        assert!(DF.contains("dpkg-query -s \"$pkg\" >> \"$dest/var/lib/dpkg/status\""));
+        assert!(DF.contains("dpkg-deb -f \"$1\" Version"));
+        assert!(DF.contains("su-exec nobody xvfb-run -a /tmp/probe"));
+    }
+
+    #[test]
+    fn worker_security_updates_are_scoped_and_tested_offline() {
+        assert!(!DF.contains("backports install"));
+        assert!(DF.contains("linux-headers=7.4-r0"));
+        assert!(DF.contains("apk --no-network --no-cache info -v --installed"));
+        assert!(DF.contains("test ! -s /tmp/privileged"));
+        assert!(DF.contains("busybox --list"));
+        assert!(DF.contains("chmod u-s,g-s /usr/libexec/Xorg.wrap"));
+        let modules = DF
+            .lines()
+            .filter(|line| line.starts_with("fetch ") && !line.contains("https://"))
+            .collect::<Vec<_>>();
+        assert_eq!(modules.len(), 9);
+        for line in &modules[..8] {
+            let digest = line.split_whitespace().last().unwrap();
+            assert_eq!(digest.len(), 128);
+            assert!(digest.bytes().all(|b| b.is_ascii_hexdigit()));
+        }
+        for marker in [
+            "fetch glob 14.0.9 ",
+            "fetch minimatch 11.0.27 ",
+            "fetch postcss-selector-parser 7.1.8 ",
+            "sha512sum -c -",
+            "fetch \"@pnpm/exe.linux-$arch\"",
+            "assert.deepEqual(actual.sort(), expected.sort())",
+            "npm query '.workspace'",
+            "npm pack --workspace alpha",
+        ] {
+            assert!(
+                DF.contains(marker),
+                "missing worker dependency check {marker}"
+            );
+        }
+        assert!(DF.contains("https://registry.npmjs.org/tar/-/tar-8.1.12.tgz"));
+        assert!(!DF.contains('\r'));
+        assert!(DF.ends_with('\n'));
+        let (_, migration) = DF.split_once("sha256sum -c - <<'HASHES'\n").unwrap();
+        let (hashes, patch) = migration.split_once("\nHASHES\n").unwrap();
+        let edits = patch.split_once("\nDIFF\n").unwrap().0;
+        let files = edits
+            .lines()
+            .filter_map(|line| line.strip_prefix("+++ b/"))
+            .collect::<Vec<_>>();
+        assert_eq!(files.len(), 12);
+        for file in files {
+            assert!(hashes.lines().any(|line| line.split_once("  ").is_some_and(
+                |(hash, path)| {
+                    path == file && hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit())
+                }
+            )));
+        }
+        assert!(patch.contains("patch --batch --forward --fuzz=0"));
+        assert!(patch.contains("grep -q EINTEGRITY"));
+        assert!(patch.contains("assert.rejects(run('bad')"));
+        assert!(DF.contains("npm_config_offline=true"));
+        assert!(DF.contains("npm ci --no-audit --ignore-scripts"));
+        assert!(DF.contains("Invalid prompt context key"));
+        assert!(DF.contains("compileFunction(source, names, { filename: file })"));
+        assert!(DF.contains("const names = [...inputs, ...bindings]"));
+        assert!(DF.contains("assert.throws(() => require.resolve('promzard')"));
+        assert!(DF.contains("npm init -y --init-module=/tmp/init/custom.js"));
+    }
+
+    #[test]
+    fn worker_checks_both_expat_abis_and_installed_security_fixes() {
+        let (build, install) = DF.split_once("\nFROM tools AS patched\n").unwrap();
+        let (bases, tools) = build.split_once("\nFROM worker AS tools\n").unwrap();
+        assert!(bases.contains(" AS worker\n"));
+        assert!(tools.contains("from=rusttools,source=/tmp/backport"));
+        assert!(tools.contains("from=nodebuild,source=/tmp/backport/"));
+        let (_, expat) = tools.split_once("\nFROM tools AS expatbuild\n").unwrap();
+        let (expat, rest) = expat.split_once("\nFROM ").unwrap();
+        assert!(rest.contains("FROM tools AS payload\n"));
+        assert!(expat.contains("USER 65534:65534\nRUN --network=none"));
+        assert!(expat.contains("patch --fuzz=0 --batch --forward -p1"));
+        assert!(expat.contains("build-char/tests/runtests --verbose"));
+        assert!(expat.contains("ctest --test-dir build-char --output-on-failure --no-tests=error"));
+        assert!(expat.contains("for id in 1537 1535 1538 1542 1545"));
+        for id in [
+            "1537",
+            "1535",
+            "1538",
+            "1542",
+            "1545",
+            "1531",
+            "1534",
+            "1543",
+            "1555",
+            "1554",
+            "1558",
+            "1582",
+            "1575",
+            "152923",
+            "154741",
+            "154740",
+            "154739",
+            "sql-64d79a59",
+            "sql-72315111",
+        ] {
+            let hash = build
+                .lines()
+                .find_map(|line| line.split_once(&format!(" {id}.patch ")))
+                .unwrap()
+                .1;
+            assert_eq!(hash.len(), 64);
+            assert!(hash.bytes().all(|b| b.is_ascii_hexdigit()));
+        }
+        assert!(expat.contains("lib/xmlparse.c\" | sha256sum -c -"));
+        assert!(build.contains("abuild-keygen -an"));
+        assert!(build.contains("type=tmpfs,target=/home/builder/.abuild"));
+        let (_, regression) = build.split_once("FROM sqlbuild AS sqltests").unwrap();
+        for marker in [
+            "fts5prefix2-4-none-2",
+            "fts5corruptB-4.1",
+            "sessioncorrupt-1.2",
+            "fts5aux-19.2",
+            "fts5misc-34.9.2",
+            "fts5corruptD-1.2",
+            "test/c/unix-closerace1.c",
+            "timeout 45 ./closerace",
+            "grep -Fx \"$case_id... Ok\"",
+        ] {
+            assert!(regression.contains(marker), "missing SQLite proof {marker}");
+        }
+        assert!(install.contains("apk add --keys-dir /tmp/keys --no-cache --no-network"));
+        assert!(install.contains("for name in expat expatw; do"));
+        assert!(install.contains("diff -u expected actual"));
+        for marker in [
+            "XML_Parse64",
+            "-DXML_UNICODE",
+            "./narrow",
+            "./wide",
+            "libxml2-16=2.15.4-r6",
+            "CVE-2026-6653 regression failed",
+            "xorg-server=26.1.0-r0",
+            "XkbGetMap",
+            "XRecordQueryVersion",
+            "XIQueryVersion",
+            "sqlite-libs=3.55.0-r0",
+            "select sqlite_source_id()",
+            "ENABLE_SESSION",
+            "from=sqltests,source=/tmp/backport/verified",
+            "diff -u cli cli.after",
+            "diff -u py py.after",
+            "libsqlite3.a",
+            "priority_queues_erase_if.cc",
+            "ucnv_clone",
+            "libicuuc.a",
+            "only protocol screen zero",
+            "python-3.13-base=3.13.18_git20261215-r0",
+            "from=audit,source=/tmp/xml-build/result",
+        ] {
+            assert!(
+                install.contains(marker),
+                "missing installed-library check {marker}"
+            );
+        }
+        assert!(!install.contains("--force"));
+    }
+
+    #[test]
     fn worker_image_uses_verified_node24_instead_of_debian_node20() {
-        assert!(DF.contains("node-v24.22.3-linux-${node_arch}.tar.xz"));
+        assert!(DF.contains("node-v24.24.0-linux-${node_arch}.tar.xz"));
         assert!(!DF.contains("nodejs npm"));
         assert!(DF.contains("sha256sum -c -"));
         assert!(DF.contains("tar -xJf /tmp/node.tar.xz --strip-components=1 -C /usr/local"));
@@ -2469,6 +3021,27 @@ mod t {
         );
     }
 
+    #[tokio::test]
+    async fn private_profile_never_falls_back_to_shared_or_native_execution() {
+        let ((a, g), _) = crate::coordination::tests::two_installations();
+        a.db.run("update rp set trust='trusted'", pa![]);
+        a.db.run(
+            "insert into hs(id,ssh,dk,raw,on_) values('local','',0,1,1)",
+            pa![],
+        );
+        let mut h = ho(&a, "local").unwrap();
+        assert!(accepts(&h, "trusted"));
+        assert!(exec_target(&a, &h, Some(g.full.as_str().into()))
+            .await
+            .is_err());
+        h.dk = true;
+        // A Docker machine without an approved image must also fail.
+        assert!(exec_target(&a, &h, Some(g.full.as_str().into()))
+            .await
+            .is_err());
+        assert!(exec_target(&a, &h, None).await.is_err());
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn untrusted_repository_code_never_runs_on_a_machine_that_cannot_isolate_it() {
@@ -2512,6 +3085,12 @@ mod t {
         assert_eq!(run("o/trusted", marker("unreadable")).await.c, -1);
         assert!(!marker("missing").exists() && !marker("unreadable").exists());
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore = "explicit real Docker acceptance runs on the isolated daemon"]
+    async fn real_docker_private_workers() {
+        private::tests::real_docker_private_workers().await;
     }
 
     // Run only on an isolated, disposable Docker daemon (the hosted CI runner).
@@ -2674,7 +3253,9 @@ mod t {
                 ("cached", None)
             } else if let Some(raw) = body.strip_prefix("DONE ") {
                 let seconds = raw.strip_suffix('s')?.parse::<f64>().ok()?;
-                if !seconds.is_finite() || !(0.0..=3600.0).contains(&seconds) {
+                if !seconds.is_finite()
+                    || !(0.0..=WORKER_CONFIGURE_TIMEOUT_SECONDS as f64).contains(&seconds)
+                {
                     return None;
                 }
                 ("done", Some(seconds))
@@ -2694,10 +3275,16 @@ mod t {
         let stages = [
             (
                 "base_metadata",
-                "load metadata for docker.io/library/rust:1-trixie",
+                "load metadata for docker.io/library/rust:1.100.1-slim-trixie",
             ),
-            ("base_image", "FROM docker.io/library/rust:1-trixie"),
-            ("apt_packages", "RUN apt-get update && apt-get install"),
+            (
+                "base_image",
+                "FROM docker.io/library/rust:1.100.1-slim-trixie",
+            ),
+            (
+                "apt_packages",
+                "RUN apt-get -o APT::Update::Error-Mode=any update",
+            ),
             ("node_npm", "RUN set -eux;"),
             ("fnm", "RUN set -eu;"),
             ("toolchains", "RUN rustup component add"),
@@ -2725,9 +3312,9 @@ mod t {
     #[cfg(target_os = "linux")]
     #[test]
     fn docker_build_stage_evidence_requires_unique_header_and_terminal_result() {
-        let output = "#2 [internal] load metadata for docker.io/library/rust:1-trixie\n\
+        let output = "#2 [internal] load metadata for docker.io/library/rust:1.100.1-slim-trixie\n\
                       #2 DONE 1.2s\n\
-                      #4 [2/6] RUN apt-get update && apt-get install -y pkg-config\n\
+                      #4 [2/6] RUN apt-get -o APT::Update::Error-Mode=any update && apt-get upgrade -y --no-install-recommends && apt-get install -y pkg-config\n\
                       #4 0.3 downloading packages\n\
                       #4 DONE 31.7s\n\
                       #5 [3/6] RUN set -eux; node\n\
@@ -2735,7 +3322,7 @@ mod t {
                       #8 exporting to image\n\
                       #8 DONE 2.4s\n";
         assert_eq!(
-            ci_docker_build_stage(output, "RUN apt-get update && apt-get install"),
+            ci_docker_build_stage(output, "RUN apt-get -o APT::Update::Error-Mode=any update"),
             Some(("done", Some(31.7)))
         );
         assert_eq!(
@@ -2750,12 +3337,12 @@ mod t {
         for extra in [
             "#4 DONE 31.7s",
             "#4 CACHED",
-            "#9 [2/6] RUN apt-get update && apt-get install -y pkg-config",
+            "#9 [2/6] RUN apt-get -o APT::Update::Error-Mode=any update && apt-get upgrade -y --no-install-recommends && apt-get install -y pkg-config",
         ] {
             assert_eq!(
                 ci_docker_build_stage(
                     &format!("{output}{extra}"),
-                    "RUN apt-get update && apt-get install"
+                    "RUN apt-get -o APT::Update::Error-Mode=any update"
                 ),
                 None
             );
@@ -2765,13 +3352,22 @@ mod t {
     #[cfg(target_os = "linux")]
     #[test]
     fn docker_build_stage_evidence_rejects_truncation_and_invalid_durations() {
-        for terminal in ["", "DONE NaNs", "DONE -1s", "DONE 3601s", "DONE 2", "ERROR"] {
-            let output = format!("#3 [2/6] RUN apt-get update && apt-get install\n#3 {terminal}");
+        for terminal in ["", "DONE NaNs", "DONE -1s", "DONE 7201s", "DONE 2", "ERROR"] {
+            let output = format!(
+                "#3 [2/6] RUN apt-get -o APT::Update::Error-Mode=any update\n#3 {terminal}"
+            );
             assert_eq!(
-                ci_docker_build_stage(&output, "RUN apt-get update && apt-get install"),
+                ci_docker_build_stage(&output, "RUN apt-get -o APT::Update::Error-Mode=any update"),
                 None
             );
         }
+        assert_eq!(
+            ci_docker_build_stage(
+                "#3 [2/6] RUN apt-get update\n#3 DONE 7200s",
+                "RUN apt-get update"
+            ),
+            Some(("done", Some(7200.0)))
+        );
         assert_eq!(
             ci_docker_build_stage("#3 DONE 2s", "RUN apt-get update"),
             None
@@ -2824,7 +3420,7 @@ mod t {
         let first = hx(
             &a,
             "local",
-            "set -e; test $(node --version) = v24.22.3; test $(npm --version) = 12.2.0; test -L \"$npm_config_cache/_cacache\"; mkdir -p /work/smoke-node20 /work/smoke-default; echo alive > /work/smoke-sentinel; printf '%s' \"$npm_config_cache\"",
+            "set -e; test $(node --version) = v24.24.0; test $(npm --version) = 12.2.3; test -L \"$npm_config_cache/_cacache\"; mkdir -p /work/smoke-node20 /work/smoke-default; echo alive > /work/smoke-sentinel; printf '%s' \"$npm_config_cache\"",
             120,
         )
         .await;
@@ -2836,7 +3432,7 @@ mod t {
         let next = hx(
             &a,
             "local",
-            &format!("set -e; test ! -e '{}'; test -f /work/smoke-sentinel; test -L \"$npm_config_cache/_cacache\"; fnm install 20.19.0; echo 20.19.0 > /work/smoke-node20/.node-version; cd /work/smoke-node20; test $(node --version) = v20.19.0; cd /work/smoke-default; test $(node --version) = v24.22.3",cache),
+            &format!("set -e; test ! -e '{}'; test -f /work/smoke-sentinel; test -L \"$npm_config_cache/_cacache\"; fnm install 20.19.0; echo 20.19.0 > /work/smoke-node20/.node-version; cd /work/smoke-node20; test $(node --version) = v20.19.0; cd /work/smoke-default; test $(node --version) = v24.24.0",cache),
             300,
         )
         .await;
@@ -2862,7 +3458,7 @@ mod t {
         let resumed = hx(
             &a,
             "local",
-            "set -e; test $(cat /work/smoke-sentinel) = alive; cd /work/smoke-default; test $(node --version) = v24.22.3",
+            "set -e; test $(cat /work/smoke-sentinel) = alive; cd /work/smoke-default; test $(node --version) = v24.24.0",
             60,
         )
         .await;
@@ -3586,6 +4182,37 @@ mod t {
         assert!(!script.contains("-v apollo-office-npm-downloads:/root/.npm"));
     }
 
+    #[cfg(unix)]
+    fn docker_fixture(dir: &std::path::Path) -> std::process::Command {
+        let host = Ho {
+            id: "local".into(),
+            ssh: String::new(),
+            dk: true,
+            ln: 1,
+            ci: 1,
+            gb: 5,
+            on: true,
+            no: vec![],
+            cpu: 0,
+            trust: "any".into(),
+        };
+        let mut paths = vec![dir.to_owned()];
+        paths.extend(std::env::split_paths(
+            &std::env::var_os("PATH").unwrap_or_default(),
+        ));
+        // Match hraw's bash -s transport. The verified source locks and
+        // patches exceed Linux's per-argument limit for bash -c.
+        let script = dir.join("configure.sh");
+        std::fs::write(&script, format!("{PRE}{}", dkup(&host, 1))).unwrap();
+        let mut command = std::process::Command::new("bash");
+        command
+            .env_clear()
+            .env("PATH", std::env::join_paths(paths).unwrap())
+            .arg("-s")
+            .stdin(std::fs::File::open(script).unwrap());
+        command
+    }
+
     /// Simulates a Docker image build failure without accessing real Docker.
     /// A failed build must never reach docker rm for the existing worker.
     #[cfg(unix)]
@@ -3603,35 +4230,17 @@ mod t {
         let trace = dir.join("calls.txt");
         std::fs::write(
             &docker,
-            "#!/bin/sh\nprintf '%s\\n' \"$1\" >> \"$APOLLO_DOCKER_TRACE\"\ncase \"$1\" in\n  info) exit 0 ;;\n  image) exit 1 ;;\n  build) exit 17 ;;\n  rm) exit 90 ;;\n  *) exit 0 ;;\nesac\n",
+            "#!/bin/sh\nprintf '%s\\n' \"$1\" >> \"$APOLLO_DOCKER_TRACE\"\ncase \"$1\" in\n  info) exit 0 ;;\n  image) exit 1 ;;\n  build) cat >\"$APOLLO_DOCKER_TRACE.body\" || exit 89; exit 17 ;;\n  rm) exit 90 ;;\n  *) exit 0 ;;\nesac\n",
         )
         .unwrap();
         std::fs::set_permissions(&docker, std::fs::Permissions::from_mode(0o700)).unwrap();
 
-        let host = Ho {
-            id: "local".into(),
-            ssh: String::new(),
-            dk: true,
-            ln: 1,
-            ci: 1,
-            gb: 5,
-            on: true,
-            no: vec![],
-            cpu: 0,
-            trust: "any".into(),
-        };
-        let mut paths = vec![dir.clone()];
-        paths.extend(std::env::split_paths(
-            &std::env::var_os("PATH").unwrap_or_default(),
-        ));
-        let output = std::process::Command::new("bash")
-            .arg("-c")
-            .arg(dkup(&host, 1))
-            .env("PATH", std::env::join_paths(paths).unwrap())
+        let output = docker_fixture(&dir)
             .env("APOLLO_DOCKER_TRACE", &trace)
             .output()
             .unwrap();
         let calls = std::fs::read_to_string(&trace).unwrap();
+        let recipe = std::fs::read(dir.join("calls.txt.body")).unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
 
         assert_eq!(
@@ -3640,7 +4249,11 @@ mod t {
             "unexpected shell status: {}",
             String::from_utf8_lossy(&output.stderr)
         );
-        assert!(calls.lines().any(|line| line == "build"));
+        assert!(
+            recipe == worker_recipe().as_bytes(),
+            "incomplete build input"
+        );
+        assert_eq!(calls.lines().filter(|line| *line == "build").count(), 1);
         assert!(!calls.lines().any(|line| line == "rm"));
     }
 
@@ -3662,28 +4275,7 @@ mod t {
         )
         .unwrap();
         std::fs::set_permissions(&docker, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let host = Ho {
-            id: "local".into(),
-            ssh: String::new(),
-            dk: true,
-            ln: 1,
-            ci: 1,
-            gb: 5,
-            on: true,
-            no: vec![],
-            cpu: 0,
-            trust: "any".into(),
-        };
-        let mut paths = vec![dir.clone()];
-        paths.extend(std::env::split_paths(
-            &std::env::var_os("PATH").unwrap_or_default(),
-        ));
-        let output = std::process::Command::new("bash")
-            .arg("-c")
-            .arg(dkup(&host, 1))
-            .env("PATH", std::env::join_paths(paths).unwrap())
-            .output()
-            .unwrap();
+        let output = docker_fixture(&dir).output().unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
 
         assert_eq!(output.status.code(), Some(7), "{output:?}");
@@ -3737,6 +4329,32 @@ mod t {
         }
         for key in ["PATH", "HOME", "CARGO_BUILD_JOBS", "RUST_TEST_THREADS"] {
             assert!(!worker_secret(key), "{key}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn private_service_settings_never_reach_cli_or_worker_children() {
+        for strip_worker_secrets in [false, true] {
+            let args=vec!["-c".into(),
+                "test -z \"$APOLLO_OFFICE_VAULT$APOLLO_OFFICE_VAULT_RESET$APOLLO_OFFICE_VAULT_KEY_FILE$APOLLO_OFFICE_GOOGLE_SECRET$APOLLO_OFFICE_GOOGLE_ID$APOLLO_OFFICE_VPN_KEY_FILE$APOLLO_OFFICE_VPN_ADDR$APOLLO_OFFICE_VPN_PEERS$APOLLO_OFFICE_VPN_CERT_FILE$APOLLO_OFFICE_VPN_CA_FILE$APOLLO_OFFICE_VPN_INTERFACE$APOLLO_OFFICE_WORKER_IMAGE_ID$APOLLO_OFFICE_UPDATE_DIR$APOLLO_OFFICE_UPDATE_URL$APOLLO_OFFICE_UPDATE_PUBKEY$APOLLO_OFFICE_BUILD_COMMIT$APOLLO_SIGNING_KEY_FILE\" && printf '%s:%s:%s' \"$APOLLO_OFFICE_PRIVATE_INSTALLATION\" \"$APOLLO_OFFICE_COORDINATION_TOKEN_FILE\" \"$APOLLO_FIXTURE_MODE\"".into()];
+            let mut env: Vec<(String, String)> = SERVICE_SETTINGS
+                .iter()
+                .chain(crate::vpn::SETTINGS)
+                .map(|name| ((*name).into(), "private".into()))
+                .collect();
+            env.push(("APOLLO_FIXTURE_MODE".into(), "available".into()));
+            let result = run(
+                &bash(),
+                &args,
+                Rq {
+                    env,
+                    strip_worker_secrets,
+                    ..Default::default()
+                },
+            )
+            .await;
+            assert_eq!(result.o, "::available");
         }
     }
 
@@ -3856,7 +4474,9 @@ mod t {
         bytes.extend_from_slice(" café 🧪".repeat(MAXO / 4).as_bytes());
         bytes.extend_from_slice(b"\xff\nlast diagnostic");
         let expected = last(&String::from_utf8_lossy(&bytes), MAXO);
-        let actual = read_stderr_tail(std::io::Cursor::new(bytes)).await;
+        let actual = read_log_tail(std::io::Cursor::new(bytes), "")
+            .await
+            .unwrap();
         assert_eq!(actual, expected);
         assert!(actual.ends_with("last diagnostic"));
     }
@@ -3943,6 +4563,65 @@ mod t {
         assert!(api_pages("  ").is_err());
         assert!(api_pages("[{\"id\":1}]\n[{broken").is_err());
         assert!(api_pages("[]\n{\"message\":\"error\"}").is_err());
+    }
+
+    #[tokio::test]
+    async fn job_output_is_bounded_even_without_a_newline() {
+        let large = || tokio::io::repeat(b'x').take(4 * 1024 * 1024 + 1);
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let line = |_: &str| {
+            calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        };
+        assert!(read_stdout(large(), Some(&line), false, false)
+            .await
+            .is_err());
+        assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 0);
+        let boundary = tokio::io::repeat(b'y').take(MAX_JOB_LINE as u64);
+        let limited = read_stdout(boundary, Some(&line), false, false)
+            .await
+            .unwrap();
+        assert!(limited.len() <= MAXO && limited.starts_with(OMITTED_STDOUT));
+        assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 1);
+        let tail = read_stdout(large(), None, false, false).await.unwrap();
+        assert!(tail.len() <= MAXO && tail.starts_with("[earlier stdout omitted]\n"));
+        assert!(tail.ends_with("xxxx"));
+        let oversized = tokio::io::repeat(b'y').take(32 * 1024 * 1024 + 1);
+        assert!(read_stdout(oversized, None, true, false).await.is_err());
+        let boundary = tokio::io::repeat(b'y').take(MAX_KEPT_STDOUT as u64);
+        assert_eq!(
+            read_stdout(boundary, None, true, false)
+                .await
+                .unwrap()
+                .len(),
+            MAX_KEPT_STDOUT
+        );
+    }
+
+    #[tokio::test]
+    async fn job_transport_marks_omitted_logs_and_rejects_lossy_receipts() {
+        let command = [
+            "-c".into(),
+            "head -c 900000 /dev/zero | tr '\\0' z >&2; printf tail >&2".into(),
+        ];
+        let out = run(&bash(), &command, Rq::default()).await;
+        assert_eq!(out.c, 0);
+        assert_eq!(out.e.len(), MAXO);
+        assert!(out.e.starts_with("[earlier stderr omitted]\n"));
+        assert!(out.e.ends_with("ztail"));
+        let invalid = ["-c".into(), "printf 'valid\\377'".into()];
+        let out = run(
+            &bash(),
+            &invalid,
+            Rq {
+                hold_stdin: true,
+                keep: true,
+                ..Default::default()
+            },
+        )
+        .await;
+        assert_eq!(out.c, -1);
+        assert!(out.o.is_empty());
+        assert_eq!(out.e, "worker receipt incomplete or invalid");
     }
 
     #[tokio::test]
@@ -4070,10 +4749,12 @@ mod tests {
     #[test]
     fn worker_image_pins_supported_node_and_npm_runtime() {
         for marker in [
-            "node-v24.22.3-linux-${node_arch}.tar.xz",
-            "npm install --global npm@12.2.0",
-            "test \"$(node --version)\" = v24.22.3",
-            "test \"$(npm --version)\" = 12.2.0",
+            "node-v24.24.0-linux-${node_arch}.tar.xz",
+            "https://registry.npmjs.org/npm/-/npm-12.2.3.tgz",
+            "fa0711dd513fa1386bbad3962a292cb813461cb57dedf07d6eb7efe76dffe897  /tmp/npm.tgz\" | sha256sum -c -",
+            "npm install --global /tmp/npm.tgz --offline --ignore-scripts --no-audit --no-fund",
+            "test \"$(node --version)\" = v24.24.0",
+            "test \"$(npm --version)\" = 12.2.3",
         ] {
             assert!(
                 super::DF.contains(marker),

@@ -1,25 +1,52 @@
 use crate::app::Ax;
 use crate::db::now;
 use base64::Engine;
-use ed25519_dalek::{Signature, Verifier, VerifyingKey};
+use ed25519_dalek::{Signature, VerifyingKey};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-// This customized fork must never silently install releases signed for upstream.
-// Operators may opt in to a separately signed, HTTPS-only fork release channel.
+mod channel;
+mod distribution;
+mod native;
+mod proof;
+pub(crate) use proof::{boot, register};
+mod storage;
+use channel::channel;
+#[cfg(test)]
+use channel::trusted_channel_inputs;
 
-/// Selects the release asset for the current target operating system.
-pub fn asset() -> &'static str {
-    match (std::env::consts::OS, std::env::consts::ARCH) {
-        ("windows", "aarch64") => "apollo-office-windows-arm64.exe",
-        ("windows", _) => "apollo-office-windows-x64.exe",
-        ("macos", "aarch64") => "apollo-office-macos-arm64",
-        ("macos", _) => "apollo-office-macos-x64",
-        ("linux", "aarch64") => "apollo-office-linux-arm64",
-        _ => "apollo-office-linux-x64",
+pub(crate) fn release_identity() -> Result<Value, String> {
+    native::identity()
+}
+
+pub(crate) fn release_manifest(
+    directory: &Path,
+    version: &str,
+    commit: &str,
+    verify: bool,
+) -> Result<Value, String> {
+    distribution::manifest(directory, version, commit, verify)
+}
+
+/// Never substitute an x64 executable for an unknown architecture.
+pub const fn asset() -> &'static str {
+    if cfg!(all(target_os = "windows", target_arch = "x86_64")) {
+        distribution::WINDOWS
+    } else if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+        distribution::LINUX
+    } else if cfg!(all(target_os = "windows", target_arch = "aarch64")) {
+        "apollo-office-windows-arm64.exe"
+    } else if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
+        "apollo-office-linux-arm64"
+    } else if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        "apollo-office-macos-arm64"
+    } else if cfg!(all(target_os = "macos", target_arch = "x86_64")) {
+        "apollo-office-macos-x64"
+    } else {
+        "unsupported"
     }
 }
 
@@ -49,10 +76,12 @@ fn manifest_version(manifest: &Value) -> Result<String, String> {
 /// Confirms that the executable directory allows atomic replacement.
 fn writable(me: &Path) -> bool {
     let Some(d) = me.parent() else { return false };
-    let f = d.join(format!(".apollo-office-w{}", std::process::id()));
-    let ok = std::fs::write(&f, b"").is_ok();
-    let _ = std::fs::remove_file(&f);
-    ok
+    storage::Temporary::create(d)
+        .and_then(|(probe, file)| {
+            drop(file);
+            probe.discard()
+        })
+        .is_ok()
 }
 
 /// Verifies the exact manifest bytes against the pinned fork signing key.
@@ -61,14 +90,31 @@ pub fn check_sig(pk: &str, body: &[u8], sig: &str) -> Result<Value, String> {
         .map_err(|_| "key")?
         .try_into()
         .map_err(|_| "key")?;
-    let vk = VerifyingKey::from_bytes(&k).map_err(|_| "key")?;
+    let vk = verification_key(&k)?;
+    if body.is_empty() || body.len() > 128 * 1024 || sig.len() > 4096 {
+        return Err("invalid signed update size".into());
+    }
+    let encoded = sig
+        .strip_suffix("\r\n")
+        .or_else(|| sig.strip_suffix('\n'))
+        .unwrap_or(sig);
     let sb = base64::engine::general_purpose::STANDARD
-        .decode(sig.trim())
+        .decode(encoded)
         .map_err(|_| "broken signature")?;
     let s = Signature::from_slice(&sb).map_err(|_| "broken signature")?;
-    vk.verify(body, &s)
+    vk.verify_strict(body, &s)
         .map_err(|_| "invalid signature on update manifest")?;
-    serde_json::from_slice(body).map_err(|_| "unreadable update manifest".into())
+    let text = std::str::from_utf8(body).map_err(|_| "invalid update manifest encoding")?;
+    crate::codex_usage::unique_json(text)
+        .map_err(|_| "ambiguous or unreadable update manifest".into())
+}
+
+fn verification_key(raw: &[u8; 32]) -> Result<VerifyingKey, String> {
+    let key = VerifyingKey::from_bytes(raw).map_err(|_| "Invalid fork signing key")?;
+    if key.is_weak() {
+        return Err("Invalid fork signing key".into());
+    }
+    Ok(key)
 }
 
 /// Transactional read-modify-write of the update state. A failed read, a
@@ -78,6 +124,16 @@ pub fn check_sig(pk: &str, body: &[u8], sig: &str) -> Result<Value, String> {
 fn update_state_rmw(
     db: &crate::db::Db,
     f: impl FnOnce(&mut serde_json::Map<String, Value>),
+) -> rusqlite::Result<()> {
+    try_update_state_rmw(db, |fields| {
+        f(fields);
+        Ok(())
+    })
+}
+
+fn try_update_state_rmw(
+    db: &crate::db::Db,
+    f: impl FnOnce(&mut serde_json::Map<String, Value>) -> rusqlite::Result<()>,
 ) -> rusqlite::Result<()> {
     use rusqlite::OptionalExtension;
     let mut connection = db.0.lock().unwrap();
@@ -91,7 +147,7 @@ fn update_state_rmw(
         }
         None => json!({}),
     };
-    f(state.as_object_mut().ok_or(rusqlite::Error::InvalidQuery)?);
+    f(state.as_object_mut().ok_or(rusqlite::Error::InvalidQuery)?)?;
     let encoded = state.to_string();
     let changed = tx.execute(
         "insert into kv(k,v) values('upd',?) on conflict(k) do update set v=excluded.v",
@@ -117,54 +173,56 @@ fn st(a: &Ax, f: impl FnOnce(&mut Value)) -> Result<(), String> {
     .map_err(|e| format!("update state write failed: {e}"))
 }
 
+// Pin both the greatest authenticated version and its exact bytes before
+// downloading executables. A failed transfer cannot reactivate an older stage.
+fn observe_manifest(db: &crate::db::Db, version: &str, body: &[u8]) -> Result<String, String> {
+    let hash = hex::encode(Sha256::digest(body));
+    let observed = release_version(version).map_err(|_| "invalid update version")?;
+    try_update_state_rmw(db, |fields| {
+        let invalid = rusqlite::Error::InvalidQuery;
+        for key in ["ready", "latest"] {
+            if let Some(prior) = fields.get(key) {
+                let prior = prior
+                    .as_str()
+                    .and_then(|v| release_version(v).ok())
+                    .ok_or(rusqlite::Error::InvalidQuery)?;
+                if observed.cmp_precedence(&prior).is_lt() {
+                    return Err(invalid);
+                }
+            }
+        }
+        if let Some(digest) = fields.get("latest_manifest_sha256") {
+            let Some(latest) = fields.get("latest").and_then(Value::as_str) else {
+                return Err(invalid);
+            };
+            if !digest.as_str().is_some_and(valid_sha256)
+                || (!newer(version, latest) && (version != latest || digest != &hash))
+            {
+                return Err(invalid);
+            }
+        }
+        fields.insert("latest".to_owned(), json!(version));
+        fields.insert("latest_manifest_sha256".to_owned(), json!(hash));
+        Ok(())
+    })
+    .map_err(|_| "cannot accept stale, inconsistent or unrecorded update metadata")?;
+    Ok(hash)
+}
+
 fn persist_staged_receipt(db: &crate::db::Db, receipt: &Value) -> rusqlite::Result<()> {
     let proof = receipt
         .as_object()
         .ok_or(rusqlite::Error::InvalidQuery)?
         .clone();
-    update_state_rmw(db, |fields| fields.extend(proof))
-}
-
-/// Rejects update channels without an explicit HTTPS origin and Ed25519 key.
-fn trusted_channel_inputs(
-    url: Option<&str>,
-    key: Option<&str>,
-) -> Result<(String, String), String> {
-    let url = url
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .ok_or("No trusted fork update source configured (APOLLO_OFFICE_UPDATE_URL)")?;
-    let key = key
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .ok_or("No trusted fork signing key configured (APOLLO_OFFICE_UPDATE_PUBKEY)")?;
-    let parsed = reqwest::Url::parse(url).map_err(|_| "Invalid fork update URL")?;
-    if parsed.scheme() != "https"
-        || parsed.host_str().is_none()
-        || !parsed.username().is_empty()
-        || parsed.password().is_some()
-        || parsed.query().is_some()
-        || parsed.fragment().is_some()
-    {
-        return Err(
-            "Fork update source must be an HTTPS URL without credentials, query or fragment".into(),
-        );
-    }
-    let decoded: [u8; 32] = hex::decode(key)
-        .map_err(|_| "Invalid fork signing key")?
-        .try_into()
-        .map_err(|_| "Fork signing key must be 32 bytes")?;
-    VerifyingKey::from_bytes(&decoded).map_err(|_| "Invalid fork signing key")?;
-    Ok((
-        url.trim_end_matches('/').to_string(),
-        key.to_ascii_lowercase(),
-    ))
-}
-
-fn channel() -> Result<(String, String), String> {
-    let url = std::env::var("APOLLO_OFFICE_UPDATE_URL").ok();
-    let key = std::env::var("APOLLO_OFFICE_UPDATE_PUBKEY").ok();
-    trusted_channel_inputs(url.as_deref(), key.as_deref())
+    try_update_state_rmw(db, |fields| {
+        if fields.get("latest_manifest_sha256") != proof.get("latest_manifest_sha256")
+            || fields.get("latest") != proof.get("ready")
+        {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
+        fields.extend(proof);
+        Ok(())
+    })
 }
 
 fn channel_id(url: &str, key: &str) -> String {
@@ -176,11 +234,11 @@ pub fn configured() -> bool {
 }
 
 pub fn on(a: &Ax) -> bool {
-    a.set()["updates"].as_bool().unwrap_or(false) && configured()
+    automatic_enabled(&a.db) && configured()
 }
 
 pub fn info(a: &Ax) -> Value {
-    let mut v = a.db.kg("upd");
+    let mut v = a.db.try_kg_strict("upd").ok().flatten().unwrap_or_default();
     if !v.is_object() {
         v = json!({});
     }
@@ -290,36 +348,8 @@ pub async fn check_main() -> Result<Value, String> {
 }
 
 /// Downloads a bounded asset, including when Content-Length is absent.
-async fn get(a: &Ax, u: &str, limit: usize) -> Result<Vec<u8>, String> {
-    let mut r =
-        a.hc.get(u)
-            .timeout(Duration::from_secs(300))
-            .send()
-            .await
-            .map_err(|e| e.to_string())?;
-    if r.status().as_u16() == 404 {
-        return Err("no signed fork release published".into());
-    }
-    if !r.status().is_success() {
-        return Err(format!("HTTP {} for {u}", r.status().as_u16()));
-    }
-    if r.content_length().is_some_and(|size| size > limit as u64) {
-        return Err("update download exceeds size limit".into());
-    }
-    let mut out = Vec::new();
-    while let Some(chunk) = r.chunk().await.map_err(|e| e.to_string())? {
-        if chunk.len() > limit.saturating_sub(out.len()) {
-            return Err("update download exceeds size limit".into());
-        }
-        out.extend_from_slice(&chunk);
-    }
-    Ok(out)
-}
-
 fn write_synced_update(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let mut file = std::fs::File::create(path)?;
-    file.write_all(bytes)?;
-    file.sync_all()
+    storage::replace(path, bytes)
 }
 
 /// Stages only a signed, integrity-checked update for this installation.
@@ -327,42 +357,57 @@ pub async fn check(a: &Ax) -> Result<Value, String> {
     let _g = CK.lock().await;
     // No network access or staged binary mutation without an explicit
     // independently signed channel for this fork.
-    let (b, key) = channel()?;
-    let cid = channel_id(&b, &key);
+    if a.restart.lock().unwrap().is_some() {
+        return Err("update already committed".into());
+    }
+    if asset() == "unsupported" {
+        return Err("unsupported update target".into());
+    }
+    let mut source = channel()?;
+    let cid = source.id();
+    let private = source.offline()
+        || a.coordinator.is_some()
+        || proof::required(&a.dd).map_err(|_| "cannot confirm installation policy")?;
     let r: Result<Value, String> = async {
-        let body = get(a, &format!("{b}/latest.json"), 128 * 1024).await?;
-        let sig_bytes = get(a, &format!("{b}/latest.json.sig"), 4 * 1024).await?;
-        let sig = String::from_utf8_lossy(&sig_bytes).to_string();
-        let m = check_sig(&key, &body, &sig)?;
+        source.inventory()?;
+        let body = source.get(distribution::INDEX, 128 * 1024).await?;
+        let sig_bytes = source.get(distribution::SIGNATURE, 4 * 1024).await?;
+        let sig = String::from_utf8(sig_bytes).map_err(|_| "invalid signature encoding")?;
+        let m = check_sig(&source.key, &body, &sig)?;
         let v = manifest_version(&m)?;
-        st(a, |x| {
-            x["latest"] = json!(v);
-        })?;
+        source.bind(&v)?;
+        let paired = distribution::paired(&m, private)?;
+        let want = m["files"][asset()]
+            .as_str()
+            .filter(|v| valid_sha256(v))
+            .ok_or("no valid build for this system in the release")?
+            .to_owned();
+        if rejected(&a.dd, &want).map_err(|_| "cannot verify failed release history")? {
+            return Err("this release previously failed its health check".into());
+        }
+        let fingerprint = observe_manifest(&a.db, &v, &body)?;
         if !newer(&v, crate::app::V) {
             return Ok(json!({"latest": v, "new": false}));
         }
-        let want = m["files"][asset()]
-            .as_str()
-            .ok_or("no build for this system in the release")?
-            .to_string();
-        let bin = get(a, &format!("{b}/{}", asset()), MAX_UPDATE_BYTES).await?;
-        if hex::encode(Sha256::digest(&bin)) != want {
-            return Err("downloaded update does not match the signed checksum".into());
+        if paired {
+            let other = distribution::partner(asset())?;
+            let counterpart = source.get(other, MAX_UPDATE_BYTES).await?;
+            distribution::verify_asset(&m, other, &counterpart, true)?;
         }
+        let bin = source.get(asset(), MAX_UPDATE_BYTES).await?;
+        source.inventory()?;
+        distribution::verify_asset(&m, asset(), &bin, private)?;
         let f = staged(a);
-        let tmp = f.with_extension("part");
-        write_synced_update(&tmp, &bin).map_err(|e| e.to_string())?;
-        std::fs::rename(&tmp, &f).map_err(|e| e.to_string())?;
-        #[cfg(unix)]
-        std::fs::File::open(&a.dd)
-            .and_then(|dir| dir.sync_all())
-            .map_err(|e| e.to_string())?;
+        write_synced_update(&f, &bin).map_err(|_| "update staging unavailable")?;
+        if !staged_file_matches(&f, &want).map_err(|_| "staged file could not be confirmed")? {
+            return Err("staged file checksum mismatch".into());
+        }
         let receipt = json!({
-            "ready":v,"sha":want,"channel":cid,
+            "ready":v,"sha":want,"channel":cid,"latest_manifest_sha256":fingerprint,
             "manifest_body":base64::engine::general_purpose::STANDARD.encode(&body),
             "manifest_sig":sig
         });
-        persist_staged_receipt(&a.db, &receipt).map_err(|e| e.to_string())?;
+        persist_staged_receipt(&a.db, &receipt).map_err(|_| "staging receipt not saved")?;
         a.say(
             "submit",
             &format!("update {v} downloaded, it installs once the running jobs are done"),
@@ -393,18 +438,7 @@ pub fn staged(a: &Ax) -> PathBuf {
     })
 }
 
-// A cached checksum is not itself an authenticated update manifest.
-// Legacy staging records without signed proof must be downloaded again.
-fn staged_checksum(
-    state: &Value,
-    url: &str,
-    key: &str,
-    current: &str,
-    target: &str,
-) -> Result<String, String> {
-    if state["channel"].as_str() != Some(channel_id(url, key).as_str()) {
-        return Err("staged update belongs to another channel".into());
-    }
+fn signed_manifest(state: &Value, key: &str) -> Result<(Value, Vec<u8>), String> {
     let encoded = state["manifest_body"]
         .as_str()
         .filter(|s| s.len() <= 4 * (128 * 1024_usize).div_ceil(3))
@@ -420,6 +454,23 @@ fn staged_checksum(
         return Err("staged manifest exceeds size limit".into());
     }
     let manifest = check_sig(key, &body, signature)?;
+    Ok((manifest, body))
+}
+
+// A cached checksum is not itself an authenticated update manifest.
+// Legacy staging records without signed proof must be downloaded again.
+fn staged_manifest(
+    state: &Value,
+    channel_id: &str,
+    key: &str,
+    current: &str,
+    target: &str,
+    private: bool,
+) -> Result<Value, String> {
+    if target == "unsupported" || state["channel"].as_str() != Some(channel_id) {
+        return Err("staged update belongs to another channel or target".into());
+    }
+    let (manifest, body) = signed_manifest(state, key)?;
     let version = manifest_version(&manifest)?;
     if state["ready"].as_str() != Some(version.as_str()) || !newer(&version, current) {
         return Err("staged manifest version does not authorize this update".into());
@@ -431,7 +482,127 @@ fn staged_checksum(
     if state["sha"].as_str() != Some(checksum) {
         return Err("cached checksum differs from signed manifest".into());
     }
-    Ok(checksum.to_string())
+    let paired = distribution::paired(&manifest, private)?;
+    if (paired && (state.get("latest").is_none() || state.get("latest_manifest_sha256").is_none()))
+        || state.get("latest").is_some_and(|v| v != &version)
+        || state
+            .get("latest_manifest_sha256")
+            .is_some_and(|v| v != &hex::encode(Sha256::digest(&body)))
+    {
+        return Err("staged manifest superseded or inconsistent".into());
+    }
+    Ok(manifest)
+}
+
+#[cfg(test)]
+fn staged_checksum(
+    state: &Value,
+    url: &str,
+    key: &str,
+    current: &str,
+    target: &str,
+) -> Result<String, String> {
+    let m = staged_manifest(state, &channel_id(url, key), key, current, target, false)?;
+    Ok(m["files"][target].as_str().unwrap().to_owned())
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct InstallRequest {
+    manual: bool,
+    evidence: [u8; 32],
+}
+
+impl InstallRequest {
+    #[cfg(test)]
+    pub(crate) fn fixture(manual: bool) -> Self {
+        Self {
+            manual,
+            evidence: [1; 32],
+        }
+    }
+
+    fn authorized(&self, a: &Ax) -> bool {
+        if self.manual {
+            manually_paused(a) && matches!(a.db.try_kg_strict("man"), Ok(Some(Value::Bool(true))))
+        } else {
+            automatic_enabled(&a.db)
+        }
+    }
+
+    fn confirms(&self, a: &Ax, stage: &VerifiedStage) -> bool {
+        self.evidence == stage.evidence && self.authorized(a)
+    }
+}
+
+fn automatic_enabled(db: &crate::db::Db) -> bool {
+    matches!(db.try_kg_strict("set"),Ok(Some(settings)) if crate::app::valid_settings(&settings) && settings["updates"]==true)
+}
+
+// Only authenticated identity is pinned across shutdown. Status timestamps
+// and error diagnostics do not identify a release.
+fn evidence(state: &Value) -> [u8; 32] {
+    Sha256::digest(
+        json!([
+            state["channel"],
+            state["manifest_body"],
+            state["manifest_sig"]
+        ])
+        .to_string(),
+    )
+    .into()
+}
+
+struct VerifiedStage {
+    evidence: [u8; 32],
+    version: String,
+    bin: Vec<u8>,
+    proof: Option<proof::Proof>,
+}
+
+fn verified_stage(a: &Ax) -> Result<VerifiedStage, String> {
+    let source = channel()?;
+    let private = source.offline()
+        || a.coordinator.is_some()
+        || proof::required(&a.dd).map_err(|_| "cannot confirm installation policy")?;
+    let state =
+        a.db.try_kg_strict("upd")
+            .map_err(|_| "invalid update state")?
+            .ok_or("no staged update")?;
+    let m = staged_manifest(
+        &state,
+        &source.id(),
+        &source.key,
+        crate::app::V,
+        asset(),
+        private,
+    )?;
+    source.bind(&manifest_version(&m)?)?;
+    if rejected(
+        &a.dd,
+        m["files"][asset()]
+            .as_str()
+            .ok_or("invalid staged checksum")?,
+    )
+    .map_err(|_| "cannot verify failed release history")?
+    {
+        return Err("staged release previously failed its health check".into());
+    }
+    let bin = storage::open(&staged(a))
+        .and_then(|f| read_bounded_update(f, MAX_UPDATE_BYTES))
+        .map_err(|_| "staged file unavailable")?;
+    distribution::verify_asset(&m, asset(), &bin, private)?;
+    let proof = if distribution::paired(&m, private)? {
+        proof::installed(&a.dd, &a.me).map_err(|_| "previous signed release is not registered")?;
+        Some(proof::Proof::from_state(&state))
+    } else {
+        None
+    };
+    Ok(VerifiedStage {
+        bin,
+        proof,
+        evidence: evidence(&state),
+        version: manifest_version(&m)?,
+    })
 }
 
 fn valid_staged_size(size: u64) -> bool {
@@ -439,11 +610,12 @@ fn valid_staged_size(size: u64) -> bool {
 }
 
 fn staged_file_matches(path: &Path, checksum: &str) -> std::io::Result<bool> {
-    let meta = path.metadata()?;
+    let file = storage::open(path)?;
+    let meta = file.metadata()?;
     if !meta.is_file() || !valid_staged_size(meta.len()) {
         return Ok(false);
     }
-    let mut reader = std::fs::File::open(path)?.take(MAX_UPDATE_BYTES as u64 + 1);
+    let mut reader = file.take(MAX_UPDATE_BYTES as u64 + 1);
     let mut digest = Sha256::new();
     let mut buf = [0u8; 8192];
     let mut total = 0u64;
@@ -455,18 +627,14 @@ fn staged_file_matches(path: &Path, checksum: &str) -> std::io::Result<bool> {
         total += n as u64;
         digest.update(&buf[..n]);
     }
-    Ok(valid_staged_size(total) && hex::encode(digest.finalize()) == checksum)
+    Ok(total == meta.len()
+        && valid_staged_size(total)
+        && hex::encode(digest.finalize()) == checksum)
 }
 
 /// Checks that the staged update is still authorized by the trusted signer.
 pub fn ready(a: &Ax) -> bool {
-    let Ok((url, key)) = channel() else {
-        return false;
-    };
-    let Ok(checksum) = staged_checksum(&a.db.kg("upd"), &url, &key, crate::app::V, asset()) else {
-        return false;
-    };
-    staged_file_matches(&staged(a), &checksum).unwrap_or(false)
+    verified_stage(a).is_ok()
 }
 
 /// Reports whether no admitted job, merge, or machine setup is still running.
@@ -556,30 +724,40 @@ fn request_drain(a: &Ax) -> bool {
 /// A committed restart is never cancelled while shutdown is in progress.
 fn cancel_watcher_drain(a: &Ax) {
     let _transition = a.update_transition.lock().unwrap();
-    if !*a.restart.lock().unwrap() {
+    if a.restart.lock().unwrap().is_none() {
         a.drain.store(false, std::sync::atomic::Ordering::SeqCst);
     }
 }
 
 /// Prevents new jobs and merges atomically with the final idle decision.
 /// The manual path additionally requires an explicit operator pause.
-fn reserve_install(a: &Ax, manual: bool) -> bool {
+fn reserve_install(a: &Ax, request: InstallRequest) -> bool {
     let _transition = a.update_transition.lock().unwrap();
-    if (manual && !manually_paused(a)) || !idle(a) {
+    if a.restart.lock().unwrap().is_some() || !request.authorized(a) || !idle(a) {
         return false;
     }
     // Do not allow drain cancellation between claiming the update and shutdown.
     a.drain.store(true, std::sync::atomic::Ordering::SeqCst);
-    *a.restart.lock().unwrap() = true;
+    *a.restart.lock().unwrap() = Some(request);
     true
 }
 
 /// Only an authenticated, verified, idle update can request process replacement.
 pub fn apply(a: &Ax, manual: bool) -> bool {
-    if !ready(a) || !writable(&a.me) || !reserve_install(a, manual) {
+    let Ok(_check) = CK.try_lock() else {
+        return false;
+    };
+    let Ok(stage) = verified_stage(a) else {
+        return false;
+    };
+    let request = InstallRequest {
+        manual,
+        evidence: stage.evidence,
+    };
+    if !writable(&a.me) || !reserve_install(a, request) {
         return false;
     }
-    let v = a.db.kg("upd")["ready"].as_str().unwrap_or("").to_string();
+    let v = stage.version;
     a.say(
         "submit",
         &format!("installing update {} -> {v}, restarting", crate::app::V),
@@ -606,8 +784,8 @@ fn create_recovery_dir(path: &Path) -> std::io::Result<()> {
         use std::os::unix::fs::DirBuilderExt;
         std::fs::DirBuilder::new().mode(0o700).create(path)
     }
-    #[cfg(not(unix))]
-    std::fs::create_dir(path)
+    #[cfg(windows)]
+    crate::windows_storage::prepare(&std::path::absolute(path)?, true)
 }
 
 /// Retain a consistent logical SQLite snapshot before replacing an executable.
@@ -631,9 +809,7 @@ fn backup_update_database(a: &Ax) -> std::io::Result<PathBuf> {
         .map_err(std::io::Error::other)?;
     c.execute("VACUUM INTO ?1", [name])
         .map_err(std::io::Error::other)?;
-    let check =
-        rusqlite::Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
-            .map_err(std::io::Error::other)?;
+    let check = crate::db::security::open(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     let integrity: String = check
         .query_row("pragma quick_check", [], |r| r.get(0))
         .map_err(std::io::Error::other)?;
@@ -676,7 +852,7 @@ fn recovery_hash(path: &Path) -> std::io::Result<String> {
     if !std::fs::symlink_metadata(path)?.file_type().is_file() {
         return Err(std::io::Error::other("recovery file is not a regular file"));
     }
-    let mut file = std::fs::File::open(path)?;
+    let mut file = storage::open(path)?;
     let mut hash = Sha256::new();
     let mut buffer = [0_u8; 64 * 1024];
     loop {
@@ -690,21 +866,20 @@ fn recovery_hash(path: &Path) -> std::io::Result<String> {
 }
 
 fn recovery_receipt(dir: &Path) -> std::io::Result<Value> {
+    storage::directory(dir)?;
     let database = dir.join("office.db");
     let executable = recovery_executable(dir);
     // A logical snapshot is self-contained; never accept external journals.
     for suffix in ["office.db-wal", "office.db-shm", "office.db-journal"] {
-        if std::fs::symlink_metadata(dir.join(suffix)).is_ok() {
-            return Err(std::io::Error::other("recovery database has sidecars"));
+        match std::fs::symlink_metadata(dir.join(suffix)) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+            Ok(_) => return Err(std::io::Error::other("recovery database has sidecars")),
         }
     }
     let db_hash = recovery_hash(&database)?;
     let executable_hash = recovery_hash(&executable)?;
-    let c = rusqlite::Connection::open_with_flags(
-        &database,
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-    )
-    .map_err(std::io::Error::other)?;
+    let c = crate::db::security::open(&database, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     let integrity: String = c
         .query_row("pragma quick_check", [], |row| row.get(0))
         .map_err(std::io::Error::other)?;
@@ -735,11 +910,12 @@ fn write_recovery_receipt(dir: &Path) -> std::io::Result<()> {
 }
 
 fn read_recovery_receipt(dir: &Path) -> std::io::Result<Value> {
+    storage::directory(dir)?;
     let path = dir.join("recovery.json");
     if !std::fs::symlink_metadata(&path)?.file_type().is_file() {
         return Err(std::io::Error::other("invalid recovery receipt file"));
     }
-    let bytes = read_bounded_update(std::fs::File::open(path)?, 16 * 1024)?;
+    let bytes = read_bounded_update(storage::open(&path)?, 16 * 1024)?;
     let raw = std::str::from_utf8(&bytes).map_err(std::io::Error::other)?;
     let expected = crate::codex_usage::unique_json(raw).map_err(std::io::Error::other)?;
     if expected != recovery_receipt(dir)? {
@@ -752,6 +928,7 @@ fn read_recovery_receipt(dir: &Path) -> std::io::Result<Value> {
 // credentials are replaced; the operator can inspect the restored pair first.
 pub fn export_recovery(source: &Path, destination: &Path) -> std::io::Result<()> {
     let expected = read_recovery_receipt(source)?;
+    let signed = proof::previous(source, false)?;
     create_recovery_dir(destination)?;
     for (from, to) in [
         (source.join("office.db"), destination.join("office.db")),
@@ -760,7 +937,7 @@ pub fn export_recovery(source: &Path, destination: &Path) -> std::io::Result<()>
             recovery_executable(destination),
         ),
     ] {
-        let mut input = std::fs::File::open(&from)?;
+        let mut input = storage::open(&from)?;
         let mut output = std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -771,6 +948,10 @@ pub fn export_recovery(source: &Path, destination: &Path) -> std::io::Result<()>
     }
     if expected != recovery_receipt(destination)? {
         return Err(std::io::Error::other("exported recovery pair mismatch"));
+    }
+    if let Some(signed) = signed {
+        signed.activate(destination)?;
+        proof::previous(destination, true)?;
     }
     write_recovery_receipt(destination)?;
     #[cfg(unix)]
@@ -880,7 +1061,7 @@ fn read_pending_install(dd: &Path) -> std::io::Result<Option<PendingInstall>> {
         }
         Ok(_) => {}
     }
-    let bytes = read_bounded_update(std::fs::File::open(path)?, 4 * 1024)?;
+    let bytes = read_bounded_update(storage::open(&path)?, 4 * 1024)?;
     let raw = std::str::from_utf8(&bytes).map_err(std::io::Error::other)?;
     PendingInstall::parse(raw).map(Some)
 }
@@ -888,17 +1069,10 @@ fn read_pending_install(dd: &Path) -> std::io::Result<Option<PendingInstall>> {
 // Atomic replace with readback: a marker that cannot be confirmed durably
 // must stop the caller before the executable changes or workers start.
 fn write_pending_install(dd: &Path, pending: &PendingInstall) -> std::io::Result<()> {
-    let part = dd.join(format!("{PENDING_INSTALL}.part"));
-    let _ = std::fs::remove_file(&part);
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&part)?;
-    file.write_all(pending.to_json().to_string().as_bytes())?;
-    file.sync_all()?;
-    drop(file);
-    std::fs::rename(&part, dd.join(PENDING_INSTALL))?;
-    sync_dir(dd)?;
+    storage::replace(
+        &dd.join(PENDING_INSTALL),
+        pending.to_json().to_string().as_bytes(),
+    )?;
     if read_pending_install(dd)?.as_ref() != Some(pending) {
         return Err(std::io::Error::other(
             "pending update marker readback failed",
@@ -956,6 +1130,8 @@ pub fn begin_startup(dd: &Path, me: &Path) -> std::io::Result<StartupUpdate> {
             return Ok(StartupUpdate::RollBack);
         }
         // Replacement or launch failed before the new executable started.
+        proof::previous(&recovery, proof::required(dd)?)?;
+        remember_failure(dd, &pending.executable_sha256)?;
         remove_pending_install(dd)?;
         eprintln!("unconfirmed update did not take effect; marker cleared");
         return Ok(StartupUpdate::Normal);
@@ -978,6 +1154,8 @@ pub fn confirm_install(a: &Ax) -> std::io::Result<()> {
         ));
     }
     let receipt = read_recovery_receipt(&a.dd.join(&pending.recovery))?;
+    let signed = proof::candidate(&a.dd, &a.me, &pending, true)?;
+    proof::previous(&a.dd.join(&pending.recovery), signed.is_some())?;
     let snapshot_schema = receipt["schema"]
         .as_i64()
         .ok_or_else(|| std::io::Error::other("invalid recovery schema"))?;
@@ -1013,19 +1191,63 @@ pub fn confirm_install(a: &Ax) -> std::io::Result<()> {
     if a.db.kg("upd_confirmed") != record {
         return Err(std::io::Error::other("health confirmation readback failed"));
     }
+    if let Some(signed) = signed {
+        signed.activate(&a.dd)?;
+        proof::installed(&a.dd, &a.me)?;
+    }
     remove_pending_install(&a.dd)
 }
 
-fn copy_synced(from: &Path, to: &Path) -> std::io::Result<()> {
-    let _ = std::fs::remove_file(to);
-    let mut input = std::fs::File::open(from)?;
-    let mut output = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(to)?;
-    std::io::copy(&mut input, &mut output)?;
-    output.set_permissions(input.metadata()?.permissions())?;
-    output.sync_all()?;
+const REJECTED: &str = "update-rejected.json";
+
+fn failure_record(dd: &Path) -> std::io::Result<Option<(String, bool)>> {
+    let path = dd.join(REJECTED);
+    let file = match storage::open(&path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let invalid = || std::io::Error::other("invalid failed update identity");
+    let bytes = read_bounded_update(file, 256)?;
+    let raw = std::str::from_utf8(&bytes).map_err(|_| invalid())?;
+    let record = crate::codex_usage::unique_json(raw).map_err(|_| invalid())?;
+    let sha = record["sha256"]
+        .as_str()
+        .filter(|v| valid_sha256(v))
+        .ok_or_else(invalid)?;
+    let pause = record["pause_required"].as_bool().ok_or_else(invalid)?;
+    if record.as_object().map(|m| m.len()) != Some(2) {
+        return Err(invalid());
+    }
+    Ok(Some((sha.to_owned(), pause)))
+}
+
+fn write_failure(dd: &Path, sha: &str, pause: bool) -> std::io::Result<()> {
+    let record = json!({"sha256":sha,"pause_required":pause});
+    storage::replace(&dd.join(REJECTED), record.to_string().as_bytes())?;
+    if failure_record(dd)? != Some((sha.to_owned(), pause)) {
+        return Err(std::io::Error::other("failed update not recorded"));
+    }
+    Ok(())
+}
+
+fn remember_failure(dd: &Path, sha: &str) -> std::io::Result<()> {
+    write_failure(dd, sha, true)
+}
+
+fn rejected(dd: &Path, sha: &str) -> std::io::Result<bool> {
+    Ok(failure_record(dd)?.is_some_and(|(failed, _)| failed == sha))
+}
+
+// A failed automatic update may restore an office that used to be active.
+// Persist the pause before App::new reads any live controls or a worker starts.
+pub(crate) fn hold_recovered_office(dd: &Path, db: &crate::db::Db) -> std::io::Result<()> {
+    if let Some((sha, true)) = failure_record(dd)? {
+        db.try_ks("man", &json!(true))
+            .map_err(std::io::Error::other)?;
+        write_failure(dd, &sha, false)?;
+        eprintln!("update recovery verified; office remains paused until manually resumed");
+    }
     Ok(())
 }
 
@@ -1053,6 +1275,33 @@ pub fn rollback_in_place(dd: &Path, me: &Path) -> std::io::Result<PathBuf> {
             "executable matches neither the pending update nor its recovery pair",
         ));
     }
+    // Prepare and verify both private copies before disturbing live data.
+    let signed = proof::previous(&recovery, proof::required(dd)?)?;
+    if signed.is_some() {
+        storage::installed(me)?;
+    }
+    let database_sha = receipt["database_sha256"]
+        .as_str()
+        .ok_or_else(|| std::io::Error::other("invalid database hash"))?;
+    let database = storage::checked_copy(&recovery.join("office.db"), dd, database_sha)?;
+    let binary = if current != previous_sha {
+        Some(storage::checked_copy(
+            &recovery_executable(&recovery),
+            storage::parent(me)?,
+            &previous_sha,
+        )?)
+    } else {
+        None
+    };
+    let names = [
+        "office.db",
+        "office.db-wal",
+        "office.db-shm",
+        "office.db-journal",
+    ];
+    for name in names {
+        storage::available(&dd.join(name))?;
+    }
     let failed = dd.join(format!(
         "update-failed-{}",
         hex::encode(rand::random::<[u8; 16]>())
@@ -1069,55 +1318,40 @@ pub fn rollback_in_place(dd: &Path, me: &Path) -> std::io::Result<PathBuf> {
     )?;
     note.sync_all()?;
     drop(note);
-    for name in [
-        "office.db",
-        "office.db-wal",
-        "office.db-shm",
-        "office.db-journal",
-    ] {
+    for name in names {
         let path = dd.join(name);
         match std::fs::symlink_metadata(&path) {
-            Ok(_) => std::fs::rename(&path, failed.join(name))?,
+            Ok(_) => storage::relocate(&path, &failed.join(name), false)?,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => return Err(error),
         }
     }
     sync_dir(&failed)?;
     sync_dir(dd)?;
-    let part = dd.join("office.db.rollback-part");
-    copy_synced(&recovery.join("office.db"), &part)?;
-    std::fs::rename(&part, dd.join("office.db"))?;
-    sync_dir(dd)?;
-    if Some(recovery_hash(&dd.join("office.db"))?.as_str()) != receipt["database_sha256"].as_str() {
+    database.publish(&dd.join("office.db"))?;
+    if recovery_hash(&dd.join("office.db"))? != database_sha {
         return Err(std::io::Error::other(
             "restored database does not match receipt",
         ));
     }
-    if current != previous_sha {
-        let part = me.with_extension("rollback-part");
-        copy_synced(&recovery_executable(&recovery), &part)?;
-        if cfg!(windows) {
-            // A running executable can be renamed but not overwritten.
-            let aside = me.with_extension("failed.exe");
-            let _ = std::fs::remove_file(&aside);
-            std::fs::rename(me, &aside)?;
-            if let Err(error) = std::fs::rename(&part, me) {
-                let _ = std::fs::rename(&aside, me);
-                return Err(error);
-            }
-        } else {
-            std::fs::rename(&part, me)?;
-        }
-        sync_dir(
-            me.parent()
-                .ok_or_else(|| std::io::Error::other("no executable directory"))?,
-        )?;
-        if recovery_hash(me)? != previous_sha {
-            return Err(std::io::Error::other(
-                "restored executable does not match receipt",
-            ));
-        }
+    if let Some(binary) = binary {
+        let failed_bin = me.with_extension(format!(
+            "failed-{}.exe",
+            hex::encode(rand::random::<[u8; 16]>())
+        ));
+        binary.install(me, &failed_bin)?;
     }
+    if recovery_hash(me)? != previous_sha {
+        return Err(std::io::Error::other(
+            "restored executable does not match receipt",
+        ));
+    }
+    if let Some(signed) = signed {
+        signed.activate(dd)?;
+    }
+    proof::restored(dd, me)?;
+    // A scheduled check must not automatically re-install a failed binary.
+    remember_failure(dd, &pending.executable_sha256)?;
     remove_pending_install(dd)?;
     eprintln!(
         "update rolled back in place from {}; failed state kept at {}",
@@ -1131,9 +1365,7 @@ pub fn rollback_in_place(dd: &Path, me: &Path) -> std::io::Result<PathBuf> {
 // existing read connection from producing a logical VACUUM INTO snapshot.
 // Keep the reservation until binary replacement is complete.
 fn reserve_database_writer(path: &Path) -> std::io::Result<rusqlite::Connection> {
-    let c =
-        rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)
-            .map_err(std::io::Error::other)?;
+    let c = crate::db::security::open(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?;
     c.busy_timeout(Duration::ZERO)
         .map_err(std::io::Error::other)?;
     c.execute_batch("begin immediate")
@@ -1143,23 +1375,30 @@ fn reserve_database_writer(path: &Path) -> std::io::Result<rusqlite::Connection>
 
 /// Installs the hash-verified staged binary, preserving the previous executable.
 pub fn install(a: &Ax) -> std::io::Result<()> {
-    let (url, key) = channel().map_err(std::io::Error::other)?;
-    let sha = staged_checksum(&a.db.kg("upd"), &url, &key, crate::app::V, asset())
-        .map_err(std::io::Error::other)?;
-    let f0 = staged(a);
-    let bin = read_bounded_update(std::fs::File::open(&f0)?, MAX_UPDATE_BYTES)?;
-    if sha.len() != 64 || hex::encode(Sha256::digest(&bin)) != sha {
+    let _writer = reserve_database_writer(&a.dd.join("office.db"))?;
+    let verified = verified_stage(a).map_err(std::io::Error::other)?;
+    if !a
+        .restart
+        .lock()
+        .unwrap()
+        .is_some_and(|request| request.confirms(a, &verified))
+    {
         return Err(std::io::Error::other(
-            "staged update does not match the signed checksum",
+            "update authorization changed during shutdown",
         ));
     }
-    let _writer = reserve_database_writer(&a.dd.join("office.db"))?;
-    replace_verified_update(a, &bin, &f0)
+    let f0 = staged(a);
+    replace_verified_update(a, &verified.bin, &f0, verified.proof.as_ref())
 }
 
 // Only called after signed staging and checksum verification (or isolated
 // tests). A failed backup must leave the executable and staged update intact.
-fn replace_verified_update(a: &Ax, bin: &[u8], f0: &Path) -> std::io::Result<()> {
+fn replace_verified_update(
+    a: &Ax,
+    bin: &[u8],
+    f0: &Path,
+    proof: Option<&proof::Proof>,
+) -> std::io::Result<()> {
     // An earlier installation must be confirmed or rolled back first.
     if read_pending_install(&a.dd)?.is_some() {
         return Err(std::io::Error::other(
@@ -1178,7 +1417,7 @@ fn replace_verified_update(a: &Ax, bin: &[u8], f0: &Path) -> std::io::Result<()>
     } else {
         "office"
     });
-    let mut source = std::fs::File::open(me)?;
+    let mut source = storage::open(me)?;
     let mut target = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -1187,6 +1426,8 @@ fn replace_verified_update(a: &Ax, bin: &[u8], f0: &Path) -> std::io::Result<()>
     target.set_permissions(source.metadata()?.permissions())?;
     target.sync_all()?;
     drop(target);
+    drop(source);
+    proof::backup(&a.dd, recovery_dir, proof, f0, &executable)?;
     write_recovery_receipt(recovery_dir)?;
     let receipt = read_recovery_receipt(recovery_dir)?;
     let previous_sha = receipt["executable_sha256"]
@@ -1207,7 +1448,7 @@ fn replace_verified_update(a: &Ax, bin: &[u8], f0: &Path) -> std::io::Result<()>
         starts: 0,
     };
     write_pending_install(&a.dd, &pending)?;
-    let replaced = replace_executable(me, bin);
+    let replaced = replace_executable(me, bin, previous_sha);
     if replaced.is_err() && previous_executable_confirmed(me, previous_sha) {
         // Only positive evidence of the original executable permits clearing
         // the marker. An unreadable or unrelated executable is uncertain.
@@ -1232,41 +1473,31 @@ pub fn ensure_no_pending_install(dd: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-fn replace_executable(me: &Path, bin: &[u8]) -> std::io::Result<()> {
-    let f = me.with_extension(if cfg!(windows) { "upd.exe" } else { "upd" });
-    let _ = std::fs::remove_file(&f);
-    write_synced_update(&f, bin)?;
-    if cfg!(windows) {
-        let old = me.with_extension("old.exe");
-        let _ = std::fs::remove_file(&old);
-        std::fs::rename(me, &old)?;
-        if let Err(e) = std::fs::rename(&f, me) {
-            let _ = std::fs::rename(&old, me);
-            return Err(e);
-        }
-    } else {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o755))?;
-            // Persist the replacement before making it the executable.
-            std::fs::File::open(&f)?.sync_all()?;
-            // Preserve the previous executable before replacing its directory
-            // entry. An atomic rename alone does not make backup data durable.
-            let dir = std::fs::File::open(
-                me.parent()
-                    .ok_or_else(|| std::io::Error::other("no executable directory"))?,
-            )?;
-            let backup_tmp = me.with_extension("old.part");
-            std::fs::copy(me, &backup_tmp)?;
-            std::fs::File::open(&backup_tmp)?.sync_all()?;
-            std::fs::rename(&backup_tmp, me.with_extension("old"))?;
-            dir.sync_all()?;
-            std::fs::rename(&f, me)?;
-            dir.sync_all()?;
-        }
-        #[cfg(not(unix))]
-        std::fs::rename(&f, me)?;
+fn replace_executable(me: &Path, bin: &[u8], previous_sha: &str) -> std::io::Result<()> {
+    let dir = storage::parent(me)?;
+    let (temp, mut file) = storage::Temporary::create(dir)?;
+    file.write_all(bin)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(std::fs::Permissions::from_mode(0o700))?;
+    }
+    file.sync_all()?;
+    drop(file);
+    let next = hex::encode(Sha256::digest(bin));
+    if recovery_hash(temp.path())? != next || recovery_hash(me)? != previous_sha {
+        return Err(std::io::Error::other(
+            "executable changed during preparation",
+        ));
+    }
+    let old = previous_executable(me);
+    #[cfg(not(windows))]
+    storage::checked_copy(me, dir, previous_sha)?.publish(&old)?;
+    temp.install(me, &old)?;
+    if recovery_hash(me)? != next || recovery_hash(&old)? != previous_sha {
+        return Err(std::io::Error::other(
+            "executable replacement not confirmed",
+        ));
     }
     Ok(())
 }
@@ -1275,38 +1506,30 @@ fn previous_executable(me: &Path) -> PathBuf {
     me.with_extension(if cfg!(windows) { "old.exe" } else { "old" })
 }
 
-// A launch failure occurs before the new process starts. Restore only the
-// executable; retain its recovery copy and the database snapshot for diagnosis.
-// Never restore a database automatically after a child may have migrated it.
-fn restore_previous_executable(me: &Path) -> std::io::Result<()> {
+// A launch failure occurs before the new process starts. The rolling copy
+// must match the verified snapshot; it never authorizes a restore on its own.
+fn restore_previous_executable(me: &Path, expected: &str) -> std::io::Result<()> {
     let old = previous_executable(me);
-    let recovery = me.with_extension(format!(
-        "rollback-{}",
-        hex::encode(rand::random::<[u8; 16]>())
-    ));
-    let result = (|| {
-        let mut source = std::fs::File::open(&old)?;
-        let mut target = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&recovery)?;
-        std::io::copy(&mut source, &mut target)?;
-        target.set_permissions(source.metadata()?.permissions())?;
-        target.sync_all()?;
-        drop(target);
-        std::fs::rename(&recovery, me)?;
-        #[cfg(unix)]
-        std::fs::File::open(
-            me.parent()
-                .ok_or_else(|| std::io::Error::other("no executable directory"))?,
-        )?
-        .sync_all()?;
-        Ok(())
-    })();
-    if result.is_err() {
-        let _ = std::fs::remove_file(&recovery);
+    storage::checked_copy(&old, storage::parent(me)?, expected)?.publish(me)?;
+    if recovery_hash(me)? != expected {
+        return Err(std::io::Error::other("previous executable not restored"));
     }
-    result
+    Ok(())
+}
+
+fn verify_launch(dd: &Path, me: &Path) -> std::io::Result<String> {
+    let pending =
+        read_pending_install(dd)?.ok_or_else(|| std::io::Error::other("missing update marker"))?;
+    if pending.starts != 0 || recovery_hash(me)? != pending.executable_sha256 {
+        return Err(std::io::Error::other("unconfirmed update identity"));
+    }
+    let dir = dd.join(&pending.recovery);
+    let next = proof::candidate(dd, me, &pending, false)?;
+    proof::previous(&dir, next.is_some())?;
+    read_recovery_receipt(&dir)?["executable_sha256"]
+        .as_str()
+        .map(str::to_owned)
+        .ok_or_else(|| std::io::Error::other("incorrect recovery identity"))
 }
 
 /// Relaunch after a successful installation only. A failed launch is an error,
@@ -1334,10 +1557,17 @@ pub fn relaunch_restored(me: &Path) -> ! {
     std::process::exit(1);
 }
 
-pub fn relaunch(me: &Path) -> ! {
+pub fn relaunch(dd: &Path, me: &Path) -> ! {
+    let previous = match verify_launch(dd, me) {
+        Ok(hash) => hash,
+        Err(_) => {
+            eprintln!("installed release could not be verified; manual recovery required");
+            std::process::exit(1)
+        }
+    };
     let error = exec_self(me);
     eprintln!("restart failed: {error}");
-    match restore_previous_executable(me) {
+    match restore_previous_executable(me, &previous) {
         Ok(()) => eprintln!("previous executable restored; manual restart required"),
         Err(error) => eprintln!("executable rollback failed: {error}"),
     }
@@ -1391,10 +1621,13 @@ mod t {
         });
         let old = previous_executable(&me);
         std::fs::write(&me, b"failed replacement").unwrap();
-        assert!(restore_previous_executable(&me).is_err());
+        let expected = hex::encode(Sha256::digest(b"previous executable"));
+        assert!(restore_previous_executable(&me, &expected).is_err());
+        std::fs::write(&old, b"unrelated binary").unwrap();
+        assert!(restore_previous_executable(&me, &expected).is_err());
         assert_eq!(std::fs::read(&me).unwrap(), b"failed replacement");
         std::fs::write(&old, b"previous executable").unwrap();
-        restore_previous_executable(&me).unwrap();
+        restore_previous_executable(&me, &expected).unwrap();
         assert_eq!(std::fs::read(&me).unwrap(), b"previous executable");
         assert_eq!(std::fs::read(&old).unwrap(), b"previous executable");
     }
@@ -1424,7 +1657,7 @@ mod t {
             1,
             me.clone(),
         ));
-        assert!(replace_verified_update(&a, b"new executable", &staged).is_err());
+        assert!(replace_verified_update(&a, b"new executable", &staged, None).is_err());
         assert_eq!(std::fs::read(&me).unwrap(), b"old executable");
         assert_eq!(std::fs::read(&staged).unwrap(), b"new executable");
         drop(a);
@@ -1433,12 +1666,15 @@ mod t {
         let db = crate::db::Db::open(&data.join("office.db")).unwrap();
         {
             let c = db.0.lock().unwrap();
-            c.execute("insert into rp(full,trust) values('o/r','untrusted')", [])
-                .unwrap();
+            c.execute(
+                "insert into rp(on_,full,trust) values(1,'o/r','untrusted')",
+                [],
+            )
+            .unwrap();
             c.pragma_update(None, "user_version", 17).unwrap();
         }
         let a = std::sync::Arc::new(crate::app::App::new(db, data.clone(), 1, me.clone()));
-        replace_verified_update(&a, b"new executable", &staged).unwrap();
+        replace_verified_update(&a, b"new executable", &staged, None).unwrap();
         assert_eq!(std::fs::read(&me).unwrap(), b"new executable");
         assert_eq!(
             std::fs::read(me.with_extension(if cfg!(windows) { "old.exe" } else { "old" }))
@@ -1751,16 +1987,17 @@ mod t {
             47300,
             PathBuf::from("/tmp/apollo-idle-failure-test/apollo-office"),
         ));
+        a.db.ks("man", &json!(true));
         a.lv.lock().unwrap().o.man = true;
         assert!(idle(&a));
         a.cache_maintenance.lock().unwrap().insert("test".into());
         assert!(!idle(&a));
-        assert!(!reserve_install(&a, true));
+        assert!(!reserve_install(&a, InstallRequest::fixture(true)));
         a.cache_maintenance.lock().unwrap().clear();
         assert!(idle(&a));
         a.host_setup.lock().unwrap().insert("worker".into());
         assert!(!idle(&a));
-        assert!(!reserve_install(&a, true));
+        assert!(!reserve_install(&a, InstallRequest::fixture(true)));
         a.host_setup.lock().unwrap().remove("worker");
         a.host_ing.lock().unwrap().insert(
             "worker".into(),
@@ -1778,7 +2015,7 @@ mod t {
             },
         );
         assert!(!idle(&a));
-        assert!(!reserve_install(&a, true));
+        assert!(!reserve_install(&a, InstallRequest::fixture(true)));
         a.host_ing.lock().unwrap().clear();
         assert!(idle(&a));
         a.db.0
@@ -1787,9 +2024,9 @@ mod t {
             .execute_batch("drop table jobs")
             .unwrap();
         assert!(!idle(&a));
-        assert!(!reserve_install(&a, true));
+        assert!(!reserve_install(&a, InstallRequest::fixture(true)));
         assert!(!a.drain.load(std::sync::atomic::Ordering::SeqCst));
-        assert!(!*a.restart.lock().unwrap());
+        assert!(a.restart.lock().unwrap().is_none());
     }
 
     #[test]
@@ -1801,11 +2038,13 @@ mod t {
             47300,
             PathBuf::from("/tmp/apollo-drain-test/apollo-office"),
         ));
+        a.db.ks("set", &json!({"updates":true}));
         a.db.run("insert into hs(id,on_) values('local',1)", crate::pa![]);
         a.db.run(
-            "insert or ignore into rp(full,ci) values('sample/repo','true'),('other/repo','true')",
+            "insert or ignore into rp(on_,full,ci) values(1,'sample/repo','true'),(1,'other/repo','true')",
             crate::pa![],
         );
+        crate::test_support::bind_scheduler_fixtures(&a.db);
         let timestamp = now();
         a.db.run(
             "insert into jobs(id,repo,kind,st,t0,t1) values(42,'sample/repo','fix','ready',?,?)",
@@ -1813,7 +2052,7 @@ mod t {
         );
         assert!(crate::pipe::admit(&a, "sample/repo", "local", 42));
         assert!(request_drain(&a));
-        assert!(!reserve_install(&a, false));
+        assert!(!reserve_install(&a, InstallRequest::fixture(false)));
         assert!(a.drain.load(std::sync::atomic::Ordering::SeqCst));
         a.db.run(
             "insert into jobs(id,repo,kind,st,t0,t1) values(43,'other/repo','fix','ready',?,?)",
@@ -1822,9 +2061,9 @@ mod t {
         assert!(!crate::pipe::admit(&a, "other/repo", "local", 43));
         a.act.lock().unwrap().clear();
         a.lk.lock().unwrap().clear();
-        assert!(reserve_install(&a, false));
+        assert!(reserve_install(&a, InstallRequest::fixture(false)));
         assert!(a.drain.load(std::sync::atomic::Ordering::SeqCst));
-        assert!(*a.restart.lock().unwrap());
+        assert!(a.restart.lock().unwrap().is_some());
         cancel_watcher_drain(&a);
         assert!(a.drain.load(std::sync::atomic::Ordering::SeqCst));
     }
@@ -1842,9 +2081,10 @@ mod t {
         cancel_watcher_drain(&a);
         assert!(!a.drain.load(std::sync::atomic::Ordering::SeqCst));
         a.db.run(
-            "insert or ignore into rp(full,ci) values('sample/repo','true')",
+            "insert or ignore into rp(on_,full,ci) values(1,'sample/repo','true')",
             crate::pa![],
         );
+        crate::test_support::bind_scheduler_fixtures(&a.db);
         let timestamp = now();
         a.db.run(
             "insert into jobs(id,repo,kind,st,t0,t1) values(42,'sample/repo','fix','ready',?,?)",
@@ -1861,9 +2101,10 @@ mod t {
             47300,
             PathBuf::from("/tmp/apollo-submit-test/apollo-office"),
         ));
+        a.db.ks("set", &json!({"updates":true}));
         a.db.run("insert into jobs(st) values('submit')", crate::pa![]);
         assert!(idle(&a));
-        assert!(reserve_install(&a, false));
+        assert!(reserve_install(&a, InstallRequest::fixture(false)));
         assert!(a.drain.load(std::sync::atomic::Ordering::SeqCst));
     }
 
@@ -1875,7 +2116,11 @@ mod t {
             47300,
             PathBuf::from("/tmp/apollo-vet-test/apollo-office"),
         ));
-        a.db.run("insert into rp(full) values('sample/repo')", crate::pa![]);
+        a.db.ks("set", &json!({"updates":true}));
+        a.db.run(
+            "insert into rp(on_,full) values(1,'sample/repo')",
+            crate::pa![],
+        );
         a.db.run(
             "insert into jobs(id,repo,st) values(42,'sample/repo','vet'),(43,'sample/repo','drop'),(44,'missing/repo','vet')",
             crate::pa![],
@@ -1891,10 +2136,55 @@ mod t {
         assert!(!crate::wk::admit_vet(&a, 43));
         assert!(crate::wk::admit_vet(&a, 42));
         assert!(!idle(&a));
-        assert!(!reserve_install(&a, false));
+        assert!(!reserve_install(&a, InstallRequest::fixture(false)));
         a.vtk.lock().unwrap().remove(&42);
-        assert!(reserve_install(&a, false));
+        assert!(reserve_install(&a, InstallRequest::fixture(false)));
         assert!(!crate::wk::admit_vet(&a, 43));
+    }
+
+    #[test]
+    fn restart_requires_current_durable_auto_authorization() {
+        let a = std::sync::Arc::new(crate::app::App::new(
+            crate::db::Db::mem(),
+            PathBuf::new(),
+            47300,
+            PathBuf::new(),
+        ));
+        a.db.ks("set", &json!({"updates":true}));
+        assert_eq!(a.set()["updates"], true);
+        a.db.0
+            .lock()
+            .unwrap()
+            .execute(
+                "update kv set v=? where k='set'",
+                [r#"{"updates":false,"updates":true}"#],
+            )
+            .unwrap();
+        assert_eq!(a.set()["updates"], true);
+        assert!(a.settings_unavailable());
+        assert!(!reserve_install(&a, InstallRequest::fixture(false)));
+        assert!(a.restart.lock().unwrap().is_none());
+        a.db.ks("set", &json!({"updates":false}));
+        assert!(!reserve_install(&a, InstallRequest::fixture(false)));
+        a.db.ks("set", &json!({"updates":true}));
+        assert!(reserve_install(&a, InstallRequest::fixture(false)));
+    }
+
+    #[test]
+    fn restart_requires_a_durable_pause_as_well_as_a_live_pause() {
+        let a = std::sync::Arc::new(crate::app::App::new(
+            crate::db::Db::mem(),
+            PathBuf::new(),
+            47300,
+            PathBuf::new(),
+        ));
+        a.lv.lock().unwrap().o.man = true;
+        assert!(!reserve_install(&a, InstallRequest::fixture(true)));
+        assert!(a.restart.lock().unwrap().is_none());
+        a.db.ks("man", &json!(false));
+        assert!(!reserve_install(&a, InstallRequest::fixture(true)));
+        a.db.ks("man", &json!(true));
+        assert!(reserve_install(&a, InstallRequest::fixture(true)));
     }
 
     #[test]
@@ -1906,11 +2196,44 @@ mod t {
             47300,
             PathBuf::from("/tmp/apollo-manual-test/apollo-office"),
         ));
-        assert!(!reserve_install(&a, true));
+        assert!(!reserve_install(&a, InstallRequest::fixture(true)));
         assert!(!a.drain.load(std::sync::atomic::Ordering::SeqCst));
+        a.db.ks("man", &json!(true));
         a.lv.lock().unwrap().o.man = true;
-        assert!(reserve_install(&a, true));
+        assert!(reserve_install(&a, InstallRequest::fixture(true)));
         assert!(!crate::pipe::admit(&a, "sample/repo", "local", 42));
+    }
+
+    #[test]
+    fn signed_manifest_rejects_repeated_fields_at_every_level() {
+        let sk = SigningKey::from_bytes(&rand::random());
+        let pk = hex::encode(sk.verifying_key().to_bytes());
+        let verify = |body: &[u8]| {
+            let sig = base64::engine::general_purpose::STANDARD.encode(sk.sign(body).to_bytes());
+            check_sig(&pk, body, &sig)
+        };
+        assert!(verify(br#"{"v":"1.0.0","files":{"x":"ok"}}"#).is_ok());
+        assert!(verify(br#"{"v":"0.1.0","\u0076":"1.0.0","files":{"x":"ok"}}"#).is_err());
+        assert!(verify(br#"{"v":"1.0.0","files":{"x":"one","x":"two"}}"#).is_err());
+        assert!(verify(br#"{"v":"1.0.0","files":{},"files":{"x":"two"}}"#).is_err());
+    }
+
+    #[test]
+    fn staging_and_write_probe_never_modify_other_files() {
+        let (root, _guard) = pending_fixture("stage-path");
+        let unrelated = root.join("unrelated");
+        let target = root.join("update.part");
+        std::fs::write(&unrelated, b"keep").unwrap();
+        std::fs::hard_link(&unrelated, &target).unwrap();
+        let result = write_synced_update(&target, b"candidate");
+        assert_eq!(std::fs::read(&unrelated).unwrap(), b"keep");
+        assert!(result.is_err());
+        let sha = hex::encode(Sha256::digest(b"keep"));
+        assert!(!staged_file_matches(&target, &sha).unwrap_or(false));
+        let probe = root.join(format!(".apollo-office-w{}", std::process::id()));
+        std::fs::write(&probe, b"unrelated").unwrap();
+        assert!(writable(&root.join("office")));
+        assert_eq!(std::fs::read(&probe).unwrap(), b"unrelated");
     }
 
     #[test]
@@ -1997,6 +2320,136 @@ mod t {
         );
     }
 
+    #[test]
+    fn manifest_floor_is_durable_and_an_interrupted_download_cannot_reactivate_an_older_stage() {
+        let db = crate::db::Db::mem();
+        let initial = observe_manifest(&db, "1.0.0", b"old").unwrap();
+        let receipt =
+            json!({"ready":"1.0.0","latest_manifest_sha256":initial,"sha":"a".repeat(64)});
+        persist_staged_receipt(&db, &receipt).unwrap();
+        let before = db.kg("upd");
+        assert_eq!(observe_manifest(&db, "1.0.0", b"old").unwrap(), initial);
+        for (version, body) in [
+            ("0.9.9", "older"),
+            ("1.0.0", "different"),
+            ("1.0.0+build", "old"),
+        ] {
+            assert!(observe_manifest(&db, version, body.as_bytes()).is_err());
+            assert_eq!(db.kg("upd"), before);
+        }
+        let current = observe_manifest(&db, "1.1.0", b"new").unwrap();
+        let next = db.kg("upd");
+        assert_ne!(initial, current);
+        assert!(persist_staged_receipt(&db, &receipt).is_err());
+        assert_eq!(db.kg("upd"), next);
+        assert!(observe_manifest(&db, "1.0.0", b"old").is_err());
+        assert_eq!(db.kg("upd"), next);
+        assert_eq!(next["latest"], "1.1.0");
+        assert_eq!(next["ready"], "1.0.0");
+        let next_receipt =
+            json!({"ready":"1.1.0","latest_manifest_sha256":current,"sha":"c".repeat(64)});
+        persist_staged_receipt(&db, &next_receipt).unwrap();
+        assert_eq!(db.kg("upd")["ready"], "1.1.0");
+        db.0.lock().unwrap().execute_batch("create trigger corrupt_latest after update on kv when new.k='upd' begin update kv set v='{}' where k='upd';end;").unwrap();
+        assert!(observe_manifest(&db, "1.2.0", b"newer").is_err());
+        assert_eq!(db.kg("upd")["ready"], "1.1.0");
+    }
+
+    #[test]
+    fn installed_failure_record_rejects_repeated_digest_and_corruption() {
+        let (root, _guard) = pending_fixture("failure-record");
+        let failed = "e".repeat(64);
+        assert!(!rejected(&root, &failed).unwrap());
+        remember_failure(&root, &failed).unwrap();
+        assert!(rejected(&root, &failed).unwrap());
+        assert!(!rejected(&root, &"f".repeat(64)).unwrap());
+        std::fs::write(root.join(REJECTED), b"broken").unwrap();
+        assert!(rejected(&root, &failed).is_err());
+    }
+
+    #[test]
+    fn recovery_avoids_moving_data_or_retiring_marker_before_validating_all_paths() {
+        let (root, _guard) = pending_fixture("unsafe-sidecar");
+        let (data, me) = install_fixture(&root);
+        let target = data.join("office.db-journal");
+        let other = root.join("other");
+        std::fs::write(&other, b"unrelated").unwrap();
+        std::fs::hard_link(&other, &target).unwrap();
+        let before = std::fs::read(data.join("office.db")).unwrap();
+        let marker = pending(&data);
+        assert!(rollback_in_place(&data, &me).is_err());
+        assert_eq!(std::fs::read(data.join("office.db")).unwrap(), before);
+        assert_eq!(snapshot_count(&data, "update-failed-"), 0);
+        assert_eq!(pending(&data), marker);
+        assert_eq!(std::fs::read(&other).unwrap(), b"unrelated");
+        std::fs::remove_file(target).unwrap();
+        rollback_in_place(&data, &me).unwrap();
+        assert_eq!(std::fs::read(&me).unwrap(), b"old executable");
+        assert_eq!(std::fs::read(&other).unwrap(), b"unrelated");
+    }
+
+    #[test]
+    fn recovery_holds_an_active_office_once_and_never_ignores_a_missing_write() {
+        let (root, _guard) = pending_fixture("paused-recovery");
+        let db = crate::db::Db::mem();
+        let sha = "a".repeat(64);
+        db.ks("man", &json!(false));
+        remember_failure(&root, &sha).unwrap();
+        db.0.lock().unwrap().execute_batch("create trigger ignore_pause before update on kv when new.k='man' begin select raise(ignore); end;").unwrap();
+        assert!(hold_recovered_office(&root, &db).is_err());
+        assert_eq!(failure_record(&root).unwrap(), Some((sha.clone(), true)));
+        assert_eq!(db.kg("man"), false);
+        db.0.lock()
+            .unwrap()
+            .execute_batch("drop trigger ignore_pause;")
+            .unwrap();
+        hold_recovered_office(&root, &db).unwrap();
+        assert_eq!(db.kg("man"), true);
+        assert!(rejected(&root, &sha).unwrap());
+        db.ks("man", &json!(false));
+        hold_recovered_office(&root, &db).unwrap();
+        assert_eq!(db.kg("man"), false);
+    }
+
+    #[test]
+    fn shutdown_requires_the_reserved_proof_and_authorization_even_after_the_runtime_has_stopped() {
+        let a = std::sync::Arc::new(crate::app::App::new(
+            crate::db::Db::mem(),
+            PathBuf::new(),
+            47300,
+            PathBuf::new(),
+        ));
+        a.db.ks("set", &json!({"updates":true}));
+        let initial = json!({"manifest_body":"body","manifest_sig":"sig","channel":"source"});
+        let request = InstallRequest {
+            manual: false,
+            evidence: evidence(&initial),
+        };
+        assert!(reserve_install(&a, request));
+        let confirmed = |v: &Value| {
+            request.confirms(
+                &a,
+                &VerifiedStage {
+                    bin: vec![],
+                    proof: None,
+                    evidence: evidence(v),
+                    version: "1".to_owned(),
+                },
+            )
+        };
+        assert!(confirmed(&initial));
+        for key in ["manifest_body", "manifest_sig", "channel"] {
+            let mut other = initial.clone();
+            other[key] = json!("changed");
+            assert!(!confirmed(&other));
+        }
+        let mut diagnostic = initial.clone();
+        diagnostic["t"] = json!(123);
+        assert!(confirmed(&diagnostic));
+        a.db.ks("set", &json!({"updates":false}));
+        assert!(!confirmed(&initial));
+    }
+
     fn pending_fixture(name: &str) -> (PathBuf, crate::test_support::TempDirGuard) {
         let root = std::env::temp_dir().join(format!(
             "apollo-{name}-{}",
@@ -2025,10 +2478,10 @@ mod t {
         let db = crate::db::Db::open(&data.join("office.db")).unwrap();
         db.ks("fixture", &json!("before"));
         let a = std::sync::Arc::new(crate::app::App::new(db, data.clone(), 1, me.clone()));
-        replace_verified_update(&a, b"new executable", &staged).unwrap();
+        replace_verified_update(&a, b"new executable", &staged, None).unwrap();
         // A second install is refused until this one is confirmed.
         std::fs::write(&staged, b"newer executable").unwrap();
-        assert!(replace_verified_update(&a, b"newer executable", &staged).is_err());
+        assert!(replace_verified_update(&a, b"newer executable", &staged, None).is_err());
         assert_eq!(std::fs::read(&me).unwrap(), b"new executable");
         drop(a);
         (data, me)

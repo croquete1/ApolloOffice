@@ -15,7 +15,7 @@ axum = { version = "0.8", features = ["ws"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 semver = "1"
-rusqlite = { version = "0.41", features = ["bundled"] }
+rusqlite = { version = "0.44", features = ["bundled"] }
 rust-embed = "8"
 rand = "0.8"
 base64 = "0.22"
@@ -31,10 +31,30 @@ futures = "0.3"
 aes-gcm = "0.10"
 ed25519-dalek = "3"
 sha2 = "0.10"
+zeroize = "1"
+hyper = { version = "1", features = ["server", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
+socket2 = { version = "0.6", features = ["all"] }
+memchr = "2"
+object = { version = "=0.40.0", default-features = false, features = ["read_core", "elf", "pe", "unaligned"] }
 
 [target.'cfg(windows)'.dependencies]
 winreg = "0.52"
-keyring = { version = "3", features = ["windows-native"] }
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Security_Credentials",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Console",
+    "Win32_System_SystemServices",
+    "Win32_System_Threading",
+    "Win32_System_WindowsProgramming",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_Ndis",
+    "Win32_Networking_WinSock",
+] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 keyring = { version = "3", features = ["apple-native"] }

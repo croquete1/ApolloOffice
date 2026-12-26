@@ -59,11 +59,11 @@ def fake_gh():
         return 0
     if args[:2] == ["api", "user"]:
         if "--jq" in args:
-            print("tester")
+            print("o")
             return 0
-        return out({"login": "tester", "id": 1, "name": "Tester"})
+        return out({"login": "o", "id": 1, "name": "Tester"})
     if args == ["api", "repos/o/r"]:
-        return out({"full_name": "o/r", "default_branch": "main", "private": False, "fork": False, "archived": False, "permissions": {"push": True}})
+        return out({"id": 2, "owner": {"login": "o", "id": 1}, "disabled": False, "full_name": "o/r", "default_branch": "main", "private": False, "fork": False, "archived": False, "permissions": {"push": True}})
     if args == ["api", "repos/o/r/branches/main"]:
         return out({"name": "main", "commit": {"sha": BASE}})
     if any(arg.endswith(("/update-branch", "/merge")) for arg in args):
@@ -164,9 +164,9 @@ def scenario(source_binary, submit=False):
                "APOLLO_OFFICE_CLAUDE": "/bin/false", "APOLLO_OFFICE_CODEX": "/bin/false",
                "APOLLO_OFFICE_OPENCODE": "/bin/false"}
         timestamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-        rest = {"number": 1, "state": "open", "draft": False, "updated_at": timestamp,
-                "head": {"sha": HEAD, "ref": "fix", "repo": {"full_name": "o/r"}},
-                "base": {"sha": BASE, "ref": "main", "repo": {"full_name": "o/r"}}}
+        rest = {"number": 1, "user": {"login": "o", "id": 1}, "state": "open", "draft": False, "updated_at": timestamp,
+                "head": {"sha": HEAD, "ref": "fix", "repo": {"id": 2, "owner": {"login": "o", "id": 1}, "full_name": "o/r"}},
+                "base": {"sha": BASE, "ref": "main", "repo": {"id": 2, "owner": {"login": "o", "id": 1}, "full_name": "o/r"}}}
         # Reconciliation runs before candidate selection. Deliberately keep
         # merge ineligible, even if the observed ancestry is valid.
         detail = {"number": 1, "title": "Fixture", "body": "", "url": "https://github.com/o/r/pull/1",
@@ -179,7 +179,6 @@ def scenario(source_binary, submit=False):
             # branch API. Only the owned, opted-in branch refresh is eligible.
             rest["head"]["sha"] = OLD
             rest["base"]["sha"] = PREVIOUS_BASE
-            rest["user"] = {"login": "tester"}
             detail.update(headRefOid=OLD, baseRefOid=PREVIOUS_BASE,
                           mergeStateStatus="BEHIND")
         (root / "fixture.json").write_text(json.dumps({"rest": rest, "detail": detail}))
@@ -200,6 +199,7 @@ def scenario(source_binary, submit=False):
             db.execute("insert into kv(k,v) values('hold',?)", (json.dumps(dict.fromkeys(roles, True)),))
             db.execute("update hs set on_=0")
             db.execute("insert into rp(full,on_,hunt,iss,auto_merge,local_merge) values('o/r',1,0,0,1,0)")
+            db.execute("insert into repository_bindings(full,owner_id,repository_id,approved) values('o/r',1,2,1)")
             activation = db.execute("select merge_activation from rp where full='o/r'").fetchone()[0]
             assert len(activation) == 32
             if not submit:

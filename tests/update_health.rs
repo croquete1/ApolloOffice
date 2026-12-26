@@ -1,9 +1,9 @@
 // Process-level acceptance of the post-install health gate: the real binary
-// is the "installed update"; a shell script stands in for the previous
-// executable so that the relaunch after rollback is observable.
-#![cfg(unix)]
+// is the "installed update". A previous executable records its relaunch on
+// Windows (compiled PE) and Unix (a shell fixture).
 
 use sha2::{Digest, Sha256};
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -19,6 +19,8 @@ impl Drop for Fixture {
 
 fn asset() -> &'static str {
     match std::env::consts::ARCH {
+        "aarch64" if cfg!(windows) => "apollo-office-windows-arm64.exe",
+        _ if cfg!(windows) => "apollo-office-windows-x64.exe",
         "aarch64" if cfg!(target_os = "macos") => "apollo-office-macos-arm64",
         _ if cfg!(target_os = "macos") => "apollo-office-macos-x64",
         "aarch64" => "apollo-office-linux-arm64",
@@ -36,6 +38,49 @@ struct Install {
     data: PathBuf,
     me: PathBuf,
     snapshot: Vec<u8>,
+    previous_sha: String,
+}
+
+#[cfg(unix)]
+fn previous_executable(root: &Path, previous: &Path) {
+    std::fs::write(
+        previous,
+        format!(
+            "#!/bin/sh\necho \"previous $*\" > '{}'\n",
+            root.join("relaunched").display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(previous, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+#[cfg(windows)]
+fn previous_executable(root: &Path, previous: &Path) {
+    // A real PE process makes a successful Windows CreateProcess observable.
+    let src = root.join("previous.rs");
+    std::fs::write(
+        &src,
+        r#"
+fn main() {
+    let dir = std::env::current_exe().unwrap();
+    let args = std::env::args().skip(1).collect::<Vec<_>>().join(" ");
+    std::fs::write(dir.parent().unwrap().join("relaunched"), format!("previous {args}")).unwrap();
+}"#,
+    )
+    .unwrap();
+    let result = Command::new("rustc")
+        .arg("--edition=2021")
+        .arg(&src)
+        .arg("-o")
+        .arg(previous)
+        .env_remove("RUSTFLAGS")
+        .env_remove("RUSTC_WRAPPER")
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
 }
 
 // Lay out exactly what replace_verified_update leaves behind: the installed
@@ -47,21 +92,27 @@ fn installed(name: &str, starts: u64) -> Install {
     ));
     let fixture = Fixture(root.clone());
     let data = root.join("data");
+    #[cfg(windows)]
+    assert!(
+        std::process::Command::new(env!("CARGO_BIN_EXE_apollo-office"))
+            .arg("--data")
+            .arg(&data)
+            .arg("init-storage")
+            .status()
+            .unwrap()
+            .success()
+    );
     let recovery_name = format!("update-backup-{}", hex::encode(rand::random::<[u8; 16]>()));
     let recovery = data.join(&recovery_name);
     std::fs::create_dir_all(&recovery).unwrap();
-    let me = root.join("office");
+    let me = root.join(if cfg!(windows) {
+        "office.exe"
+    } else {
+        "office"
+    });
     std::fs::copy(env!("CARGO_BIN_EXE_apollo-office"), &me).unwrap();
-    let previous = recovery.join("office");
-    std::fs::write(
-        &previous,
-        format!(
-            "#!/bin/sh\necho \"previous $*\" > '{}'\n",
-            root.join("relaunched").display()
-        ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&previous, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let previous = recovery.join(me.file_name().unwrap());
+    previous_executable(&root, &previous);
     let database = recovery.join("office.db");
     let c = rusqlite::Connection::open(&database).unwrap();
     c.execute_batch("create table kv(k text primary key, v text); insert into kv values('fixture','\"before\"');")
@@ -90,11 +141,26 @@ fn installed(name: &str, starts: u64) -> Install {
         data,
         me,
         snapshot,
+        previous_sha: sha(&previous),
     }
 }
 
 fn run(install: &Install) -> std::process::Child {
-    Command::new(&install.me)
+    let mut command = Command::new(&install.me);
+    for (name, _) in std::env::vars_os() {
+        let key = name.to_string_lossy().to_ascii_uppercase();
+        if key.starts_with("APOLLO_")
+            || key.starts_with("GH_")
+            || key.starts_with("GITHUB_")
+            || key.starts_with("GIT_")
+            || key.ends_with("_API_KEY")
+        {
+            command.env_remove(name);
+        }
+    }
+    command
+        .env("GH_CONFIG_DIR", install.root.join("gh"))
+        .env("GIT_CONFIG_NOSYSTEM", "1")
         .arg("--data")
         .arg(&install.data)
         .args(["--port", "0", "--quiet"])
@@ -126,6 +192,8 @@ fn assert_rolled_back(install: &Install, output: std::process::Output, failed_db
     // The restored previous executable was relaunched with the same arguments.
     let relaunched = std::fs::read_to_string(install.root.join("relaunched")).unwrap();
     assert!(relaunched.starts_with("previous --data"), "{relaunched}");
+    assert_eq!(sha(&install.me), install.previous_sha);
+    #[cfg(unix)]
     assert!(std::fs::read_to_string(&install.me)
         .unwrap()
         .starts_with("#!/bin/sh"));
@@ -160,6 +228,71 @@ fn start_after_unconfirmed_attempt_rolls_back_before_opening_the_database() {
     assert_rolled_back(&install, output, b"left by crashed start");
 }
 
+// Unlinking the pending marker precedes the directory sync, readback and
+// confirmation diagnostic. Only the serving loop runs after all three.
+fn serves_authenticated_api(install: &Install, deadline: Instant) -> Option<bool> {
+    use std::io::{Read, Write};
+    use std::net::{Ipv4Addr, SocketAddr, TcpStream};
+    let c = rusqlite::Connection::open_with_flags(
+        install.data.join("office.db"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .ok()?;
+    c.busy_timeout(Duration::ZERO).ok()?;
+    let raw: String = c
+        .query_row("select v from kv where k='port'", [], |row| row.get(0))
+        .ok()?;
+    let port = serde_json::from_str::<u16>(&raw).ok().filter(|p| *p > 0)?;
+    let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+    let timeout = || {
+        deadline
+            .saturating_duration_since(Instant::now())
+            .min(Duration::from_secs(1))
+    };
+    let mut stream = TcpStream::connect_timeout(&addr, timeout()).ok()?;
+    stream.set_write_timeout(Some(timeout())).ok()?;
+    write!(
+        &mut stream,
+        "GET /api/cfg HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"
+    )
+    .ok()?;
+    stream.set_read_timeout(Some(timeout())).ok()?;
+    let mut head = [0; 12];
+    stream.read_exact(&mut head).ok()?;
+    Some(&head == b"HTTP/1.1 401")
+}
+
+fn wait_for_server(install: &Install, child: &mut std::process::Child) {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            panic!("server exited before confirming health: {status}")
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("no health confirmation and authenticated HTTP readiness")
+        }
+        if !install
+            .data
+            .join("update-pending.json")
+            .try_exists()
+            .unwrap()
+        {
+            match serves_authenticated_api(install, deadline) {
+                Some(true) => return,
+                Some(false) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    panic!("unexpected unauthenticated dashboard response")
+                }
+                None => {}
+            }
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
 #[test]
 fn healthy_first_start_confirms_before_serving_and_keeps_update() {
     let install = installed("update-health-healthy", 0);
@@ -178,17 +311,7 @@ fn healthy_first_start_confirms_before_serving_and_keeps_update() {
     .unwrap();
     let installed_sha = sha(&install.me);
     let mut child = run(&install);
-    let started = Instant::now();
-    while install.data.join("update-pending.json").exists() {
-        if let Some(status) = child.try_wait().unwrap() {
-            panic!("server exited before confirming health: {status}");
-        }
-        assert!(
-            started.elapsed() < Duration::from_secs(60),
-            "no confirmation"
-        );
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    wait_for_server(&install, &mut child);
     // Still running the new executable after confirmation.
     std::thread::sleep(Duration::from_millis(300));
     assert!(child.try_wait().unwrap().is_none());
@@ -212,6 +335,7 @@ fn healthy_first_start_confirms_before_serving_and_keeps_update() {
     assert_eq!(record["executable_sha256"], installed_sha);
     // A restart after confirmation is a normal start.
     let mut again = run(&install);
+    wait_for_server(&install, &mut again);
     std::thread::sleep(Duration::from_secs(2));
     assert!(again.try_wait().unwrap().is_none());
     again.kill().unwrap();

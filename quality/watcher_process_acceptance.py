@@ -44,7 +44,7 @@ def fake_gh():
     if args[:2] == ["api", "user"]:
         if os.environ.get("WATCHER_BATCH_PHASE") == "bounded":
             (root / f"batch-login-{uuid.uuid4().hex}").touch()
-        print(json.dumps({"login": "tester", "id": 1, "name": "Tester"}))
+        print(json.dumps({"login": "o", "id": 1, "name": "Tester"}))
         return 0
     # A cooldown-only repository sorts before o/r, whose completed receipt
     # proves that Watcher has already visited it in the same scan.
@@ -57,8 +57,19 @@ def fake_gh():
     if args[:5] == ["pr", "view", "99", "-R", "a/skipped"]:
         (root / f"cooldown-only-view-{uuid.uuid4().hex}").touch()
         return 99
+    owner = {"login": "o", "id": 1}
+    repo = {"id": 2, "owner": owner, "full_name": "o/r", "disabled": False,
+            "default_branch": "main", "private": False, "fork": False, "archived": False,
+            "permissions": {"push": True}}
+    if len(args) == 2 and args[0] == "api" and args[1].startswith("repos/o/r/pulls/"):
+        number = int(args[1].rsplit("/", 1)[1])
+        pr = fixture["pr"]
+        print(json.dumps({"number": number, "user": owner, "state": "open",
+                          "base": {"sha": pr["baseRefOid"], "ref": "main", "repo": repo},
+                          "head": {"sha": pr["headRefOid"], "ref": "fix", "repo": repo}}))
+        return 0
     if args == ["api", "repos/o/r"]:
-        print(json.dumps({"full_name": "o/r", "default_branch": "main", "private": False, "fork": False, "archived": False, "permissions": {"push": True}}))
+        print(json.dumps(repo))
         return 0
     if os.environ.get("WATCHER_BATCH_PHASE") == "bounded":
         if (len(args) == 7 and args[:2] == ["pr", "view"]
@@ -82,6 +93,10 @@ def fake_gh():
             pr = dict(fixture["pr"], number=number, title=f"Observed {number}",
                       url=f"https://github.com/o/r/pull/{number}")
             print(json.dumps(pr))
+            return 0
+        # Steward now sees this individually authorized repository too.
+        if args == ["api", "repos/o/r/pulls?state=open&sort=created&direction=asc&per_page=100&page=1"]:
+            print("[]")
             return 0
         # The normal metadata and authentication routes above are allowed.
         # All other GitHub operations in this scenario are observable.
@@ -108,7 +123,7 @@ def fake_gh():
             rows = []
             if scout_phase == "probe-changed":
                 changed = {"number": 1, "state": "open", "title": "Issue 1 delta", "body": None,
-                           "html_url": "https://github.com/o/r/issues/1", "user": {"login": "tester"},
+                           "repository_url": "https://api.github.com/repos/o/r", "html_url": "https://github.com/o/r/issues/1", "user": {"login": "o", "id": 1},
                            "updated_at": "2026-02-01T00:00:00Z", "created_at": "2026-01-01T00:00:00Z",
                            "labels": [], "assignees": []}
                 closed = {"number": 2, **{key: value for key, value in changed.items() if key != "number"},
@@ -120,7 +135,7 @@ def fake_gh():
                         {"number": 502, "state": "closed", "pull_request": {"url": "fixture"}}]
             elif scout_phase == "delta-page-failure" and previous == 0:
                 partial = {"number": 1, "state": "open", "title": "Partial delta must not apply", "body": None,
-                           "html_url": "https://github.com/o/r/issues/1", "user": {"login": "tester"},
+                           "repository_url": "https://api.github.com/repos/o/r", "html_url": "https://github.com/o/r/issues/1", "user": {"login": "o", "id": 1},
                            "updated_at": "2026-02-01T00:00:00Z", "created_at": "2026-01-01T00:00:00Z",
                            "labels": [], "assignees": []}
                 print(json.dumps([partial]))
@@ -129,7 +144,7 @@ def fake_gh():
             elif scout_phase == "delta-drift":
                 title = "First delta pass" if previous == 0 else "Different delta pass"
                 rows = [{"number": 1, "state": "open", "title": title, "body": None,
-                         "html_url": "https://github.com/o/r/issues/1", "user": {"login": "tester"},
+                         "repository_url": "https://api.github.com/repos/o/r", "html_url": "https://github.com/o/r/issues/1", "user": {"login": "o", "id": 1},
                          "updated_at": "2026-02-01T00:00:00Z", "created_at": "2026-01-01T00:00:00Z",
                          "labels": [], "assignees": []}]
             print(json.dumps(rows))
@@ -139,7 +154,7 @@ def fake_gh():
             previous = len(list(root.glob(f"scout-{scout_phase}-scan-*")))
             (root / f"scout-{scout_phase}-scan-{uuid.uuid4().hex}").touch()
             rows = [{"number": n, "state": "open", "title": f"Issue {n}", "body": None,
-                     "html_url": f"https://github.com/o/r/issues/{n}", "user": {"login": "tester"},
+                     "repository_url": "https://api.github.com/repos/o/r", "html_url": f"https://github.com/o/r/issues/{n}", "user": {"login": "o", "id": 1},
                      "updated_at": "2026-01-01T00:00:00Z", "created_at": "2026-01-01T00:00:00Z",
                      "labels": [], "assignees": []} for n in range(1, 502)]
             # REST issues includes PRs; the PR must not be published as an issue.
@@ -183,7 +198,8 @@ def fake_gh():
             previous = len(list(root.glob(f"pagination-{phase}-scan-*")))
             (root / f"pagination-{phase}-scan-{uuid.uuid4().hex}").touch()
             old = fixture["pr"]["updatedAt"]
-            rows = [{"number": n, "state": "open", "updated_at": old} for n in range(1, 1002)]
+            rows = [{"number": n, "state": "open", "updated_at": old, "user": owner,
+                     "base": {"repo": repo}, "head": {"repo": repo}} for n in range(1, 1002)]
             if phase == "drift" and previous % 2 == 1:
                 rows[-1]["updated_at"] = "2020-01-02T00:00:00Z"
             if phase == "duplicate" and previous % 2 == 1:
@@ -226,7 +242,7 @@ def fake_gh():
         # Every POST attempt has its own record; no fixture-side deduplication.
         if fixture["accepted"]:
             temporary = root / (uuid.uuid4().hex + ".tmp")
-            temporary.write_text(json.dumps([{"id": 101, "user": {"login": "tester"}, "body": body}]))
+            temporary.write_text(json.dumps([{"id": 101, "issue_url": "https://api.github.com/repos/o/r/issues/1", "user": {"login": "o", "id": 1}, "body": body}]))
             temporary.replace(root / "remote.json")
         (root / ("post-" + uuid.uuid4().hex)).touch()
         # The caller cannot determine whether the external effect occurred.
@@ -364,7 +380,7 @@ def scenario(source_binary, accepted, cursor_restart=False):
                "APOLLO_OFFICE_CODEX": "/bin/false", "APOLLO_OFFICE_OPENCODE": "/bin/false"}
         timestamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         pr = {"number": 1, "baseRefOid": "b" * 40, "state": "OPEN", "mergedAt": None, "updatedAt": timestamp, "title": "Fixture", "url": "https://github.com/o/r/pull/1",
-              "mergeable": "MERGEABLE", "headRefName": "fix", "headRepositoryOwner": {"login": "tester"}, "headRepository": {"name": "r"},
+              "mergeable": "MERGEABLE", "headRefName": "fix", "headRepositoryOwner": {"login": "o"}, "headRepository": {"name": "r"},
               "baseRefName": "main", "reviewDecision": "APPROVED", "headRefOid": HEAD}
         (root / "fixture.json").write_text(json.dumps({"accepted": accepted, "pr": pr}))
         (root / "remote.json").write_text("[]")
@@ -374,15 +390,16 @@ def scenario(source_binary, accepted, cursor_restart=False):
             db.execute("insert into kv(k,v) values('hold',?)", (json.dumps({role: True for role in ("scout", "guard", "vet", "hunter", "repro", "fixer", "ci", "reviewer", "submit")}),))
             db.execute("update hs set on_=0")
             db.execute("insert into rp(full,on_,hunt,auto_merge) values('o/r',1,0,0)")
+            db.execute("insert into repository_bindings(full,owner_id,repository_id,approved) values('o/r',1,2,1)")
             db.execute("insert into prs(repo,num,st,upd,d) values('o/r',1,'open',?,?)", (timestamp, json.dumps({"seen": True, "comment_seen_at": timestamp, "watcher_head": HEAD})))
-            db.execute("insert into watcher_outbox(id,repo,num,author,body,state,created,updated,source_head) values('blocked','o/r',1,'tester','must not post','pending',?,?,?)", (now, now - 1, HEAD))
+            db.execute("insert into watcher_outbox(id,repo,num,author,body,state,created,updated,source_head) values('blocked','o/r',1,'o','must not post','pending',?,?,?)", (now, now - 1, HEAD))
             db.execute("create trigger blocked_claim before update on watcher_outbox when old.id='blocked' and new.state='uncertain' begin select raise(ignore); end")
             if cursor_restart:
-                db.executemany("insert into watcher_outbox(id,repo,num,author,body,state,created,updated,source_head) values(?,'o/r',1,'tester','must not post','pending',?,?,?)",
+                db.executemany("insert into watcher_outbox(id,repo,num,author,body,state,created,updated,source_head) values(?,'o/r',1,'o','must not post','pending',?,?,?)",
                                [(f"blocked-{i:02}", now, now - 1, HEAD) for i in range(1, 20)])
                 db.execute("create trigger blocked_rotation before update on watcher_outbox when old.id like 'blocked%' begin select raise(ignore); end")
         if cursor_restart:
-            key = "watcher:delivery-cursor:pending:tester"
+            key = "watcher:delivery-cursor:pending:o"
             def checkpoint_ready(_):
                 with closing(db_connection(root)) as db:
                     row = db.execute("select v from kv where k=?", (key,)).fetchone()
@@ -393,9 +410,9 @@ def scenario(source_binary, accepted, cursor_restart=False):
             with closing(db_connection(root)) as db, db:
                 assert db.execute("select count(*) from watcher_outbox where state='pending' and updated=?", (now - 1,)).fetchone() == (20,)
                 db.execute("create table cursor_acceptance_audit (v text not null)")
-                db.execute("create trigger audit_cursor after update on kv when new.k='watcher:delivery-cursor:pending:tester' begin insert into cursor_acceptance_audit(v) values(new.v); end")
+                db.execute("create trigger audit_cursor after update on kv when new.k='watcher:delivery-cursor:pending:o' begin insert into cursor_acceptance_audit(v) values(new.v); end")
         with closing(db_connection(root)) as db, db:
-            db.execute("insert into watcher_outbox(id,repo,num,author,body,state,created,updated,source_head) values('fixture','o/r',1,'tester',?,'pending',?,?,?)", (BODY, now, now, HEAD))
+            db.execute("insert into watcher_outbox(id,repo,num,author,body,state,created,updated,source_head) values('fixture','o/r',1,'o',?,'pending',?,?,?)", (BODY, now, now, HEAD))
         if accepted and not cursor_restart:
             # Both queued rows see the wrong PR number but the exact expected HEAD.
             # A third read proves a later scheduler pass has begun.
@@ -481,7 +498,7 @@ def scenario(source_binary, accepted, cursor_restart=False):
             for label in ("ignored", "timestamp", "body", "head"):
                 assert not list(root.glob(f"delivery-read-rotation-{label}-*")), label
             with closing(db_connection(root)) as db, db:
-                db.execute("update watcher_outbox set author='tester' where id='blocked'")
+                db.execute("update watcher_outbox set author='o' where id='blocked'")
         with running(binary, root, env) as process:
             wait_for(root, process, lambda row: row[0] == "uncertain" and any(root.glob("post-*")) and (not accepted or json.loads((root / "remote.json").read_text())), "ambiguous POST")
         assert len(list(root.glob("post-*"))) == 1
@@ -494,6 +511,23 @@ def scenario(source_binary, accepted, cursor_restart=False):
         with closing(db_connection(root)) as db, db:
             assert db.execute("update watcher_outbox set updated=0 where id='fixture' and state='uncertain'").rowcount == 1
         if accepted and not cursor_restart:
+            # A matching login and payload do not identify an account or a
+            # thread. Reconcile through the release daemon, never issue a POST.
+            genuine = json.loads((root / "remote.json").read_text())
+            for label, change in (
+                    ("wrong-account", {"user": {"login": "o", "id": 41}}),
+                    ("wrong-target", {"issue_url": "https://api.github.com/repos/o/r/issues/2"})):
+                (root / "remote.json").write_text(json.dumps([{**genuine[0], **change}]))
+                with running(binary, root, {**env, "WATCHER_DELIVERY_PHASE": label}) as process:
+                    wait_for(root, process, lambda row: row[0] != "uncertain" or (
+                        row[1] > 0 and any(root.glob(f"reconcile-read-{label}-*"))
+                    ), label)
+                assert read_state(root)[0] == "uncertain", label
+                assert len(list(root.glob("post-*"))) == 1, label
+                with closing(db_connection(root)) as db, db:
+                    assert db.execute("update watcher_outbox set updated=0 where id='fixture' "
+                                      "and state='uncertain'").rowcount == 1
+            (root / "remote.json").write_text(json.dumps(genuine))
             # The remote comment already exists. Reject a silent mutation
             # during reconciliation, without permitting a second POST.
             with closing(db_connection(root)) as db, db:
@@ -516,7 +550,7 @@ def scenario(source_binary, accepted, cursor_restart=False):
                 db.execute("drop trigger fixture_finish_mutation")
                 assert db.execute("update watcher_outbox set updated=0 where id='fixture' and state='uncertain'").rowcount == 1
             assert len(list(root.glob("post-*"))) == 1
-            assert json.loads((root / "remote.json").read_text()) == [{"id": 101, "user": {"login": "tester"}, "body": BODY}]
+            assert json.loads((root / "remote.json").read_text()) == [{"id": 101, "issue_url": "https://api.github.com/repos/o/r/issues/1", "user": {"login": "o", "id": 1}, "body": BODY}]
             print("Watcher reconciliation rollback: exact payload preserved, POST attempts=1", flush=True)
         if not accepted and not cursor_restart:
             # No remote receipt exists. Reconciliation may read comments, but
@@ -552,7 +586,7 @@ def scenario(source_binary, accepted, cursor_restart=False):
                 assert json.loads((root / "remote.json").read_text()) == []
                 print(f"Watcher uncertain rotation rollback: mutation={label}, reconciliation read observed, delivery reads=0, POST attempts=1", flush=True)
             with closing(db_connection(root)) as db, db:
-                db.execute("update watcher_outbox set author='tester' where id='blocked'")
+                db.execute("update watcher_outbox set author='o' where id='blocked'")
         with running(binary, root, {**env, "WATCHER_DELIVERY_PHASE": "restart-reconciliation"}) as process:
             wanted = "sent" if accepted else "uncertain"
             wait_for(root, process, lambda row: row[0] == wanted and row[1] > 0, "restart reconciliation")
@@ -591,7 +625,7 @@ def pagination_scenario(source_binary):
         base = "b" * 40
         pr = {"number": 1001, "state": "OPEN", "mergedAt": None, "updatedAt": old,
               "title": "Fixture", "url": "https://github.com/o/r/pull/1001",
-              "mergeable": "MERGEABLE", "headRefName": "fix", "headRepositoryOwner": {"login": "tester"},
+              "mergeable": "MERGEABLE", "headRefName": "fix", "headRepositoryOwner": {"login": "o"},
               "headRepository": {"name": "r"}, "baseRefName": "main", "baseRefOid": base,
               "reviewDecision": "APPROVED", "headRefOid": HEAD}
         (root / "fixture.json").write_text(json.dumps({"pr": pr}))
@@ -602,6 +636,7 @@ def pagination_scenario(source_binary):
             db.execute("insert into kv(k,v) values('hold',?)", (json.dumps(dict.fromkeys(roles, True)),))
             db.execute("update hs set on_=0")
             db.execute("insert into rp(full,on_,hunt,iss,auto_merge) values('o/r',1,0,0,0)")
+            db.execute("insert into repository_bindings(full,owner_id,repository_id,approved) values('o/r',1,2,1)")
             # Watcher tracks recent merges even for disabled repositories.
             # Disable other agents so only Watcher could query this repository.
             db.execute("insert into rp(full,on_,hunt,iss,auto_merge) values('a/skipped',0,0,0,0)")
@@ -680,7 +715,7 @@ def watcher_batch_scenario(source_binary):
         pr = {"number": 1, "state": "OPEN", "mergedAt": None, "updatedAt": stamp,
               "title": "Fixture", "url": "https://github.com/o/r/pull/1",
               "mergeable": "MERGEABLE", "headRefName": "fix",
-              "headRepositoryOwner": {"login": "tester"}, "headRepository": {"name": "r"},
+              "headRepositoryOwner": {"login": "o"}, "headRepository": {"name": "r"},
               "baseRefName": "main", "baseRefOid": base, "headRefOid": HEAD,
               "reviewDecision": "APPROVED"}
         (root / "fixture.json").write_text(json.dumps({"pr": pr}))
@@ -692,7 +727,8 @@ def watcher_batch_scenario(source_binary):
             db.execute("insert into kv(k,v) values('hold',?)",
                        (json.dumps(dict.fromkeys(roles, True)),))
             db.execute("update hs set on_=0")
-            db.execute("insert into rp(full,on_,hunt,iss,auto_merge) values('o/r',0,0,0,0)")
+            db.execute("insert into rp(full,on_,hunt,iss,auto_merge) values('o/r',1,0,0,0)")
+            db.execute("insert into repository_bindings(full,owner_id,repository_id,approved) values('o/r',1,2,1)")
             db.executemany("insert into prs(repo,num,st,upd,d) values('o/r',?,'open',?,?)",
                            [(n, stamp, json.dumps({"seen": True, "comment_seen_at": stamp,
                                                    "watcher_head": HEAD,
@@ -771,6 +807,7 @@ def scout_pagination_scenario(source_binary):
             db.execute("insert into kv(k,v) values('hold',?)", (json.dumps(dict.fromkeys(roles, True)),))
             db.execute("update hs set on_=0")
             db.execute("insert into rp(full,on_,hunt,iss,ci,auto_merge) values('o/r',1,0,1,'true',0)")
+            db.execute("insert into repository_bindings(full,owner_id,repository_id,approved) values('o/r',1,2,1)")
             db.execute("insert into github_issues(repo,num,title,url,seen_at,is_open) values('o/r',900,'Existing','fixture',1,1)")
             db.execute("insert into kv(k,v) values('iscan:o/r',?)",
                        (json.dumps({"at": 1, "count": 1, "limit": None, "truncated": False, "error": None}),))

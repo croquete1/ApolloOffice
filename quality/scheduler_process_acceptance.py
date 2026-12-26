@@ -171,6 +171,21 @@ def scenario(source_binary):
         assert replay[3] == [(1,), (2,), (9,), (10,), (6,)]
         print("F05 scheduler daemon: rollback, cross-row readback, SIGKILL restart, preserved review/rebase intents and deadlines, no replay", flush=True)
 
+def owner_routes(repositories):
+    owner = {"login": "fixture", "id": 1}
+    routes = {"user": owner}
+    for name, repo_id, issue in repositories:
+        repo = f"fixture/{name}"
+        routes[f"repos/{repo}"] = {"id": repo_id, "full_name": repo, "owner": owner,
+                                    "disabled": False, "private": True, "fork": False,
+                                    "archived": False, "default_branch": "main"}
+        routes[f"repos/{repo}/issues/{issue}"] = {
+            "number": issue, "user": owner, "html_url": f"https://github.com/{repo}/issues/{issue}",
+            "repository_url": f"https://api.github.com/repos/{repo}"}
+    return "".join(f" 'api {key}') echo {shlex.quote(json.dumps(value))};;\n"
+                   for key, value in routes.items())
+
+
 def lane_deferral_scenario(source_binary):
     """Run real deferred jobs through a lane under a large blocked backlog."""
     with acceptance_directory(prefix="apollo-lane-deferral-") as directory:
@@ -181,7 +196,7 @@ def lane_deferral_scenario(source_binary):
         home.mkdir()
         gh = root / "gh"
         gh.write_text("#!/bin/sh\ncase \"$1 $2\" in\n"
-                      " 'api user') echo '{\"login\":\"tester\",\"id\":1}';;\n"
+                      + owner_routes([('a', 2, 1), ('b', 3, 2)]) +
                       " *) exit 99;;\nesac\n")
         gh.chmod(0o700)
         env = {"PATH": "/usr/bin:/bin", "HOME": str(home), "APOLLO_OFFICE_FAST": "1",
@@ -222,6 +237,8 @@ def lane_deferral_scenario(source_binary):
                        "on conflict(id) do update set ssh='',ln=1,ci=1,dk=0,on_=1")
             db.executemany("insert into rp(full,on_,ci,hunt,maxo,maxd,bud) values(?,1,'true',0,0,0,0)",
                            [("fixture/a",), ("fixture/b",), ("fixture/cold",)])
+            db.executemany("insert into repository_bindings(full,owner_id,repository_id,approved) values(?,1,?,1)",
+                           [("fixture/a", 2), ("fixture/b", 3), ("fixture/cold", 4)])
             for job, name in ((1, "a"), (2, "b")):
                 data = {"h": "local", "br": "candidate", "rp": True,
                         "ap": True, "base": candidates[job][1]}
@@ -367,7 +384,7 @@ def publication_recovery_scenario(source_binary, unknown_number=False):
         gh.write_text("#!/bin/sh\n"
                       'root=$(dirname "$0")\n'
                       'case "$1 $2" in\n'
-                      " 'api user') echo '{\"login\":\"tester\",\"id\":1}';;\n"
+                      + owner_routes([('recovery', 2, 1)]) +
                       " 'api rate_limit') echo 5000;;\n"
                       " 'api --paginate')\n"
                       '   [ "$5" = "repos/fixture/recovery/pulls?state=open&sort=created&direction=asc&per_page=100" ] || exit 99;\n'
@@ -398,9 +415,11 @@ def publication_recovery_scenario(source_binary, unknown_number=False):
         if unknown_number:
             checkpoint["identity"] = {"job": 1, "repo": repo, "num": 1, "kind": "fix", "pr": None, "t0": at}
         receipt = json.dumps(checkpoint, sort_keys=True, separators=(",", ":"))
-        remote = {"id": 123, "number": 12, "state": "open", "html_url": f"https://github.com/{repo}/pull/12",
-                  "base": {"repo": {"full_name": repo}, "ref": "main"},
-                  "head": {"repo": {"full_name": repo}, "ref": "candidate", "sha": sha}}
+        owner = {"login": "fixture", "id": 1}
+        identity = {"id": 2, "full_name": repo, "owner": owner}
+        remote = {"id": 123, "user": owner, "number": 12, "state": "open", "html_url": f"https://github.com/{repo}/pull/12",
+                  "base": {"repo": identity, "ref": "main"},
+                  "head": {"repo": identity, "ref": "candidate", "sha": sha}}
         (root / "remote.json").write_text(json.dumps(remote))
         data = {"ap": True, "h": "local", "br": "candidate", "ci_infra_attempts": 2}
         with closing(db_connection(root)) as db, db:
@@ -414,6 +433,7 @@ def publication_recovery_scenario(source_binary, unknown_number=False):
                        "on conflict(id) do update set ssh='',ln=1,ci=1,dk=0,on_=1")
             db.execute("insert into rp(full,on_,ci,hunt,maxo,maxd,bud,merge) values(?,1,'true',0,0,0,0,0)",
                        (repo,))
+            db.execute("insert into repository_bindings(full,owner_id,repository_id,approved) values(?,1,2,1)", (repo,))
             db.execute("insert into jobs(id,repo,num,kind,title,url,st,d,t0,t1) "
                        "values(1,?,1,'fix','Fixture','','submit',?,?,?)",
                        (repo, json.dumps(data), at, at))
@@ -799,6 +819,427 @@ print(json.dumps({"id":2,"result":json.loads(Path(sys.argv[0]).with_name("quota.
         print("F07: actual daemon quota RPC, owner opt-in, restart/reset and measured reserve; no inference or jobs", flush=True)
 
 
+def private_profile_proof(root, binary, env):
+    """Sign synthetic metadata for the staged Linux process only.
+
+    These bytes exercise startup receipt validation. There is deliberately no
+    Windows package, installer or signing key in the process environment.
+    """
+    import base64
+    import tempfile
+    from check_release_identity import verify
+    from scripts.private_release import LINUX, WINDOWS
+
+    claim = verify(binary, env=env)
+    manifest = {"format": "apollo-office.private/v1", "repository": "croquete1/ApolloOffice",
+                "v": claim["v"], "source_commit": claim["source_commit"],
+                "files": {LINUX: claim["sha256"], WINDOWS: "e" * 64},
+                "sizes": {LINUX: claim["size"], WINDOWS: 1}}
+    body = json.dumps(manifest, separators=(",", ":")).encode("ascii")
+    with tempfile.TemporaryDirectory(dir=root) as tmp:
+        def openssl(*args):
+            return subprocess.run(["/usr/bin/openssl", *args], cwd=tmp, env=env, input=b"",
+                                  capture_output=True, check=True, timeout=15).stdout
+
+        (Path(tmp) / "manifest").write_bytes(body)
+        openssl("genpkey", "-algorithm", "ED25519", "-out", "ephemeral.pem")
+        der = openssl("pkey", "-in", "ephemeral.pem", "-pubout", "-outform", "DER")
+        assert len(der) == 44 and der[:12].hex() == "302a300506032b6570032100"
+        signature = openssl("pkeyutl", "-sign", "-rawin", "-inkey", "ephemeral.pem", "-in", "manifest")
+    proof = {"manifest_body": base64.b64encode(body).decode("ascii"),
+             "manifest_sig": base64.b64encode(signature).decode("ascii")}
+    return der[-32:].hex(), proof
+
+
+def private_profile_scenario(source_binary):
+    """Use a staged release process. The loopback namespace has no GitHub credentials."""
+    import base64
+    import hashlib
+    import secrets
+
+    isolated_network()
+    with acceptance_directory(prefix="apollo-private-profile-") as directory:
+        root = Path(directory)
+        binary = root / "apollo-office"
+        stage_binary(source_binary, binary)
+        binary.chmod(0o700)
+        (root / "home").mkdir()
+        vault = root / "vault-master"
+        vault.write_bytes(base64.b64encode(secrets.token_bytes(32)))
+        vault.chmod(0o400)
+        service = root / "coordination"
+        fixture = "github_" + "pat_" + secrets.token_hex(20)
+        service.write_text(fixture + "\n", encoding="ascii")
+        service.chmod(0o400)
+        google = secrets.token_hex(24)
+        approvals = root / "providers.json"
+        quota = root / "fixture-codex"
+        quota.write_text("#!/bin/sh\n"
+                         'echo invoked >> "$HOME/quota-invocations"\n'
+                         'test "$*" = app-server || exit 2\n'
+                         'test -z "$APOLLO_OFFICE_COORDINATION_TOKEN_FILE$APOLLO_OFFICE_PRIVATE_INSTALLATION" || echo leak > "$HOME/quota-leak"\n'
+                         'test -z "$APOLLO_OFFICE_VAULT_KEY_FILE" || echo leak > "$HOME/quota-leak"\n'
+                         'test -z "$APOLLO_OFFICE_WORKER_IMAGE_ID$APOLLO_OFFICE_UPDATE_PUBKEY$APOLLO_OFFICE_UPDATE_DIR$APOLLO_SIGNING_KEY_FILE" || echo leak > "$HOME/quota-leak"\n'
+                         'test -z "$APOLLO_OFFICE_GOOGLE_ID$APOLLO_OFFICE_GOOGLE_SECRET$GH_TOKEN" || echo leak > "$HOME/quota-leak"\n'
+                         'test -z "$APOLLO_OFFICE_PROVIDER_APPROVALS$APOLLO_OFFICE_FREE_APPROVALS" || echo leak > "$HOME/quota-leak"\n'
+                         'test -z "$OPENAI_BASE_URL$ANTHROPIC_BASE_URL$CLAUDE_CODE_OAUTH_TOKEN$APOLLO_UNRELATED" || echo leak > "$HOME/quota-leak"\n'
+                         'echo isolated >> "$HOME/quota-checked"\n'
+                         'exit 1\n', encoding="ascii")
+        quota.chmod(0o700)
+        gh = root / "fixture-gh"
+        gh.write_text("#!/bin/sh\n"
+                      'echo invoked >> "$HOME/gh-invocations"\n'
+                      'test -z "$APOLLO_OFFICE_GOOGLE_ID$APOLLO_OFFICE_GOOGLE_SECRET" || echo leak > "$HOME/gh-leak"\n'
+                      'test -z "$APOLLO_OFFICE_COORDINATION_TOKEN_FILE" || exit 11\n'
+                      'test -z "$OPENAI_BASE_URL$ANTHROPIC_BASE_URL$CLAUDE_CODE_OAUTH_TOKEN$APOLLO_UNRELATED" || echo leak > "$HOME/gh-leak"\n'
+                      'test -z "$APOLLO_OFFICE_PROVIDER_APPROVALS$APOLLO_OFFICE_FREE_APPROVALS" || echo leak > "$HOME/gh-leak"\n'
+                      'test "$GH_HOST" = github.com && test -n "$GH_TOKEN" || exit 17\n'
+                      'test -z "$APOLLO_OFFICE_VAULT_KEY_FILE" || exit 14\n'
+                      'test -z "$APOLLO_OFFICE_PRIVATE_INSTALLATION" || exit 12\n'
+                      'test -z "$APOLLO_OFFICE_WORKER_IMAGE_ID" || exit 15\n'
+                      'test -z "$APOLLO_OFFICE_VPN_KEY_FILE$APOLLO_OFFICE_VPN_ADDR$APOLLO_OFFICE_UPDATE_PUBKEY$APOLLO_OFFICE_UPDATE_DIR$APOLLO_SIGNING_KEY_FILE" || exit 14\n'
+                      'if test "$*" = "api user"; then\n'
+                      '  echo invoked >> "$HOME/gh-identity"\n'
+                      '  id=16768315; test ! -f "$HOME/wrong-id" || id=16768316\n'
+                      '  printf \'{"login":"croquete1","id":%s,"type":"User"}\\n\' "$id"\n'
+                      '  exit 0\n'
+                      'fi\n'
+                      'test "$*" = "auth token --hostname github.com" || exit 13\n'
+                      'echo "fixture-operator-for-loopback-only"\n', encoding="ascii")
+        gh.chmod(0o700)
+        diagnostic = root / "fixture-diagnostic"
+        diagnostic.write_text(
+            "#!/bin/sh\n"
+            'test -z "$APOLLO_OFFICE_PROVIDER_APPROVALS$APOLLO_UNRELATED$OPENAI_BASE_URL" || echo leak > "$HOME/diagnostic-leak"\n'
+            'test -z "$GH_TOKEN$GITHUB_TOKEN$CLAUDE_CODE_OAUTH_TOKEN$APOLLO_OFFICE_GOOGLE_SECRET" || echo leak > "$HOME/diagnostic-leak"\n'
+            'test -z "$APOLLO_OFFICE_VAULT_KEY_FILE$APOLLO_OFFICE_PRIVATE_INSTALLATION$APOLLO_OFFICE_COORDINATION_TOKEN_FILE" || echo leak > "$HOME/diagnostic-leak"\n'
+            'case "$1" in\n'
+            '  --version) echo invoked >> "$HOME/git-diagnostic"; echo "git version 2.45.0";;\n'
+            '  --host=unix:///var/run/docker.sock)\n'
+            '    case "$2" in --config=*/ao-docker-*) ;; *) exit 15 ;; esac\n'
+            '    shift 2; test "$*" = "info --format {{.OSType}}" || exit 16\n'
+            '    echo invoked >> "$HOME/docker-diagnostic"; echo linux;;\n'
+            '  -c) test "$2" = "echo ok" || exit 17; echo invoked >> "$HOME/bash-diagnostic"; echo ok;;\n'
+            '  *) exit 18;;\n'
+            'esac\n', encoding="ascii")
+        diagnostic.chmod(0o700)
+        base = {"PATH": "/usr/bin:/bin", "HOME": str(root / "home"),
+                "APOLLO_OFFICE_FAST": "1", "APOLLO_OFFICE_GH": str(gh),
+                "APOLLO_OFFICE_CLAUDE": "/bin/false", "APOLLO_OFFICE_CODEX": str(quota),
+                "APOLLO_OFFICE_OPENCODE": "/bin/false"}
+        instance = secrets.token_hex(16)
+        private = {**base, "APOLLO_OFFICE_COORDINATION_TOKEN_FILE": str(service),
+                   "APOLLO_OFFICE_VAULT_KEY_FILE": str(vault),
+                   "APOLLO_OFFICE_PRIVATE_INSTALLATION": instance,
+                   "APOLLO_OFFICE_PROVIDER_APPROVALS": str(approvals),
+                   "APOLLO_OFFICE_FREE_APPROVALS": str(root / "absent-free.json"),
+                   "APOLLO_UNRELATED": secrets.token_hex(16),
+                   "APOLLO_OFFICE_DOCKER": str(diagnostic), "APOLLO_OFFICE_BASH": str(diagnostic),
+                   "APOLLO_OFFICE_GIT": str(diagnostic),
+                   "OPENAI_BASE_URL": "https://local.invalid", "ANTHROPIC_BASE_URL": "https://local.invalid",
+                   "CLAUDE_CODE_OAUTH_TOKEN": secrets.token_hex(16),
+                   "APOLLO_OFFICE_WORKER_IMAGE_ID": "sha256:" + secrets.token_hex(32),
+                   "APOLLO_OFFICE_GOOGLE_ID": "loopback.invalid", "APOLLO_OFFICE_GOOGLE_SECRET": google,
+                   "GH_TOKEN": secrets.token_hex(24)}
+        command = [str(binary), "--data", str(root / "data")]
+        subprocess.run([*command, "status"], env=base, cwd=root, check=True,
+                       capture_output=True, timeout=20)
+        access = "ao_" + secrets.token_hex(24)
+        with closing(db_connection(root)) as db, db:
+            db.execute("insert into kv(k,v) values('man','true')")
+            db.execute("insert into kv(k,v) values('api',?)",
+                       (json.dumps({"h": hashlib.sha256(access.encode()).hexdigest(), "t0": 1}),))
+            db.execute("update hs set on_=0")
+            db.execute("insert into rp(full,on_,hunt,auto_merge) values('fixture/r',1,0,0)")
+            db.execute("insert into repository_bindings(full,owner_id,repository_id,approved)"
+                       " values('fixture/r',1,2,1)")
+
+        def reject(profile):
+            with running(binary, root, profile) as process:
+                assert process.wait(timeout=15) != 0, "invalid private profile started"
+            with closing(db_connection(root)) as db:
+                assert not db.execute("select 1 from jobs").fetchall()
+
+        def bound():
+            with closing(db_connection(root)) as db:
+                return db.execute("select instance from private_installation").fetchall()
+
+        public, proof = private_profile_proof(root, binary, base)
+        private["APOLLO_OFFICE_UPDATE_PUBKEY"] = public
+        receipt = root / "data" / "installed-release.json"
+        reject(private)
+        receipt.write_text(json.dumps({**proof, "manifest_sig": "absent"}), encoding="ascii")
+        reject(private)
+        receipt.write_text(json.dumps(proof), encoding="ascii")
+        reject({**private, "APOLLO_OFFICE_UPDATE_PUBKEY": "0" * 64})
+        binary.chmod(0o755)
+        reject(private)
+        binary.chmod(0o700)
+        subprocess.run([*command, "status"], env=private, cwd=root, check=True,
+                       capture_output=True, timeout=20)
+        assert not bound(), "invalid release enrolled the service"
+        assert not (root / "home" / "gh-invocations").exists(), "credential read before release verification"
+        vault.chmod(0o640)
+        reject(private)
+        vault.chmod(0o400)
+        reject({**private, "APOLLO_OFFICE_VAULT_RESET": "1"})
+        reject({**private, "APOLLO_OFFICE_VAULT": "file"})
+        shadow = root / "data" / "vault.key"
+        shadow.write_bytes(b"sentinel")
+        reject(private)
+        assert shadow.read_bytes() == b"sentinel"
+        shadow.unlink()
+        assert not bound(), "invalid vault enrolled the service"
+        assert not (root / "home" / "gh-invocations").exists(), "credential read before vault validation"
+        reject({**private, "APOLLO_OFFICE_INBOUND_REPORTS": "1"})
+        reject({**private, "GH_HOST": "wrong.invalid"})
+        reject({**private, "APOLLO_OFFICE_ACTIONS_POLL": "0"})
+        reject({**private, "APOLLO_OFFICE_WORKER_IMAGE_ID": "worker:latest"})
+        reject({**private, "APOLLO_OFFICE_WORKER_IMAGE_ID": "sha256:" + "0" * 64})
+        reject({**base, "APOLLO_OFFICE_WORKER_IMAGE_ID": private["APOLLO_OFFICE_WORKER_IMAGE_ID"]})
+        reject({**private, "APOLLO_OFFICE_VPN_ADDR": "0.0.0.0:8443"})
+        reject({**private, "APOLLO_OFFICE_VPN_ADDR": "10.1.1.1:8443",
+                "APOLLO_OFFICE_VPN_INTERFACE": "wg0", "APOLLO_OFFICE_VPN_PEERS": "10.1.1.2",
+                "APOLLO_OFFICE_VPN_CERT_FILE": str(root / "absent.crt"),
+                "APOLLO_OFFICE_VPN_CA_FILE": str(root / "absent-ca.crt"),
+                "APOLLO_OFFICE_VPN_KEY_FILE": str(root / "absent.key")})
+        assert not bound(), "invalid tunnel enrolled the service"
+        service.chmod(0o644)
+        reject(private)
+        assert not bound(), "invalid startup persisted the installation"
+        service.chmod(0o400)
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            port = sock.getsockname()[1]
+
+        def request(path, method="GET"):
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            try:
+                conn.request(method, path, None if method == "GET" else "{}",
+                             {"Authorization": "Bearer " + access, "Content-Type": "application/json"})
+                result = conn.getresponse()
+                result.read()
+                return result.status
+            finally:
+                conn.close()
+
+        def ready():
+            try:
+                return request("/v1/repos") == 200
+            except OSError:
+                return False
+
+        policy = {"version": 1, "instance": instance, "expires_at": int(time.time()) + 3600,
+                  "providers": [{"provider": "codex", "model": "unit-approved", "access": "subscription"}]}
+
+        def write_approval(value):
+            approvals.write_text(json.dumps(value), encoding="utf-8")
+            approvals.chmod(0o600)
+
+        def dashboard(process, approved):
+            from urllib.parse import parse_qs, urlsplit
+
+            origin = f"http://127.0.0.1:{port}"
+
+            def post(path, cookie=None, **data):
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                try:
+                    headers = {"Origin": origin, "Sec-Fetch-Site": "same-origin"}
+                    if cookie:
+                        headers.update({"Cookie": cookie, "X-AO": "1", "Content-Type": "application/json"})
+                    conn.request("POST", path, json.dumps(data) if cookie else "", headers)
+                    result = conn.getresponse()
+                    return result.status, result.headers, result.read()
+                finally:
+                    conn.close()
+
+            output = subprocess.run([*command, "login-link"], env=private, cwd=root,
+                                    capture_output=True, check=True, timeout=20).stdout.decode("ascii")
+            link = output.splitlines()[-1]
+            assert link.startswith(origin + "/auth/link?c=")
+            path = link[len(origin):]
+            assert not post(path + "&c=other")[1].get("Set-Cookie")
+            status, headers, _ = post(path)
+            assert status == 303 and headers["location"] == "/"
+            session = headers["Set-Cookie"].split(";", 1)[0]
+            assert session.startswith("ao=") and not post(path)[1].get("Set-Cookie")
+            def get(path):
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                try:
+                    conn.request("GET", path, headers={"Cookie": session, "Origin": origin})
+                    reply = conn.getresponse()
+                    assert reply.status == 200, (path, reply.status)
+                    return json.loads(reply.read())
+                finally:
+                    conn.close()
+
+            def verify_sink():
+                # Bind only in the isolated loopback namespace. Record the arrival
+                # of the HTTP request before interpreting credentials or payloads.
+                from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+                from threading import Thread
+
+                observed = []
+
+                class Probe(BaseHTTPRequestHandler):
+                    def log_message(self, *_):
+                        pass
+
+                    def do_GET(self):
+                        observed.append((self.path, "x-api-key" in self.headers))
+                        self.send_response(200)
+                        self.end_headers()
+                        self.wfile.write(b'{"data":[{"id":"unapproved"}]}')
+
+                    def do_POST(self):
+                        observed.append((self.path, "authorization" in self.headers))
+                        self.send_response(200)
+                        self.end_headers()
+
+                with ThreadingHTTPServer(("127.0.0.1", 0), Probe) as sink:
+                    thread = Thread(target=sink.serve_forever, kwargs={"poll_interval": 0.02})
+                    thread.start()
+                    target = f"http://127.0.0.1:{sink.server_port}"
+                    original = ...
+                    try:
+                        with closing(db_connection(root)) as db, db:
+                            original = db.execute("select v from kv where k='set'").fetchone()
+                            settings = json.loads(original[0]) if original else {}
+                            settings.update({"prov": {"anthropic": {"base": target}},
+                                             "ntfy": target + "/notice", "discord": target + "/channel"})
+                            db.execute("insert or replace into kv(k,v) values('set',?)", (json.dumps(settings),))
+                        key = "test-" + secrets.token_hex(16)
+                        saved = post("/api/prov", session, id="anthropic", key=key)
+                        assert saved[0] == 200 and key.encode() not in saved[2]
+                        assert get("/api/models?p=anthropic")["ms"] == []
+                        assert not observed, "catalogue used a restored endpoint"
+                        cfg = get("/api/cfg")
+                        assert cfg["private_installation"] is True
+                        assert cfg["api"]["inbound_reports"] is False
+                        assert post("/api/hooktok", session, op="new")[0] == 403
+                        assert get("/api/cfg")["hook"]["on"] is False
+                        assert target not in json.dumps(cfg)
+                        for field in ("ntfy", "discord", "cckc", "ollama"):
+                            assert post("/api/set", session, **{field: target})[0] == 409
+                        assert post("/api/set", session, test=True)[0] == 409
+                        assert post("/api/set", session, md={"guard": "codex:other"})[0] == 409
+                        assert post("/api/set", session, md={"guard": "codex:unit-approved"})[0] == 200
+                        assert post("/api/prov", session, id="anthropic", key="")[0] == 200
+                        assert not observed, "private settings dispatched an external notification"
+                        conn = http.client.HTTPConnection("127.0.0.1", sink.server_port, timeout=5)
+                        try:
+                            conn.request("GET", "/positive")
+                            assert conn.getresponse().status == 200
+                        finally:
+                            conn.close()
+                        assert observed == [("/positive", False)]
+                    finally:
+                        sink.shutdown()
+                        thread.join()
+                        if original is not ...:
+                            with closing(db_connection(root)) as db, db:
+                                if original:
+                                    db.execute("update kv set v=? where k='set'", original)
+                                else:
+                                    db.execute("delete from kv where k='set'")
+
+            # An absent approval is observable even when the quota helper never starts.
+            if not approved:
+                wait_for(root, process, lambda: get("/api/state")["codex_usage"]["status"] == "disabled"
+                         or count("quota-invocations") > 0, "private provider authorization")
+                assert not count("quota-invocations"), "quota CLI started without provider authorization"
+            assert get("/api/models?p=codex")["ms"] == (["unit-approved"] if approved else [])
+            before = count("quota-invocations")
+            assert json.loads(post("/api/test", session, md="codex:unit-approved")[2])["ok"] is False
+            if approved:
+                verify_sink()
+                for invalid in ({**policy, "instance": secrets.token_hex(16)},
+                                {**policy, "expires_at": int(time.time()) - 1}):
+                    write_approval(invalid)
+                    assert get("/api/models?p=codex")["ms"] == []
+                write_approval(policy)
+                approvals.chmod(0o644)
+                assert get("/api/models?p=codex")["ms"] == []
+                approvals.chmod(0o600)
+                assert get("/api/models?p=codex")["ms"] == ["unit-approved"]
+                approvals.unlink()
+                assert get("/api/models?p=codex")["ms"] == []
+            probes = ("gh-identity", "docker-diagnostic", "git-diagnostic", "bash-diagnostic")
+            initial_probes = [count(name) for name in probes]
+            checked = get("/api/check")
+            assert checked["codex"]["ok"] is False
+            assert all(checked[tool]["ok"] is True for tool in ("git", "gh", "docker", "bash"))
+            assert [count(name) for name in probes] == [n + 1 for n in initial_probes]
+            invalid = root / "home" / "wrong-id"
+            invalid.touch()
+            try:
+                assert get("/api/check")["gh"]["ok"] is False
+            finally:
+                invalid.unlink()
+            assert get("/api/check")["gh"]["ok"] is True
+            assert count("quota-invocations") == before
+            if approved:
+                write_approval(policy)
+            status, headers, body = post("/api/google", session, op="link")
+            assert status == 200 and google.encode("ascii") not in body
+            challenge = urlsplit(json.loads(body)["url"])
+            assert (challenge.scheme, challenge.netloc) == ("https", "accounts.google.com")
+            values = parse_qs(challenge.query)
+            assert values["code_challenge_method"] == ["S256"]
+            assert values["redirect_uri"] == [origin + "/auth/google/cb"]
+            assert len(values["state"]) == 1 and len(values["state"][0]) == 32
+            assert "client_secret" not in values and "code_verifier" not in values
+            temporary = headers["Set-Cookie"]
+            assert temporary.startswith(f"ao-oidc-{port}=")
+            assert "; HttpOnly; SameSite=Lax; Path=/auth/google/cb; Max-Age=600" in temporary
+            assert post("/api/danger", session, op="logout")[0] == 200
+            assert post("/api/google", session, op="link")[0] == 401
+            with closing(db_connection(root)) as db:
+                assert not db.execute("select 1 from ses").fetchall()
+                assert not db.execute("select 1 from lnk").fetchall()
+                assert not db.execute("select 1 from kv where k='google'").fetchall()
+            log = (root / "process.log").read_bytes()
+            for value in (link, session, temporary.split(";", 1)[0], values["state"][0]):
+                assert value.encode("ascii") not in log
+
+        def count(name):
+            path = root / "home" / name
+            return len(path.read_text(encoding="ascii").splitlines()) if path.exists() else 0
+
+        def assert_isolated():
+            exposed = [name for name in ("gh-leak", "quota-leak", "diagnostic-leak") if count(name)]
+            assert not exposed, f"service settings inherited by {exposed}"
+
+        def verify(approved=True):
+            before = count("quota-invocations")
+            with running(binary, root, private, port) as process:
+                wait_for(root, process, ready, "private daemon readiness")
+                if approved:
+                    wait_for(root, process, lambda: count("quota-checked") > before, "isolated Codex quota request")
+                assert count("quota-invocations") == count("quota-checked")
+                assert count("gh-invocations") > 0
+                assert_isolated()
+                assert bound() == [(instance,)]
+                assert request("/v1/report", "POST") == 403
+                assert request("/v1/hook", "POST") == 403
+                dashboard(process, approved)
+                assert_isolated()
+                with closing(db_connection(root)) as db:
+                    assert db.execute("select on_ from rp where full='fixture/r'").fetchall() == [(0,)]
+                    assert not db.execute("select 1 from jobs").fetchall()
+
+        verify(approved=False)
+        write_approval(policy)
+        verify()
+        reject(base)
+        reject({**private, "APOLLO_OFFICE_PRIVATE_INSTALLATION": secrets.token_hex(16)})
+        assert bound() == [(instance,)]
+        verify()
+        log = (root / "process.log").read_bytes()
+        assert all(value.encode("ascii") not in log for value in (fixture, access, google, private["GH_TOKEN"]))
+        print("Private profile: credential permissions, pinned identity, intake and SIGKILL recovery passed", flush=True)
+
+
 def report_admission_scenario(source_binary):
     """F04: exercise authenticated report admission via HTTP, not SQL alone."""
     from concurrent.futures import ThreadPoolExecutor
@@ -826,6 +1267,7 @@ def report_admission_scenario(source_binary):
                        (json.dumps({"h": hashlib.sha256(token.encode()).hexdigest(), "t0": 1}),))
             db.execute("update hs set on_=0")
             db.execute("insert into rp(full,on_,hunt,auto_merge) values('fixture/r',1,0,0)")
+            db.execute("insert into repository_bindings(full,owner_id,repository_id,approved) values('fixture/r',1,2,1)")
             db.execute("create trigger report_fault before insert on jobs begin select raise(ignore); end")
         with socket.socket() as sock:
             sock.bind(("127.0.0.1", 0))
@@ -857,6 +1299,13 @@ def report_admission_scenario(source_binary):
             with closing(db_connection(root)) as db:
                 return db.execute("select id,num,st,d from jobs order by id").fetchall()
 
+        with running(binary, root, env, port) as process:
+            wait_for(root, process, ready, "outbound-only API startup")
+            assert submit(1)[0] == 403
+            assert request("/v1/hook", {})[0] == 403
+            assert not rows()
+
+        env["APOLLO_OFFICE_INBOUND_REPORTS"] = "1"
         with running(binary, root, env, port) as process:
             wait_for(root, process, ready, "report API startup")
             assert submit(1)[0] == 409
@@ -906,6 +1355,7 @@ if __name__ == "__main__":
     profile_scenario(binary)
     quota_policy_scenario(binary)
     report_admission_scenario(binary)
+    private_profile_scenario(binary)
 
     # Measure real HTTP paths in the same isolated acceptance infrastructure.
     # No timing threshold: correctness/coverage is mandatory, speed is reported.

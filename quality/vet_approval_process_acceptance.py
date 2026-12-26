@@ -55,25 +55,26 @@ def fake_gh():
         print("fixture: GitHub data calls are forbidden until quarantine succeeds", file=sys.stderr)
         return 1
     if args[:2] == ["api", "user"]:
-        print(json.dumps({"login": "tester", "id": 1, "name": "Fixture"}))
+        print(json.dumps({"login": "o", "id": 1, "name": "Fixture"}))
         return 0
-    if args[:2] == ["issue", "view"] and args[2] in {"1", "3", "5", "6"} and args[3:5] == ["-R", "o/r"]:
-        number = int(args[2])
-        print(json.dumps({
-            "number": number,
-            "title": "Fixture issue",
-            "body": "A reproducible fixture defect.",
-            "author": {"login": "reporter"},
-            "state": "OPEN",
-            "comments": [{
-                "body": "The failure is reproducible.",
-                "author": {"login": "reporter"},
-                "authorAssociation": "NONE",
-            }],
-            "assignees": [],
-            "labels": [],
-        }))
+    owner = {"login": "o", "id": 1}
+    if args == ["api", "repos/o/r"]:
+        print(json.dumps({"id": 2, "owner": owner, "full_name": "o/r", "disabled": False,
+                          "default_branch": "main", "private": True, "fork": False, "archived": False}))
         return 0
+    for number in (1, 3, 5, 6):
+        target = f"repos/o/r/issues/{number}"
+        if args == ["api", target]:
+            print(json.dumps({"number": number, "title": "Fixture issue",
+                              "body": "A reproducible fixture defect.", "user": owner,
+                              "html_url": f"https://github.com/o/r/issues/{number}",
+                              "repository_url": "https://api.github.com/repos/o/r",
+                              "state": "open", "comments": 1, "assignees": [], "labels": []}))
+            return 0
+        if args[:2] == ["api", "--paginate"] and args[-1] == f"{target}/comments?per_page=100":
+            print(json.dumps([{"id": 101, "user": owner, "body": "The failure is reproducible.",
+                               "issue_url": f"https://api.github.com/{target}", "author_association": "NONE"}]))
+            return 0
     if args[:2] == ["api", "--paginate"]:
         endpoint = args[-1]
         if endpoint in (
@@ -479,6 +480,7 @@ def scenario(source_binary):
                 "on conflict(id) do update set ln=4,on_=1"
             )
             db.execute("insert into rp(full,on_,hunt,iss) values('o/r',1,0,1)")
+            db.execute("insert into repository_bindings(full,owner_id,repository_id,approved) values('o/r',1,2,1)")
             job_id = db.execute(
                 "insert into jobs(repo,num,kind,title,url,st,why,d,prio,t0,t1) "
                 "values('o/r',1,'fix','Fixture issue','https://github.com/o/r/issues/1','vet','',?,0,?,?) "

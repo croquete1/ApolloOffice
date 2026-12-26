@@ -1,151 +1,158 @@
 use crate::app::App;
-use aes_gcm::aead::{Aead, KeyInit};
+use aes_gcm::aead::{Aead, KeyInit, Payload};
 use aes_gcm::{Aes256Gcm, Nonce};
 use base64::Engine;
-use rand::RngCore;
 use serde_json::json;
-use std::path::Path;
+use storage::Key;
+
+mod storage;
+pub(crate) use storage::prepare;
 
 const B: base64::engine::GeneralPurpose = base64::engine::general_purpose::STANDARD;
-const LOST: &str = "Stored API keys can not be decrypted. Start once with APOLLO_OFFICE_VAULT_RESET=1 to begin with a new vault, then enter the keys again.";
+const LOST: &str = "The stored credential could not be authenticated. Restore the vault or re-enter this provider's key.";
+const UNAVAILABLE: &str = "credential vault is unavailable";
+const LIMIT: usize = 8192;
 
-fn inst(dd: &Path) -> String {
-    use sha2::{Digest, Sha256};
-    hex::encode(&Sha256::digest(dd.display().to_string().as_bytes())[..8])
+pub(crate) fn accepts(provider: &str, text: &str) -> bool {
+    crate::prov::pv(provider).is_some_and(|p| p.key || provider == "cc")
+        && text.len() <= LIMIT
+        && text.bytes().all(|b| b.is_ascii_graphic())
 }
 
-fn fresh() -> [u8; 32] {
-    let mut k = [0u8; 32];
-    rand::thread_rng().fill_bytes(&mut k);
-    k
+fn binding(a: &App, n: &str) -> String {
+    let id = a
+        .coordinator
+        .as_ref()
+        .map(|c| c.instance())
+        .unwrap_or("local");
+    domain(id, n)
 }
 
-pub fn key(dd: &Path, has: bool) -> Result<[u8; 32], String> {
-    let f = dd.join("vault.key");
-    let nofile = std::env::var("APOLLO_OFFICE_VAULT")
-        .map(|v| v == "file")
-        .unwrap_or(false);
-    let reset = std::env::var("APOLLO_OFFICE_VAULT_RESET")
-        .map(|v| v == "1")
-        .unwrap_or(false);
-    if let Ok(s) = std::fs::read_to_string(&f) {
-        return B
-            .decode(s.trim())
+fn domain(id: &str, n: &str) -> String {
+    format!("ApolloOffice/v2/{id}/{n}")
+}
+
+// A restored or replaced master key must authenticate existing records
+// before any new credential can be committed with it.
+fn consistent(db: &crate::db::Db, id: &str, key: &[u8; 32]) -> Result<(), String> {
+    let c = db.0.lock().unwrap();
+    let mut statement = c
+        .prepare("select k,v from kv where k like 'sec:%'")
+        .map_err(|_| UNAVAILABLE)?;
+    let mut rows = statement.query([]).map_err(|_| UNAVAILABLE)?;
+    while let Some(row) = rows.next().map_err(|_| UNAVAILABLE)? {
+        let name = row
+            .get_ref(0)
             .ok()
-            .filter(|b| b.len() == 32)
-            .map(|b| b.try_into().unwrap())
-            .ok_or_else(|| format!("{} is broken. {LOST}", f.display()));
-    }
-    #[cfg(any(windows, target_os = "macos"))]
-    if !nofile {
-        let e =
-            keyring::Entry::new("ApolloOffice", &inst(dd)).map_err(|e| format!("keychain: {e}"))?;
-        match e.get_password() {
-            Ok(s) => {
-                if let Some(b) = B.decode(s.trim()).ok().filter(|b| b.len() == 32) {
-                    return Ok(b.try_into().unwrap());
-                }
-                if !reset {
-                    return Err(format!("the vault key in the keychain is broken. {LOST}"));
-                }
+            .and_then(|v| v.as_str().ok())
+            .and_then(|s| s.strip_prefix("sec:"))
+            .filter(|s| accepts(s, ""))
+            .ok_or(LOST)?;
+        let raw = row
+            .get_ref(1)
+            .ok()
+            .and_then(|v| v.as_str().ok())
+            .filter(|s| s.len() <= 2 * LIMIT)
+            .ok_or(LOST)?;
+        let stored = serde_json::from_str::<String>(raw).map_err(|_| LOST)?;
+        // Earlier unbound values are never decrypted or sent to a provider.
+        if let Some(record) = stored.strip_prefix("v2:") {
+            let bytes = B.decode(record).map_err(|_| LOST)?;
+            let secret = zeroize::Zeroizing::new(dec(key, &domain(id, name), &bytes).ok_or(LOST)?);
+            if secret.is_empty() || !accepts(name, &secret) {
+                return Err(LOST.into());
             }
-            Err(keyring::Error::NoEntry) => {
-                if has && !reset {
-                    return Err(format!("the vault key is missing from the keychain. {LOST}"));
-                }
-            }
-            Err(x) => return Err(format!("the keychain could not be read ({x}). Unlock it or allow ApolloOffice access, then try again.")),
-        }
-        let k = fresh();
-        if e.set_password(&B.encode(k)).is_ok()
-            && e.get_password()
-                .ok()
-                .and_then(|s| B.decode(s.trim()).ok())
-                .as_deref()
-                == Some(&k[..])
-        {
-            return Ok(k);
         }
     }
-    let _ = (nofile, inst(dd));
-    if has && !reset {
-        return Err(format!("{} is missing. {LOST}", f.display()));
-    }
-    let k = fresh();
-    std::fs::write(&f, B.encode(k)).map_err(|e| e.to_string())?;
-    tight(&f);
-    Ok(k)
+    Ok(())
 }
 
-pub fn tight(f: &Path) {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(f, std::fs::Permissions::from_mode(0o600));
-    }
-    #[cfg(windows)]
-    {
-        let u = std::env::var("USERNAME").unwrap_or_default();
-        if !u.is_empty() {
-            let _ = std::process::Command::new("icacls")
-                .arg(f)
-                .args(["/inheritance:r", "/grant:r"])
-                .arg(format!("{u}:F"))
-                .output();
-        }
-    }
+#[cfg(windows)]
+pub(crate) fn valid_secret(db: &crate::db::Db, id: &str, secret: &str) -> bool {
+    storage::decode(secret).is_ok_and(|key| consistent(db, id, &key).is_ok())
 }
 
-pub fn enc(k: &[u8; 32], p: &str) -> Vec<u8> {
-    let c = Aes256Gcm::new_from_slice(k).unwrap();
-    let n: [u8; 12] = rand::random();
-    let mut o = n.to_vec();
-    o.extend(c.encrypt(Nonce::from_slice(&n), p.as_bytes()).unwrap());
-    o
+fn enc(k: &[u8; 32], aad: &str, p: &str) -> Result<Vec<u8>, String> {
+    let c = Aes256Gcm::new(k.into());
+    let nonce: [u8; 12] = rand::random();
+    let mut out = nonce.to_vec();
+    out.extend(
+        c.encrypt(
+            Nonce::from_slice(&nonce),
+            Payload {
+                msg: p.as_bytes(),
+                aad: aad.as_bytes(),
+            },
+        )
+        .map_err(|_| UNAVAILABLE)?,
+    );
+    Ok(out)
 }
 
-pub fn dec(k: &[u8; 32], b: &[u8]) -> Option<String> {
-    if b.len() < 13 {
+fn dec(k: &[u8; 32], aad: &str, b: &[u8]) -> Option<String> {
+    if !(29..=LIMIT + 28).contains(&b.len()) {
         return None;
     }
-    let c = Aes256Gcm::new_from_slice(k).ok()?;
-    let p = c.decrypt(Nonce::from_slice(&b[..12]), &b[12..]).ok()?;
+    let c = Aes256Gcm::new(k.into());
+    let p = c
+        .decrypt(
+            Nonce::from_slice(&b[..12]),
+            Payload {
+                msg: &b[12..],
+                aad: aad.as_bytes(),
+            },
+        )
+        .ok()?;
     String::from_utf8(p).ok()
 }
 
-fn vk(a: &App) -> Result<[u8; 32], String> {
-    let mut g = a.vk.lock().unwrap();
-    if let Some(k) = *g {
-        return Ok(k);
+fn vk(a: &App, create: bool) -> Result<Key, String> {
+    let mut cached = a.vk.lock().unwrap();
+    let instance = a.coordinator.as_ref().map(|c| c.instance());
+    if let Some(key) = cached.as_ref() {
+        if instance.is_some() && storage::key(&a.dd, instance, false)? != *key {
+            return Err(LOST.into());
+        }
+        return Ok(key.clone());
     }
     let has =
         a.db.try_n("select count(*) from kv where k like 'sec:%'", crate::pa![])
             .map(|count| count > 0)
             .map_err(|error| {
                 eprintln!("vault credential inventory failed: {error}");
-                "credential vault is unavailable".to_string()
+                UNAVAILABLE.to_string()
             })?;
-    let k = key(&a.dd, has)?;
-    *g = Some(k);
-    Ok(k)
+    let key = storage::key(&a.dd, instance, create && !has)?;
+    *cached = Some(key.clone());
+    Ok(key)
 }
 
 pub fn get(a: &App, n: &str) -> Result<String, String> {
+    if !accepts(n, "") {
+        return Err(UNAVAILABLE.into());
+    }
     let v = a.db.try_kg(&format!("sec:{n}")).map_err(|error| {
         eprintln!("vault credential read failed: {error}");
-        "credential vault is unavailable".to_string()
+        UNAVAILABLE.to_string()
     })?;
-    let Some(v) = v else {
-        return Ok(String::new());
-    };
-    let Some(s) = v.as_str() else {
-        return Err(LOST.to_string());
-    };
-    let b = B.decode(s).map_err(|_| LOST.to_string())?;
-    dec(&vk(a)?, &b).ok_or_else(|| LOST.to_string())
+    let Some(v) = v else { return Ok(String::new()) };
+    // Legacy values authenticate no provider. Re-entry is required rather
+    // than silently trusting the row name to choose a network destination.
+    let text = v
+        .as_str()
+        .and_then(|s| s.strip_prefix("v2:"))
+        .filter(|s| s.len() <= (LIMIT + 28).div_ceil(3) * 4)
+        .ok_or(LOST)?;
+    let bytes = B.decode(text).map_err(|_| LOST)?;
+    dec(&*vk(a, false)?, &binding(a, n), &bytes)
+        .filter(|s| !s.is_empty() && accepts(n, s))
+        .ok_or_else(|| LOST.into())
 }
 
 pub fn put(a: &App, n: &str, v: &str) -> Result<(), String> {
+    if !accepts(n, v) {
+        return Err("invalid provider credential".into());
+    }
     let key = format!("sec:{n}");
     if v.is_empty() {
         return a.db.try_kd(&key).map_err(|error| {
@@ -153,8 +160,17 @@ pub fn put(a: &App, n: &str, v: &str) -> Result<(), String> {
             "provider credential could not be removed".to_string()
         });
     }
-    let k = vk(a)?;
-    a.db.try_ks(&key, &json!(B.encode(enc(&k, v))))
+    let master = vk(a, true)?;
+    consistent(
+        &a.db,
+        a.coordinator
+            .as_ref()
+            .map(|c| c.instance())
+            .unwrap_or("local"),
+        &master,
+    )?;
+    let bytes = enc(&master, &binding(a, n), v)?;
+    a.db.try_ks(&key, &json!(format!("v2:{}", B.encode(bytes))))
         .map_err(|error| {
             eprintln!("vault credential save failed: {error}");
             "provider credential could not be saved".to_string()
@@ -162,7 +178,11 @@ pub fn put(a: &App, n: &str, v: &str) -> Result<(), String> {
 }
 
 pub fn has(a: &App, n: &str) -> bool {
-    a.db.kg(&format!("sec:{n}")).is_string()
+    accepts(n, "")
+        && a.db
+            .kg(&format!("sec:{n}"))
+            .as_str()
+            .is_some_and(|s| s.starts_with("v2:"))
 }
 
 #[cfg(test)]
@@ -172,7 +192,7 @@ mod t {
 
     fn app() -> App {
         let app = App::new(Db::mem(), std::env::temp_dir(), 1, "x".into());
-        *app.vk.lock().unwrap() = Some([7; 32]);
+        *app.vk.lock().unwrap() = Some(super::Key::new([7; 32]));
         app
     }
 
@@ -193,11 +213,72 @@ mod t {
     }
 
     #[test]
+    fn provider_swap_is_rejected_and_invalid_keys_are_never_stored() {
+        let app = app();
+        super::put(&app, "anthropic", "one-provider").unwrap();
+        app.db
+            .try_ks("sec:groq", &app.db.kg("sec:anthropic"))
+            .unwrap();
+        assert!(super::get(&app, "groq").is_err());
+        assert_eq!(super::get(&app, "anthropic").unwrap(), "one-provider");
+        for (provider, key) in [("unknown", "value"), ("groq", "x\ny"), ("groq", "x\0y")] {
+            assert!(super::put(&app, provider, key).is_err());
+        }
+    }
+
+    #[test]
+    fn legacy_entry_must_be_reentered_and_invalid_updates_preserve_the_replacement() {
+        use aes_gcm::aead::{Aead, KeyInit};
+        use aes_gcm::{Aes256Gcm, Nonce};
+        use base64::Engine;
+        let a = app();
+        let mut raw = vec![0; 12];
+        let cipher = Aes256Gcm::new_from_slice(&[7; 32]).unwrap();
+        raw.extend(
+            cipher
+                .encrypt(Nonce::from_slice(&[0; 12]), b"legacy".as_ref())
+                .unwrap(),
+        );
+        let legacy = serde_json::json!(super::B.encode(raw));
+        a.db.try_ks("sec:anthropic", &legacy).unwrap();
+        assert!(super::get(&a, "anthropic").is_err());
+        assert_eq!(a.db.kg("sec:anthropic"), legacy);
+        assert!(!super::has(&a, "anthropic"));
+        super::put(&a, "anthropic", "reentered").unwrap();
+        assert!(super::has(&a, "anthropic"));
+        for value in ["bad\rvalue", " x", "   ", &"x".repeat(super::LIMIT + 1)] {
+            assert!(super::put(&a, "anthropic", value).is_err());
+            assert_eq!(super::get(&a, "anthropic").unwrap(), "reentered");
+        }
+        let envelope = a.db.kg("sec:anthropic");
+        let bytes = super::B
+            .decode(envelope.as_str().unwrap().strip_prefix("v2:").unwrap())
+            .unwrap();
+        assert!(super::dec(&[7; 32], "ApolloOffice/v2/another/anthropic", &bytes).is_none());
+    }
+
+    #[test]
+    fn replacing_the_master_cannot_split_records_between_keys() {
+        let a = app();
+        super::put(&a, "anthropic", "one").unwrap();
+        let exact = a.db.kg("sec:anthropic");
+        *a.vk.lock().unwrap() = Some(super::Key::new([8; 32]));
+        assert!(super::put(&a, "anthropic", "replacement").is_err());
+        assert!(super::put(&a, "groq", "other").is_err());
+        assert_eq!(exact, a.db.kg("sec:anthropic"));
+        assert!(!super::has(&a, "groq"));
+        *a.vk.lock().unwrap() = Some(super::Key::new([7; 32]));
+        super::put(&a, "groq", "other").unwrap();
+        assert_eq!(super::get(&a, "groq").unwrap(), "other");
+        assert_eq!(super::get(&a, "anthropic").unwrap(), "one");
+    }
+
+    #[test]
     fn rt() {
         let k = [7u8; 32];
-        let e = super::enc(&k, "sk-secret");
-        assert_eq!(super::dec(&k, &e).unwrap(), "sk-secret");
-        assert!(super::dec(&[8u8; 32], &e).is_none());
+        let e = super::enc(&k, "test-provider", "sk-secret").unwrap();
+        assert_eq!(super::dec(&k, "test-provider", &e).unwrap(), "sk-secret");
+        assert!(super::dec(&[8u8; 32], "test-provider", &e).is_none());
     }
 
     #[test]
@@ -281,7 +362,7 @@ mod t {
             .unwrap();
 
         assert_eq!(
-            super::vk(&app).unwrap_err(),
+            super::vk(&app, true).unwrap_err(),
             "credential vault is unavailable"
         );
         assert!(app.vk.lock().unwrap().is_none());

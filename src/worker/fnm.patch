@@ -1,0 +1,53 @@
+--- a/fnm-d2555b46362ad8888213b76822631561371ce199/Cargo.toml
++++ b/fnm-d2555b46362ad8888213b76822631561371ce199/Cargo.toml
+@@ -15 +15 @@
+-chrono = { version = "0.4.38", features = ["serde", "now"], default-features = false }
++getrandom = { version = "=0.4.4", features = ["std"] }
+@@ -21 +21 @@
+-zip = "2.1.0"
++zip = "=9.10.1"
+@@ -33 +33 @@
+-indicatif = { version = "0.17.8", features = ["improved_unicode"] }
++indicatif = { version = "=0.18.6", features = ["improved_unicode"] }
+--- a/fnm-d2555b46362ad8888213b76822631561371ce199/src/archive/zip.rs
++++ b/fnm-d2555b46362ad8888213b76822631561371ce199/src/archive/zip.rs
+@@ -35 +35,5 @@
+-            let outpath = path.join(file.mangled_name());
++            let member = file.enclosed_name().filter(|entry| {
++                !file.is_symlink() && !entry.as_os_str().is_empty()
++                    && entry.components().all(|c| matches!(c, std::path::Component::Normal(_)))
++            }).ok_or_else(|| io::Error::other("invalid archive entry"))?;
++            let outpath = path.join(member);
+@@ -44 +48 @@
+-            if file.name().ends_with('/') {
++            if file.is_dir() {
+@@ -63 +67 @@
+-                let mut outfile = fs::File::create(&outpath)?;
++                let mut outfile = fs::File::create_new(&outpath)?;
+--- a/fnm-d2555b46362ad8888213b76822631561371ce199/src/commands/env.rs
++++ b/fnm-d2555b46362ad8888213b76822631561371ce199/src/commands/env.rs
+@@ -31,8 +30,0 @@
+-fn generate_symlink_path() -> String {
+-    format!(
+-        "{}_{}",
+-        std::process::id(),
+-        chrono::Utc::now().timestamp_millis(),
+-    )
+-}
+-
+@@ -41,5 +33,6 @@
+-    let mut temp_dir = base_dir.join(generate_symlink_path());
+-
+-    while temp_dir.exists() {
+-        temp_dir = base_dir.join(generate_symlink_path());
+-    }
++    let mut nonce = [0_u8; 16];
++    getrandom::fill(&mut nonce).map_err(|error| Error::CantCreateSymlink {
++        source: std::io::Error::other(error),
++        temp_dir: base_dir.to_path_buf(),
++    })?;
++    let temp_dir = base_dir.join(format!("{}_{}", std::process::id(), u128::from_le_bytes(nonce)));
+--- a/fnm-d2555b46362ad8888213b76822631561371ce199/src/remote_node_index.rs
++++ b/fnm-d2555b46362ad8888213b76822631561371ce199/src/remote_node_index.rs
+@@ -65 +64,0 @@
+-    // pub date: chrono::NaiveDate,

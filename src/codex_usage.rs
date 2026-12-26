@@ -300,10 +300,14 @@ async fn answer(
 }
 
 /// Consulta a quota através de um subprocesso Codex de curta duração.
-async fn request(bin: &str) -> Result<Value, String> {
+async fn request(bin: &str, private: bool) -> Result<Value, String> {
     // Execução sem shell, exclusivamente leitura da quota. Não abrir sessões,
     // não iniciar turns e nunca aceder ao ficheiro auth.json.
-    let mut child = Command::new(bin)
+    let mut program = crate::sh::isolated_command(bin);
+    if private {
+        crate::sh::private_helper_env(&mut program);
+    }
+    let mut child = Command::from(program)
         .arg("app-server")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -344,18 +348,26 @@ async fn request(bin: &str) -> Result<Value, String> {
 }
 
 /// Executa a consulta oficial com timeout e validação da resposta.
-async fn fetch() -> Result<Value, String> {
-    let bin = crate::sh::tool("codex");
-    let response = tokio::time::timeout(RPC_TIMEOUT, request(&bin))
+async fn fetch(a: &Ax) -> Result<Value, String> {
+    let Ok(bin) = crate::routing::policy::cli(a, "codex") else {
+        return Ok(
+            json!({"status":"disabled","message":"Private Codex CLI unavailable or not authorized"}),
+        );
+    };
+    let response = tokio::time::timeout(RPC_TIMEOUT, request(&bin, a.coordinator.is_some()))
         .await
         .map_err(|_| "Consulta Codex excedeu 15 segundos")??;
+    if a.coordinator.is_some() && !crate::routing::policy::enabled(a, "codex") {
+        return Ok(json!({"status":"disabled","message":"Codex authorization changed"}));
+    }
     parse_limits(&response, now()).map_err(str::to_string)
 }
 
 /// Atualiza a quota em segundo plano, sem bloquear o servidor HTTP.
 pub async fn watch(a: Ax) {
     loop {
-        let next = match fetch().await {
+        let next = match fetch(&a).await {
+            Ok(value) if value["status"] == "disabled" => value,
             Ok(mut value) => {
                 crate::codex_forecast::update(&a.db, &mut value);
                 value
@@ -546,10 +558,13 @@ printf '%s\n' '{"id":2,"result":{"rateLimits":{"limitId":"codex","primary":{"use
 "#;
         std::fs::write(&path, script).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let result = tokio::time::timeout(Duration::from_secs(4), request(path.to_str().unwrap()))
-            .await
-            .unwrap()
-            .unwrap();
+        let result = tokio::time::timeout(
+            Duration::from_secs(4),
+            request(path.to_str().unwrap(), false),
+        )
+        .await
+        .unwrap()
+        .unwrap();
         let _ = std::fs::remove_file(&path);
         let parsed = parse_limits(&result, 123).unwrap();
         assert_eq!(parsed["five_hour"]["remaining"], 88.0);
@@ -594,9 +609,12 @@ printf '%s\n' '{"id":2,"result":{"rateLimits":{"primary":{"usedPercent":1,"windo
 "#;
         std::fs::write(&path, script).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let result = tokio::time::timeout(Duration::from_secs(4), request(path.to_str().unwrap()))
-            .await
-            .unwrap();
+        let result = tokio::time::timeout(
+            Duration::from_secs(4),
+            request(path.to_str().unwrap(), false),
+        )
+        .await
+        .unwrap();
         let _ = std::fs::remove_file(&path);
         assert_eq!(
             result.unwrap_err(),

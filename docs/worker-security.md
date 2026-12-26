@@ -1,0 +1,139 @@
+# Validação da imagem do worker
+
+O serviço Windows e o serviço Linux usam o mesmo [worker Linux](../src/worker.Dockerfile). Os testes descritos abaixo correram no Docker Desktop com Linux amd64. Cada instalação precisa de validar a sua imagem concreta, o motor, o kernel ativo, os volumes, os comandos dos projetos autorizados e a recuperação. Não há aprovação para produção.
+
+## Disponibilidade do inventário
+
+O [CI de da9e574](https://github.com/croquete1/ApolloOffice/actions/runs/51955190801) passou em Windows e Ubuntu. O [artefacto verificado](https://github.com/croquete1/ApolloOffice/actions/runs/51955190801/artifacts/17919172004) contém 62 ficheiros e tem SHA-256 `bfd0205d74b8b65d43a2cb428a7199dffc4fbd2f983d319458952c42a720631b`. Imagem `sha256:fa29e8095867ed248a1fa10fad5c70de55a05a090c4a1f3eef94d3007dc4242c`, configuração `sha256:860639653128b89cc839f2f8469326532ec58a696a7a31388485011dd1c31a04`, arquivo Docker `sha256:8787ea008a93541fc9e05354f8e17f54525d15b57516a51321981a2afc87032a`. A base do Trivy de 26/12/2026 às 13h10m01 UTC foi descarregada às 15h09m44 UTC. A repetição da análise dos relatórios confirmou zero alertas do Trivy, os grafos Rust de fnm e pnpm e os mesmos nove avisos altos independentes. A única diferença de versão face à captura local das 13h27 é `libdav1d` (1.5.5-r0 local, 1.6.0-r0 no CI). Os hashes da imagem e dos metadados APK diferem. SHA-256 do relatório integral `60c576e9002de750bfb8e21367291e31a003de7232706da1b1178624d16ddbae`, XDo `3505f728a781f377fbc59d14f6c9821a90b841e980460280d65bd5f37332b38a`, auditoria Rust `32288a7dc60f09a155b211238d42ac9b3d9b2709182f63d707dcc1b847cc3273`, comparação independente `2409d7f3a5b022cc275d4b102c6d8d27213a93fa18884909ad6cc281ffbb8467` e arquivo OSV `29db46461c4363f8e14c0662509559d31fd6f6e3d9644fce0ff1b5395dc93c10`.
+
+O [CI de 7e32f0d](https://github.com/croquete1/ApolloOffice/actions/runs/51941684651) passou em Windows. Em Ubuntu, o Trivy registou zero críticas e altas. A consulta do nono CVE devolveu HTTP 503 e impediu a conclusão. Os 12 ficheiros do [artefacto parcial](https://github.com/croquete1/ApolloOffice/actions/runs/51941684651/artifacts/17909428988) foram verificados, incluindo os oito CVE disponíveis. A leitura local integral do inventário desse artefacto com os dados obtidos novamente às 11h54 UTC coincidiu com a leitura local anterior em 55 CVE, nove altos e zero críticos. O CI desse SHA continua reprovado.
+
+O SHA-256 do arquivo parcial é `3590417a169e46184a4323540a877f5cf62083c6969b0443f4e767346f42e577`. A leitura independente foi repetida localmente com o inventário de `sha256:2d1b9da81a618bea75099f2185a3e476d3939dacaf8a3591af17ba16c7932b58` e um novo download de Wolfi. O arquivo OSV de 07h49 UTC tem SHA-256 `22e4ed3f45404cfe289106986b8e62225120eed9b1844d2f3b4c1f73d727ba09`. Conferidos os hashes dos registos, os 86 avisos abertos e a lista dos que exigem revisão.
+
+As leituras HTTPS de OSV e CVE admitem até duas repetições para 429, 502, 503 e 504 no mesmo destino, antes de consumir o corpo. As esperas mínimas são de um e dois segundos. Uma indicação [Retry-After](https://www.rfc-editor.org/rfc/rfc9110.html#section-10.2.3) acima de 30 segundos, ambígua ou inválida encerra a tentativa. Sem redirecionamentos ou proxy herdado. Falhas de certificado, identidade, integridade ou formato impedem o relatório. Os registos são validados antes de serem guardados e confirmados por leitura posterior.
+
+## Dependências incorporadas
+
+O Trivy e a auditoria do `Cargo.lock` do serviço têm coberturas diferentes. A receita `2026.12.26.2` inclui controlos adicionais sobre os executáveis efetivamente instalados. Os arquivos de código e os ficheiros aplicados às ferramentas modificadas têm hashes fixados na receita. As compilações das ferramentas modificadas e as regressões sobre os binários instalados correm sem rede.
+
+### Node e bibliotecas nativas
+
+O Node 24.24.0 oficial incorporava SQLite 3.54.1 com FTS5 e ICU 78.3. A atualização dos pacotes de sistema deixava as duas cópias intactas. A receita recompila o [Node](https://nodejs.org/dist/v24.24.0/) com o mesmo código SQLite 3.55.0 corrigido que alimenta a biblioteca do worker e com a [correção de ICU](https://github.com/unicode-org/icu/commit/589ae9b8ee24409c0658d46c892830c5c2c89c52) aplicada na origem. Mantém ICU completo e confronta os hashes das fontes com a receita.
+
+No binário local linux/amd64, o teste confirmou PIE, RELRO, ligação imediata, a versão e o identificador completo de `sqlite_source_id()`, as 12 opções SQLite exigidas, uma pesquisa FTS5, formatação em português e segmentação de grafemas. O passo de compilação demorou 6 230 segundos com quatro tarefas. O compilador registou avisos de API obsoleta no V8. A preparação antecipada do alvo `nodebuild` permite aproveitar o resultado no mesmo motor durante a construção da imagem. Reservar tempo e espaço para uma compilação de raiz antes da manutenção.
+
+### fnm e pnpm
+
+- A auditoria do ficheiro de dependências original do [fnm 1.39.0](https://github.com/Schniz/fnm/releases/tag/v1.39.0) encontrou 43 vulnerabilidades e 20 avisos. A [adaptação local](../src/worker/fnm.patch) elimina a dependência de [chrono](https://rustsec.org/advisories/RUSTSEC-2026-0543.html), usa aleatoriedade do sistema para individualizar nomes e restringe a extração ZIP. Os 30 testes do fornecedor passaram em ambiente descartável, seis dos quais precisaram de acesso ao arquivo público do Node. O perfil privado não faz essas transferências.
+- O ficheiro de dependências completo do [pnpm 12.30.1](https://github.com/pnpm/pnpm/tree/10cf4b1edaee08df8578e4fe84a60e9a42dfcd12) tinha quatro vulnerabilidades e dois avisos de manutenção. O do [pnpm 12.31.0](https://github.com/pnpm/pnpm/tree/ba4752a02a0f2d7a7f28dc3faa09b410ba2706ad) ainda tem três e dois, incluindo `chrono`. Uma parte pertence ao servidor e a ferramentas auxiliares ausentes do cliente. No cliente, a [adaptação](../src/worker/pnpm.patch) atualiza a biblioteca de validação de notas assinadas para o [código da Cloudflare](https://github.com/cloudflare/azul/tree/94329fb93ca7cee167a7e58d067b634b764b7269/crates/signed_note) e evita a versão de [curve25519-dalek afetada](https://rustsec.org/advisories/RUSTSEC-2026-0620.html). O commit desta biblioteca está fixado por identificador e hash de arquivo, mas não tinha assinatura verificada. Exigir revisão da proveniência antes da distribuição.
+- O cliente liga à biblioteca de sistema `libsqlite3.so.0` corrigida. Os dois módulos de registo de versões e transparência passaram 116 testes. O instalador mantém os scripts npm desativados e liga os quatro comandos ao mesmo executável nativo verificado. Os lançadores provisórios do pacote exigiam uma shell e falharam no arranque direto por Python. A compilação agora verifica também este arranque sem privilégios.
+- Num ensaio isolado, `npm audit signatures` validou 13 assinaturas e 8 atestações de pacotes, com zero vulnerabilidades reportadas, em x64 e arm64. O segundo ensaio usou emulação. Essa verificação cobre os pacotes publicados. O cliente recompilado requer validação própria e assinatura da imagem final.
+
+A [verificação dos executáveis](../quality/worker_rust_binaries.py) lê a secção `.dep-v0` de [cargo-auditable](https://github.com/rust-secure-code/cargo-auditable), confirma arquitetura, identidade, versões, fecho das dependências e relações entre pacotes. Confronta o grafo de execução com o Trivy e audita também as dependências de compilação registadas no binário. O resultado inclui as versões e os hashes dos executáveis. A auditoria exige zero avisos e zero vulnerabilidades, sem isenções. Guardar os relatórios juntamente com a evidência de origem e da compilação.
+
+### Captura local de 26/12/2026 após a recompilação
+
+Trivy 0.77.0, base de 07h15m28 UTC transferida às 13h27m20 UTC. A imagem linux/amd64 e o inventário Debian de XDo tiveram zero alertas altos ou críticos. Foram observados 361 pacotes Wolfi, 169 componentes Node, 10 executáveis Go e dois pacotes Debian. O Trivy reconheceu 224 componentes de execução do fnm e 590 do pnpm, com 461 e 2 607 relações confirmadas. O RustSec verificou 259 e 651 componentes, respetivamente, sem alertas. A auditoria dos ficheiros de dependências do serviço, fnm e cargo-auditable passou com 271, 335 e 48 entradas.
+
+A consulta independente usou o arquivo de 07h49m01 UTC e 55 registos CVE obtidos de novo. Os 402 733 avisos deram 86 correspondências abertas. Confirmaram-se zero CVE críticas e nove altas. Correspondências, pontuações e hashes dos registos coincidem com a [captura anterior](#captura-de-referência-anterior-à-recompilação-de-node-fnm-e-pnpm). Mantêm-se as condições de fecho da tabela, incluindo a revisão da mitigação do Xvfb. A aprovação de produção continua bloqueada.
+
+| Objeto | SHA-256 |
+| --- | --- |
+| Dockerfile com LF | `a35ed0ef57fd95a8a9d305c7049a2e2c2aea1df0dbe037803357feb4f8adaf35` |
+| Receita enviada por stdin | `a4d34ed2b79efb3c8de6746b127855cd7afb65233efba445ffd4488b7694957e` |
+| Imagem local | `7667aa9b6fffa7a52252f767ea621c4db87e15f27f6db231a765c17ae4d418eb` |
+| Configuração | `966022e518c25645638eea6480620672d715ad7ae0c7ec0e2735146c501b514f` |
+| Arquivo Docker | `56f7be95f442257bcc708a7d9293549ddd897d0f150430762b1369e62192789e` |
+| Inventário APK e camadas | `fb5d8edc07e919bf2efd16188ea51a37fbedf503cf556c48c1196981c7b95f92` |
+| Trivy integral | `5224352169e9891e44ce18396e9c1c61b194585fe9968b62aa6be22cfafca822` |
+| Trivy XDo | `d9958f0108a7e4b6edec46d70bd7a04b8e511235a84105a30549e6b4db6a9245` |
+| RustSec e grafos | `a9858d6a2fe1607ac4a966b6532b3fe5a3a332a1aec6ab81c86c4d75e354c342` |
+| Resultado verificado | `0ae498c8bbc5328b6eed3083108744fc1776f0e48d093a62cb8684fa760c5b76` |
+| Arquivo OSV | `22e4ed3f45404cfe289106986b8e62225120eed9b1844d2f3b4c1f73d727ba09` |
+| Comparação independente | `de045ced71abc87db18db9c588cbd38db20acd6d4c40e35dc9a2b7c865d64592` |
+
+## Execução sem rede
+
+O [perfil privado](instalacoes-privadas.md#worker-privado-por-autorização) verifica a configuração efetiva antes de cada execução. No ensaio em Docker Desktop, o isolamento entre repositórios de níveis de confiança diferentes persistiu após reinício. O serviço recusou uma segunda ligação ao volume e uma autorização revogada. O ensaio confirmou os limites reais em cgroup v2, compilou em C e Rust e executou Node, npm, pnpm e um cliente XDo em Xvfb com UID 65532. O ensaio de ficheiros MCP confirmou a recusa de ligações simbólicas e rígidas, a preservação da permissão de execução e a recusa de escrita após revogação.
+
+## Execução privada do Trivy
+
+Em Linux o scanner usa o UID e GID do utilizador que guardou a imagem. Exige diretório privado, arquivo regular do utilizador sem outras ligações e cache nova com modo 0700. O arquivo fica com modo 0400 e montagem só de leitura. Em Windows a cache fica num volume dedicado descartável. Nas duas plataformas só a atualização da base do scanner usa a rede. As leituras mantêm a rede desligada, todas as capacidades removidas e a elevação de privilégios bloqueada.
+
+No ensaio de 26/12/2026 com volume Linux, UID 0 sem capacidades obteve recusa no controlo de leitura. UID e GID 1000 conseguiram ler o arquivo de teste. A leitura completa com o mesmo utilizador, arquivo da imagem com modo 0400 e cache privada confirmou os inventários abaixo e zero alertas. A base permaneceu idêntica entre leituras. O [CI da revisão 60fab9b](https://github.com/croquete1/ApolloOffice/actions/runs/51903223421) confirmou também a montagem no runner Ubuntu.
+
+## Captura de CI em 26/12/2026
+
+O [CI de f3e9fea](https://github.com/croquete1/ApolloOffice/actions/runs/51932896468) repetiu a análise no [artefacto verificado](https://github.com/croquete1/ApolloOffice/actions/runs/51932896468/artifacts/17907485373). Imagem `sha256:ba4c9bba5b8d1e81c8f3a4ad92b7da39115dbc41a43b836a38fe4e791707d43e`, configuração `sha256:977eb920446306af678c4b0debc28f221738b1f4c193fd2dc455051a546ddabb`, arquivo `sha256:fa9d75127478c7a07e143d8430416ee8e0146655de7f09f1943e1a8abd709720`. A versão da base Trivy, os componentes e versões e o inventário de avisos coincidiram com a captura local. Os hashes da imagem e dos metadados APK diferem. Zero alertas Trivy, nove avisos altos independentes. SHA-256 do relatório integral `811647de790be065ab97af9118d3a75d4cffabe337533267cd417b5c4bf10a59`, XDo `1491423842e4715bd00a9fcf6e840be0dd38494dd6d112308845042a737c9bb9`, comparação independente `ec8b9be8c1ac4af9d948a52c441c42b663f159087d885252528e185edf22fb72`.
+
+O [arquivo de 60 ficheiros](https://github.com/croquete1/ApolloOffice/actions/runs/51903223421/artifacts/17895486571) do SHA `60fab9bde28d2af5da51394679ffb733f039a3f6` foi conferido pelo SHA-256 `83a4fe7ff4b5e48dc5e650ddf6f7193912cf20a69722be22a139fbb817ab5425`. O Trivy 0.77.0 usou a base de 26/12 às 01h21 UTC e não detetou alertas. A comparação por componente e versão com a imagem local coincidiu, incluindo XDo. O inventário independente também coincidiu nas 86 correspondências e nos nove avisos altos. Os identificadores de imagem e de configuração diferem entre os ambientes. A concordância de inventários não demonstra uma construção reprodutível.
+
+| Objeto de CI | SHA-256 |
+| --- | --- |
+| Imagem | `7618c75289165562c51c75bf64a19d2d7dc06100d12db6616291c2c2934f7743` |
+| Configuração | `144a1209f06b495a6c01d3bad81177a31ad8478db068617bfb94a99ffe1a3996` |
+| Relatório integral | `1737dfc8c88d7b53534946d9c46f2c584bf31edc760c72058dcd9c2e86ace131` |
+| Relatório XDo | `6dbde4adab5d6ec4cfdeb87f6e8ec456dff888b5fb3e886fcea035ae53d07501` |
+| Comparação independente | `13b72dd66d51357bc8ffb6457a1141fadb89a05118a2ad55f51099f804a9923e` |
+
+## Repetir a verificação
+
+Num motor Linux descartável e sem credenciais, com Python 3.11 ou superior e a versão de Rust de [quality/rust-version.txt](../quality/rust-version.txt), usar uma pasta privada nova. A partir da raiz do projeto, em Bash, executar
+
+```bash
+set -euo pipefail
+umask 077
+work=$(mktemp -d)
+cargo install cargo-audit --version 0.23.0 --locked --features binary-scanning
+cargo audit bin --help >/dev/null
+for lock in Cargo.lock src/worker/fnm.lock src/worker/auditable.lock; do
+    cargo audit --deny warnings --file "$lock"
+done
+
+export DOCKER_BUILDKIT=1
+docker build --progress=plain --target nodebuild --output type=cacheonly \
+    --file src/worker.Dockerfile src/worker
+docker build --progress=plain --iidfile "$work/id" \
+    --file src/worker.Dockerfile src/worker
+id=$(docker image inspect --format '{{.Id}}' "$(cat "$work/id")")
+python3 quality/worker_security_gate.py "$id" "$work/trivy"
+python3 quality/worker_advisories.py --fresh "$id" "$work/trivy" \
+    "$work/wolfi.zip" "$work/trivy/cves" "$work/trivy/independent.json"
+python3 quality/worker_security_gate.py --replay "$id" "$work/trivy"
+```
+
+O contexto da compilação direta é `src/worker`. O serviço [incorpora esses mesmos quatro ficheiros](../src/sh.rs) na receita enviada por stdin. A identidade da receita inclui os conteúdos. O CI constrói pelo caminho do serviço e usa o ID observado no contentor de teste antes da substituição. Verifique a imagem exata escolhida em cada instalação pelo [procedimento local](instalacoes-privadas.md#verificar-antes-de-atualizar).
+
+O CI e `--fresh` confirmam o ID, a cobertura e a frescura da análise antes de descarregar OSV. Recusam redirecionamentos, leituras incompletas, arquivos OSV com mais de 24 horas e registos CVE já presentes. Verificam novamente os relatórios e registos antes de guardar o inventário. Para investigar uma captura histórica, `--replay` valida a leitura do Trivy no instante original e `--offline` no verificador de avisos exige o arquivo e os registos guardados, com outro nome de saída. A utilização de um arquivo fornecido localmente fica identificada em separado. Nenhuma destas leituras históricas estabelece frescura atual.
+
+1. Conservar `source.json`, `inventory.json`, `rust.json`, `image.json`, `xdo.json`, `result.json`, `independent.json`, o arquivo OSV e os registos de CVE. No CI, o arquivo OSV é temporário e o inventário contém o respetivo hash e data. A retenção temporária dos relatórios no CI é de 30 dias. Guardar a evidência necessária à distribuição antes de expirar. Os hashes verificam integridade relativa à captura. A distribuição requer a assinatura independente do artefacto.
+2. O scanner fixado por digest descarrega uma base nova. As análises correm sem rede, sem montar o socket do Docker no scanner e sem executar a imagem candidata. Comparam-se configuração, ordem e conteúdo das camadas, plataforma e inventário APK instalado. O payload de XDo mantém os registos Debian e uma segunda leitura dedicada. O Trivy tem de reconhecer os pacotes, o SO, as versões e as ferramentas Go, Node e Rust. Qualquer alerta alto ou crítico bloqueia, tal como cobertura inválida, base expirada ou gravidade desconhecida. Não usar exclusões, VEX ou filtros de severidade.
+3. [O Trivy não cobre avisos Wolfi sem versão corrigida](https://trivy.dev/docs/latest/coverage/os/wolfi/). A consulta independente mantém as correspondências pelo pacote e pelo nome da origem, mesmo quando um subpacote poderá não ser afetado. Regista a maior pontuação CVSS publicada por CNA ou ADP no [CVE List V5](https://github.com/CVEProject/cvelistV5). A conclusão do inventário não aprova a imagem. Exigir revisão de cada correspondência, incluindo entradas sem CVE ou pontuação, validação das correções nos consumidores e resolução de todos os riscos altos e críticos. Não dispensar inspeção de componentes incorporados estaticamente, binários de terceiros ou do host.
+4. Testar os trabalhos representativos antes de mudar de imagem. A base usa glibc e APK. Comandos de projeto dependentes de apt ou da disposição Debian exigem validação ou migração prévia. O Xvfb suporta um ecrã de protocolo por servidor. Substituir configurações Zaphod por servidores separados ou saídas num único ecrã e testar o projeto. Manter a versão anterior e a cópia verificada para recuperação em isolamento. Não autorizar execução de trabalho numa imagem com alertas pendentes.
+
+## Captura de referência anterior à recompilação de Node, fnm e pnpm
+
+No [CI de 1640176](https://github.com/croquete1/ApolloOffice/actions/runs/51895622002), a transferência de X.Org terminou com o código 28 antes da análise. O build passou a obter o arquivo 26.1.0 diretamente de [X.Org](https://xorg.freedesktop.org/archive/individual/xserver/) por HTTPS. Se a origem estiver indisponível, tenta o [espelho Alpine](https://distfiles.alpinelinux.org/distfiles/edge/). Ambos devolveram exatamente 2 890 148 bytes com o SHA-256 fixado. O build rejeita erros de certificado, redirecionamentos e falhas de integridade. O teste offline executa o mesmo bloco de shell. A reconstrução local com cache preservou o digest da configuração e o inventário instalado.
+
+| Objeto | SHA-256 |
+| --- | --- |
+| Dockerfile, com LF | `d8e10cc8fedf076db90ff45eb4c7374b053f888d90c3a665a6378c6e6db5e047` |
+| Imagem no motor local | `ae71d2bcb8d94e1842f632cab861bf4c3cd6f97183c9daa6a3b46efc6308f3cc` |
+| Configuração linux/amd64 | `ac5a4c6ca3f8f16bb5b68db312fc08129bbfc6acbe6c0d7541ecee5c061425f4` |
+| Arquivo Docker | `b62fc623fd4d5f355b57325b5b84d240db98b554a4ce263c9eb01c85993a0417` |
+| Relatório integral | `2368f699ff649bd9bfede716812db7523fb4ed73370736d77b21e03c73fcd630` |
+| Relatório XDo | `c48f654debcf2e620295a4ff77af2607350654778b5f68e24af2afe6a59db19a` |
+| Relatório independente | `d64609730561762f72558419a3308ffcc1b46de283662a6f7842e775e9ef2123` |
+| OSV Wolfi, 07h49m01 UTC | `22e4ed3f45404cfe289106986b8e62225120eed9b1844d2f3b4c1f73d727ba09` |
+
+A base do Trivy 0.77.0 foi atualizada às 07h15m28 UTC e descarregada às 08h09m48 UTC. Foram observados 361 pacotes Wolfi, 169 componentes Node, 10 binários Go e dois pacotes Debian 13.8. Zero alertas nas quatro gravidades. O aviso do Trivy sobre SBOM de terceiros exige conferir a cobertura contra o inventário e as fontes. A distribuição anterior baseada em Debian tinha 5 críticas e 141 altas numa análise anterior. Os ecossistemas, os pacotes e as fontes de avisos diferem.
+
+O arquivo OSV continha 402 733 entradas. Foram encontradas 86 correspondências abertas para 55 CVE distintas, nove altas e zero críticas. A imagem contém as alterações abaixo, mantendo o nome, origem e versão originais nos metadados dos pacotes, com indicação da alteração local. As nove continuam no relatório para revisão. Não inferir que uma nova compilação com dependências diferentes herda estes resultados.
+
+| Componente e avisos | Intervenção e prova local | Condição de fecho |
+| --- | --- | --- |
+| Expat, CVE-2026-137992, 141595, 141596 e 154165 | Patches dos PR [1537](https://github.com/libexpat/libexpat/pull/1537), [1535](https://github.com/libexpat/libexpat/pull/1535), [1545](https://github.com/libexpat/libexpat/pull/1545) e [1575](https://github.com/libexpat/libexpat/pull/1575) com pré-requisitos verificados. Testes do projeto, API estreita e larga, símbolos e consumidores CPython. | Rever a correspondência entre versões, ABI e patches de cada consumidor. |
+| SQLite, CVE-2026-154739 e 154740 | Correções [FTS5](https://github.com/sqlite/sqlite/commit/2f98790dd224128726c92a5771334d50fbab5f3a) e [dependências](https://github.com/sqlite/sqlite/commit/2e21a28e8d6f579abceae3e995797a866e83356e), incluindo a proteção de sqlite3_result_value. Passaram 7 194 testes em 16 suites, a regressão de concorrência e os testes dos consumidores instalados. | Verificar em separado a cópia SQLite incorporada pelo executável Rust. |
+| ICU, [CVE-2026-137326](https://github.com/unicode-org/icu/commit/589ae9b8ee24409c0658d46c892830c5c2c89c52) | Correção da biblioteca comum e prova de ucnv_clone nas ligações estática e dinâmica. | Rever referências de outras cópias incorporadas. |
+| libstdc++, [CVE-2026-102010](https://github.com/gcc-mirror/gcc/commit/4fcaf5b1154d9cb929c5e47b509f59a801e94a5c) | Header corrigido e regressão do GCC compilada contra o header instalado. | Recompilar e verificar artefactos consumidores. |
+| Xvfb, [CVE-2023-5574](https://security-tracker.debian.org/tracker/CVE-2023-5574) | O binário rejeita ecrãs diferentes de 0 antes de reservar recursos. Testes de rejeição e de funcionamento X11, XTest, XRecord e XDo sem privilégios. | Mitigação local. Manter o bloqueio até validar a resolução e a compatibilidade das cargas. |

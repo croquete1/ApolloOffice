@@ -612,6 +612,8 @@ def run_case(browser: str, active: bool, screenshot: Path | None = None,
 
 
 def main() -> int:
+    from private_dashboard_smoke import run_settings
+
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--screenshot", type=Path, help="Optional desktop screenshot path")
     parser.add_argument("--mobile-screenshot", type=Path, help="Optional mobile screenshot path")
@@ -625,6 +627,8 @@ def main() -> int:
     run_case(browser, active=True, screenshot=args.screenshot, viewport="1656,1146")
     run_case(browser, active=False, viewport="390,844")
     run_case(browser, active=True, screenshot=args.mobile_screenshot, viewport="390,844")
+    for width in (1366, 390):
+        run_settings(browser, UI_DIR, fixture(False), width)
     print("PASS: módulos, filtros, pipeline staged, produtividade e recursos.")
     return 0
 

@@ -17,6 +17,15 @@ fn occupied_data_directory_rejects_server_before_database_open() {
         "instance-lock-{}",
         hex::encode(rand::random::<[u8; 8]>())
     )));
+    #[cfg(windows)]
+    assert!(Command::new(env!("CARGO_BIN_EXE_apollo-office"))
+        .arg("--data")
+        .arg(&fixture.0)
+        .arg("init-storage")
+        .status()
+        .unwrap()
+        .success());
+    #[cfg(not(windows))]
     std::fs::create_dir_all(&fixture.0).unwrap();
     let lock_path = fixture.0.join("office.lock");
     let owner = OpenOptions::new()
@@ -81,4 +90,52 @@ fn occupied_data_directory_rejects_server_before_database_open() {
     ));
     drop(owner);
     contender.try_lock().unwrap();
+}
+
+#[test]
+fn login_link_rejects_malformed_port_without_minting_a_code() {
+    let dir = Fixture(
+        PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+            .join(format!("login-port-{:032x}", rand::random::<u128>())),
+    );
+    let invoke = |op: &str| {
+        Command::new(env!("CARGO_BIN_EXE_apollo-office"))
+            .env_clear()
+            .arg("--data")
+            .arg(&dir.0)
+            .arg(op)
+            .output()
+            .unwrap()
+    };
+    assert!(invoke("status").status.success());
+    let c = rusqlite::Connection::open(dir.0.join("office.db")).unwrap();
+    let set_port = |raw: &str| {
+        c.execute(
+            "insert into kv(k,v) values('port',?) on conflict(k) do update set v=excluded.v",
+            [raw],
+        )
+        .unwrap();
+    };
+    let links = || {
+        c.query_row("select count(*) from lnk", [], |row| row.get::<_, i64>(0))
+            .unwrap()
+    };
+    for invalid in ["0", "-1", "65537", "null", "1.5", "\"47300\"", "broken"] {
+        set_port(invalid);
+        let result = invoke("login-link");
+        assert!(
+            !result.status.success() && result.stdout.is_empty(),
+            "{invalid}"
+        );
+        assert_eq!(links(), 0);
+    }
+    set_port("65535");
+    let result = invoke("login-link");
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert!(String::from_utf8_lossy(&result.stdout).contains("http://127.0.0.1:65535/auth/link?c="));
+    assert_eq!(links(), 1);
 }

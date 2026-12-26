@@ -282,6 +282,10 @@ fn fixture_environment_uses_private_git_and_provider_configuration() {
             .env("GH_TOKEN", "synthetic-token")
             .env("ANTHROPIC_API_KEY", "synthetic-key")
             .env("APOLLO_OFFICE_UPDATE_URL", "https://invalid.example")
+            .env("APOLLO_OFFICE_UPDATE_DIR", "synthetic-dir")
+            .env("APOLLO_OFFICE_UPDATE_PUBKEY", "synthetic-public")
+            .env("APOLLO_OFFICE_BUILD_COMMIT", "synthetic-commit")
+            .env("APOLLO_SIGNING_KEY_FILE", "synthetic-file")
             .env("GIT_CONFIG_COUNT", "1")
             .env("GIT_CONFIG_KEY_0", "user.email")
             .env("GIT_CONFIG_VALUE_0", "ambient@example.invalid")
@@ -345,6 +349,9 @@ fn fixture_environment_uses_private_git_and_provider_configuration() {
             "GIT_CONFIG_COUNT",
             "GIT_ASKPASS",
             "APOLLO_OFFICE_UPDATE_URL",
+            "APOLLO_OFFICE_UPDATE_DIR",
+            "APOLLO_OFFICE_BUILD_COMMIT",
+            "APOLLO_SIGNING_KEY_FILE",
             "APOLLO_OFFICE_UPDATE_PUBKEY",
             "APOLLO_OFFICE_REMOTE",
             "APOLLO_E2E_ENV_CHILD",
@@ -428,7 +435,13 @@ async fn full_run(pv: bool) {
             seed.display().to_string().replace('\\', "/")
         ),
     );
-    std::fs::write(fk.join("issues.json"), json!([{"number": 1, "title": "add subtracts instead of adding", "body": "`add 2 3` prints -1, expected 5.", "author": {"login": "someone"}, "updatedAt": "2026-01-01T00:00:00Z", "labels": [], "assignees": [], "url": "https://github.com/o/r/issues/1"}]).to_string()).unwrap();
+    let owned = json!({"number": 1, "title": "add subtracts instead of adding", "body": "`add 2 3` prints -1, expected 5.", "author": {"login": "o","id":1}, "updatedAt": "2026-01-01T00:00:00Z", "labels": [], "assignees": [], "url": "https://github.com/o/r/issues/1"});
+    let mut external = owned.clone();
+    external["number"] = json!(2);
+    external["url"] = json!("https://github.com/o/r/issues/2");
+    external["author"] = json!({"login":"outside","id":99});
+    external["body"] = json!("UNAUTHORIZED_EXTERNAL_ISSUE");
+    std::fs::write(fk.join("issues.json"), json!([owned, external]).to_string()).unwrap();
     let td = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests");
     let gw = wrap(&t, "gh", &td.join("fake-gh.py"));
     let cw = wrap(&t, "claude", &td.join("fake-claude.py"));
@@ -451,7 +464,10 @@ async fn full_run(pv: bool) {
         ("FAKE_GH_DIR", fk.display().to_string()),
         ("FAKE_GH_PRIVATE", if pv { "1".into() } else { "0".into() }),
         ("APOLLO_OFFICE_GIT", gitw.display().to_string()),
-        ("FAKE_GH_FORK", if pv { "0".into() } else { "1".into() }),
+        (
+            "FAKE_GH_PUSH_FAULT",
+            if pv { "0".into() } else { "1".into() },
+        ),
         (
             "FAKE_GH_FAIL_RECEIPT_ONCE",
             if pv { "1".into() } else { "0".into() },
@@ -611,13 +627,43 @@ async fn full_run(pv: bool) {
     )
     .await;
     assert_eq!(h["ok"], true, "{h}");
-    let a = post("/api/repo", json!({"op": "add", "full": "o/r"})).await;
+    let denied = post("/api/repo", json!({"op":"add","full":"tester/r"})).await;
+    assert_eq!(
+        denied["error"], "repository ownership not confirmed",
+        "{denied}"
+    );
+    let registration = rusqlite::Connection::open(data.join("office.db")).unwrap();
+    assert_eq!(
+        registration
+            .query_row("select count(*) from rp", [], |row| row.get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+    let a = post("/api/repo", json!({"op":"add","full":"o/r"})).await;
     assert_eq!(a["full"], "o/r", "{a}");
-    post(
-        "/api/repo",
-        json!({"op": "set", "full": "o/r", "ci": "bash t/run.sh", "hunt": false}),
-    )
-    .await;
+    assert_eq!(
+        registration
+            .query_row("select on_ from rp where full='o/r'", [], |row| row
+                .get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+    let settings = json!({"op":"set","full":"o/r","ci":"bash t/run.sh","hunt":false,"on_":true});
+    std::fs::write(fk.join("foreign-owner"), "").unwrap();
+    let rejected = post("/api/repo", settings.clone()).await;
+    assert_eq!(rejected["error"], "repository ownership not confirmed");
+    assert_eq!(
+        registration
+            .query_row("select count(*) from repository_bindings", [], |row| row
+                .get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+    std::fs::remove_file(fk.join("foreign-owner")).unwrap();
+    let saved = post("/api/repo", settings).await;
+    assert!(saved.get("error").is_none(), "{saved}");
+    assert_eq!(registration.query_row("select count(*) from repository_bindings where full='o/r' and owner_id=1 and repository_id=2 and approved=1",[], |row|row.get::<_,i64>(0)).unwrap(),1);
+    drop(registration);
     let phase = e2e_timing(case, "registration", phase);
     drop(startup_guard);
     let t0 = Instant::now();
@@ -708,12 +754,12 @@ async fn full_run(pv: bool) {
         assert!(before["published_sha"].is_null());
         let intent = before["fix_push_intent"].clone();
         assert_eq!(intent["publication"]["job"], jid);
-        assert_eq!(intent["publication"]["head"], "tester/r");
+        assert_eq!(intent["publication"]["head"], "o/r");
         let branch = intent["publication"]["branch"].as_str().unwrap();
         let head = fixture_command(&t, "git")
             .args([
                 "--git-dir",
-                &rm.join("tester/r.git").display().to_string(),
+                &rm.join("o/r.git").display().to_string(),
                 "rev-parse",
                 &format!("refs/heads/{branch}"),
             ])
@@ -786,6 +832,7 @@ async fn full_run(pv: bool) {
     let ps: Value =
         serde_json::from_str(&std::fs::read_to_string(fk.join("prs.json")).unwrap()).unwrap();
     assert_eq!(ps.as_array().unwrap().len(), 1);
+    assert!(!fk.join("external-input").exists());
     let calls: Vec<Vec<String>> = std::fs::read_dir(fk.join("calls"))
         .unwrap()
         .map(|entry| entry.unwrap().path())
@@ -841,10 +888,10 @@ async fn full_run(pv: bool) {
                     "repos/o/r/forks".into(),
                 ]))
                 .count(),
-            1,
-            "fork creation must not be replayed"
+            0,
+            "foreign fork creation must never be attempted"
         );
-        assert!(fk.join("fork-receipt-fault.json").is_file());
+        assert!(!fk.join("fork-receipt-fault.json").is_file());
         assert_eq!(
             std::fs::read_dir(fk.join("push-dispatches"))
                 .unwrap()
@@ -878,7 +925,30 @@ async fn full_run(pv: bool) {
             .unwrap();
         assert_eq!(jobs, 1, "restart must not queue a duplicate fix");
     }
-    assert_eq!(ps[0]["head_repo"], if pv { "o/r" } else { "tester/r" });
+    assert_eq!(ps[0]["head_repo"], "o/r");
+    let db = rusqlite::Connection::open_with_flags(
+        data.join("office.db"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    assert_eq!(
+        db.query_row("select count(*) from jobs where num=2", [], |row| row
+            .get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        db.query_row(
+            "select count(*) from github_issues where num=2",
+            [],
+            |row| row.get::<_, i64>(0)
+        )
+        .unwrap(),
+        0
+    );
+    assert!(!calls.iter().any(|args| args
+        .iter()
+        .any(|arg| arg.contains("/issues/2/") || arg.contains("repos/tester/r/contents"))));
     assert_eq!(ps[0]["base"], "main");
     assert_eq!(ps[0]["title"], "Make add sum its arguments");
     let submitted_body = ps[0]["body"].as_str().unwrap();
@@ -890,21 +960,11 @@ async fn full_run(pv: bool) {
     );
     let br = ps[0]["head"].as_str().unwrap().to_string();
     assert!(br.starts_with("fix/1-"), "{br}");
-    let published = rm.join(if pv { "o/r.git" } else { "tester/r.git" });
-    if !pv {
-        let source_branch = fixture_command(&t, "git")
-            .args([
-                "--git-dir",
-                &rm.join("o/r.git").display().to_string(),
-                "show-ref",
-                "--verify",
-                "--quiet",
-                &format!("refs/heads/{br}"),
-            ])
-            .status()
-            .unwrap();
-        assert_eq!(source_branch.code(), Some(1), "source must not be pushed");
-    }
+    let published = rm.join("o/r.git");
+    assert!(
+        !rm.join("tester/r.git").exists(),
+        "no fork or foreign checkout"
+    );
     let o = fixture_command(&t, "git")
         .args([
             "--git-dir",

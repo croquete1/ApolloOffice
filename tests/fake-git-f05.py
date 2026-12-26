@@ -12,9 +12,10 @@ fork = os.environ.get("FAKE_GH_FORK") == "1"
 # Inspect the command without stripping the canonical-object flag from real Git.
 command_args = args[1:] if args[:1] == ["--no-replace-objects"] else args
 command = command_args[2] if len(command_args) > 2 and command_args[0] == "--git-dir" else ""
-target = any(arg.endswith("/tester/r.git") for arg in args)
-push = fork and target and command == "push"
-observe = (fork and target and command == "ls-remote"
+inject = fork or os.environ.get("FAKE_GH_PUSH_FAULT") == "1"
+target = any(arg.endswith("/tester/r.git" if fork else "/o/r.git") for arg in args)
+push = inject and target and command == "push"
+observe = (inject and target and command == "ls-remote"
            and any(arg.startswith("refs/heads/fix/") for arg in args))
 if push:
     dispatches = root / "push-dispatches"

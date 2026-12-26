@@ -202,7 +202,7 @@
       await repos();
       const n = $("am");
       n.className = "msg";
-      n.textContent = r.ci ? `Added ${r.full}. Test command detected: ${r.ci}${r.setup ? " (setup: " + r.setup + ")" : ""}. Check it below.` : `Added ${r.full}. No test command detected, please enter one below.`;
+      n.textContent = `Added ${r.full} paused. ` + (r.ci ? `Review the test command ${r.ci}${r.setup ? " (setup: " + r.setup + ")" : ""}.` : "Enter a test command.") + " Select active and save to enable this repository.";
     };
     for (const f of B.querySelectorAll("form[data-r]")) {
       f.onsubmit = (e) => e.preventDefault();
@@ -341,6 +341,8 @@
     cfg = await get("/api/cfg");
     show("Settings", "set");
     const s = cfg.set, u = cfg.upd || {};
+    const remote = cfg.private_installation && window.location?.protocol === "https:";
+    const inbound = !cfg.private_installation && cfg.api.inbound_reports === true;
     const keys = cfg.prov.filter((p) => p.key);
     const ol = cfg.prov.find((p) => p.id === "ollama");
     const vg = (x, y) => { const a = String(x || "").replace(/^v/, "").split(".").map(Number), b = String(y || "").replace(/^v/, "").split(".").map(Number); for (let i = 0; i < 3; i++) if ((a[i] || 0) !== (b[i] || 0)) return (a[i] || 0) > (b[i] || 0); return false; };
@@ -370,17 +372,17 @@
       <div data-tab="prov" class="sec"><h4>Providers</h4><div class="box"><div class="fm" style="margin:0">
         ${keys.map((p) => `<label>${esc(p.nm)}</label><input type="password" autocomplete="off" data-key="${p.id}" placeholder="${p.has ? "saved · type to replace, clear with a single space" : "API key"}">`).join("")}
         <label>Claude Code token</label><input type="password" autocomplete="off" data-key="cc" placeholder="${cfg.prov.find((p) => p.id === "cc").tok ? "saved · type to replace, clear with a single space" : "optional, from claude setup-token"}">
-        <label>or keychain item</label><input type="text" name="cckc" value="${esc(s.prov?.cc?.kc || "")}" placeholder="optional, macOS keychain service name">
+        ${cfg.private_installation ? '<div class="hint">Use the service account login. The private installation only accepts models enabled by the operator.</div>' : `<label>or keychain item</label><input type="text" name="cckc" value="${esc(s.prov?.cc?.kc || "")}" placeholder="optional, macOS keychain service name">
         <div class="hint">Without a token Claude Code uses its own login on this computer.</div>
         <label>Ollama address</label><input type="text" name="ollama" value="${esc(s.prov?.ollama?.base || "")}" placeholder="${esc(ol.dbase)}">
-        <label>Ollama context</label><input type="number" name="octx" min="2048" step="1024" value="${s.prov?.ollama?.ctx || 32768}"><div class="hint">Tokens per request. Ollama's default of 4096 is too small for the workers.</div>
+        <label>Ollama context</label><input type="number" name="octx" min="2048" step="1024" value="${s.prov?.ollama?.ctx || 32768}"><div class="hint">Tokens per request. Ollama's default of 4096 is too small for the workers.</div>`}
         <div class="hint">Keys are stored encrypted on this computer. Claude Code and Codex use their own CLI logins. Pick a model per worker under Models below.</div>
       </div></div></div>
       <div data-tab="md" class="sec"><h4>Models</h4><div class="box"><div class="fm" style="margin:0">
         ${["scout", "guard", "vet", "hunter", "repro", "fixer", "reviewer", "watcher"].map((w) => `<label>${esc(A.NM?.[w] || w)}</label><div class="ck"><span style="flex:1">${RK[w].map(([k, l]) => esc((RK[w].length > 1 ? l + ": " : "") + (A.mdn ? A.mdn(s.md[k]) : s.md[k]))).join(" · ")}</span><button type="button" data-role="${w}">Change</button></div>`).join("")}
         <div class="hint">Also reachable with the gear on each worker's card.</div>
       </div></div></div>
-      <div data-tab="gen" class="sec"><h4>Sign in</h4><div class="box">${cfg.google ? `<div class="ck"><b class="ok2">Google</b> ${esc(cfg.google)} can sign in.</div><div class="acts"><button type="button" class="dng" id="gu">Disconnect Google</button></div>` : `<div class="ck">Sign in with a one-time link from <code>apollo-office login-link</code>, or connect a Google account.</div><div class="acts"><button type="button" id="gl">Connect Google account</button></div>`}</div></div>
+      <div data-tab="gen" class="sec"><h4>Sign in</h4><div class="box">${remote ? '<div class="ck">Use a one-time VPN code for this browser. Manage sign-in and local API tokens on the service computer.</div>' : cfg.google ? `<div class="ck"><b class="ok2">Google</b> ${esc(cfg.google)} can sign in.</div><div class="acts"><button type="button" class="dng" id="gu">Disconnect Google</button></div>` : `<div class="ck">Sign in with a one-time link from <code>apollo-office login-link</code>, or connect a Google account.</div><div class="acts"><button type="button" id="gl">Connect Google account</button></div>`}</div></div>
       <div data-tab="gen" class="sec"><h4>Work</h4><div class="box"><div class="fm" style="margin:0">
         <label>Aprendizagem supervisionada</label>${tg("supervised_lessons", s.supervised_lessons, "Recolher e usar lições revistas pelo proprietário")}<div class="acts"><button type="button" id="reviewLessons">Rever lições</button></div><div class="hint">Só regras escritas e aprovadas por si, com evidência, âmbito de repositório e validade, entram no contexto. Nunca são promovidas automaticamente.</div>
         <label>Encaminhamento adaptativo</label>${tg("adaptive_routing", s.adaptive_routing, "Selecionar Fixer por disponibilidade e histórico")}<div class="hint">Opcional: apenas modelos de subscrição explicitamente definidos em Fixer e Big, distintos do Reviewer. Sem modelos locais nem novas rotas pagas. Mantém o modo staged e free-first.</div>
@@ -399,28 +401,29 @@
       <div data-tab="ntf" class="sec"><h4>Notifications</h4><div class="box"><div class="fm" style="margin:0">
         <label>In this browser</label><label class="ck"><input type="checkbox" id="bnt"> show a desktop notification when a pull request waits for review</label>
         <div class="hint" id="bnh">Only while this tab is open somewhere.</div>
-        <label>ntfy topic URL</label><input type="text" name="ntfy" value="${esc(s.ntfy)}" placeholder="https://ntfy.sh/your-secret-topic">
-        <label>Discord webhook</label><input type="text" name="discord" value="${esc(s.discord)}" placeholder="https://discord.com/api/webhooks/…">
-      </div><div class="acts"><button type="button" id="bt">Send test</button></div></div></div>
+        ${cfg.private_installation ? '<div class="hint">External notification services are disabled for this private installation.</div>' : `<label>ntfy topic URL</label><input type="text" name="ntfy" value="${esc(s.ntfy)}" placeholder="https://ntfy.sh/your-secret-topic">
+        <label>Discord webhook</label><input type="text" name="discord" value="${esc(s.discord)}" placeholder="https://discord.com/api/webhooks/…">`}
+      </div><div class="acts"><button type="button" id="bt" ${cfg.private_installation ? "hidden disabled" : ""}>Send test</button></div></div></div>
       <div data-tab="int" class="sec"><h4>API</h4><div class="box">
-        <div class="ck">${cfg.api.on ? `<b class="ok2">On</b> token created ${new Date(cfg.api.t0).toLocaleDateString()}${cfg.api.last ? ", last used " + new Date(cfg.api.last).toLocaleString() : ", not used yet"}` : "Off. Create a token to send bug reports from your own tools (error trackers, CI, scripts)."}</div>
-        <div id="atk" hidden><input type="text" readonly id="atv" style="margin-top:8px"><div class="hint" style="margin-top:6px">Copy it now, it is shown only once.</div></div>
-        <pre class="df" style="margin-top:8px;white-space:pre-wrap">curl -X POST http://127.0.0.1:${cfg.api.port}/v1/report \\
+        ${inbound ? "" : '<p class="msg">Incoming reports and webhooks are disabled. Tokens only allow read access.</p>'}
+        <div class="ck">${cfg.api.on ? `<b class="ok2">On</b> token created ${new Date(cfg.api.t0).toLocaleDateString()}${cfg.api.last ? ", last used " + new Date(cfg.api.last).toLocaleString() : ", not used yet"}` : inbound ? "Off. Create a token to send bug reports from your own tools (error trackers, CI, scripts)." : "Off. A local token can read repositories and report status."}</div>
+        ${remote ? '<p class="hint">API credentials are managed locally.</p>' : `<div id="atk" hidden><input type="text" readonly id="atv" style="margin-top:8px"><div class="hint" style="margin-top:6px">Copy it now, it is shown only once.</div></div>
+        ${inbound ? `<pre class="df" style="margin-top:8px;white-space:pre-wrap">curl -X POST http://127.0.0.1:${cfg.api.port}/v1/report \\
   -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \\
   -d '{"repo":"owner/name","title":"Crash on empty input","body":"Steps and what happens","logs":"stack trace","src":"Sentry"}'</pre>
-        <div class="hint">Or send <code>{"repo":"owner/name","issue":42}</code> to have an existing issue picked up now. <code>GET /v1/report?id=…</code> returns the state and the PR link. Reports go through Guard and Vet like issues; only this computer can reach the API.</div>
-        <div class="acts"><button type="button" id="an">${cfg.api.on ? "Replace token" : "Create token"}</button>${cfg.api.on ? `<button type="button" class="dng" id="ao">Revoke</button>` : ""}</div></div></div>
-      <div data-tab="int" class="sec"><h4>Error trackers</h4><div class="box">
+        <div class="hint">Or send <code>{"repo":"owner/name","issue":42}</code> to have an existing issue picked up now. <code>GET /v1/report?id=…</code> returns the state and the PR link. Reports go through Guard and Vet like issues; only this computer can reach the API.</div>` : `<div class="hint">Read-only endpoints on this computer include <code>GET /v1/repos</code> and <code>GET /v1/reports</code>.</div>`}
+        <div class="acts"><button type="button" id="an">${cfg.api.on ? "Replace token" : "Create token"}</button>${cfg.api.on ? `<button type="button" class="dng" id="ao">Revoke</button>` : ""}</div>`}</div></div>
+      ${inbound ? `<div data-tab="int" class="sec"><h4>Error trackers</h4><div class="box">
         <div class="ck">${cfg.hook.on ? `<b class="ok2">On</b> link created ${new Date(cfg.hook.t0).toLocaleDateString()}` : "Off. Create a link to let Sentry or GlitchTip send errors as reports."}</div>
         <div id="htk" hidden><input type="text" readonly id="htv" style="margin-top:8px"><div class="hint" style="margin-top:6px">Copy it now, the key is shown only once. Replace owner/name with the repository.</div></div>
-        <div class="hint" style="margin-top:6px">Sentry: add an internal integration with this webhook URL and alert rule actions. GlitchTip: add it as a webhook alert. The office has to be reachable from the internet for this, for example through a tunnel; use that address instead of 127.0.0.1. The same error goes into one report. Senders that can set headers can pass the key as <code>X-Hook-Key</code> instead of in the URL. The key can only create reports; replace the link if it leaks.</div>
-        <div class="hint">GitHub Actions: a failed run can report itself with <code>Silvertree2010/ApolloOffice/report</code>, see the README.</div>
-        <div class="acts"><button type="button" id="hn">${cfg.hook.on ? "Replace link" : "Create link"}</button>${cfg.hook.on ? `<button type="button" class="dng" id="ho">Revoke</button>` : ""}</div></div></div>
-      <div data-tab="sys" class="sec"><h4>Atualizações</h4><div class="box">${tg("updates", u.configured && s.updates, "instalar apenas releases assinadas deste fork quando o escritório estiver inativo")}<div class="msg" id="um">${ust}</div><div class="acts">${u.configured ? '<button type="button" id="uc">Verificar versão assinada</button>' : ""}${nu ? `<button type="button" class="pri" id="ua">Instalar versão assinada</button>` : ""}</div><div class="hint">Verificar não instala. A instalação pelo botão exige uma versão superior publicada e assinada com a chave de confiança do fork.</div><div class="msg" id="umain" aria-live="polite">${esc(mainMessage())}</div><div class="acts"><button type="button" id="umc">Comparar com a main do GitHub</button></div><div class="hint">A main pode conter correções ainda não publicadas como release assinada. Para instalar diretamente a main, utilize o atualizador local no CachyOS com o escritório em pausa: <code>python3 ~/Downloads/atualizar-apollo-fixflow.py</code>. A consulta da main não modifica o executável.</div></div></div>
+        <div class="hint">Use only a trusted local sender. Prefer the <code>X-Hook-Key</code> header and remove the key from the URL when using that header. Never publish the local dashboard or its credentials.</div>
+        <div class="acts"><button type="button" id="hn">${cfg.hook.on ? "Replace link" : "Create link"}</button>${cfg.hook.on ? `<button type="button" class="dng" id="ho">Revoke</button>` : ""}</div></div></div>` : cfg.hook.on && !remote ? '<div data-tab="int" class="sec"><h4>Error trackers</h4><div class="box"><p class="hint">The stored key is inactive. Revoke it to remove it.</p><button type="button" class="dng" id="ho">Revoke</button></div></div>' : ""}
+      <div data-tab="sys" class="sec"><h4>Atualizações</h4><div class="box">${tg("updates", u.configured && s.updates, "instalar apenas releases assinadas deste fork quando o escritório estiver inativo")}<div class="msg" id="um">${ust}</div><div class="acts">${u.configured ? '<button type="button" id="uc">Verificar versão assinada</button>' : ""}${nu ? `<button type="button" class="pri" id="ua">Instalar versão assinada</button>` : ""}</div><div class="hint">Verificar não instala. A instalação pelo botão exige uma versão superior publicada e assinada com a chave de confiança do fork.</div><div class="msg" id="umain" aria-live="polite">${esc(mainMessage())}</div><div class="acts"><button type="button" id="umc">Comparar com a main do GitHub</button></div><div class="hint">A main pode conter correções ainda não publicadas como release assinada. ${cfg.private_installation ? "Instale apenas versões assinadas e verificadas com a chave de confiança do fork." : "Em instalações de desenvolvimento no CachyOS, o comando local <code>python3 ~/Downloads/atualizar-apollo-fixflow.py</code> usa a main. Confirme a origem do script e pause o escritório. Para produção, use o canal assinado."} A consulta da main não modifica o executável.</div></div></div>
       <div data-tab="sys" class="sec"><h4>Export and import</h4><div class="box"><div class="ck">Settings, repositories, machines and models as a JSON file. API keys, tokens, logins and notification addresses are not included.</div>
         <div class="acts"><button type="button" id="ex">Export</button><button type="button" id="im">Import…</button><input type="file" id="imf" accept="application/json,.json" hidden></div><div class="msg" id="xm"></div></div></div>
       <div data-tab="sys" class="sec"><h4>This installation</h4><div class="box"><div class="fm" style="margin:0">
-        <label>Start at login</label>${tg("auto", cfg.auto, "start ApolloOffice when I log in")}
+        ${cfg.private_installation ? '<div class="hint">The service account manages private startup.</div>' : `<label>Start at login</label>${tg("auto", cfg.auto, "start ApolloOffice when I log in")}`}
+
         <label>Data folder</label><span class="mono" style="font-size:12px;word-break:break-all">${esc(cfg.data)}</span>
         <label>Version</label><span class="mono" style="font-size:12px">${esc(A.S?.v || "")} · ${esc(cfg.asset)}</span>
       </div></div></div>
@@ -501,7 +504,7 @@
         const r = await post({ id: e.dataset.key, key: e.value.trim() }, "/api/prov");
         if (r.error) { $("sbar").hidden = false; $("sm").className = "bad2"; $("sm").textContent = r.error; return; }
       }
-      const r = await post({ wh: { on: v.whon, from: v.whf, to: v.wht }, hunters: v.hunters, supervised_lessons: v.supervised_lessons, adaptive_routing: v.adaptive_routing, adaptive_support_routing: v.adaptive_support_routing, resource_profile: v.resource_profile, codex_hunt_reserve_percent: v.codex_hunt_reserve_percent, codex_forecast_deferral: v.codex_forecast_deferral, tokday: v.tokday, ntfy: v.ntfy, discord: v.discord, auto: v.auto, updates: v.updates, ollama: v.ollama, octx: v.octx, cckc: v.cckc, test }, "/api/set");
+      const r = await post({ wh: { on: v.whon, from: v.whf, to: v.wht }, hunters: v.hunters, supervised_lessons: v.supervised_lessons, adaptive_routing: v.adaptive_routing, adaptive_support_routing: v.adaptive_support_routing, resource_profile: v.resource_profile, codex_hunt_reserve_percent: v.codex_hunt_reserve_percent, codex_forecast_deferral: v.codex_forecast_deferral, tokday: v.tokday, updates: v.updates, ...(cfg.private_installation ? {} : { ntfy: v.ntfy, discord: v.discord, auto: v.auto, ollama: v.ollama, octx: v.octx, cckc: v.cckc, test }) }, "/api/set");
       if (r.error) { $("sbar").hidden = false; $("sm").className = "bad2"; $("sm").textContent = r.error; return; }
       await settings();
       const sb = $("sbar");
@@ -513,14 +516,14 @@
     $("bt").onclick = () => send(true);
     if ($("gl")) $("gl").onclick = async () => { const r = await post({ op: "link" }, "/api/google"); if (r.url) location.href = r.url; };
     if ($("gu")) $("gu").onclick = async (e) => { if (e.target.dataset.sure !== "1") { e.target.dataset.sure = "1"; e.target.textContent = "Click again to disconnect"; return; } await post({ op: "unlink" }, "/api/google"); settings(); };
-    $("an").onclick = async (e) => {
+    if ($("an")) $("an").onclick = async (e) => {
       if (cfg.api.on && e.target.dataset.sure !== "1") { e.target.dataset.sure = "1"; e.target.textContent = "Click again, the old token stops working"; return; }
       const r = await post({ op: "new" }, "/api/apitok");
       if (!r.tok) return;
       await settings();
       $("atk").hidden = false; $("atv").value = r.tok; $("atv").select();
     };
-    $("hn").onclick = async (e) => {
+    if ($("hn")) $("hn").onclick = async (e) => {
       if (cfg.hook.on && e.target.dataset.sure !== "1") { e.target.dataset.sure = "1"; e.target.textContent = "Click again, the old link stops working"; return; }
       const r = await post({ op: "new" }, "/api/hooktok");
       if (!r.tok) return;
@@ -852,13 +855,18 @@
       B.innerHTML = `<div class="sec"><div class="box"><div class="hd2"><b>${esc(j.repo)}${j.num ? " #" + j.num : j.ext ? " (reported by " + esc(j.ext) + ")" : " (found by Hunter)"}</b>${j.url ? `<a class="a" href="#" data-u="${esc(j.url)}">${j.num ? "open issue" : "open repository"}</a>` : ""}</div><div class="msg">Tipo: ${esc(work)} · Built and tested on ${esc(j.h || "")}. Nothing is on GitHub yet.</div>${cs}</div></div>
       <div class="sec"><h4>Pull request</h4><input type="text" id="pt" value="${esc(j.pt || j.title)}"><textarea id="pb" style="min-height:220px;margin-top:8px">${esc(j.pb || "")}</textarea></div>
       ${j.proof ? `<div class="sec"><h4>Proof</h4><pre class="df">${esc((j.proof.a || "") + "\n\n" + (j.proof.b || ""))}</pre></div>` : ""}
-      <div class="sec"><h4>Diff</h4>${dview(j.df)}</div>
+      <div class="sec"><h4>Diff</h4>${dview(j.df)}
+      ${j.revision ? `<details><summary>Diff original, incluindo metadados</summary><pre class="df" id="approvalRaw"></pre></details>` : ""}</div>
       <div class="acts"><button class="pri" id="ba">Submit pull request</button><button class="dng" id="bd">Drop</button></div><div class="msg" id="jm"></div>
       ${logs}`;
+      if (j.revision) $("approvalRaw").textContent = j.df;
       bindJobLogs(events, loadEvents);
       $("ba").onclick = async () => {
         busy($("ba"), true, "Submitting…");
-        const r = await post({ a: "approve", id, pt: $("pt").value, pb: $("pb").value });
+        const button = $("ba");
+        const r = await post({ a: "approve", id, revision: j.revision, pt: $("pt").value, pb: $("pb").value })
+          .catch(() => ({ error: "Resultado por confirmar. Consulte o estado do trabalho antes de repetir." }));
+        if (dr.hidden || cur !== "job" || jid !== id || $("ba") !== button) return;
         if (r.error) { busy($("ba"), false, "Submit pull request"); $("jm").className = "msg bad2"; $("jm").textContent = r.error; return; }
         A.apply(r); hide();
       };

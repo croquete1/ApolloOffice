@@ -295,6 +295,22 @@ fn repair_snapshot_matches(listed: &Value, detail: &Value, number: i64) -> bool 
         && detail["updated_at"] == listed["updatedAt"]
 }
 
+// Independent reviewers remain a merge gate. Their prose and requests
+// may never initiate work on these private installations.
+fn private_review_inventory(
+    grant: &crate::repository::Grant,
+    number: i64,
+    reviews: &[Value],
+    comments: &[Value],
+) -> Result<bool, String> {
+    for row in reviews.iter().chain(comments) {
+        if !grant.comment(row, number, false)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 async fn enqueue(
     a: &Ax,
     repo: &str,
@@ -332,7 +348,7 @@ async fn enqueue(
     else {
         return Ok(false);
     };
-    let detail = ghj(&["api", &format!("repos/{repo}/pulls/{number}")], 45).await?;
+    let (grant, detail) = crate::repository::Grant::tracked_pr(&a.db, repo, number).await?;
     let Some(head) = detail["head"]["sha"].as_str() else {
         return Ok(false);
     };
@@ -359,6 +375,11 @@ async fn enqueue(
         "repos/{repo}/pulls/{number}/comments?per_page=100"
     ))
     .await?;
+    if !private_review_inventory(&grant, number, &reviews, &comments)?
+        || !grant.current(&a.db, None)
+    {
+        return Ok(false);
+    }
     let Some((rid, request, since)) = actionable_request(&reviews, &comments, head, me) else {
         return Ok(false);
     };
@@ -394,8 +415,9 @@ async fn enqueue(
         "repos/{repo}/pulls/{number}/comments?per_page=100"
     ))
     .await?;
-    if actionable_request(&current_reviews, &current_comments, head, me)
-        != Some((rid, request.clone(), since))
+    if !private_review_inventory(&grant, number, &current_reviews, &current_comments)?
+        || actionable_request(&current_reviews, &current_comments, head, me)
+            != Some((rid, request.clone(), since))
     {
         return Ok(false);
     }
@@ -403,7 +425,9 @@ async fn enqueue(
         return Ok(false);
     }
     let fresh = ghj(&["api", &format!("repos/{repo}/pulls/{number}")], 45).await?;
-    if !repair_snapshot_matches(pr, &fresh, number)
+    if !grant.pull_request(&fresh, number)
+        || !grant.current(&a.db, None)
+        || !repair_snapshot_matches(pr, &fresh, number)
         || fresh["state"] != "open"
         || fresh["draft"] != false
         || fresh["head"]["ref"] != branch
@@ -416,21 +440,22 @@ async fn enqueue(
     }
     let title = detail["title"].as_str().unwrap_or("Revisão pendente");
     let url = detail["html_url"].as_str().unwrap_or("");
-    let test_cmd = tracked["d"]["test_cmd"].as_str().unwrap_or("");
-    let body = json!({
-        "change": request,
-        "comment": format!("Revisão #{rid} em {repo}#{number}:\n{request}"),
-        "branch": branch,
-        "head": repo,
-        "test_cmd": test_cmd,
-        "steward_review_id": rid,
-        "steward_activation": activation,
-        "steward_head": head,
-        "source_head": head,
-        "source_updated_at": detail["updated_at"],
-        "steward_base_sha": detail["base"]["sha"],
-        "steward_base_ref": detail["base"]["ref"]
-    });
+    let body = crate::steward::carry_checks(
+        &tracked["d"],
+        json!({
+            "change": request,
+            "comment": format!("Revisão #{rid} em {repo}#{number}:\n{request}"),
+            "branch": branch,
+            "head": repo,
+            "steward_review_id": rid,
+            "steward_activation": activation,
+            "steward_head": head,
+            "source_head": head,
+            "source_updated_at": detail["updated_at"],
+            "steward_base_sha": detail["base"]["sha"],
+            "steward_base_ref": detail["base"]["ref"]
+        }),
+    );
     let inserted = admit_review(&a.db, (repo, number, head), (rid, since), title, url, &body)
         .map_err(|error| error.to_string())?;
     if inserted {
@@ -489,6 +514,30 @@ pub async fn run(a: &Ax, repo: &str, listed: &[Value], assessed: &[Value]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn private_installations_reject_foreign_requests_before_analysis() {
+        let db = crate::db::Db::mem();
+        crate::test_support::approve_fixture(&db);
+        let grant = crate::repository::Grant::read(&db, "o/r", None).unwrap();
+        let own = json!({"user":{"login":"o","id":1},"id":4,"body":"Please check this test",
+            "pull_request_url":"https://api.github.com/repos/o/r/pulls/7"});
+        let mut reply = own.clone();
+        reply["id"] = json!(5);
+        let review = std::slice::from_ref(&own);
+        let allowed =
+            |item: &Value| private_review_inventory(&grant, 7, review, std::slice::from_ref(item));
+        assert_eq!(allowed(&reply), Ok(true));
+        reply["user"]["id"] = json!(8);
+        assert_eq!(allowed(&reply), Ok(false));
+        assert_eq!(
+            private_review_inventory(&grant, 7, &[reply.clone()], &[]),
+            Ok(false)
+        );
+        reply["user"]["id"] = json!(1);
+        reply["pull_request_url"] = json!("https://api.github.com/repos/o/r/pulls/8");
+        assert!(allowed(&reply).is_err());
+    }
 
     #[tokio::test]
     async fn repair_policy_read_failure_is_diagnosed_before_github() {

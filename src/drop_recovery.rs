@@ -3,6 +3,7 @@
 use crate::app::Ax;
 use crate::db::{now, Job};
 use crate::pa;
+use crate::repository::Grant;
 use crate::sh::ghj;
 use serde_json::{json, Value};
 
@@ -57,6 +58,7 @@ fn eligible(j: &Job, automatic: bool) -> bool {
 }
 
 struct RecoverySnapshot {
+    grant: Grant,
     updated: i64,
     activation: String,
     ci: String,
@@ -80,7 +82,14 @@ fn recovery_job(a: &Ax, id: i64) -> Result<(Job, RecoverySnapshot), &'static str
         .filter(|value| !value.is_empty())
         .ok_or(RECOVERY_INVALID)?
         .to_owned();
+    let grant = Grant::read(
+        &a.db,
+        row["repo"].as_str().ok_or(RECOVERY_INVALID)?,
+        Some(id),
+    )
+    .map_err(|_| RECOVERY_INVALID)?;
     let snapshot = RecoverySnapshot {
+        grant,
         updated: row["t1"].as_i64().ok_or(RECOVERY_INVALID)?,
         activation,
         ci: row["recovery_ci"]
@@ -116,16 +125,28 @@ fn validate_default_head(head: &Value) -> Result<(), String> {
     Ok(())
 }
 
-async fn recovery_remote(args: Vec<String>, timeout: u64) -> Result<Value, String> {
+async fn recovery_remote(
+    a: &Ax,
+    grant: Grant,
+    args: Vec<String>,
+    timeout: u64,
+) -> Result<Value, String> {
+    grant.verify(&a.db, None).await?;
     let refs: Vec<&str> = args.iter().map(String::as_str).collect();
     ghj(&refs, timeout).await
 }
 
 /// Só recoloca uma issue após confirmar o estado do GitHub e o HEAD real.
 pub async fn retry_manual(a: &Ax, id: i64) -> Result<bool, String> {
-    retry_manual_with(a, id, recovery_remote, |repo| async move {
-        crate::gh::open_pr_summaries(&repo).await
-    })
+    retry_manual_with(
+        a,
+        id,
+        |grant, args, timeout| recovery_remote(a, grant, args, timeout),
+        |repo| async move {
+            let grant = Grant::authorized(&a.db, &repo, None).await?;
+            crate::gh::open_pr_summaries(&a.db, &grant).await
+        },
+    )
     .await
 }
 
@@ -136,7 +157,7 @@ async fn retry_manual_with<F, Fut, I, InventoryFut>(
     inventory: I,
 ) -> Result<bool, String>
 where
-    F: FnMut(Vec<String>, u64) -> Fut,
+    F: FnMut(Grant, Vec<String>, u64) -> Fut,
     Fut: std::future::Future<Output = Result<Value, String>>,
     I: FnOnce(String) -> InventoryFut,
     InventoryFut: std::future::Future<Output = Result<Vec<Value>, String>>,
@@ -147,8 +168,8 @@ where
     }
     if job.num > 0 {
         let issue_path = format!("repos/{}/issues/{}", job.repo, job.num);
-        let issue = remote(vec!["api".into(), issue_path], 40).await?;
-        if !open_issue(&issue, job.num) {
+        let issue = remote(snapshot.grant.clone(), vec!["api".into(), issue_path], 40).await?;
+        if !open_issue(&issue, job.num) || !snapshot.grant.remote_issue(&issue, job.num) {
             return Err("Issue já não está aberta no GitHub".into());
         }
         let prs = inventory(job.repo.clone()).await?;
@@ -162,6 +183,7 @@ where
     let path = format!("repos/{}/commits/HEAD", job.repo);
     let generation = crate::gh::begin_head_observation(a, &job.repo);
     let head = remote(
+        snapshot.grant.clone(),
         vec!["api".into(), path, "--jq".into(), "{s: .sha}".into()],
         60,
     )
@@ -322,6 +344,9 @@ fn commit_retry(
 ) -> rusqlite::Result<bool> {
     let mut connection = a.db.0.lock().unwrap();
     let tx = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    if !snapshot.grant.current_in(&tx, Some(job.id))? {
+        return Ok(false);
+    }
     let updated = now();
     let serialized = data.to_string();
     let changed = tx.execute(
@@ -404,7 +429,7 @@ fn commit_retry(
         ],
         |row| row.get(0),
     )?;
-    if !exact {
+    if !exact || !snapshot.grant.current_in(&tx, Some(job.id))? {
         return Err(rusqlite::Error::InvalidQuery);
     }
     tx.commit()?;
@@ -417,9 +442,16 @@ fn commit_retry(
 /// Drops deliberados, com publicação, alterações de código ou sem provas
 /// de segurança ficam intactos para análise manual.
 pub async fn scan(a: &Ax, repo: &str, prs: &[Value]) {
-    scan_with(a, repo, prs, recovery_remote, |repo| async move {
-        crate::gh::open_pr_summaries(&repo).await
-    })
+    scan_with(
+        a,
+        repo,
+        prs,
+        |grant, args, timeout| recovery_remote(a, grant, args, timeout),
+        |repo| async move {
+            let grant = Grant::authorized(&a.db, &repo, None).await?;
+            crate::gh::open_pr_summaries(&a.db, &grant).await
+        },
+    )
     .await;
 }
 
@@ -430,7 +462,7 @@ async fn scan_with<F, Fut, I, InventoryFut>(
     mut remote: F,
     mut inventory: I,
 ) where
-    F: FnMut(Vec<String>, u64) -> Fut,
+    F: FnMut(Grant, Vec<String>, u64) -> Fut,
     Fut: std::future::Future<Output = Result<Value, String>>,
     I: FnMut(String) -> InventoryFut,
     InventoryFut: std::future::Future<Output = Result<Vec<Value>, String>>,
@@ -477,11 +509,11 @@ async fn scan_with<F, Fut, I, InventoryFut>(
             // A issue tem de continuar aberta no GitHub. Erros de leitura
             // bloqueiam a recuperação, sem qualquer escrita ou requeue.
             let path = format!("repos/{repo}/issues/{}", job.num);
-            let issue = match remote(vec!["api".into(), path], 40).await {
+            let issue = match remote(snapshot.grant.clone(), vec!["api".into(), path], 40).await {
                 Ok(value) => value,
                 Err(_) => continue,
             };
-            if !open_issue(&issue, job.num) {
+            if !open_issue(&issue, job.num) || !snapshot.grant.remote_issue(&issue, job.num) {
                 continue;
             }
             // A related PR may be created while the issue is being read.
@@ -548,12 +580,19 @@ mod tests {
             "insert into rp(full,ci,on_,auto_recover_drops) values(?,?,1,1)",
             pa!["org/repo".to_string(), "cargo test".to_string()],
         );
+        crate::test_support::bind_scheduler_fixtures(&db);
         Arc::new(App::new(
             db,
             std::env::temp_dir(),
             47300,
             "apollo-office".into(),
         ))
+    }
+
+    fn owned_issue() -> Value {
+        json!({"number":42,"state":"open","user":{"login":"org","id":1},
+        "repository_url":"https://api.github.com/repos/org/repo",
+        "html_url":"https://github.com/org/repo/issues/42"})
     }
 
     fn dropped(a: &Ax, reason: &str, data: Value) -> i64 {
@@ -593,7 +632,7 @@ mod tests {
     async fn manual_recovery_distinguishes_database_error_from_absent_job() {
         let a = setup();
         let id = dropped(&a, "machine kept failing: timed out", json!({}));
-        let remote = |_: Vec<String>, _: u64| async {
+        let remote = |_: Grant, _: Vec<String>, _: u64| async {
             panic!("remote must not be called before a valid recovery read")
         };
         let inventory = |_: String| std::future::ready(Ok(vec![]));
@@ -848,10 +887,10 @@ mod tests {
             let kill = format!("kill:{id}");
             a.db.ks(&kill, &json!(true));
             let mut calls = 0;
-            let remote = |args: Vec<String>, _: u64| {
+            let remote = |_: Grant, args: Vec<String>, _: u64| {
                 calls += 1;
                 let response = match args[1].as_str() {
-                    "repos/org/repo/issues/42" => json!({"number":42,"state":"open"}),
+                    "repos/org/repo/issues/42" => owned_issue(),
                     "repos/org/repo/commits/HEAD" => json!({"s":"a".repeat(40)}),
                     _ => panic!("unexpected fixture request: {args:?}"),
                 };
@@ -1037,6 +1076,7 @@ mod tests {
                 "insert into rp(full,ci,on_,auto_recover_drops) values('org/repo','cargo test',1,1)",
                 pa![],
             );
+            crate::test_support::bind_scheduler_fixtures(&db);
             db.0.lock()
                 .unwrap()
                 .busy_timeout(std::time::Duration::ZERO)
@@ -1098,6 +1138,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn foreign_or_unbound_drop_never_starts_an_inventory_or_requeues() {
+        for fault in ["author", "repository", "receipt"] {
+            let a = setup();
+            let id = dropped(&a, "machine kept failing: timed out", json!({}));
+            if fault == "receipt" {
+                a.db.run("delete from repository_jobs where job=?", pa![id]);
+            }
+            let calls = std::cell::Cell::new(0);
+            let remote = |_: Grant, args: Vec<String>, _: u64| {
+                calls.set(calls.get() + 1);
+                assert_eq!(args[1], "repos/org/repo/issues/42");
+                let mut row = owned_issue();
+                if fault == "author" {
+                    row["user"]["id"] = json!(11);
+                }
+                if fault == "repository" {
+                    row["repository_url"] = json!("https://api.github.com/repos/org/other");
+                }
+                std::future::ready(Ok(row))
+            };
+            let inventory = |_: String| -> std::future::Ready<Result<Vec<Value>, String>> {
+                panic!("foreign issue reached inventory")
+            };
+            assert!(retry_manual_with(&a, id, remote, inventory).await.is_err());
+            scan_with(&a, "org/repo", &[], remote, inventory).await;
+            assert_eq!(calls.get(), if fault == "receipt" { 0 } else { 2 });
+            assert_eq!(a.db.jg(id).unwrap().st, "drop");
+        }
+    }
+
+    #[tokio::test]
     async fn remote_entry_points_preserve_the_snapshot_during_io() {
         for automatic in [false, true] {
             for mutation in [
@@ -1132,7 +1203,7 @@ mod tests {
                     a.db.ks(&kill, &json!(true));
                 }
                 let mut calls = 0;
-                let remote = |args: Vec<String>, _: u64| {
+                let remote = |_: Grant, args: Vec<String>, _: u64| {
                     calls += 1;
                     let response = match args[0].as_str() {
                         "api" if args[1] == "repos/org/repo/issues/42" => {
@@ -1176,7 +1247,7 @@ mod tests {
                             if mutation == "cancel" {
                                 a.db.ks(&kill, &json!(true));
                             }
-                            json!({"number":42,"state":"open"})
+                            owned_issue()
                         }
                         "api" if args[1] == "repos/org/repo/commits/HEAD" => {
                             if mutation == "newer_head" {
@@ -1254,13 +1325,13 @@ mod tests {
             let a = setup();
             let id = dropped(&a, "machine kept failing: timed out", json!({}));
             let remote_calls = std::cell::Cell::new(0);
-            let remote = |args: Vec<String>, _: u64| {
+            let remote = |_: Grant, args: Vec<String>, _: u64| {
                 remote_calls.set(remote_calls.get() + 1);
                 assert_eq!(
                     args,
                     vec!["api".to_string(), "repos/org/repo/issues/42".to_string()]
                 );
-                std::future::ready(Ok(json!({"number":42,"state":"open"})))
+                std::future::ready(Ok(owned_issue()))
             };
             let inventory_calls = std::cell::Cell::new(0);
             let inventory = |_| {

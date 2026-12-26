@@ -3,6 +3,9 @@ import json, os, re, subprocess, sys
 a = sys.argv[1:]
 sysp = open(a[a.index("--system-prompt-file") + 1]).read()
 p = sys.stdin.read()
+if "UNAUTHORIZED_EXTERNAL_" in p or "UNAUTHORIZED_EXTERNAL_" in sysp:
+    open(os.path.join(os.environ["FAKE_GH_DIR"], "external-input"), "x").close()
+    raise SystemExit("external content reached a provider")
 mc = a[a.index("--mcp-config") + 1] if "--mcp-config" in a else None
 open(os.environ["FAKE_GH_DIR"] + "/claude.log", "a").write(sysp.split("\n")[0][:60] + "\n")
 

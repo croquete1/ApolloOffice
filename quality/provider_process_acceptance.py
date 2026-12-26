@@ -323,11 +323,11 @@ def scenario(source_binary, primary, alternate, free_first=False):
         timestamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         pr = {"number": 1, "baseRefOid": "b" * 40, "state": "OPEN", "mergedAt": None,
               "updatedAt": timestamp, "title": "Fixture", "url": "https://github.com/o/r/pull/1",
-              "mergeable": "MERGEABLE", "headRefName": "fix", "headRepositoryOwner": {"login": "tester"},
+              "mergeable": "MERGEABLE", "headRefName": "fix", "headRepositoryOwner": {"login": "o"},
               "headRepository": {"name": "r"}, "baseRefName": "main", "reviewDecision": "APPROVED",
               "headRefOid": HEAD, "body": "Fixture", "files": [{"path": "fixture.txt"}], "changedFiles": 1}
         (root / "fixture.json").write_text(json.dumps({"accepted": False, "pr": pr}))
-        (root / "remote.json").write_text(json.dumps([{"id": 201, "user": {"login": "maintainer", "id": 2},
+        (root / "remote.json").write_text(json.dumps([{"id": 201, "issue_url": "https://api.github.com/repos/o/r/issues/1", "user": {"login": "o", "id": 1},
             "author_association": "MEMBER", "body": "Fixture requested change", "created_at": timestamp,
             "updated_at": timestamp}]))
         (root / "stage").write_text("init")
@@ -342,6 +342,7 @@ def scenario(source_binary, primary, alternate, free_first=False):
                 ("scout", "vet", "hunter", "repro", "fixer", "ci", "reviewer", "submit"), True)),))
             db.execute("update hs set on_=0")
             db.execute("insert into rp(full,on_,hunt,auto_merge) values('o/r',1,0,0)")
+            db.execute("insert into repository_bindings(full,owner_id,repository_id,approved) values('o/r',1,2,1)")
             db.execute("insert into prs(repo,num,st,upd,d) values('o/r',1,'open',?,?)",
                        (timestamp, json.dumps({"seen": True, "comment_seen_at": "previous", "watcher_head": HEAD})))
             db.execute("insert into kv(k,v) values('set',?) on conflict(k) do update set v=excluded.v",
