@@ -224,8 +224,33 @@ pub fn mail(md: &str) -> &'static str {
         "nvidia" => "noreply@nvidia.com",
         "mistral" => "noreply@mistral.ai",
         "groq" => "noreply@groq.com",
+        "opencode" => "noreply@opencode.invalid",
         _ => "noreply@ollama.com",
     }
+}
+
+pub(crate) fn disclosure(model: &str) -> String {
+    format!("Co-Authored-By: {} <{}>", name(model), mail(model))
+}
+
+// Model disclosures are descriptive. They cannot establish GitHub authorship.
+pub(crate) fn known_authorship(message: &str) -> bool {
+    static DISCLOSURES: std::sync::LazyLock<std::collections::BTreeSet<String>> =
+        std::sync::LazyLock::new(|| {
+            PV.iter()
+                .filter(|pv| pv.id != "ollama")
+                .flat_map(|pv| pv.ms.iter().map(|m| disclosure(&format!("{}:{m}", pv.id))))
+                .chain(["codex:", "cc:sonnet", "cc:opus", "cc:haiku"].map(disclosure))
+                .collect()
+        });
+    !message.contains('\0')
+        && message.split(['\n', '\r']).all(|line| {
+            !line
+                .trim_start()
+                .get(.."co-authored-by".len())
+                .is_some_and(|field| field.eq_ignore_ascii_case("co-authored-by"))
+                || DISCLOSURES.contains(line)
+        })
 }
 
 pub fn status(a: &Ax) -> Value {

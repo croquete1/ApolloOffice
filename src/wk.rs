@@ -3632,7 +3632,7 @@ async fn watch_pr(
             return Ok(());
         }
         grant.verify(&a.db, None).await.map_err(X::Defer)?;
-        let origin = grant.check_pr(n).await.map_err(X::Defer)?;
+        let origin = grant.check_pr(&a.db, n).await.map_err(X::Defer)?;
         let v = ghj(
             &[
                 "pr",
@@ -3710,7 +3710,7 @@ async fn watch_pr(
         Some(result) => result,
         None => {
             grant.verify(&a.db, None).await.map_err(X::Defer)?;
-            grant.check_pr(n).await.map_err(X::Defer)?;
+            grant.check_pr(&a.db, n).await.map_err(X::Defer)?;
             crate::gh::observed_pr_view(&r, n, fields).await
         }
     };
@@ -3726,7 +3726,7 @@ async fn watch_pr(
         }
     };
     grant.verify(&a.db, None).await.map_err(X::Defer)?;
-    let origin = grant.check_pr(n).await.map_err(X::Defer)?;
+    let origin = grant.check_pr(&a.db, n).await.map_err(X::Defer)?;
     if !grant.current(&a.db, None) || !grant.same_pr(&origin, &v) {
         return Err(X::E("PR identity changed".into()));
     }

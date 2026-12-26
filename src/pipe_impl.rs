@@ -56,6 +56,9 @@ pub fn slug(r: &str) -> String {
 }
 
 fn dir(a: &Ax, j: &Job) -> String {
+    if a.coordinator.is_some() {
+        return format!("{}/private-{}-{}-{}", hbid(a, &j.h()), slug(&j.repo), j.id, j.t0);
+    }
     format!("{}/{}", hbid(a, &j.h()), slug(&j.repo))
 }
 
@@ -129,13 +132,18 @@ async fn ok(a: &Ax, j: &Job, s: &str, t: u64) -> R<String> {
     Err(oe(&r, s, &j.h()))
 }
 
-async fn tenv() -> R<Vec<(String, String)>> {
-    let t = gh(&["auth", "token"], 30)
+async fn tenv(repo: Option<&str>) -> R<Vec<(String, String)>> {
+    let args: &[&str] = if repo.is_some() {
+        &["auth", "token", "--hostname", "github.com"]
+    } else {
+        &["auth", "token"]
+    };
+    let t = gh(args, 30)
         .await
         .map_err(X::E)?
-        .trim()
+        .trim_end_matches(['\r','\n'])
         .to_string();
-    if t.is_empty() {
+    if t.is_empty() || (repo.is_some() && !crate::github_http::GitHub::valid_token(&t)) {
         return e("gh has no token, run gh auth login");
     }
     use base64::Engine;
@@ -147,7 +155,8 @@ async fn tenv() -> R<Vec<(String, String)>> {
         ("GIT_CONFIG_COUNT".into(), "3".into()),
         (
             "GIT_CONFIG_KEY_0".into(),
-            "http.https://github.com/.extraheader".into(),
+            repo.map_or_else(|| "http.https://github.com/.extraheader".into(),
+                |name| format!("http.https://github.com/{name}.git.extraheader")),
         ),
         ("GIT_CONFIG_VALUE_0".into(), h),
         ("GIT_CONFIG_KEY_1".into(), "core.hooksPath".into()),
@@ -167,14 +176,29 @@ async fn tenv() -> R<Vec<(String, String)>> {
 }
 
 fn mir(a: &Ax, r: &str) -> std::path::PathBuf {
+    if a.coordinator.is_some() {
+        let key = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(r.as_bytes()));
+        return a.dd.join(format!("private-mirror-{key}.git"));
+    }
     a.dd.join("mirror").join(format!("{}.git", slug(r)))
 }
 
 async fn lg(a: &Ax, r: &str, av: &[&str], tok: bool, t: u64) -> Out {
     let m = mir(a, r);
+    let private = a.coordinator.is_some();
+    let refused = || Out { c: -1, o: String::new(), e: "Private Git configuration or destination rejected".into() };
+    if private && (!crate::sh::valid_repo(r) || (tok && !source::remote(r, av))) {
+        return refused();
+    }
     if !m.join("HEAD").exists() {
-        let _ = std::fs::create_dir_all(&m);
-        crate::sh::run(
+        if private {
+            if std::fs::create_dir(&m).is_err() {
+                return refused();
+            }
+        } else {
+            let _ = std::fs::create_dir_all(&m);
+        }
+        let result = crate::sh::run(
             &crate::sh::tool("git"),
             &[
                 "init".into(),
@@ -182,12 +206,18 @@ async fn lg(a: &Ax, r: &str, av: &[&str], tok: bool, t: u64) -> Out {
                 "--bare".into(),
                 m.display().to_string(),
             ],
-            crate::sh::Rq::default(),
+            source::request(private, 60, Vec::new()),
         )
         .await;
+        if result.c != 0 {
+            return result;
+        }
+    }
+    if private && !source::validate_mirror(&m).await {
+        return refused();
     }
     let env = if tok {
-        match tenv().await {
+        match tenv(private.then_some(r)).await {
             Ok(v) => v,
             Err(x) => {
                 return Out {
@@ -205,17 +235,15 @@ async fn lg(a: &Ax, r: &str, av: &[&str], tok: bool, t: u64) -> Out {
         "--git-dir".into(),
         m.display().to_string(),
     ];
+    if private {
+        v.extend(source::flags(tok));
+    }
     v.extend(av.iter().map(|x| x.to_string()));
-    crate::sh::run(
-        &crate::sh::tool("git"),
-        &v,
-        crate::sh::Rq {
-            t,
-            env,
-            ..Default::default()
-        },
-    )
-    .await
+    let mut request = source::request(private, t, env);
+    if private {
+        request.cwd = Some(m);
+    }
+    crate::sh::run(&crate::sh::tool("git"), &v, request).await
 }
 
 async fn lok(a: &Ax, r: &str, av: &[&str], tok: bool, t: u64) -> R<String> {
@@ -234,6 +262,9 @@ async fn lok(a: &Ax, r: &str, av: &[&str], tok: bool, t: u64) -> R<String> {
 }
 
 async fn public(a: &Ax, j: &Job) -> R<bool> {
+    if a.coordinator.is_some() {
+        return Ok(false);
+    }
     let mt = crate::gh::meta(a, &j.repo).await.map_err(X::E)?;
     Ok(!mt["private"].as_bool().unwrap_or(true))
 }
@@ -412,7 +443,7 @@ base64 < "$_ao_bundle/transfer.bundle" | tr -d '\n\r'
     )
 }
 
-async fn ship(a: &Ax, j: &Job, src: &str, dst: &str) -> R<()> {
+async fn ship(a: &Ax, j: &Job, src: &str, dst: &str, pinned: Option<&crate::origin::Head>) -> R<()> {
     // Independent read-only probes. Nothing is exported until both are validated.
     let command = format!(
         "git symbolic-ref -q {0} >/dev/null 2>&1; [ $? = 1 ] && git for-each-ref '--format=%(refname) %(objectname)' -- {0}",
@@ -424,6 +455,7 @@ async fn ship(a: &Ax, j: &Job, src: &str, dst: &str) -> R<()> {
         x(a, j, &command, 60)
     );
     let tg = checkout_head(target?)?;
+    source::check(&tg, pinned)?;
     let have = bundle_ref_observation(&observed, dst)?;
     if have.as_deref() == Some(tg.as_str()) {
         return Ok(());
@@ -448,6 +480,12 @@ async fn ship(a: &Ax, j: &Job, src: &str, dst: &str) -> R<()> {
         }
         lok(a, &j.repo, &["bundle", "create", "-q", fs, src], false, 1800).await?;
     }
+    if pinned.is_some() {
+        let heads = lok(a, &j.repo, &["bundle", "list-heads", fs], false, 60).await?;
+        if heads != format!("{tg} {src}") {
+            return Err(X::Defer("Bundle is not bound to the approved commit".into()));
+        }
+    }
     use base64::Engine;
     let b = base64::engine::general_purpose::STANDARD
         .encode(std::fs::read(&spool.file).map_err(|e| X::E(e.to_string()))?);
@@ -465,7 +503,25 @@ async fn ship(a: &Ax, j: &Job, src: &str, dst: &str) -> R<()> {
     Ok(())
 }
 
-async fn pull(a: &Ax, j: &Job, url: &str, br: &str, dst: &str) -> R<()> {
+async fn pull(a: &Ax, j: &Job, url: &str, br: &str, dst: &str, pinned: Option<&crate::origin::Head>) -> R<()> {
+    if a.coordinator.is_some() != pinned.is_some() {
+        return Err(X::Defer("Git source profile mismatch".into()));
+    }
+    if let Some(head) = pinned {
+        let spec = source::fetch(j, url, br, dst, head)?;
+        let grant = crate::repository::Grant::read(&a.db,&j.repo,Some(j.id)).map_err(X::Defer)?;
+        if !grant.private() {
+            return Err(X::Defer("Private grant missing".into()));
+        }
+        kill(a,j)?;
+        lok(a, &j.repo, &["fetch", "-q", "--no-tags", "--no-recurse-submodules",
+            "--no-write-fetch-head", "--", url, &spec], true, 1800).await?;
+        kill(a,j)?;
+        if !grant.current(&a.db, Some(j.id)) {
+            return Err(X::Defer("Private checkout revoked during transfer".into()));
+        }
+        return ship(a,j,&format!("refs/ao/in/{}",j.id),dst,pinned).await;
+    }
     if public(a, j).await? {
         let r = x(
             a,
@@ -499,7 +555,7 @@ async fn pull(a: &Ax, j: &Job, url: &str, br: &str, dst: &str) -> R<()> {
         1800,
     )
     .await?;
-    ship(a, j, &tm, dst).await
+    ship(a, j, &tm, dst, None).await
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -593,15 +649,7 @@ fn trs(j: &Job) -> Vec<String> {
         .cloned()
         .unwrap_or_default()
         .iter()
-        .filter_map(|x| {
-            x.as_str().map(|m| {
-                format!(
-                    "Co-Authored-By: {} <{}>",
-                    crate::prov::name(m),
-                    crate::prov::mail(m)
-                )
-            })
-        })
+        .filter_map(|x| x.as_str().map(crate::prov::disclosure))
         .collect();
     ms.into_iter().collect()
 }
@@ -1066,6 +1114,7 @@ async fn restore_prepared_checkout(a: &Ax, j: &mut Job) -> R<bool> {
     if br.is_empty() || !crate::db::valid_git_sha(&base) || j.h().is_empty() {
         return Err(X::Defer("Prepared checkout identity incomplete; manual reconciliation required".into()));
     }
+    source::resumed(a, j).await?;
     let reference = format!("refs/heads/{br}");
     let head = ok(a, j, &format!("git rev-parse --verify {}", q(&reference)), 60)
         .await
@@ -1140,7 +1189,19 @@ fn persist_job_metadata(a: &Ax, j: &mut Job, next: Value, phase: Option<&str>, e
         let at = now();
         let mut c = a.db.0.lock().unwrap();
         let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        if !fix_acceptance_allowed(&tx, j)? || tx.execute(
+        let retained = |conn: &rusqlite::Connection| -> rusqlite::Result<bool> {
+            for key in ["private_source", "private_grant"] {
+                if j.d.get(key).is_some() && j.d.get(key) != next.get(key) {
+                    return Ok(false);
+                }
+            }
+            if a.coordinator.is_some() && (exact_phase || j.d.get("private_source").is_none())
+                && (next.get("private_source").is_some() || next.get("private_grant").is_some()) {
+                return crate::repository::Grant::private_checkpoint(conn,j,&next);
+            }
+            Ok(true)
+        };
+        if !retained(&tx)? || !fix_acceptance_allowed(&tx, j)? || tx.execute(
             "update jobs set st=?1,d=?2,t1=?3 where id=?4 and repo=?5 and num=?6 and kind=?7 and pr is ?8 and t0=?9 and st=?10 and d=?11 and t1=?12 and title=?13 and url=?14 and why=?15",
             rusqlite::params![state,data,at,j.id,j.repo,j.num,j.kind,j.pr,j.t0,old.st,raw_data,updated_at,old.title,old.url,old.why],
         )? != 1 {
@@ -1150,7 +1211,7 @@ fn persist_job_metadata(a: &Ax, j: &mut Job, next: Value, phase: Option<&str>, e
             "select exists(select 1 from jobs where id=?1 and repo=?2 and num=?3 and kind=?4 and pr is ?5 and t0=?6 and st=?7 and d=?8 and t1=?9 and title=?10 and url=?11 and why=?12)",
             rusqlite::params![j.id,j.repo,j.num,j.kind,j.pr,j.t0,state,data,at,old.title,old.url,old.why], |row| row.get(0),
         )?;
-        if !exact || !fix_acceptance_allowed(&tx, j)? {
+        if !exact || !retained(&tx)? || !fix_acceptance_allowed(&tx, j)? {
             return Err(rusqlite::Error::InvalidQuery);
         }
         tx.commit()?;
@@ -1312,7 +1373,8 @@ fn checkout_head(value: String) -> R<String> {
 
 async fn prep(a: &Ax, j: &mut Job) -> R<()> {
     job_network_probe(a, j).await?;
-    let grant=crate::repository::Grant::for_job(&a.db,j).await.map_err(X::Defer)?;
+    let (grant, approved) = source::load(a, j).await?;
+    let pin = approved.as_ref();
     if j.d["rp"] == true {
         if restore_prepared_checkout(a, j).await? {
             a.say(
@@ -1364,8 +1426,12 @@ async fn prep(a: &Ax, j: &mut Job) -> R<()> {
             ));
         }
     }
-    let mt = crate::gh::meta(a, &j.repo).await.map_err(X::E)?;
-    let mn = mt["main"].as_str().unwrap_or("main").to_string();
+    let mn = if let Some(snapshot) = pin {
+        snapshot.base.branch.clone()
+    } else {
+        let mt = crate::gh::meta(a, &j.repo).await.map_err(X::E)?;
+        mt["main"].as_str().unwrap_or("main").to_string()
+    };
     let d = dir(a, j);
     let url = format!("{}{}.git", gitb(), j.repo);
     let pb = public(a, j).await?;
@@ -1429,8 +1495,8 @@ async fn prep(a: &Ax, j: &mut Job) -> R<()> {
             )));
         }
     }
-    grant.verify_job(&a.db,j).await.map_err(X::Defer)?;
-    pull(a, j, &url, &mn, &format!("refs/remotes/origin/{mn}")).await?;
+    source::refresh(a, j, &grant, pin).await?;
+    pull(a, j, &url, &mn, &format!("refs/remotes/origin/{mn}"), pin.map(|s| &s.base)).await?;
     let me = crate::gh::me(a).await.map_err(X::E)?;
     kill(a, j)?;
     ok(
@@ -1451,7 +1517,22 @@ async fn prep(a: &Ax, j: &mut Job) -> R<()> {
         j.s("branch")
     };
     let mut next = j.d.clone();
-    if j.kind == "fix" || j.kind == "hunt" {
+    if let Some(snapshot) = pin {
+        if let Some(head) = &snapshot.topic {
+            source::refresh(a, j, &grant, pin).await?;
+            pull(a, j, &url, &br, "refs/ao/head", Some(head)).await?;
+        }
+        let target = source::selected(snapshot);
+        let actual = checkout_head(ok(a, j, &source::checkout(&br, &target.sha)?, 1800).await?)?;
+        source::check(&actual, Some(target))?;
+        if snapshot.topic.is_some() {
+            check_review_checkout(j, &actual)?;
+            next["old"] = json!(actual);
+        }
+        next["private_source"] = json!(snapshot);
+        next["private_grant"] = grant.evidence();
+        source::refresh(a, j, &grant, pin).await?;
+    } else if j.kind == "fix" || j.kind == "hunt" {
         let at = j.s("at");
         ok(
             a,
@@ -1474,7 +1555,7 @@ async fn prep(a: &Ax, j: &mut Job) -> R<()> {
         }
         grant.verify_job(&a.db,j).await.map_err(X::Defer)?;
         let src = format!("{}{}.git", gitb(), j.s("head"));
-        pull(a, j, &src, &br, "refs/ao/head").await?;
+        pull(a, j, &src, &br, "refs/ao/head", None).await?;
         let actual = checkout_head(
             ok(
                 a,
@@ -1513,6 +1594,9 @@ async fn prep(a: &Ax, j: &mut Job) -> R<()> {
         ));
     }
     if !su.is_empty() {
+        if pin.is_some() && !grant.current(&a.db, Some(j.id)) {
+            return Err(X::Defer("Checkout authorization revoked before setup".into()));
+        }
         a.say(
             "repro",
             &format!("[{}] setup: {}", j.h(), crate::sh::head(&su, 80)),
@@ -1553,6 +1637,10 @@ async fn prep(a: &Ax, j: &mut Job) -> R<()> {
     } else {
         checkout_head(ok(a, j, "(git checkout -q -- . 2>/dev/null; git rev-parse --verify HEAD)", 60).await?)?
     };
+    if let Some(snapshot) = pin {
+        source::check(&bs, Some(source::selected(snapshot)))?;
+        source::refresh(a, j, &grant, pin).await?;
+    }
     next["br"] = json!(br);
     next["mn"] = json!(mn);
     next["base"] = json!(bs);
@@ -5237,6 +5325,8 @@ async fn start_rebase_intent(a: &Ax, j: &mut Job, target: &str) -> R<()> {
 async fn reb(a: &Ax, j: &mut Job) -> R<()> {
     kill(a, j)?;
     steward_rebase_work_authorized(&a.db, j)?;
+    let approved = source::resumed(a, j).await?;
+    let pin = approved.as_ref().map(|s| &s.base);
     let recovering = j.d.get("rebase_intent").is_some();
     a.st("fixer", "work", Some(j.id), "");
     let mn = j.s("mn");
@@ -5257,12 +5347,14 @@ async fn reb(a: &Ax, j: &mut Job) -> R<()> {
             &format!("{}{}.git", gitb(), j.repo),
             &mn,
             &format!("refs/remotes/origin/{mn}"),
+            pin,
         ).await?;
         let fetched = rebase_read(a, j, &format!("git rev-parse origin/{}", q(&mn))).await?;
         let target = rebase_target(j, &mn, &fetched)?.to_string();
         start_rebase_intent(a, j, &target).await?;
         target
     };
+    source::check(&target, pin)?;
     if rebase_read(a, j, &format!("git rev-parse origin/{}", q(&mn))).await? != target {
         return Err(X::Defer("Recorded rebase target changed; checkout preserved".into()));
     }
@@ -5575,6 +5667,8 @@ git log --format='%h %s' {range} | {{ grep -E '#{issue}([^0-9]|$)' || test "$?" 
 
 async fn gate(a: &Ax, j: &mut Job) -> R<()> {
     submission_phase_admit(a, j, SubmissionPhase::Gate)?;
+    let approved = source::resumed(a, j).await?;
+    let pin = approved.as_ref().map(|s| &s.base);
     a.st("submit", "work", Some(j.id), "");
     a.say(
         "submit",
@@ -5610,6 +5704,7 @@ async fn gate(a: &Ax, j: &mut Job) -> R<()> {
         &format!("{}{}.git", gitb(), j.repo),
         &mn,
         &format!("refs/remotes/origin/{mn}"),
+        pin,
     )
     .await?;
     let observation = git_observation(a, j, &gate_snapshot_script(&mn)).await?;
@@ -5617,6 +5712,7 @@ async fn gate(a: &Ax, j: &mut Job) -> R<()> {
         return drop("Incomplete gate observation");
     };
     let nb = nb.trim_end_matches('\r').to_string();
+    source::check(&nb, pin)?;
     let base = j.s("base");
     if !crate::db::valid_git_sha(&nb) || !crate::db::valid_git_sha(&base) {
         return drop("Gate base identity unavailable");
@@ -6915,6 +7011,7 @@ async fn submit(a: &Ax, j: &mut Job) -> R<(String, i64)> {
     if j.d.get("fix_push_intent").is_some() {
         return recover_fix_push(a,j).await;
     }
+    source::resumed(a,j).await?;
     job_network_probe(a, j).await?;
     // The original bound SHA must also survive checkpoint/recovery paths.
     check_review_checkout(j,&j.s("old"))?;
@@ -6953,6 +7050,9 @@ async fn submit(a: &Ax, j: &mut Job) -> R<(String, i64)> {
     });
     if Regex::new(r"#0\b").unwrap().is_match(&pb) || Regex::new(r"#0\b").unwrap().is_match(&msg) {
         return drop("PR text or commit still references #0, not pushing");
+    }
+    if a.coordinator.is_some() && !crate::prov::known_authorship(&msg) {
+        return drop("Private commit has unverified co-authorship");
     }
     if (j.kind != "rebase" || !j.s("fx").is_empty())
         && (!tr.iter().all(|t| msg.contains(t)) || j.kind == "fix" && !pb.contains(ft.as_str()))
@@ -6997,6 +7097,9 @@ async fn submit(a: &Ax, j: &mut Job) -> R<(String, i64)> {
     let previous = previous?;
     // This fetch only supplies the incremental bundle prerequisite. The
     // private gate already fetched it. Never use this as a remote freshness check.
+    if !has_base && a.coordinator.is_some() {
+        return Err(X::Defer("Verified private mirror prerequisite missing".into()));
+    }
     if !has_base {
         let _ = lg(
             a,
@@ -7377,9 +7480,23 @@ fn persist_hunter_result_tx(
     if j.kind != "hunt" || !j.d.is_object() || hunter_result_count(j)?.is_some() {
         return Err(rusqlite::Error::InvalidQuery);
     }
+    let private = if a.coordinator.is_some() {
+        Some(crate::repository::Grant::read(&a.db, &j.repo, Some(j.id))
+            .map_err(|_| rusqlite::Error::InvalidQuery)?)
+    } else { None };
+    let stamped = match (private.as_ref(), finding) {
+        (Some(grant),Some(data))=>Some(findings::stamp(j,grant,data)?),
+        _=>None,
+    };
+    let finding=stamped.as_ref().or(finding);
     let mut connection = a.db.0.lock().unwrap();
     let tx = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let authorized = |connection: &rusqlite::Connection| -> rusqlite::Result<bool> {
+        if let Some(grant) = &private {
+            if !grant.private() || !grant.current_in(connection,Some(j.id))? {
+                return Ok(false);
+            }
+        }
         connection.query_row(
             "select exists(select 1 from rp where full=? and on_=1 and hunt=1 and trim(ci)<>'')",
             [&j.repo],
@@ -7420,6 +7537,9 @@ fn persist_hunter_result_tx(
     let count = i64::from(queued.is_some());
     let mut next = j.d.clone();
     next["hunter_result"] = json!(count);
+    if let (Some((id,_)), Some(data)) = (&queued, &stamped) {
+        next["hunter_child"] = findings::receipt(*id, data);
+    }
     let encoded = next.to_string();
     let at = old_t1.max(now());
     if tx.execute(
@@ -7441,6 +7561,11 @@ fn persist_hunter_result_tx(
     if let Some((id, before)) = queued {
         if snapshot(&tx, id)? != before {
             return Err(rusqlite::Error::InvalidQuery);
+        }
+        if let Some(grant) = &private {
+            if !grant.current_in(&tx, Some(id))? {
+                return Err(rusqlite::Error::InvalidQuery);
+            }
         }
     }
     tx.commit()?;
@@ -7585,11 +7710,15 @@ async fn hunt(a: &Ax, j: &mut Job) -> R<i64> {
         &format!("[{}] hunting bugs in {}", j.h(), j.repo),
         Some(j.id),
     );
-    let mut ti: Vec<String> = a.db.try_all("select id, json_extract(d,'$.title') t, coalesce(json_extract(d,'$.hunt.where'),json_extract(d,'$.ext.where'),'') w from jobs where repo=? and num=0 and kind='fix' and st not in ('drop') order by id desc", pa![j.repo.clone()])
-        .map_err(|_| X::Defer("Hunter: local finding inventory unavailable".into()))?
-        .iter().map(|x| format!("office find #{}: {}\n  where: {}", x["id"], x["t"].as_str().unwrap_or(""), x["w"].as_str().unwrap_or(""))).collect();
     let grant=crate::repository::Grant::for_job(&a.db,j).await.map_err(X::Defer)?;
-    let (prs,issues)=tokio::join!(crate::gh::open_pr_summaries(&grant),crate::gh::open_issues(&grant));
+    let mut ti: Vec<String> = if grant.private() {
+        findings::history(&a.db,&grant).map_err(|_|X::Defer("Hunter: private history evidence unavailable".into()))?
+    }else{
+        a.db.try_all("select id, json_extract(d,'$.title') t, coalesce(json_extract(d,'$.hunt.where'),json_extract(d,'$.ext.where'),'') w from jobs where repo=? and num=0 and kind='fix' and st not in ('drop') order by id desc", pa![j.repo.clone()])
+        .map_err(|_| X::Defer("Hunter: local finding inventory unavailable".into()))?
+        .iter().map(|x| format!("office find #{}: {}\n  where: {}", x["id"], x["t"].as_str().unwrap_or(""), x["w"].as_str().unwrap_or(""))).collect()
+    };
+    let (prs,issues)=tokio::join!(crate::gh::open_pr_summaries(&a.db,&grant),crate::gh::open_issues(&grant));
     if !grant.current(&a.db, Some(j.id)) {
         return Err(X::Defer("Hunter: approval changed during inventory".into()));
     }
@@ -7991,7 +8120,7 @@ async fn mergecheck(a: &Ax, j: &mut Job) -> R<()> {
     mergecheck_authorized(&a.db, j)?;
     prep(a, j).await?;
     let actual_head = ok(a, j, "git rev-parse HEAD", 60).await?;
-    let main = crate::gh::meta(a, &j.repo).await.map_err(X::E)?["main"].as_str().unwrap_or("main").to_string();
+    let main = j.s("mn");
     let actual_base = ok(a, j, &format!("git rev-parse origin/{}", q(&main)), 60).await?;
     if actual_head != head || actual_base != base { return drop("checkout da PR ou da main difere dos SHAs esperados"); }
 
@@ -8090,6 +8219,7 @@ async fn go(a: &Ax, id: i64, h: &str) {
                 return Err(X::Defer("existing publication requires reconciliation under its original authorization".into()));
             }
         } else if j.st == "submit" {
+            source::resumed(a, &j).await?;
             if j.d.get("local_rewrite_intent").is_some() {
                 reconcile_local_rewrite(a,&mut j,None).await?;
             }

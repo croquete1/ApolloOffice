@@ -1487,7 +1487,7 @@ async fn process_open_review(
         crate::coordination::ensure_pull(a, &grant, n, None)
             .await
             .map_err(X::Defer)?;
-        let current = grant.check_pr(n).await.map_err(X::Defer)?;
+        let current = grant.check_pr(&a.db, n).await.map_err(X::Defer)?;
         if !grant.same_pr(&current, &v) || !grant.current(&a.db, None) {
             return Err(X::Defer("PR changed during coordination".into()));
         }

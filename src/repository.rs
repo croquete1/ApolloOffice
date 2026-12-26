@@ -161,13 +161,14 @@ pub(crate) struct Grant {
     pub owner_id: i64,
     pub repository_id: i64,
     generation: String,
+    private_profile: bool,
 }
 
 fn snapshot(c: &Connection, repo: &str, job: Option<i64>) -> Result<Option<Grant>> {
     if !valid_name(repo) || gh::reserved_repository(repo) {
         return Ok(None);
     }
-    c.query_row("select r.full,b.owner_id,b.repository_id,r.merge_activation
+    c.query_row("select r.full,b.owner_id,b.repository_id,r.merge_activation,exists(select 1 from private_installation)
         from rp r join repository_bindings b on b.full=r.full
         where r.full=?1 and r.on_=1 and b.approved=1 and b.owner_id>0
           and b.repository_id>0 and b.repository_id<>?2
@@ -178,7 +179,7 @@ fn snapshot(c: &Connection, repo: &str, job: Option<i64>) -> Result<Option<Grant
           and (?3 is null or exists(select 1 from repository_jobs a join jobs j on j.id=a.job
               where a.job=?3 and j.repo=r.full and a.owner_id=b.owner_id and a.repository_id=b.repository_id))",
         params![repo,gh::COORDINATION_REPOSITORY_ID,job,crate::coordination::OWNER], |r|Ok(Grant{
-            full:r.get(0)?,owner_id:r.get(1)?,repository_id:r.get(2)?,generation:r.get(3)?
+            full:r.get(0)?,owner_id:r.get(1)?,repository_id:r.get(2)?,generation:r.get(3)?,private_profile:r.get(4)?
         })).optional()
 }
 
@@ -326,13 +327,32 @@ impl Grant {
                     owner_id: r.get(0)?,
                     repository_id: r.get(1)?,
                     generation: String::new(),
+                    private_profile: true,
                 })
             },
         )
     }
 
+    pub(crate) fn private(&self) -> bool {
+        self.private_profile
+    }
+
     pub(crate) fn generation(&self) -> &str {
         &self.generation
+    }
+
+    pub(crate) fn evidence(&self) -> Value {
+        json!({"owner":self.owner_id,"repository":self.repository_id,"activation":self.generation})
+    }
+
+    pub(crate) fn private_checkpoint(c: &Connection, job: &Job, next: &Value) -> Result<bool> {
+        let Some(grant) = snapshot(c, &job.repo, Some(job.id))? else {
+            return Ok(false);
+        };
+        Ok(grant.private()
+            && next["private_grant"] == grant.evidence()
+            && serde_json::from_value::<crate::origin::Snapshot>(next["private_source"].clone())
+                .is_ok())
     }
 
     pub(crate) async fn for_job(db: &Db, job: &Job) -> std::result::Result<Self, String> {
@@ -435,6 +455,30 @@ impl Grant {
         }
     }
 
+    pub(crate) async fn analysis_inventory(
+        &self,
+        db: &Db,
+        rows: Vec<Value>,
+    ) -> std::result::Result<Vec<Value>, String> {
+        let rows = self.pull_inventory(rows)?;
+        if self.private() {
+            let mut numbers = std::collections::BTreeSet::new();
+            for row in &rows {
+                let n = row["number"].as_i64().ok_or("Missing PR number")?;
+                if !numbers.insert(n)
+                    || row["state"] != "open"
+                    || !crate::origin::same_target(row, &self.check_pr(db, n).await?)
+                {
+                    return Err("Private PR changed or unverified during inventory".into());
+                }
+            }
+        }
+        if !self.current(db, None) {
+            return Err("Approval revoked during inventory".into());
+        }
+        Ok(rows)
+    }
+
     pub(crate) fn timeline(&self, rows: Vec<Value>) -> std::result::Result<Vec<Value>, String> {
         for event in &rows {
             if event["event"] == "cross-referenced" {
@@ -449,7 +493,23 @@ impl Grant {
         Ok(rows)
     }
 
-    pub(crate) async fn check_pr(&self, number: i64) -> std::result::Result<Value, String> {
+    pub(crate) async fn check_pr(
+        &self,
+        db: &Db,
+        number: i64,
+    ) -> std::result::Result<Value, String> {
+        if self.private() {
+            return crate::origin::verified(db, self, None, Some(number))
+                .await?
+                .pull
+                .ok_or_else(|| "Missing verified PR".into());
+        }
+        self.observe_pr(number).await
+    }
+
+    // Only the recorded remote receipt can be reconciled after a head or
+    // grant changes. An observation alone never authorizes fresh work.
+    pub(crate) async fn observe_pr(&self, number: i64) -> std::result::Result<Value, String> {
         if number <= 0 {
             return Err("Invalid PR number".into());
         }
@@ -467,7 +527,7 @@ impl Grant {
         number: i64,
     ) -> std::result::Result<(Self, Value), String> {
         let grant = Self::authorized(db, repo, None).await?;
-        let row = grant.check_pr(number).await?;
+        let row = grant.check_pr(db, number).await?;
         if !grant.current(db, None) {
             return Err("Repository approval changed during PR validation".into());
         }
@@ -545,6 +605,14 @@ impl Grant {
     }
 
     pub(crate) async fn verify_job(&self, db: &Db, job: &Job) -> std::result::Result<(), String> {
+        self.source(db, job).await.map(|_| ())
+    }
+
+    pub(crate) async fn source(
+        &self,
+        db: &Db,
+        job: &Job,
+    ) -> std::result::Result<Option<crate::origin::Snapshot>, String> {
         self.verify_origin(db, job, false).await
     }
 
@@ -553,7 +621,7 @@ impl Grant {
         db: &Db,
         job: &Job,
         recovery: bool,
-    ) -> std::result::Result<(), String> {
+    ) -> std::result::Result<Option<crate::origin::Snapshot>, String> {
         if self.full != job.repo
             || job.id <= 0
             || job.num < 0
@@ -565,14 +633,29 @@ impl Grant {
         {
             return Err("Invalid job origin".into());
         }
+        if !self.current(db, Some(job.id)) || (!recovery && !self.source_current(job)) {
+            return Err("Missing or stale job approval".into());
+        }
         self.verify(db, Some(job.id)).await?;
         if recovery {
             crate::actions::recorded_job(db, self, job)?;
         } else {
+            crate::pipe::findings::verify(db, self, job)?;
             crate::actions::verify_job(db, self, job).await?;
         }
-        if let Some(number) = job.pr.or_else(|| job.d["after"].as_i64()) {
-            self.check_pr(number).await?;
+        let number = job.pr.or_else(|| job.d["after"].as_i64());
+        let source = if self.private() && !recovery {
+            let verified = crate::origin::verified(db, self, Some(job.id), number).await?;
+            Some(crate::pipe::source::validate(job, verified)?)
+        } else {
+            None
+        };
+        if let Some(number) = number {
+            if recovery || !self.private() {
+                self.observe_pr(number).await?;
+            } else if job.kind == "fix" && job.num > 0 && !job.own() {
+                self.check_issue(job.num).await?;
+            }
         } else if job.kind == "fix" && job.num > 0 {
             self.check_issue(job.num).await?;
         } else if job.kind != "hunt"
@@ -583,7 +666,17 @@ impl Grant {
         if !self.current(db, Some(job.id)) {
             return Err("Job authorization changed during source validation".into());
         }
-        Ok(())
+        Ok(source)
+    }
+
+    pub(crate) fn source_current(&self, job: &Job) -> bool {
+        match (job.d.get("private_grant"), job.d.get("private_source")) {
+            (None, None) => true,
+            (Some(proof), Some(source)) => {
+                self.private() && proof == &self.evidence() && source.is_object()
+            }
+            _ => false,
+        }
     }
 
     pub(crate) async fn thread(&self, db: &Db, job: &Job) -> std::result::Result<Value, String> {

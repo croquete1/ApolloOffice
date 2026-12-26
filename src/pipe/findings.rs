@@ -1,0 +1,264 @@
+//! Private Hunter history may only use findings produced by this installation
+//! for the approved repository. Older free-form reports stay in the database.
+use crate::db::{Db, Job};
+use crate::repository::Grant;
+use rusqlite::{Error, Result};
+use serde_json::{json, Value};
+
+fn evidence(parent: &Job, g: &Grant) -> Result<Value> {
+    let source =
+        serde_json::from_value::<crate::origin::Snapshot>(parent.d["private_source"].clone())
+            .map_err(|_| Error::InvalidQuery)?;
+    if !g.private()
+        || !g.source_current(parent)
+        || parent.repo != g.full
+        || parent.kind != "hunt"
+        || parent.id <= 0
+        || parent.num != 0
+        || parent.pr.is_some()
+        || source.topic.is_some()
+        || !crate::db::valid_git_sha(&source.base.sha)
+        || crate::origin::branch_segment(&source.base.branch).is_err()
+        || parent.d["mn"] != source.base.branch
+        || parent.d["base"] != source.base.sha
+    {
+        return Err(Error::InvalidQuery);
+    }
+    Ok(
+        json!({"parent":parent.id,"started":parent.t0,"owner":g.owner_id,
+        "repository":g.repository_id,"activation":g.generation(),"source":source}),
+    )
+}
+
+pub(super) fn stamp(parent: &Job, g: &Grant, data: &Value) -> Result<Value> {
+    let mut child = data.clone();
+    if !child.is_object()
+        || child.get("hunt_origin").is_some()
+        || child.get("at").is_some()
+        || child["hunt"]["title"] != child["title"]
+        || !child["title"].is_string()
+    {
+        return Err(Error::InvalidQuery);
+    }
+    child["hunt_origin"] = evidence(parent, g)?;
+    child["at"] = parent.d["base"].clone();
+    Ok(child)
+}
+
+pub(super) fn receipt(id: i64, child: &Value) -> Value {
+    json!({"job":id,"hunt":child["hunt"],"body":child["body"],"title":child["title"],
+          "origin":child["hunt_origin"],"at":child["at"]})
+}
+
+fn read(db: &Db, id: i64) -> Result<Job> {
+    let observed = db.observe_retry(id)?;
+    if crate::codex_usage::unique_json(observed.version().0)
+        .ok()
+        .as_ref()
+        != Some(&observed.job.d)
+    {
+        return Err(Error::InvalidQuery);
+    }
+    Ok(observed.job)
+}
+
+fn recorded(db: &Db, g: &Grant, j: &Job) -> Result<()> {
+    let source = &j.d["hunt_origin"];
+    let id = source["parent"]
+        .as_i64()
+        .filter(|n| *n > 0 && *n != j.id)
+        .ok_or(Error::InvalidQuery)?;
+    let parent = read(db, id)?;
+    if !g.current(db, Some(id))
+        || !g.current(db, Some(j.id))
+        || j.repo != g.full
+        || j.kind != "fix"
+        || j.num != 0
+        || !j.hunt()
+        || ["api", "actions", "ext", "after", "source_comments"]
+            .iter()
+            .any(|key| j.d.get(*key).is_some())
+        || j.url != format!("https://github.com/{}", g.full)
+        || parent.d["hunter_result"] != 1
+        || parent.d["hunter_child"] != receipt(j.id, &j.d)
+        || j.d["at"] != parent.d["base"]
+        || source != &evidence(&parent, g)?
+    {
+        return Err(Error::InvalidQuery);
+    }
+    Ok(())
+}
+
+pub(crate) fn verify(db: &Db, g: &Grant, j: &Job) -> std::result::Result<(), String> {
+    if g.private() && (j.hunt() || j.d.get("hunt_origin").is_some()) {
+        recorded(db, g, j)
+            .map_err(|_| "Private Hunter receipt unavailable or changed".to_owned())?;
+    }
+    Ok(())
+}
+
+pub(super) fn history(db: &Db, g: &Grant) -> Result<Vec<String>> {
+    if !g.private() || !g.current(db, None) {
+        return Err(Error::InvalidQuery);
+    }
+    let ids = db.try_all(
+        "select j.id from jobs j join repository_jobs b on b.job=j.id
+        where j.repo=? and b.owner_id=? and b.repository_id=? and j.num=0
+        and j.kind='fix' and j.st<>'drop' order by j.id desc",
+        crate::pa![g.full.clone(), g.owner_id, g.repository_id],
+    )?;
+    let mut rows = Vec::new();
+    for row in ids {
+        let id = row["id"].as_i64().ok_or(Error::InvalidQuery)?;
+        let item = read(db, id)?;
+        if !g.current(db, Some(id))
+            || item.repo != g.full
+            || item.kind != "fix"
+            || item.num != 0
+            || item.st == "drop"
+        {
+            return Err(Error::InvalidQuery);
+        }
+        let text = if item.d.get("hunt_origin").is_some() {
+            recorded(db, g, &item)?;
+            format!(
+                "{}\n  where: {}",
+                item.s("title"),
+                item.d["hunt"]["where"]
+                    .as_str()
+                    .ok_or(Error::InvalidQuery)?
+            )
+        } else if let Some(title) = crate::actions::history_title(db, g, id)? {
+            title
+        } else {
+            // Preserve deduplication visibility without passing historical
+            // report text to a model. Open PRs are verified separately.
+            "report content excluded from private processing".into()
+        };
+        rows.push(format!("office find #{id}: {text}"));
+    }
+    Ok(rows)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{coordination::tests::two_installations, pa, pipe::persist_hunter_result_tx};
+    const BASE: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+    #[test]
+    fn private_history_requires_both_receipts_and_never_uses_legacy_report_text() {
+        let ((a, g), _) = two_installations();
+        let db = &a.db;
+        db.run("update rp set ci='true',hunt=1", pa![]);
+        let stale = g;
+        let g = Grant::read(db, &stale.full, None).unwrap();
+        assert_ne!(g.generation(), stale.generation());
+        let historical = db.jnew(
+            &g.full,
+            0,
+            "fix",
+            "untrusted",
+            "",
+            "done",
+            "",
+            json!({
+                "title":"external content","ext":{"where":"external context","src":"old uploader"}
+            }),
+            None,
+            0.0,
+        );
+        let id = db.jnew(
+            &g.full,
+            0,
+            "hunt",
+            "Hunter",
+            "",
+            "hunt",
+            "",
+            json!({
+                "h":"docker","mn":"main","base":BASE,
+                "private_grant":g.evidence(),
+                "private_source":{"base":{"branch":"main","sha":BASE},"topic":null}
+            }),
+            None,
+            0.0,
+        );
+        let mut parent = db.jg(id).unwrap();
+        let data = json!({"title":"Approved","body":"reproduce",
+            "hunt":{"title":"Approved","where":"src/lib.rs","proof":"result"}});
+        assert_eq!(
+            persist_hunter_result_tx(&a, &mut parent, Some(&data)).unwrap(),
+            Some(1)
+        );
+        let child = parent.d["hunter_child"]["job"].as_i64().unwrap();
+        let mut item = db.jg(child).unwrap();
+        assert_eq!(item.d["at"], BASE);
+        assert!(verify(db, &stale, &item).is_err());
+        assert!(history(db, &stale).is_err());
+        assert!(verify(db, &g, &item).is_ok());
+        let inventory = history(db, &g).unwrap();
+        assert_eq!(inventory.len(), 2);
+        assert!(inventory[0].contains("Approved"));
+        assert!(inventory[1].contains(&format!("#{historical}:")));
+        assert!(!inventory.join(" ").contains("external"));
+        item.d["body"] = json!("unverified");
+        assert!(verify(db, &g, &item).is_err());
+        db.run(
+            "update jobs set d=json_set(d,'$.hunt.where','other') where id=?",
+            pa![child],
+        );
+        assert!(history(db, &g).is_err());
+        db.run(
+            "update jobs set d=json_set(d,'$.hunt.where','src/lib.rs') where id=?",
+            pa![child],
+        );
+        assert!(history(db, &g).is_ok());
+        db.run("delete from repository_jobs where job=?", pa![id]);
+        assert!(history(db, &g).is_err());
+        assert!(verify(db, &g, &db.jg(child).unwrap()).is_err());
+    }
+
+    #[test]
+    fn lost_hunter_authorization_rolls_back_both_rows() {
+        let ((a, g), _) = two_installations();
+        let db = &a.db;
+        db.run("update rp set ci='true',hunt=1", pa![]);
+        let g = Grant::read(db, &g.full, None).unwrap();
+        let id = db.jnew(
+            &g.full,
+            0,
+            "hunt",
+            "Hunter",
+            "",
+            "hunt",
+            "",
+            json!({
+                "h":"docker","mn":"main","base":BASE,
+                "private_grant":g.evidence(),
+                "private_source":{"base":{"branch":"main","sha":BASE},"topic":null}
+            }),
+            None,
+            0.0,
+        );
+        let mut parent = db.jg(id).unwrap();
+        let data = json!({"title":"Approved","body":"reproduce",
+            "hunt":{"title":"Approved","where":"src/lib.rs","proof":"result"}});
+        db.0.lock().unwrap().execute_batch("create trigger lose_finding after update of d on jobs when old.kind='hunt'
+            begin delete from repository_jobs where job=json_extract(new.d,'$.hunter_child.job'); end;").unwrap();
+        assert!(persist_hunter_result_tx(&a, &mut parent, Some(&data)).is_err());
+        assert_eq!(
+            db.n("select count(*) from jobs where kind='fix'", vec![]),
+            0
+        );
+        assert!(db.jg(id).unwrap().d.get("hunter_result").is_none());
+        db.0.lock()
+            .unwrap()
+            .execute_batch("drop trigger lose_finding")
+            .unwrap();
+        assert_eq!(
+            persist_hunter_result_tx(&a, &mut parent, Some(&data)).unwrap(),
+            Some(1)
+        );
+    }
+}

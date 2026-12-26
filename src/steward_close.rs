@@ -133,7 +133,7 @@ async fn post_comment(
         .admit(a, async {
             if a.coordinator.is_some() {
                 grant.verify(&a.db, None).await?;
-                let current = grant.check_pr(intent.number).await?;
+                let current = grant.check_pr(&a.db, intent.number).await?;
                 if !intent.confirmed(&current) || current["updated_at"] != at {
                     return Err("Closure changed before comment".into());
                 }
@@ -223,7 +223,7 @@ pub async fn run(a: &Ax, repo: &str, open: &[Value]) -> Result<(), String> {
             continue;
         };
         let head = head.as_str();
-        let initial = grant.check_pr(number).await?;
+        let initial = grant.check_pr(&a.db, number).await?;
         if !valid_open_target(&initial, number, repo, &login, base, &issue_set)
             || initial["head"]["sha"] != head
             || !grant.current(&a.db, None)
@@ -285,7 +285,7 @@ pub async fn run(a: &Ax, repo: &str, open: &[Value]) -> Result<(), String> {
                 if !checked.insert(n) {
                     return Err("Duplicate replacement PR".into());
                 }
-                let candidate = grant.check_pr(n).await?;
+                let candidate = grant.check_pr(&a.db, n).await?;
                 if valid_merged_replacement(&candidate, n, repo, &login, base, issue)
                     && selected.replace(n).is_some()
                 {
@@ -297,7 +297,7 @@ pub async fn run(a: &Ax, repo: &str, open: &[Value]) -> Result<(), String> {
             };
 
             // Revalida a PR substituta e a issue: a listagem pode estar desatualizada.
-            let replacement_now = grant.check_pr(replacement_number).await?;
+            let replacement_now = grant.check_pr(&a.db, replacement_number).await?;
             if !grant.owner(&replacement_now["merged_by"])
                 || !valid_merged_replacement(
                     &replacement_now,
@@ -342,7 +342,7 @@ pub async fn run(a: &Ax, repo: &str, open: &[Value]) -> Result<(), String> {
             if grant.verify(&a.db, None).await?.default_branch != base {
                 return Err("Default branch changed before closure".into());
             }
-            let target_now = grant.check_pr(number).await?;
+            let target_now = grant.check_pr(&a.db, number).await?;
             if !valid_open_target(&target_now, number, repo, &login, base, &issue_set)
                 || target_now["head"]["sha"].as_str() != Some(head)
                 || a.hold("watcher")
@@ -388,7 +388,7 @@ pub async fn run(a: &Ax, repo: &str, open: &[Value]) -> Result<(), String> {
                         if grant.verify(&a.db, None).await?.default_branch != base {
                             return Err("Default branch changed during coordination".into());
                         }
-                        let current = grant.check_pr(number).await?;
+                        let current = grant.check_pr(&a.db, number).await?;
                         if !valid_open_target(&current, number, repo, &login, base, &issue_set)
                             || current["head"]["sha"] != intent.head
                             || current["updated_at"] != intent.updated
@@ -425,7 +425,7 @@ pub async fn run(a: &Ax, repo: &str, open: &[Value]) -> Result<(), String> {
             if !grant.pull_request(&receipt, number) || !intent.confirmed(&receipt) {
                 return Err("PR closure response did not confirm the requested identity".into());
             }
-            let closed = grant.check_pr(number).await?;
+            let closed = grant.check_pr(&a.db, number).await?;
             if !intent.confirmed(&closed) {
                 return Err("Closure target changed during readback".into());
             }

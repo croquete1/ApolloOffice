@@ -193,7 +193,7 @@ pub(crate) fn isolated_command(program: &str) -> std::process::Command {
     command
 }
 
-fn worker_secret(name: &str) -> bool {
+pub(crate) fn worker_secret(name: &str) -> bool {
     let name = name.to_ascii_uppercase();
     matches!(
         name.as_str(),
@@ -2092,7 +2092,7 @@ fn api_pages(output: &str) -> Result<(Vec<Value>, u64), String> {
 }
 
 // owner/name with GitHub's allowed characters; rejects paths and queries.
-fn valid_repo(repo: &str) -> bool {
+pub(crate) fn valid_repo(repo: &str) -> bool {
     let parts: Vec<_> = repo.split('/').collect();
     parts.len() == 2
         && parts.iter().all(|s| {

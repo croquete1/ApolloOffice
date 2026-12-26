@@ -3,6 +3,9 @@
 use crate::app::Ax;
 use crate::db::{now, Db};
 use crate::github_http::{Api, Error, GitHub, Result};
+#[cfg(test)]
+use crate::origin::trusted_commit;
+use crate::origin::{branch_segment, head, positive, Head};
 use crate::repository::Grant;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -31,27 +34,6 @@ struct Failure {
     branch: String,
 }
 
-fn positive(v: &Value) -> Result<i64> {
-    v.as_i64().filter(|n| *n > 0).ok_or(Error::Invalid)
-}
-
-fn branch_segment(value: &str) -> Result<String> {
-    if value.is_empty()
-        || value.len() > 255
-        || value.starts_with('-')
-        || value.contains("..")
-        || value
-            .split('/')
-            .any(|p| p.is_empty() || p.starts_with('.') || p.ends_with('.') || p.ends_with(".lock"))
-        || !value
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'_' | b'.'))
-    {
-        return Err(Error::Invalid);
-    }
-    Ok(value.replace('/', "%2F"))
-}
-
 impl Failure {
     fn raw(&self) -> Result<String> {
         serde_json::to_string(self).map_err(|_| Error::Invalid)
@@ -74,122 +56,6 @@ impl Failure {
             && crate::db::valid_git_sha(&self.sha)
             && branch_segment(&self.branch).is_ok()
     }
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-struct Head {
-    branch: String,
-    sha: String,
-}
-
-// GitHub signs web commits under its own committer identity. The author,
-// push and triggering actor must still be the approved user.
-fn trusted_commit(grant: &Grant, commit: &Value) -> bool {
-    let signer = &commit["committer"];
-    let proof = &commit["commit"]["verification"];
-    grant.owner(&commit["author"])
-        && (grant.owner(signer)
-            || (signer["login"] == "web-flow"
-                && signer["id"] == 19864447
-                && proof["verified"] == true
-                && proof["reason"] == "valid"
-                && ["signature", "payload"]
-                    .iter()
-                    .all(|field| proof[*field].as_str().is_some_and(|s| !s.is_empty()))))
-}
-
-async fn associated(
-    api: &mut impl Api,
-    grant: &Grant,
-    target: &Head,
-    commit: &Value,
-) -> Result<()> {
-    let full = &grant.full;
-    let sha = &target.sha;
-    let related = api
-        .get(&format!("repos/{full}/commits/{sha}/pulls?per_page=100"))
-        .await?;
-    let rows = related.as_array().ok_or(Error::Invalid)?;
-    let parents = commit["parents"].as_array().ok_or(Error::Invalid)?;
-    if rows.is_empty() && parents.len() <= 1 {
-        return Ok(());
-    }
-    let [pr] = rows.as_slice() else {
-        return Err(Error::Revoked);
-    };
-    let n = positive(&pr["number"])?;
-    if !grant.pull_request(pr, n) || pr["merge_commit_sha"] != *sha {
-        return Err(Error::Revoked);
-    }
-    let detail = api.get(&format!("repos/{full}/pulls/{n}")).await?;
-    let count = positive(&detail["commits"])?;
-    if !grant.pull_request(&detail, n)
-        || detail["merge_commit_sha"] != *sha
-        || detail["merged"] != true
-        || !grant.owner(&detail["merged_by"])
-        || detail["base"]["ref"] != target.branch
-        || detail["head"]["sha"] != pr["head"]["sha"]
-        || count > 100
-    {
-        return Err(Error::Revoked);
-    }
-    let values = api
-        .get(&format!("repos/{full}/pulls/{n}/commits?per_page=100"))
-        .await?;
-    let members = values.as_array().ok_or(Error::Invalid)?;
-    let mut keys = std::collections::BTreeSet::new();
-    if members.len() != count as usize
-        || members
-            .last()
-            .is_none_or(|last| last["sha"] != detail["head"]["sha"])
-    {
-        return Err(Error::Invalid);
-    }
-    for member in members {
-        let oid = member["sha"]
-            .as_str()
-            .filter(|s| crate::db::valid_git_sha(s))
-            .ok_or(Error::Invalid)?;
-        if !keys.insert(oid)
-            || !trusted_commit(grant, member)
-            || member["url"] != format!("https://api.github.com/repos/{full}/commits/{oid}")
-        {
-            return Err(Error::Revoked);
-        }
-    }
-    Ok(())
-}
-
-async fn head(api: &mut impl Api, grant: &Grant) -> Result<Head> {
-    let full = &grant.full;
-    let user = api.get("user").await?;
-    if !grant.owner(&user) {
-        return Err(Error::Revoked);
-    }
-    let repo = api.get(&format!("repos/{full}")).await?;
-    let identity = crate::gh::owned_repository(full, &user, &repo).map_err(|_| Error::Revoked)?;
-    if !grant.matches(&identity) {
-        return Err(Error::Revoked);
-    }
-    let branch = identity.default_branch;
-    let encoded = branch_segment(&branch)?;
-    let row = api.get(&format!("repos/{full}/branches/{encoded}")).await?;
-    let sha = row["commit"]["sha"]
-        .as_str()
-        .filter(|s| crate::db::valid_git_sha(s))
-        .ok_or(Error::Invalid)?;
-    if row["name"] != branch
-        || row["commit"]["url"] != format!("https://api.github.com/repos/{full}/commits/{sha}")
-        || !trusted_commit(grant, &row["commit"])
-    {
-        return Err(Error::Revoked);
-    }
-    let target = Head {
-        branch,
-        sha: sha.into(),
-    };
-    associated(api, grant, &target, &row["commit"]).await?;
-    Ok(target)
 }
 
 fn failure(row: &Value, grant: &Grant, head: &Head) -> Result<Option<Failure>> {
@@ -252,8 +118,11 @@ async fn list(
     let mut total = None;
     let mut runs = BTreeMap::new();
     let branch = branch_segment(&head.branch)?;
-    for page in 1..=PAGE_LIMIT {
-        let path=format!("repos/{}/actions/runs?event=push&status=failure&head_sha={}&branch={branch}&per_page={PAGE}&page={page}",grant.full,head.sha);
+    // Keep the 400-run ceiling and both observations. Fewer pages leave
+    // room in the same API budget for private branch activity checks.
+    let size = if grant.private() { PAGE * 2 } else { PAGE };
+    for page in 1..=(PAGE_LIMIT * PAGE / size) {
+        let path=format!("repos/{}/actions/runs?event=push&status=failure&head_sha={}&branch={branch}&per_page={size}&page={page}",grant.full,head.sha);
         let row = api.get(&path).await?;
         let n = row["total_count"]
             .as_u64()
@@ -261,7 +130,7 @@ async fn list(
             .ok_or(Error::Invalid)? as usize;
         let batch = row["workflow_runs"].as_array().ok_or(Error::Invalid)?;
         if total.replace(n).is_some_and(|prior| prior != n)
-            || batch.len() != (n - runs.len()).min(PAGE)
+            || batch.len() != (n - runs.len()).min(size)
         {
             return Err(Error::Invalid);
         }
@@ -360,7 +229,7 @@ async fn once(a: &Ax) -> Result<()> {
     };
     let mut transport = GitHub::operator(MAX_CALLS).await?;
     sync(a, &grant, &scan, &mut transport).await?;
-    promote(a, &grant, || GitHub::operator(8)).await
+    promote(a, &grant, || GitHub::operator(9)).await
 }
 
 pub(crate) async fn poll(a: Ax) {
@@ -403,6 +272,22 @@ async fn verify_failure(api: &mut impl Api, g: &Grant, item: &Failure) -> Result
     Ok(())
 }
 
+// Reconstruct only from the canonical failure ledger. Never use titles
+// supplied by old report producers or mutable worker state.
+pub(crate) fn history_title(db: &Db, g: &Grant, id: i64) -> rusqlite::Result<Option<String>> {
+    let c = db.0.lock().unwrap();
+    ledger::source(&c, g, id)
+        .map(|row| {
+            row.map(|item| {
+                item.details()["title"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned()
+            })
+        })
+        .map_err(|_| rusqlite::Error::InvalidQuery)
+}
+
 pub(crate) fn recorded_job(
     db: &Db,
     g: &Grant,
@@ -423,7 +308,7 @@ pub(crate) async fn verify_job(
         return Ok(());
     };
     quota_ready(db).map_err(|_| "Actions requests suspended")?;
-    let mut api = GitHub::operator(8)
+    let mut api = GitHub::operator(9)
         .await
         .map_err(|_| "Actions credential unavailable")?;
     if let Err(reason) = verify_failure(&mut api, g, &f).await {

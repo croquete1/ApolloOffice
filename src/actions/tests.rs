@@ -434,10 +434,18 @@ fn approved_api(g: &Grant, observed: &[i64], confirmed: Option<i64>) -> Fixture 
         api.push(&format!("repos/{}", g.full), repository.clone());
         api.push(&format!("repos/{}/branches/main",g.full),json!({"name":"main","commit":{
             "sha":oid(),"parents":[],"url":format!("https://api.github.com/repos/{}/commits/{}",g.full,oid()),
-            "author":owner,"committer":owner}}));
+            "author":owner,"committer":owner,"commit":{"message":"owner update"}}}));
         api.push(
             &format!("repos/{}/commits/{}/pulls?per_page=100", g.full, oid()),
             json!([]),
+        );
+        api.push(
+            &format!(
+                "repos/{}/activity?ref=refs%2Fheads%2Fmain&direction=desc&per_page=1",
+                g.full
+            ),
+            json!([{"id":47,"actor":owner,"ref":"refs/heads/main","before":"0".repeat(40),
+                "after":oid(),"activity_type":"branch_creation"}]),
         );
     };
     let failed = |id: i64| {
@@ -459,7 +467,7 @@ fn approved_api(g: &Grant, observed: &[i64], confirmed: Option<i64>) -> Fixture 
     } else {
         let rows: Vec<_> = observed.iter().copied().map(failed).collect();
         for _ in 0..2 {
-            api.push(&format!("repos/{}/actions/runs?event=push&status=failure&head_sha={}&branch=main&per_page=50&page=1",g.full,oid()),
+            api.push(&format!("repos/{}/actions/runs?event=push&status=failure&head_sha={}&branch=main&per_page=100&page=1",g.full,oid()),
                 json!({"total_count":rows.len(),"workflow_runs":rows}));
         }
         head(&mut api);
@@ -537,4 +545,41 @@ async fn late_rerun_after_coordination_never_enters_vet() {
         ),
         1
     );
+}
+
+#[tokio::test]
+async fn private_head_requires_the_actor_who_changed_the_exact_ref() {
+    let ((a, g), _) = crate::coordination::tests::two_installations();
+    for field in [
+        "/actor/id",
+        "/actor/login",
+        "/ref",
+        "/after",
+        "/before",
+        "/activity_type",
+        "/id",
+    ] {
+        let mut f = approved_api(&g, &[], Some(41));
+        f.replies.truncate(4);
+        let mut row = json!({"actor":{"id":g.owner_id,"login":"croquete1"},"id":47,
+            "ref":"refs/heads/main","before":"0".repeat(40),"after":oid(),"activity_type":"branch_creation"});
+        *row.pointer_mut(field).unwrap() = match field {
+            "/actor/id" => json!(g.owner_id + 1),
+            "/actor/login" => json!("external"),
+            "/ref" => json!("refs/heads/other"),
+            "/after" | "/before" => json!("b".repeat(40)),
+            "/activity_type" => json!("force_push"),
+            _ => Value::Null,
+        };
+        f.push(
+            &format!(
+                "repos/{}/activity?ref=refs%2Fheads%2Fmain&direction=desc&per_page=1",
+                g.full
+            ),
+            json!([row]),
+        );
+        assert!(head(&mut f, &g).await.is_err(), "{field}");
+        f.complete();
+        assert_eq!(a.db.n("select count(*) from jobs", vec![]), 0);
+    }
 }

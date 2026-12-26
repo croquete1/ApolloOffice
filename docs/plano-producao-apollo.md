@@ -38,7 +38,7 @@ Reconciliar a PR com a main e confirmar o resultado do CI. Reproduzir a análise
 
 ### 2. Aplicar a autorização em todo o percurso
 
-Vincular a autorização individual aos identificadores do proprietário e do repositório. Verificar a origem antes de ler conteúdo, iniciar trabalhos ou produzir efeitos externos. Revalidar após esperas e antes da publicação. Preservar recibos de operações anteriores para evitar duplicações.
+O [controlo da origem](instalacoes-privadas.md#origem-do-código) vincula o checkout privado a SHAs verificados e recusa transferências incompletas. Vincular a autorização individual aos identificadores do proprietário e do repositório. Verificar a origem antes de ler conteúdo, iniciar trabalhos ou produzir efeitos externos. Revalidar após esperas e antes da publicação. Preservar recibos de operações anteriores para evitar duplicações.
 
 **Aprovação.** Demonstrar que um trabalho autorizado termina e que um fork, comentário externo, transferência de propriedade, restauro sem autorização ou revogação durante a espera não inicia novos trabalhos nem publicações. Verificar também a ausência de credenciais nos workers e de acesso entre repositórios.
 

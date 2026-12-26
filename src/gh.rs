@@ -718,9 +718,9 @@ fn reconcile_open_pr_updates(
 }
 
 /// Complete lightweight inventory for Hunter. Do not use capped CLI lists.
-pub async fn open_pr_summaries(grant: &Grant) -> Result<Vec<Value>, String> {
+pub async fn open_pr_summaries(db: &crate::db::Db, grant: &Grant) -> Result<Vec<Value>, String> {
     open_pr_summaries_with(&grant.full, |endpoint| async move {
-        grant.pull_inventory(apip(&endpoint).await?)
+        grant.analysis_inventory(db, apip(&endpoint).await?).await
     })
     .await
 }
@@ -2215,7 +2215,14 @@ async fn fetch_overlap_paths(a: &App, grant: &Grant, p: &Value) -> Result<Vec<Va
     let r = &grant.full;
     let number = p["number"].as_i64().ok_or("Invalid PR number")?;
     let endpoint = format!("repos/{r}/pulls/{number}");
-    let detail = observed_detail(&endpoint).await?;
+    let read = || async {
+        if grant.private() {
+            with_observation_slot(&GH_OBSERVATION_SLOTS, grant.check_pr(&a.db, number)).await
+        } else {
+            observed_detail(&endpoint).await
+        }
+    };
+    let detail = read().await?;
     if !grant.pull_request(&detail, number) || !grant.current(&a.db, None) {
         return Err("PR origin or approval changed before overlap scan".into());
     }
@@ -2237,9 +2244,17 @@ async fn fetch_overlap_paths(a: &App, grant: &Grant, p: &Value) -> Result<Vec<Va
     {
         return Err("PR changed before overlap scan".into());
     }
-    let rows = observed_api(&format!("{endpoint}/files?per_page=100")).await?;
+    let rows = if grant.private() {
+        with_observation_slot(
+            &GH_OBSERVATION_SLOTS,
+            crate::origin::files(&a.db, grant, &detail),
+        )
+        .await?
+    } else {
+        observed_api(&format!("{endpoint}/files?per_page=100")).await?
+    };
     let paths = overlap_paths(rows, count)?;
-    let after = observed_detail(&endpoint).await?;
+    let after = read().await?;
     if !grant.pull_request(&after, number)
         || !grant.current(&a.db, None)
         || after["state"] != "open"
@@ -2443,7 +2458,7 @@ pub async fn twins(a: &App, r: &str, w: &str) -> Result<(Vec<Value>, Vec<Value>)
             if !grant.current(&a.db, None) {
                 return Err("Approval changed during overlap inventory".into());
             }
-            grant.pull_inventory(rows)
+            grant.analysis_inventory(&a.db, rows).await
         },
         |identity| async move { fetch_overlap_paths(a, grant, &identity).await },
     )
@@ -2465,7 +2480,17 @@ where
 {
     let fs = overlap_path_index(w);
     let endpoint = format!("repos/{r}/pulls?state=open&sort=created&direction=asc&per_page=100");
-    let key = format!("overlap_inventory:{r}");
+    let key = if a.coordinator.is_some() {
+        let grant = Grant::read(&a.db, r, None)?;
+        format!(
+            "private_overlap:{}:{}:{}",
+            grant.owner_id,
+            grant.repository_id,
+            grant.generation()
+        )
+    } else {
+        format!("overlap_inventory:{r}")
+    };
     // Coalesce cold file reads from simultaneous Guard requests for the
     // same repository. Each caller still independently brackets its result
     // with fresh complete inventories and validates cache identities.

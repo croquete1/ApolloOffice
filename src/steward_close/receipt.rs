@@ -261,7 +261,7 @@ pub(crate) async fn reconcile(
     }
     let n = intent.number;
     if state == "uncertain" {
-        let row = grant.check_pr(n).await?;
+        let row = grant.observe_pr(n).await?;
         if !intent.confirmed(&row) {
             return Err("PR closure uncertain. Verify on GitHub before any new action.".into());
         }
@@ -271,7 +271,7 @@ pub(crate) async fn reconcile(
             .map_err(|_| "Closure receipt unavailable")?;
     } else {
         let endpoint = format!("repos/{}/issues/{n}/comments?per_page=100", grant.full);
-        let row = grant.check_pr(n).await?;
+        let row = grant.observe_pr(n).await?;
         if !intent.confirmed(&row) {
             return Err("Closure target changed during comment reconciliation".into());
         }

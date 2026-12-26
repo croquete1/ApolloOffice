@@ -144,7 +144,7 @@ pub async fn retry_manual(a: &Ax, id: i64) -> Result<bool, String> {
         |grant, args, timeout| recovery_remote(a, grant, args, timeout),
         |repo| async move {
             let grant = Grant::authorized(&a.db, &repo, None).await?;
-            crate::gh::open_pr_summaries(&grant).await
+            crate::gh::open_pr_summaries(&a.db, &grant).await
         },
     )
     .await
@@ -449,7 +449,7 @@ pub async fn scan(a: &Ax, repo: &str, prs: &[Value]) {
         |grant, args, timeout| recovery_remote(a, grant, args, timeout),
         |repo| async move {
             let grant = Grant::authorized(&a.db, &repo, None).await?;
-            crate::gh::open_pr_summaries(&grant).await
+            crate::gh::open_pr_summaries(&a.db, &grant).await
         },
     )
     .await;

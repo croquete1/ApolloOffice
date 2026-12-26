@@ -283,7 +283,7 @@ pub(super) fn candidates(db: &Db, g: &Grant, at: i64) -> Result<Vec<Failure>> {
     Ok(items)
 }
 
-fn source(c: &Connection, g: &Grant, job: i64) -> Result<Option<Failure>> {
+pub(super) fn source(c: &Connection, g: &Grant, job: i64) -> Result<Option<Failure>> {
     let row = c
         .query_row(
             "select repo_id,owner_id,full,run,attempt,payload from actions_failures where job=?",

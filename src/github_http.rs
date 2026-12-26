@@ -72,12 +72,15 @@ impl GitHub {
         Self::new(token.trim_end_matches(['\r', '\n']), limit)
     }
 
-    pub(crate) fn new(token: &str, limit: u32) -> Result<Self> {
-        if !(20..=512).contains(&token.len())
-            || !token
+    pub(crate) fn valid_token(token: &str) -> bool {
+        (20..=512).contains(&token.len())
+            && token
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
-        {
+    }
+
+    pub(crate) fn new(token: &str, limit: u32) -> Result<Self> {
+        if !Self::valid_token(token) {
             return Err(Error::Invalid);
         }
         let mut auth = header::HeaderValue::from_str(&format!("Bearer {token}"))

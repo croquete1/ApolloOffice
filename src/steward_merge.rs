@@ -853,7 +853,7 @@ async fn request_branch_update(
                 if grant.verify(&a.db, None).await?.default_branch != base {
                     return Ok(None);
                 }
-                let current = grant.check_pr(number).await?;
+                let current = grant.check_pr(&a.db, number).await?;
                 let tip = ghj(&["api", &format!("repos/{repo}/branches/{base}")], 40).await?;
                 if !same_update_target(latest, &current, repo, base, owner)
                     || tip["commit"]["sha"] != target
@@ -1989,7 +1989,11 @@ async fn try_one(a: &Ax, repo: &str, listed: &Value, assessed: &Value) -> Result
         return Ok(false);
     }
     let grant = crate::repository::Grant::authorized(&a.db, repo, None).await?;
-    let detail = ghj(&["api", &format!("repos/{repo}/pulls/{number}")], 45).await?;
+    let detail = if grant.private() {
+        grant.check_pr(&a.db, number).await?
+    } else {
+        ghj(&["api", &format!("repos/{repo}/pulls/{number}")], 45).await?
+    };
     let Some(base) = detail["base"]["ref"].as_str() else {
         return Ok(false);
     };
@@ -2031,7 +2035,11 @@ async fn try_one(a: &Ax, repo: &str, listed: &Value, assessed: &Value) -> Result
         }
         let login = crate::gh::login(a).await;
         if can_update_branch(&detail, repo, base, current_base, &login) {
-            let latest = ghj(&["api", &format!("repos/{repo}/pulls/{number}")], 40).await?;
+            let latest = if grant.private() {
+                grant.check_pr(&a.db, number).await?
+            } else {
+                ghj(&["api", &format!("repos/{repo}/pulls/{number}")], 40).await?
+            };
             let fresh_base = ghj(&["api", &format!("repos/{repo}/branches/{base}")], 40).await?;
             if !grant.pull_request(&latest, number)
                 || !grant.current(&a.db, None)

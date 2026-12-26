@@ -71,7 +71,12 @@ test("repeated setup failures stop new hunts without disabling fixes", () => {
 
 test("preflight runs before cloning and existing setup remains mandatory", () => {
   const prep = pipe.slice(pipe.indexOf("async fn prep("), pipe.indexOf("fn rn(", pipe.indexOf("async fn prep(")));
+  const tool = prep.indexOf("setup_tool(&su)");
+  assert.ok(tool >= 0);
   assert.ok(prep.indexOf("setup_tool(&su)") < prep.indexOf("let mt = crate::gh::meta"));
+  for (const step of ["snapshot.base.branch.clone()", "git init -q .", "git clone -q", "pull(a, j,", "source::checkout("]) {
+    assert.ok(tool < prep.indexOf(step), `preflight must precede ${step}`);
+  }
   assert.match(prep, /command -v node/);
   assert.match(prep, /crate::hunt_health::diagnostic/);
   assert.match(prep, /setup_transport_error\(&r\)/);

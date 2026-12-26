@@ -35,6 +35,8 @@ pub(super) async fn load() -> Result<Option<Coordinator>> {
         _ => return Err(Error::Invalid),
     };
     if (cfg!(windows) && path.is_some())
+        || std::env::var_os("GH_HOST").is_some_and(|s| s != "github.com")
+        || std::env::var_os("APOLLO_OFFICE_REMOTE").is_some_and(|s| s != "https://github.com/")
         || std::env::var_os("APOLLO_OFFICE_INBOUND_REPORTS").is_some_and(|s| s != "0")
         || std::env::var_os("APOLLO_OFFICE_ACTIONS_POLL").is_some_and(|s| s != "1")
     {
