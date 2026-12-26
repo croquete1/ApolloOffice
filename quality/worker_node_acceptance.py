@@ -261,7 +261,6 @@ with tempfile.TemporaryDirectory() as temporary:
     root = pathlib.Path(temporary)
     probe_source = root / "expat_probe.c"
     probe_library = root / "libexpat_probe.so"
-    marker = root / "expat_calls"
     probe_source.write_text(
         r"""#define _GNU_SOURCE
 #include <dlfcn.h>
@@ -280,13 +279,15 @@ XML_Bool XML_SetHashSalt16Bytes(XML_Parser parser, const uint8_t entropy[16]) {
     uint8_t combined = 0;
     for (size_t index = 0; index < 16; ++index) combined |= entropy[index];
     if (combined == 0) _exit(71);
+    XML_Bool result = original(parser, entropy);
+    if (result != XML_TRUE) _exit(75);
     const char *path = getenv("APOLLO_EXPAT_PROBE");
     if (path == NULL) _exit(72);
     int fd = open(path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0600);
     if (fd < 0) _exit(73);
     if (write(fd, "x\n", 2) != 2) _exit(74);
     close(fd);
-    return original(parser, entropy);
+    return result;
 }
 """,
         encoding="utf-8",
@@ -300,22 +301,29 @@ XML_Bool XML_SetHashSalt16Bytes(XML_Parser parser, const uint8_t entropy[16]) {
     )
     probe_env = os.environ.copy()
     probe_env["LD_PRELOAD"] = str(probe_library)
-    probe_env["APOLLO_EXPAT_PROBE"] = str(marker)
-    probe_code = (
-        "from xml.parsers import expat; "
-        "p=expat.ParserCreate(); p.Parse('<root/>', True); "
-        "from xml.etree import ElementTree; "
-        "assert ElementTree.fromstring('<root/>').tag == 'root'"
+    probe_cases = (
+        (
+            "pyexpat",
+            "from xml.parsers import expat; "
+            "p=expat.ParserCreate(); p.Parse('<root/>', True)",
+        ),
+        (
+            "ElementTree",
+            "from xml.etree import ElementTree; "
+            "assert ElementTree.fromstring('<root/>').tag == 'root'",
+        ),
     )
-    subprocess.run(
-        ["python3", "-c", probe_code], env=probe_env, check=True,
-        capture_output=True, timeout=30,
-    )
-    salt_calls = marker.read_text(encoding="utf-8").splitlines()
-    if len(salt_calls) < 2:
-        raise RuntimeError(
-            "CVE-2026-7210: pyexpat or ElementTree skipped 16-byte hash salt"
+    for consumer, probe_code in probe_cases:
+        marker = root / f"expat_calls_{consumer}"
+        probe_env["APOLLO_EXPAT_PROBE"] = str(marker)
+        subprocess.run(
+            ["python3", "-c", probe_code], env=probe_env, check=True,
+            capture_output=True, timeout=30,
         )
+        if not marker.read_text(encoding="utf-8").splitlines():
+            raise RuntimeError(
+                f"CVE-2026-7210: {consumer} skipped 16-byte hash salt"
+            )
 if pyexpat.EXPAT_VERSION != "expat_2.11.0":
     raise RuntimeError(f"unexpected Expat runtime: {pyexpat.EXPAT_VERSION}")
 print("CVE-2026-7210: pyexpat and ElementTree used 16-byte hash salt")

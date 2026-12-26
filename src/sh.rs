@@ -20,6 +20,9 @@ impl Out {
 }
 
 const MAXO: usize = 400_000;
+// Debian source builds include the CPython test suite; measured full builds
+// can exceed one hour while remaining active and CPU-bound.
+const WORKER_CONFIGURE_TIMEOUT_SECONDS: u64 = 2 * 60 * 60;
 // GitHub observations must be complete, but an unbounded response must not
 // exhaust the daemon before JSON or inventory validation can reject it.
 const MAX_GH_STDOUT: usize = 32 * 1024 * 1024;
@@ -1664,7 +1667,7 @@ async fn ensure_configured_inner(a: &Ax, h: &Ho, setup_authorized: bool) -> Resu
     let daemon = lines.next().and_then(|v| v.trim().parse::<i64>().ok());
     let cpu = cap_docker_cpu(host, daemon, h.cpu);
     a.db.ks(&format!("cpu:{}", h.id), &serde_json::json!(cpu));
-    let r = hraw(h, &dkup(h, cpu), 3600).await;
+    let r = hraw(h, &dkup(h, cpu), WORKER_CONFIGURE_TIMEOUT_SECONDS).await;
     // The real hosted test may observe the bounded build output, but never
     // print raw build logs on success or change the production image/command.
     #[cfg(all(test, target_os = "linux"))]
@@ -2755,7 +2758,9 @@ mod t {
                 ("cached", None)
             } else if let Some(raw) = body.strip_prefix("DONE ") {
                 let seconds = raw.strip_suffix('s')?.parse::<f64>().ok()?;
-                if !seconds.is_finite() || !(0.0..=3600.0).contains(&seconds) {
+                if !seconds.is_finite()
+                    || !(0.0..=WORKER_CONFIGURE_TIMEOUT_SECONDS as f64).contains(&seconds)
+                {
                     return None;
                 }
                 ("done", Some(seconds))
@@ -2852,7 +2857,7 @@ mod t {
     #[cfg(target_os = "linux")]
     #[test]
     fn docker_build_stage_evidence_rejects_truncation_and_invalid_durations() {
-        for terminal in ["", "DONE NaNs", "DONE -1s", "DONE 3601s", "DONE 2", "ERROR"] {
+        for terminal in ["", "DONE NaNs", "DONE -1s", "DONE 7201s", "DONE 2", "ERROR"] {
             let output = format!(
                 "#3 [2/6] RUN apt-get -o APT::Update::Error-Mode=any update\n#3 {terminal}"
             );
@@ -2861,6 +2866,13 @@ mod t {
                 None
             );
         }
+        assert_eq!(
+            ci_docker_build_stage(
+                "#3 [2/6] RUN apt-get update\n#3 DONE 7200s",
+                "RUN apt-get update"
+            ),
+            Some(("done", Some(7200.0)))
+        );
         assert_eq!(
             ci_docker_build_stage("#3 DONE 2s", "RUN apt-get update"),
             None
