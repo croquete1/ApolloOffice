@@ -911,13 +911,20 @@ fn complete_host_setup(db: &crate::db::Db, expected: &HostRecord) -> rusqlite::R
     if setup_value != expected.setup_receipt() {
         return Err(rusqlite::Error::InvalidQuery);
     }
-    if expected.dk == 1 {
+    let disabled_private = expected.on == 0
+        && transaction.query_row(
+            "select exists(select 1 from private_installation)",
+            [],
+            |row| row.get::<_, bool>(0),
+        )?;
+    let ready = expected.dk == 1 && !disabled_private;
+    if ready {
         write_host_readiness(&transaction, &expected.id)?;
     }
     clear_host_setup(&transaction, &expected.id, Some(&setup_value))?;
     if host_record(&transaction, &expected.id)? != Some(expected.clone())
         || host_setup_exists(&transaction, &expected.id)?
-        || !host_readiness_matches(&transaction, &expected.id, expected.dk == 1)?
+        || !host_readiness_matches(&transaction, &expected.id, ready)?
     {
         return Err(rusqlite::Error::InvalidQuery);
     }
@@ -925,7 +932,7 @@ fn complete_host_setup(db: &crate::db::Db, expected: &HostRecord) -> rusqlite::R
 
     let verified = host_record(&connection, &expected.id)? == Some(expected.clone())
         && !host_setup_exists(&connection, &expected.id)?
-        && host_readiness_matches(&connection, &expected.id, expected.dk == 1)?;
+        && host_readiness_matches(&connection, &expected.id, ready)?;
     if !verified {
         drop(connection);
         preserve_host_setup_pending(db, expected)?;
@@ -4429,6 +4436,27 @@ async fn api(a: &Ax, m: &Method, p: &str, q: &str, b: Value) -> Response<Body> {
                         );
                     }
                     let dk = b["dk"].as_bool().unwrap_or(false);
+                    if a.coordinator.is_some() {
+                        let invalid_ssh = b.get("ssh").is_some_and(|s| s.as_str() != Some(""));
+                        let invalid_raw = b.get("raw").is_some_and(|v| v.as_bool() != Some(false));
+                        if id != "local"
+                            || !dk
+                            || invalid_ssh
+                            || invalid_raw
+                            || b.get("on").is_some_and(|v| !v.is_boolean())
+                        {
+                            return er(
+                                StatusCode::BAD_REQUEST,
+                                "private workers require local Docker",
+                            );
+                        }
+                        if b["on"] != false && a.private_image.is_none() {
+                            return er(
+                                StatusCode::CONFLICT,
+                                "configure a pinned worker image before enabling local Docker",
+                            );
+                        }
+                    }
                     if !dk && !b["raw"].as_bool().unwrap_or(false) {
                         return er(StatusCode::BAD_REQUEST, "without Docker the workers run repository code directly on this machine; confirm that first");
                     }
@@ -4489,7 +4517,7 @@ async fn api(a: &Ax, m: &Method, p: &str, q: &str, b: Value) -> Response<Body> {
                             let finalized = {
                                 let _transition = a.update_transition.lock().unwrap();
                                 complete_host_setup(&a.db, &host).map(|()| {
-                                    if host.dk == 1 {
+                                    if host.dk == 1 && (a.coordinator.is_none() || host.on == 1) {
                                         a.host_ens
                                             .lock()
                                             .unwrap()
@@ -4513,7 +4541,11 @@ async fn api(a: &Ax, m: &Method, p: &str, q: &str, b: Value) -> Response<Body> {
                                     "machine readiness could not be confirmed; verify before retrying",
                                 );
                             }
-                            a.lv.lock().unwrap().o.net.insert(host.id.clone(), true);
+                            a.lv.lock()
+                                .unwrap()
+                                .o
+                                .net
+                                .insert(host.id.clone(), a.coordinator.is_none() || host.on == 1);
                             cfg_json_response(a, json!({"ok": true}))
                         }
                         Err(m) => cfg_json_response(a, json!({"ok": false, "m": m})),
@@ -5452,12 +5484,8 @@ mod t {
         dashboard_name(&mut restarted, "third").await;
     }
 
-    #[cfg(unix)]
     fn host_setup_pending(a: &Ax, id: &str) -> bool {
-        a.db.n(
-            "select exists(select 1 from kv where k=?)",
-            pa![host_setup_key(id)],
-        ) == 1
+        host_setup_exists(&a.db.0.lock().unwrap(), id).unwrap()
     }
 
     fn host_config(a: &Ax, id: &str) -> Value {
@@ -5470,6 +5498,38 @@ mod t {
 
     async fn post_host(a: &Ax, body: Value) -> Response<Body> {
         api(a, &Method::POST, "/api/host", "", body).await
+    }
+
+    #[tokio::test]
+    async fn private_host_configuration_rejects_before_writing_and_can_disable_without_docker() {
+        let ((a, _), _) = crate::coordination::tests::two_installations();
+        let base = json!({"op":"add","id":"local","dk":true});
+        for invalid in [
+            json!({"op":"add","id":"local","dk":false,"raw":true}),
+            json!({"op":"add","id":"remote","dk":true,"ssh":"host"}),
+            json!({"op":"set","id":"local","dk":true,"ssh":"ignored"}),
+            json!({"op":"set","id":"local","dk":true,"raw":true}),
+            json!({"op":"set","id":"local","dk":true,"on":"false"}),
+        ] {
+            assert_eq!(
+                post_host(&a, invalid).await.status(),
+                StatusCode::BAD_REQUEST
+            );
+        }
+        assert_eq!(
+            post_host(&a, base.clone()).await.status(),
+            StatusCode::CONFLICT
+        );
+        assert_eq!(a.db.try_n("select count(*) from hs", pa![]), Ok(0));
+        assert!(!host_setup_pending(&a, "local"));
+        let mut off = base;
+        off["on"] = json!(false);
+        a.db.try_ks("up:local", &json!(true)).unwrap();
+        assert_eq!(post_host(&a, off).await.status(), StatusCode::OK);
+        assert_eq!(host_config(&a, "local")["on_"], 0);
+        assert!(!host_setup_pending(&a, "local"));
+        assert!(a.db.try_kg("up:local").unwrap().is_none());
+        assert!(!a.net("local"));
     }
 
     #[tokio::test]

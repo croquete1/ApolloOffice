@@ -263,7 +263,8 @@ async fn real_fetch_after_branch_advance_imports_only_the_approved_object() {
 #[test]
 fn checkouts_rollback_if_approval_rotates_during_checkpoint() {
     use crate::{pa, pipe::persist_worker_checkpoint};
-    let ((a, g), _) = two_installations();
+    let ((mut a, g), _) = two_installations();
+    crate::sh::private::tests::configure(&mut a, "docker", None);
     let db = &a.db;
     let id = db.jnew(
         &g.full,
@@ -279,7 +280,8 @@ fn checkouts_rollback_if_approval_rotates_during_checkpoint() {
     );
     let mut j = db.jg(id).unwrap();
     let source = validate(&j, result()).unwrap();
-    let next = json!({"h":"docker","private_source":source,"private_grant":g.evidence(),
+    let scope = crate::sh::private::reserve(&a, &j, &g).unwrap();
+    let next = json!({"h":"docker","private_worker":scope,"private_source":source,"private_grant":g.evidence(),
         "mn":"main","br":bslug(&j),"base":BASE});
     db.0.lock()
         .unwrap()

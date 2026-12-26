@@ -840,6 +840,7 @@ def private_profile_scenario(source_binary):
                          'echo invoked >> "$HOME/quota-invocations"\n'
                          'test "$*" = app-server || exit 2\n'
                          'test -z "$APOLLO_OFFICE_COORDINATION_TOKEN_FILE$APOLLO_OFFICE_PRIVATE_INSTALLATION" || echo leak > "$HOME/quota-leak"\n'
+                         'test -z "$APOLLO_OFFICE_WORKER_IMAGE_ID" || echo leak > "$HOME/quota-leak"\n'
                          'test -z "$APOLLO_OFFICE_GOOGLE_ID$APOLLO_OFFICE_GOOGLE_SECRET$GH_TOKEN" || echo leak > "$HOME/quota-leak"\n'
                          'echo isolated >> "$HOME/quota-checked"\n'
                          'exit 1\n', encoding="ascii")
@@ -850,6 +851,7 @@ def private_profile_scenario(source_binary):
                       'test -z "$APOLLO_OFFICE_GOOGLE_ID$APOLLO_OFFICE_GOOGLE_SECRET" || echo leak > "$HOME/gh-leak"\n'
                       'test -z "$APOLLO_OFFICE_COORDINATION_TOKEN_FILE" || exit 11\n'
                       'test -z "$APOLLO_OFFICE_PRIVATE_INSTALLATION" || exit 12\n'
+                      'test -z "$APOLLO_OFFICE_WORKER_IMAGE_ID" || exit 15\n'
                       'test -z "$APOLLO_OFFICE_VPN_KEY_FILE$APOLLO_OFFICE_VPN_ADDR" || exit 14\n'
                       'test "$*" = "auth token --hostname github.com" || exit 13\n'
                       'echo "fixture-operator-for-loopback-only"\n', encoding="ascii")
@@ -861,6 +863,7 @@ def private_profile_scenario(source_binary):
         instance = secrets.token_hex(16)
         private = {**base, "APOLLO_OFFICE_COORDINATION_TOKEN_FILE": str(service),
                    "APOLLO_OFFICE_PRIVATE_INSTALLATION": instance,
+                   "APOLLO_OFFICE_WORKER_IMAGE_ID": "sha256:" + secrets.token_hex(32),
                    "APOLLO_OFFICE_GOOGLE_ID": "loopback.invalid", "APOLLO_OFFICE_GOOGLE_SECRET": google,
                    "GH_TOKEN": secrets.token_hex(24)}
         command = [str(binary), "--data", str(root / "data")]
@@ -888,6 +891,9 @@ def private_profile_scenario(source_binary):
 
         reject({**private, "APOLLO_OFFICE_INBOUND_REPORTS": "1"})
         reject({**private, "APOLLO_OFFICE_ACTIONS_POLL": "0"})
+        reject({**private, "APOLLO_OFFICE_WORKER_IMAGE_ID": "worker:latest"})
+        reject({**private, "APOLLO_OFFICE_WORKER_IMAGE_ID": "sha256:" + "0" * 64})
+        reject({**base, "APOLLO_OFFICE_WORKER_IMAGE_ID": private["APOLLO_OFFICE_WORKER_IMAGE_ID"]})
         reject({**private, "APOLLO_OFFICE_VPN_ADDR": "0.0.0.0:8443"})
         reject({**private, "APOLLO_OFFICE_VPN_ADDR": "10.1.1.1:8443",
                 "APOLLO_OFFICE_VPN_INTERFACE": "wg0", "APOLLO_OFFICE_VPN_PEERS": "10.1.1.2",

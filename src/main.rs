@@ -271,6 +271,8 @@ async fn start_checked(
     app.coordinator = coordination::Coordinator::load().await.map_err(|_| {
         anyhow::anyhow!("private installation or coordination credential unavailable")
     })?;
+    app.private_image = sh::private::Image::configured(app.coordinator.is_some())
+        .map_err(|_| anyhow::anyhow!("invalid private worker image configuration"))?;
     // Local operator policy only. A restored backup cannot open report intake.
     app.inbound_reports = std::env::var("APOLLO_OFFICE_INBOUND_REPORTS").as_deref() == Ok("1");
     app.actions_poll = match std::env::var("APOLLO_OFFICE_ACTIONS_POLL") {

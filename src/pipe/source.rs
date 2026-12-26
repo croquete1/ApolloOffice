@@ -102,6 +102,7 @@ pub(crate) fn validate(j: &Job, verified: Verified) -> Result<Snapshot, String> 
 }
 
 pub(super) async fn load(a: &Ax, j: &Job) -> R<(Grant, Option<Snapshot>)> {
+    crate::sh::private::verify_job(a, j).map_err(X::Defer)?;
     let grant = Grant::read(&a.db, &j.repo, Some(j.id)).map_err(X::Defer)?;
     if grant.private() != a.coordinator.is_some() {
         return Err(changed());
@@ -122,7 +123,10 @@ pub(super) async fn refresh(a: &Ax, j: &Job, grant: &Grant, expected: Option<&Sn
 
 pub(super) async fn resumed(a: &Ax, j: &Job) -> R<Option<Snapshot>> {
     if a.coordinator.is_none() {
-        if j.d.get("private_source").is_some() || j.d.get("private_grant").is_some() {
+        if j.d.get("private_source").is_some()
+            || j.d.get("private_grant").is_some()
+            || j.d.get("private_worker").is_some()
+        {
             return Err(changed());
         }
         return Ok(None);

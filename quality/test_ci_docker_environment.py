@@ -92,12 +92,13 @@ class DockerEnvironmentTests(unittest.TestCase):
             self.assertEqual(original.read_text(), '{"credsStore":"fixture-never-use"}')
             return result.returncode, [row[0] for row in rows]
 
-    def test_isolated_config_and_all_six_gates(self):
+    def test_isolated_config_and_all_required_gates(self):
         status, stages = self.run_gate()
         self.assertEqual(status, 0)
         self.assertEqual(stages, [
             "preflight", "sh::t::real_docker_worker_lifecycle",
             "sh::t::real_docker_untrusted_repositories_are_isolated",
+            "sh::t::real_docker_private_workers",
             "quality/worker_node_acceptance.py",
             "quality/worker_security_gate.py",
             "quality/worker_advisories.py",

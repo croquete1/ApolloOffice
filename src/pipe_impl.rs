@@ -112,7 +112,7 @@ fn oe(o: &Out, s: &str, h: &str) -> X {
 }
 
 pub(crate) async fn x(a: &Ax, j: &Job, s: &str, t: u64) -> Out {
-    crate::sh::hx_repo(a, &j.h(), &j.repo, &format!("cd \"{}\" && {s}", dir(a, j)), t).await
+    crate::sh::hx_repo(a, &j.h(), crate::sh::private::Request::job(j), &format!("cd \"{}\" && {s}", dir(a, j)), t).await
 }
 
 async fn ok(a: &Ax, j: &Job, s: &str, t: u64) -> R<String> {
@@ -899,7 +899,7 @@ fn automated_review_authorized(db: &crate::db::Db, j: &Job) -> R<()> {
     Ok(())
 }
 
-fn cancellation_requested_on(
+pub(crate) fn cancellation_requested_on(
     connection: &rusqlite::Connection,
     id: i64,
 ) -> rusqlite::Result<bool> {
@@ -1190,14 +1190,17 @@ fn persist_job_metadata(a: &Ax, j: &mut Job, next: Value, phase: Option<&str>, e
         let mut c = a.db.0.lock().unwrap();
         let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let retained = |conn: &rusqlite::Connection| -> rusqlite::Result<bool> {
-            for key in ["private_source", "private_grant"] {
+            for key in ["private_source", "private_grant", "private_worker"] {
                 if j.d.get(key).is_some() && j.d.get(key) != next.get(key) {
                     return Ok(false);
                 }
             }
             if a.coordinator.is_some() && (exact_phase || j.d.get("private_source").is_none())
-                && (next.get("private_source").is_some() || next.get("private_grant").is_some()) {
-                return crate::repository::Grant::private_checkpoint(conn,j,&next);
+                && (next.get("private_source").is_some() || next.get("private_grant").is_some() || next.get("private_worker").is_some()) {
+                if !crate::sh::private::checkpoint(a,conn,j,&next)? {return Ok(false);}
+                if next.get("private_source").is_some() || next.get("private_grant").is_some(){
+                    return crate::repository::Grant::private_checkpoint(conn,j,&next);
+                }
             }
             Ok(true)
         };
@@ -1375,6 +1378,11 @@ async fn prep(a: &Ax, j: &mut Job) -> R<()> {
     job_network_probe(a, j).await?;
     let (grant, approved) = source::load(a, j).await?;
     let pin = approved.as_ref();
+    if pin.is_some() && j.d.get("private_worker").is_none(){
+        let mut next=j.d.clone();
+        next["private_worker"]=json!(crate::sh::private::reserve(a,j,&grant).map_err(X::Defer)?);
+        persist_worker_checkpoint(a,j,next,None)?;
+    }
     if j.d["rp"] == true {
         if restore_prepared_checkout(a, j).await? {
             a.say(
@@ -1399,7 +1407,7 @@ async fn prep(a: &Ax, j: &mut Job) -> R<()> {
         } else {
             format!("command -v {tool} >/dev/null || {{ echo 'Falta: {tool}' >&2; exit 127; }}")
         };
-        let preflight = crate::sh::hx_repo(a, &j.h(), &j.repo, &cmd, 60).await;
+        let preflight = crate::sh::hx_repo(a, &j.h(), crate::sh::private::Request::job(j), &cmd, 60).await;
         if preflight.c != 0 {
             let error = format!("{}\n{}", preflight.o, preflight.e);
             if preflight_host_error(&preflight) {
@@ -1439,7 +1447,7 @@ async fn prep(a: &Ax, j: &mut Job) -> R<()> {
     let inventory = crate::sh::hx_repo(
         a,
         &j.h(),
-        &j.repo,
+        crate::sh::private::Request::job(j),
         &format!("pkill -f \"{d}/\" 2>/dev/null || true\n{}", checkout_inventory_script(&d, &marker)),
         60,
     )
@@ -1454,7 +1462,7 @@ async fn prep(a: &Ax, j: &mut Job) -> R<()> {
         let reset = crate::sh::hx_repo(
             a,
             &j.h(),
-            &j.repo,
+            crate::sh::private::Request::job(j),
             &cleanup_checkout_script(&d, config),
             1200,
         )
@@ -1483,7 +1491,7 @@ async fn prep(a: &Ax, j: &mut Job) -> R<()> {
                 q(&url)
             )
         };
-        let r = crate::sh::hx_repo(a, &j.h(), &j.repo,
+        let r = crate::sh::hx_repo(a, &j.h(), crate::sh::private::Request::job(j),
             &fresh_checkout_script(&d, &c),
             1800,
         )
@@ -1653,6 +1661,7 @@ async fn prep(a: &Ax, j: &mut Job) -> R<()> {
 
 fn rn(a: &Ax, j: &Job) -> Option<Rn> {
     Some(Rn {
+        worker: j.d["private_worker"].as_str().map(|scope|(j.id,scope.to_string())),
         repo: j.repo.clone(),
         h: j.h(),
         dir: dir(a, j),
@@ -2396,7 +2405,7 @@ async fn cirun(a: &Ax, j: &Job, c: &str) -> (i32, String) {
     };
     let nonce = hex::encode(rand::random::<[u8; 16]>());
     let script = ci_run_script(&dir(a, j), c, &nonce);
-    let r = crate::sh::hxl_repo(a, &j.h(), &j.repo, &script, CIT + 120, Some(&ln)).await;
+    let r = crate::sh::hxl_repo(a, &j.h(), crate::sh::private::Request::job(j), &script, CIT + 120, Some(&ln)).await;
     ci_run_result(r.c, r.o, &nonce)
 }
 
@@ -2966,7 +2975,7 @@ async fn ci0(a: &Ax, j: &mut Job) -> R<String> {
                         &format!("[{}] {c} needs {k}, installing it", j.h()),
                         Some(j.id),
                     );
-                    let r = crate::sh::hx_repo(a, &j.h(), &j.repo,
+                    let r = crate::sh::hx_repo(a, &j.h(), crate::sh::private::Request::job(j),
                         &format!(
                             "cargo install {} --locked 2>&1 | tail -3",
                             q(&k)
@@ -2986,7 +2995,15 @@ async fn ci0(a: &Ax, j: &mut Job) -> R<String> {
                 ));
             }
         }
-        let bk = format!("cibase:{}{}", j.repo, hk(a, &j.h()));
+        let bk = if a.coordinator.is_some() {
+            let binding=crate::sh::private::binding(a,j).map_err(X::Defer)?;
+            if j.d["private_worker"]!=binding {
+                return Err(X::Defer("Private CI worker changed".into()));
+            }
+            format!("private-cibase:{binding}")
+        }else{
+            format!("cibase:{}{}", j.repo, hk(a, &j.h()))
+        };
         let bs = j.s("base");
         if !crate::db::valid_git_sha(&bs) {
             return drop("CI baseline commit identity invalid; fresh validation required");
@@ -7126,7 +7143,7 @@ async fn submit(a: &Ax, j: &mut Job) -> R<(String, i64)> {
         }
         kill(a, j)?;
         let c = format!("cd \"{}\" && {}", dir(a, j), bundle_export_script(&source, &sha, exclusion));
-        let o = crate::sh::hxk_repo(a, &j.h(), &j.repo, &c, 1800).await;
+        let o = crate::sh::hxk_repo(a, &j.h(), crate::sh::private::Request::job(j), &c, 1800).await;
         if o.c != 0 {
             continue;
         }
@@ -7279,7 +7296,7 @@ async fn submit(a: &Ax, j: &mut Job) -> R<(String, i64)> {
 }
 
 async fn clean(a: &Ax, j: &Job) {
-    crate::sh::hx_repo(a, &j.h(), &j.repo, &format!("cd \"{}\" 2>/dev/null && {{ git rebase --abort; git merge --abort; }} 2>/dev/null; cd \"{}\" 2>/dev/null && git reset -q --hard && git clean -fdq && git checkout -q --detach origin/HEAD 2>/dev/null; true", dir(a, j), dir(a, j)), 600).await;
+    crate::sh::hx_repo(a, &j.h(), crate::sh::private::Request::job(j), &format!("cd \"{}\" 2>/dev/null && {{ git rebase --abort; git merge --abort; }} 2>/dev/null; cd \"{}\" 2>/dev/null && git reset -q --hard && git clean -fdq && git checkout -q --detach origin/HEAD 2>/dev/null; true", dir(a, j), dir(a, j)), 600).await;
 }
 
 // Observe the worker's own job, not a replacement row with the same ID.
@@ -8175,7 +8192,7 @@ async fn go(a: &Ax, id: i64, h: &str) {
     let recovering_hunter = j.kind == "hunt" && j.d.get("hunter_result").is_some();
     let r: R<()> = async {
         kill(a, &j)?;
-        if !recovering_hunter && ((j.st != "submit" && !rs && !rpp) || j.h().is_empty()) {
+        if !recovering_hunter && j.d.get("private_worker").is_none() && ((j.st != "submit" && !rs && !rpp) || j.h().is_empty()) {
             let mut next = j.d.clone();
             next["h"] = json!(h);
             persist_worker_checkpoint(a, &mut j, next, None)?;
@@ -8200,6 +8217,7 @@ async fn go(a: &Ax, id: i64, h: &str) {
         if recovering_publication && j.st=="submit" && matches!(j.kind.as_str(),"fix"|"review"|"rebase") {
             crate::repository::Grant::for_recovery(&a.db,&j).await.map_err(X::Defer)?;
         }else{
+            crate::sh::private::verify_job(a,&j).map_err(X::Defer)?;
             let grant = crate::repository::Grant::for_job(&a.db,&j).await.map_err(X::Defer)?;
             crate::coordination::ensure_job(a,&grant,&j).await.map_err(X::Defer)?;
         }
@@ -9772,7 +9790,7 @@ pub(crate) fn admit(a: &Ax, repo: &str, host: &str, id: i64) -> bool {
     // F12.1: a machine only runs repositories of the trust tiers it accepts;
     // an unreadable or invalid tier is never admitted.
     match crate::sh::repo_trust(a, repo) {
-        Ok(tier) if crate::sh::accepts(&host_config, &tier) => {}
+        Ok(tier) if crate::sh::private::eligible(a,&host_config) && crate::sh::accepts(&host_config, &tier) => {}
         Ok(_) => return false,
         Err(error) => {
             eprintln!("repository trust unavailable for {repo}: {error}");
@@ -10427,7 +10445,7 @@ fn intake_host_policy_allowed(
     repo: &str,
     tier: &str,
 ) -> bool {
-    host.on && a.net(&host.id) && !host.skips(repo) && crate::sh::accepts(host, tier)
+    host.on && a.net(&host.id) && !host.skips(repo) && crate::sh::private::eligible(a,host) && crate::sh::accepts(host, tier)
 }
 
 fn host_setup_pending(a: &Ax, host: &crate::sh::Ho) -> rusqlite::Result<bool> {
@@ -12191,6 +12209,9 @@ async fn clean_idle_npm_cache(a: &Ax, host: &crate::sh::Ho) {
                 ..Out::default()
             };
         };
+        if a.coordinator.is_some(){
+            return crate::sh::maintain_isolated_npm_caches(&a,&host).await;
+        }
         let mut shared =
             crate::sh::hx_maintenance(&a, &id, &crate::sh::npm_cache_cleanup_cmd(), 600).await;
         let isolated = crate::sh::maintain_isolated_npm_caches(&a, &host).await;
@@ -12217,6 +12238,10 @@ pub async fn guard(a: Ax) {
             // Reclaim npm caches first; disk() may remove inactive worktrees
             // when an oversized cache is the actual cause of low free space.
             clean_idle_npm_cache(&a, &h).await;
+            if a.coordinator.is_some() {
+                // Private checkouts do not occupy the legacy shared volume.
+                continue;
+            }
             let r = disk(&a, &h).await;
             if r.c != 0 {
                 if r.e.contains("disk guard protected inventory unavailable") {

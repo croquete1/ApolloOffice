@@ -164,7 +164,7 @@ pub(crate) struct Grant {
     private_profile: bool,
 }
 
-fn snapshot(c: &Connection, repo: &str, job: Option<i64>) -> Result<Option<Grant>> {
+pub(crate) fn snapshot(c: &Connection, repo: &str, job: Option<i64>) -> Result<Option<Grant>> {
     if !valid_name(repo) || gh::reserved_repository(repo) {
         return Ok(None);
     }

@@ -18,7 +18,7 @@ Preparar o Apollo Office para executar trabalhos em produção com segurança e 
 
 ## Compatibilidade dos trabalhos
 
-Cada repositório pode definir o seu comando de CI. O [worker atual](../src/worker.Dockerfile) inclui compiladores e ferramentas gráficas. Separar imagens exige verificar os comandos reais e impedir que a [cache de resultados](../src/pipe_impl.rs) reutilize provas de outra imagem. Todas as imagens usadas terão de cumprir os mesmos critérios Trivy.
+O [worker privado](instalacoes-privadas.md#worker-privado-por-autorização) exige Docker local e imagem fixada, com volume independente por autorização, validação do kernel do contentor e rede desligada. Cada repositório pode definir o seu comando de CI. O [worker atual](../src/worker.Dockerfile) inclui compiladores e ferramentas gráficas. Separar imagens exige verificar os comandos reais e impedir que a [cache de resultados](../src/pipe_impl.rs) reutilize provas de outra imagem. Todas as imagens usadas terão de cumprir os mesmos critérios Trivy.
 
 ## Adaptações aprovadas
 

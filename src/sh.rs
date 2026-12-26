@@ -6,6 +6,8 @@ use std::process::Stdio;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
+pub(crate) mod private;
+
 #[derive(Debug, Clone, Default)]
 pub struct Out {
     pub c: i32,
@@ -166,6 +168,7 @@ const SERVICE_SETTINGS: &[&str] = &[
     "APOLLO_OFFICE_GOOGLE_ID",
     "APOLLO_OFFICE_GOOGLE_SECRET",
     "APOLLO_OFFICE_PRIVATE_INSTALLATION",
+    "APOLLO_OFFICE_WORKER_IMAGE_ID",
     "APOLLO_OFFICE_COORDINATION_TOKEN_FILE",
 ];
 
@@ -803,8 +806,11 @@ pub fn try_hosts(a: &App) -> rusqlite::Result<Vec<Ho>> {
 }
 
 pub fn try_ho(a: &App, id: &str) -> rusqlite::Result<Option<Ho>> {
-    let rows =
-        a.db.try_all("select * from hs where id=?", pa![id.to_string()])?;
+    configured_host(&a.db.0.lock().unwrap(), id)
+}
+
+fn configured_host(c: &rusqlite::Connection, id: &str) -> rusqlite::Result<Option<Ho>> {
+    let rows = crate::db::Db::strict_rows(c, "select * from hs where id=?", pa![id.to_string()])?;
     match rows.as_slice() {
         [] => Ok(None),
         [row] => {
@@ -865,7 +871,9 @@ pub fn bp(p: &Path) -> String {
 }
 
 pub fn hb(a: &App, h: &Ho) -> String {
-    if h.dk {
+    if h.dk && a.coordinator.is_some() {
+        private::WORK.into()
+    } else if h.dk {
         "/work".into()
     } else if h.ssh.is_empty() {
         bp(&a.dd.join("work"))
@@ -1191,6 +1199,15 @@ pub async fn maintain_isolated_npm_caches(a: &App, h: &Ho) -> Out {
 }
 
 async fn maintain_isolated_npm_caches_with_limit(a: &App, h: &Ho, limit_kib: u64) -> Out {
+    if a.coordinator.is_some() {
+        return private::maintenance(a, h, limit_kib)
+            .await
+            .unwrap_or_else(|e| Out {
+                c: 1,
+                e,
+                ..Out::default()
+            });
+    }
     if !accepts(h, "untrusted") {
         return Out::default();
     }
@@ -1242,8 +1259,16 @@ async fn maintain_isolated_npm_caches_with_limit(a: &App, h: &Ho, limit_kib: u64
 
 /// Where a repository's command runs: `None` for the machine's shared
 /// worker (or directly on a non-Docker machine), or a dedicated container.
-async fn exec_target(a: &App, h: &Ho, repo: Option<&str>) -> Result<Option<String>, String> {
-    let Some(repo) = repo else {
+async fn exec_target(
+    a: &App,
+    h: &Ho,
+    repo: Option<private::Request<'_>>,
+) -> Result<Option<String>, String> {
+    if a.coordinator.is_some() {
+        let repo = repo.ok_or("Private jobs require an authorized repository")?;
+        return private::target(a, h, repo).await.map(Some);
+    }
+    let Some(repo) = repo.map(|request| request.repo) else {
         return Ok(None);
     };
     let tier = repo_trust(a, repo)?;
@@ -1285,15 +1310,21 @@ async fn exec_target(a: &App, h: &Ho, repo: Option<&str>) -> Result<Option<Strin
 }
 
 /// Runs a command of a repository's job on the right isolated target.
-pub async fn hx_repo(a: &App, id: &str, repo: &str, s: &str, t: u64) -> Out {
-    let repo = Some(repo).filter(|r| !r.is_empty());
+pub async fn hx_repo<'a>(
+    a: &App,
+    id: &str,
+    repo: impl Into<private::Request<'a>>,
+    s: &str,
+    t: u64,
+) -> Out {
+    let repo = Some(repo.into()).filter(|r| !r.repo.is_empty());
     hxr(a, id, repo, s, t, None, false, true).await
 }
 
 pub async fn hxl_repo(
     a: &App,
     id: &str,
-    repo: &str,
+    repo: private::Request<'_>,
     s: &str,
     t: u64,
     ln: Option<&(dyn Fn(&str) + Send + Sync)>,
@@ -1301,7 +1332,7 @@ pub async fn hxl_repo(
     hxr(a, id, Some(repo), s, t, ln, false, true).await
 }
 
-pub async fn hxk_repo(a: &App, id: &str, repo: &str, s: &str, t: u64) -> Out {
+pub async fn hxk_repo(a: &App, id: &str, repo: private::Request<'_>, s: &str, t: u64) -> Out {
     hxr(a, id, Some(repo), s, t, None, true, true).await
 }
 
@@ -1340,7 +1371,7 @@ fn supervised_job(s: &str, t: u64) -> String {
 async fn hxr(
     a: &App,
     id: &str,
-    repo: Option<&str>,
+    repo: Option<private::Request<'_>>,
     s: &str,
     t: u64,
     ln: Option<&(dyn Fn(&str) + Send + Sync)>,
@@ -1370,7 +1401,9 @@ async fn hxr(
     let body = supervised_job(s, t);
     // Separate npm exec/npx installations for each command. Only content-
     // addressed downloads are shared; the wrapper removes its private cache.
-    let npm_env = if h.dk && isolate_npm {
+    let npm_env = if a.coordinator.is_some() {
+        private::environment(isolate_npm)
+    } else if h.dk && isolate_npm {
         isolated_npm_cache_setup(NPM_DOWNLOAD_CACHE_DIR)
     } else {
         String::new()
@@ -1387,7 +1420,9 @@ async fn hxr(
         vec![]
     };
     command.extend(["bash".into(), "-s".into()]);
-    let (p, v) = if h.ssh.is_empty() {
+    let (p, v) = if a.coordinator.is_some() {
+        private::command(&command[1..])
+    } else if h.ssh.is_empty() {
         let program = command.remove(0);
         (
             if program == "bash" {
@@ -1412,7 +1447,9 @@ async fn hxr(
             keep,
             strip_provider_secrets: true,
             strip_worker_secrets: h.ssh.is_empty(),
-            rm: if h.ssh.is_empty() {
+            rm: if a.coordinator.is_some() {
+                private::remove_overrides()
+            } else if h.ssh.is_empty() {
                 vec![]
             } else {
                 ssh_client_secret_removals()
@@ -1580,6 +1617,10 @@ echo ok {}"#,
     )
 }
 pub async fn orph(a: &Ax, id: &str) {
+    if a.coordinator.is_some() {
+        // Never address the legacy shared worker from the private profile.
+        return;
+    }
     let Some(h) = ho(a, id) else { return };
     if !h.dk {
         return;
@@ -1664,6 +1705,21 @@ fn ensure_allowed(a: &Ax, expected: &Ho, setup_authorized: bool) -> bool {
 async fn ensure_configured_inner(a: &Ax, h: &Ho, setup_authorized: bool) -> Result<(), String> {
     if !ensure_allowed(a, h, setup_authorized) {
         return Err("machine configuration changed or setup is pending".into());
+    }
+    if a.coordinator.is_some() {
+        if setup_authorized && !h.on {
+            return Ok(());
+        }
+        let cpu = private::check_host(a, h).await?;
+        if !ensure_allowed(a, h, setup_authorized) {
+            return Err("private machine configuration changed".into());
+        }
+        a.db.try_ks(&format!("cpu:{}", h.id), &serde_json::json!(cpu))
+            .map_err(|_| "private worker resource receipt unavailable")?;
+        if a.db.kg(&format!("cpu:{}", h.id)).as_i64() != Some(cpu) {
+            return Err("private worker resource receipt unavailable".into());
+        }
+        return Ok(());
     }
     if !h.dk {
         let r = hraw(
@@ -2658,6 +2714,27 @@ mod t {
         );
     }
 
+    #[tokio::test]
+    async fn private_profile_never_falls_back_to_shared_or_native_execution() {
+        let ((a, g), _) = crate::coordination::tests::two_installations();
+        a.db.run("update rp set trust='trusted'", pa![]);
+        a.db.run(
+            "insert into hs(id,ssh,dk,raw,on_) values('local','',0,1,1)",
+            pa![],
+        );
+        let mut h = ho(&a, "local").unwrap();
+        assert!(accepts(&h, "trusted"));
+        assert!(exec_target(&a, &h, Some(g.full.as_str().into()))
+            .await
+            .is_err());
+        h.dk = true;
+        // A Docker machine without an approved image must also fail.
+        assert!(exec_target(&a, &h, Some(g.full.as_str().into()))
+            .await
+            .is_err());
+        assert!(exec_target(&a, &h, None).await.is_err());
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn untrusted_repository_code_never_runs_on_a_machine_that_cannot_isolate_it() {
@@ -2701,6 +2778,12 @@ mod t {
         assert_eq!(run("o/trusted", marker("unreadable")).await.c, -1);
         assert!(!marker("missing").exists() && !marker("unreadable").exists());
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore = "explicit real Docker acceptance runs on the isolated daemon"]
+    async fn real_docker_private_workers() {
+        private::tests::real_docker_private_workers().await;
     }
 
     // Run only on an isolated, disposable Docker daemon (the hosted CI runner).
@@ -3951,7 +4034,7 @@ mod t {
     async fn private_service_settings_never_reach_cli_or_worker_children() {
         for strip_worker_secrets in [false, true] {
             let args=vec!["-c".into(),
-                "test -z \"$APOLLO_OFFICE_GOOGLE_SECRET$APOLLO_OFFICE_GOOGLE_ID$APOLLO_OFFICE_VPN_KEY_FILE$APOLLO_OFFICE_VPN_ADDR$APOLLO_OFFICE_VPN_PEERS$APOLLO_OFFICE_VPN_CERT_FILE$APOLLO_OFFICE_VPN_CA_FILE$APOLLO_OFFICE_VPN_INTERFACE\" && printf '%s:%s:%s' \"$APOLLO_OFFICE_PRIVATE_INSTALLATION\" \"$APOLLO_OFFICE_COORDINATION_TOKEN_FILE\" \"$APOLLO_FIXTURE_MODE\"".into()];
+                "test -z \"$APOLLO_OFFICE_GOOGLE_SECRET$APOLLO_OFFICE_GOOGLE_ID$APOLLO_OFFICE_VPN_KEY_FILE$APOLLO_OFFICE_VPN_ADDR$APOLLO_OFFICE_VPN_PEERS$APOLLO_OFFICE_VPN_CERT_FILE$APOLLO_OFFICE_VPN_CA_FILE$APOLLO_OFFICE_VPN_INTERFACE$APOLLO_OFFICE_WORKER_IMAGE_ID\" && printf '%s:%s:%s' \"$APOLLO_OFFICE_PRIVATE_INSTALLATION\" \"$APOLLO_OFFICE_COORDINATION_TOKEN_FILE\" \"$APOLLO_FIXTURE_MODE\"".into()];
             let mut env: Vec<(String, String)> = SERVICE_SETTINGS
                 .iter()
                 .chain(crate::vpn::SETTINGS)

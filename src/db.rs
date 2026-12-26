@@ -1234,6 +1234,10 @@ impl Db {
     /// turn a partial result into an apparently complete inventory.
     pub fn try_all(&self, s: &str, p: P) -> rusqlite::Result<Vec<Value>> {
         let c = self.0.lock().unwrap();
+        Self::strict_rows(&c, s, p)
+    }
+
+    pub(crate) fn strict_rows(c: &Connection, s: &str, p: P) -> rusqlite::Result<Vec<Value>> {
         let mut st = c.prepare_cached(s)?;
         let names = st.column_names().map(|v| v.to_string()).collect::<Vec<_>>();
         let rows = st.query_map(params_from_iter(p.iter().map(|x| x.as_ref())), |r| {

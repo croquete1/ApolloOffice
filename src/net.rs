@@ -237,6 +237,13 @@ async fn ck(a: &Ax, k: &str) -> (bool, Option<serde_json::Value>) {
         ),
         h => match ho(a, h) {
             Some(x) => {
+                if a.coordinator.is_some() {
+                    if crate::sh::private::check_host(a, &x).await.is_err() {
+                        return (false, None);
+                    }
+                    let out = hraw(&x, &format!("{{ {HW}; }} 2>/dev/null"), 45).await;
+                    return (out.c == 0, (out.c == 0).then(|| hw(&out.o)));
+                }
                 let dkcheck = format!(
                     "docker inspect -f '{{{{.State.Status}}}}' {} | grep -qx running",
                     crate::sh::ct()

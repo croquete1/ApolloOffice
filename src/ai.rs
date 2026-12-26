@@ -618,6 +618,7 @@ async fn verify_dispatch(a: &Ax, request: &Ask) -> R<()> {
                 a.db.observe_retry(id)
                     .map_err(|_| X::Defer("Provider job unavailable".into()))?
                     .job;
+            crate::sh::private::verify_job(a, &job).map_err(X::Defer)?;
             grant.verify_job(&a.db, &job).await.map_err(X::Defer)?;
         } else {
             grant.verify(&a.db, None).await.map_err(X::Defer)?;
@@ -1452,14 +1453,8 @@ async fn api(a: &Ax, o: Ask, dispatched: &mut bool) -> R<(String, Value)> {
     // This internal read does not count as the model's command verification.
     let bridge_workspace = if id == "opencode" {
         if let Some(rn) = &o.rn {
-            let out = crate::sh::hx_repo(
-                a,
-                &rn.h,
-                &rn.repo,
-                &format!("cd \"{}\" && pwd -P", rn.dir),
-                30,
-            )
-            .await;
+            let out =
+                crate::sh::hx_repo(a, &rn.h, rn, &format!("cd \"{}\" && pwd -P", rn.dir), 30).await;
             let path = out.o.trim();
             if out.c != 0
                 || !std::path::Path::new(path).is_absolute()
@@ -2955,6 +2950,7 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":10,"output_token
             let mut o = Ask::new("fixer", md.into(), "sys".into(), "go".into());
             o.turns = 5;
             o.rn = Some(Rn {
+                worker: None,
                 repo: String::new(),
                 h: "local".into(),
                 dir: dd.join("repo").display().to_string(),
@@ -3056,6 +3052,7 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":10,"output_token
             "go".into(),
         );
         request.rn = Some(Rn {
+            worker: None,
             repo: String::new(),
             h: "local".into(),
             dir: dd.join("repo").display().to_string(),
@@ -3173,6 +3170,7 @@ print('9 frozen independent addition cases PASS')
         repro.turns = 24;
         repro.t = 240;
         repro.rn = Some(Rn {
+            worker: None,
             repo: String::new(),
             h: "local".into(),
             dir: repo.display().to_string(),
@@ -3201,6 +3199,7 @@ print('9 frozen independent addition cases PASS')
         fixer.turns = 24;
         fixer.t = 240;
         fixer.rn = Some(Rn {
+            worker: None,
             repo: String::new(),
             h: "local".into(),
             dir: repo.display().to_string(),
@@ -3307,6 +3306,7 @@ print('9 frozen independent addition cases PASS')
         ask.turns = 24;
         ask.t = 240;
         ask.rn = Some(Rn {
+            worker: None,
             repo: String::new(),
             h: "remote".into(),
             dir: dir.clone(),
@@ -3399,6 +3399,7 @@ print('7 frozen independent cases PASS')
         o.turns = 10;
         o.t = 240;
         o.rn = Some(Rn {
+            worker: None,
             repo: String::new(),
             h: "local".into(),
             dir: repo.display().to_string(),

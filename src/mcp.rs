@@ -68,7 +68,7 @@ pub async fn call(a: &Ax, r: &Rn, n: &str, g: &Value) -> Result<String, String> 
         "read" => {
             let f = g["from"].as_u64().unwrap_or(1).max(1);
             let c = g["n"].as_u64().unwrap_or(400).clamp(1, 2000);
-            let o = crate::sh::hx_repo(a, &r.h, &r.repo, &format!("cd \"{d}\" && awk -v a={f} -v b={} 'NR>=a && NR<=b {{printf \"%6d\\t%s\\n\", NR, $0}}' {}", f + c - 1, q(&pa(&s("path"))?)), 120).await;
+            let o = crate::sh::hx_repo(a, &r.h, r, &format!("cd \"{d}\" && awk -v a={f} -v b={} 'NR>=a && NR<=b {{printf \"%6d\\t%s\\n\", NR, $0}}' {}", f + c - 1, q(&pa(&s("path"))?)), 120).await;
             if o.c != 0 {
                 return Err(if o.e.trim().is_empty() {
                     "read failed".into()
@@ -90,7 +90,7 @@ pub async fn call(a: &Ax, r: &Rn, n: &str, g: &Value) -> Result<String, String> 
             let o = crate::sh::hx_repo(
                 a,
                 &r.h,
-                &r.repo,
+                r,
                 &format!("cd \"{d}\" && base64 < {}", q(&p)),
                 120,
             )
@@ -133,7 +133,7 @@ pub async fn call(a: &Ax, r: &Rn, n: &str, g: &Value) -> Result<String, String> 
             let o = crate::sh::hx_repo(
                 a,
                 &r.h,
-                &r.repo,
+                r,
                 &format!(
                     "cd \"{d}\" && git grep -n -I -E -e {} -- {pt} | head -300",
                     q(&s("pattern"))
@@ -150,7 +150,7 @@ pub async fn call(a: &Ax, r: &Rn, n: &str, g: &Value) -> Result<String, String> 
         "ls" => Ok(crate::sh::hx_repo(
             a,
             &r.h,
-            &r.repo,
+            r,
             &format!(
                 "cd \"{d}\" && ls -la {}",
                 q(&pa(g["path"].as_str().unwrap_or("."))?)
@@ -180,7 +180,7 @@ pub async fn call(a: &Ax, r: &Rn, n: &str, g: &Value) -> Result<String, String> 
             let o = crate::sh::hx_repo(
                 a,
                 &r.h,
-                &r.repo,
+                r,
                 &format!(
                     "cd \"{d}\" && {{ {env}; to {} bash -c {}\n}} 2>&1; echo \"[exit $?]\"",
                     m * 60,
@@ -202,7 +202,7 @@ pub async fn call(a: &Ax, r: &Rn, n: &str, g: &Value) -> Result<String, String> 
 
 async fn wr(a: &Ax, r: &Rn, p: &str, t: &str) -> Result<(), String> {
     let b = base64::engine::general_purpose::STANDARD.encode(t.as_bytes());
-    let o = crate::sh::hx_repo(a, &r.h, &r.repo, &format!("cd \"{}\" && c=; IFS=/ read -ra xs <<< {p}; for x in \"${{xs[@]}}\"; do c=\"${{c:+$c/}}$x\"; if [ -L \"$c\" ]; then echo 'path goes through a symlink' >&2; exit 9; fi; done; mkdir -p \"$(dirname {p})\" && base64 -d > {p} <<'B64'\n{b}\nB64", r.dir, p = q(p)), 120).await;
+    let o = crate::sh::hx_repo(a, &r.h, r, &format!("cd \"{}\" && c=; IFS=/ read -ra xs <<< {p}; for x in \"${{xs[@]}}\"; do c=\"${{c:+$c/}}$x\"; if [ -L \"$c\" ]; then echo 'path goes through a symlink' >&2; exit 9; fi; done; mkdir -p \"$(dirname {p})\" && base64 -d > {p} <<'B64'\n{b}\nB64", r.dir, p = q(p)), 120).await;
     if o.c != 0 {
         return Err(if o.e.trim().is_empty() {
             "write failed".into()
@@ -306,6 +306,7 @@ mod t {
         db.run("insert into hs(id,on_) values('local',1)", crate::pa![]);
         let a = std::sync::Arc::new(crate::app::App::new(db, root.clone(), 1, "x".into()));
         let r = Rn {
+            worker: None,
             repo: String::new(),
             h: "local".into(),
             dir: root.display().to_string(),
@@ -329,6 +330,7 @@ mod t {
         assert!(!out.contains("UNSAFE_ACTIVATION"));
         assert!(out.contains("[exit 0]"), "{out}");
         let missing = Rn {
+            worker: None,
             repo: String::new(),
             h: "local".into(),
             dir: root.join("missing").display().to_string(),
@@ -431,6 +433,7 @@ mod t {
         db.run("insert into hs(id,on_) values('local',1)", crate::pa![]);
         let a = std::sync::Arc::new(crate::app::App::new(db, root.clone(), 1, "x".into()));
         let r = Rn {
+            worker: None,
             repo: String::new(),
             h: "local".into(),
             dir: root.display().to_string(),
@@ -448,6 +451,7 @@ mod t {
         assert!(ok.contains("hello") && ok.contains("[exit 0]"), "{ok}");
         // without staged the same command is permitted (legacy behaviour unchanged)
         let legacy = Rn {
+            worker: None,
             repo: String::new(),
             h: "local".into(),
             dir: root.display().to_string(),

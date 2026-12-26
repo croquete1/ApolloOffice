@@ -2,6 +2,10 @@
 
 O serviço Windows e o serviço Linux usam o mesmo [worker Linux](../src/worker.Dockerfile). Os testes descritos abaixo correram no Docker Desktop com Linux amd64. Cada instalação precisa de validar a sua imagem concreta, o motor, o kernel ativo, os volumes, os comandos dos projetos autorizados e a recuperação. Não há aprovação para produção.
 
+## Execução sem rede
+
+O [perfil privado](instalacoes-privadas.md#worker-privado-por-autorização) verifica a configuração efetiva antes de cada execução. No ensaio em Docker Desktop, o isolamento entre repositórios de níveis de confiança diferentes persistiu após reinício. O serviço recusou uma segunda ligação ao volume e uma autorização revogada. O ensaio confirmou os limites reais em cgroup v2, compilou em C e Rust e executou Node, npm, pnpm e um cliente XDo em Xvfb com UID 65532.
+
 ## Execução privada do Trivy
 
 Em Linux o scanner usa o UID e GID do utilizador que guardou a imagem. Exige diretório privado, arquivo regular do utilizador sem outras ligações e cache nova com modo 0700. O arquivo fica com modo 0400 e montagem só de leitura. Em Windows a cache fica num volume dedicado descartável. Nas duas plataformas só a atualização da base do scanner usa a rede. As leituras mantêm a rede desligada, todas as capacidades removidas e a elevação de privilégios bloqueada.
@@ -10,7 +14,7 @@ No ensaio de 26/12/2026 com volume Linux, UID 0 sem capacidades obteve recusa no
 
 ## Captura de CI em 26/12/2026
 
-O [CI de 1c22d13](https://github.com/croquete1/ApolloOffice/actions/runs/51913820223) repetiu a análise no [artefacto verificado](https://github.com/croquete1/ApolloOffice/actions/runs/51913820223/artifacts/17900060072). Imagem `sha256:7c45da4fca6be2168c499dfe07f65e793c6c5590fc1aa6a60837840b082ead17`, configuração `sha256:7adf4776d3d95cdda4ecba29b8fd848f3fbdc118ec85ce524d782507dbea61db`, arquivo `sha256:741876e77cfe652bbd9644da9ffd379b383a42ba3a9be70cfeaa0211aade4852`. A versão da base Trivy, os componentes e versões e o inventário de avisos coincidiram com a captura local. Os hashes da imagem e dos metadados APK diferem. Zero alertas Trivy, nove avisos altos independentes. SHA-256 do relatório integral `0d9437656032a6485052993a6bb45937a98ba8a89ef14ca1ffc85461c25d89c0`, XDo `7433dfe81c2f433a9e8b522ede01275790ee85e24779156460ab57ade8b78663`, comparação independente `e4989aedc904fe0bf47d5b66dd4510d8a9194adbe43d13dafe84fd29f12335ae`.
+O [CI de 7cd1b82](https://github.com/croquete1/ApolloOffice/actions/runs/51917681506) repetiu a análise no [artefacto verificado](https://github.com/croquete1/ApolloOffice/actions/runs/51917681506/artifacts/17899914325). Imagem `sha256:367b2368114aee51d211d478236fd15bf0c238febf9af025fdea1942c428d426`, configuração `sha256:c9d0c51479876956651517e4790e9433beb7fc7de45fe8a95bcb6674e329a73d`, arquivo `sha256:fde05914bfa0241c7e4842bd0bd1429307c943da2c449f7e25c5503f138f7c99`. A versão da base Trivy, os componentes e versões e o inventário de avisos coincidiram com a captura local. Os hashes da imagem e dos metadados APK diferem. Zero alertas Trivy, nove avisos altos independentes. SHA-256 do relatório integral `3abe62d40f98a09f490a9fa2ec9434a1984a3830c6426d771a386290da09e713`, XDo `b83b6e88c2cf0adbbe604bb970a87ecada8d4ece588460d892c87ee4514af743`, comparação independente `0601dffa6d8681c743787be8eac699a58ca5e02c2c81f25e293eda4efc50b40c`.
 
 O [arquivo de 60 ficheiros](https://github.com/croquete1/ApolloOffice/actions/runs/51903223421/artifacts/17895486571) do SHA `60fab9bde28d2af5da51394679ffb733f039a3f6` foi conferido pelo SHA-256 `83a4fe7ff4b5e48dc5e650ddf6f7193912cf20a69722be22a139fbb817ab5425`. O Trivy 0.77.0 usou a base de 26/12 às 01h21 UTC e não detetou alertas. A comparação por componente e versão com a imagem local coincidiu, incluindo XDo. O inventário independente também coincidiu nas 86 correspondências e nos nove avisos altos. Os identificadores de imagem e de configuração diferem entre os ambientes. A concordância de inventários não demonstra uma construção reprodutível.
 
@@ -57,12 +61,12 @@ No [CI de 1640176](https://github.com/croquete1/ApolloOffice/actions/runs/518956
 | Imagem no motor local | `ae71d2bcb8d94e1842f632cab861bf4c3cd6f97183c9daa6a3b46efc6308f3cc` |
 | Configuração linux/amd64 | `ac5a4c6ca3f8f16bb5b68db312fc08129bbfc6acbe6c0d7541ecee5c061425f4` |
 | Arquivo Docker | `b62fc623fd4d5f355b57325b5b84d240db98b554a4ce263c9eb01c85993a0417` |
-| Relatório integral | `d93216e19b561aa0a973385e3b5943210321c955914e73cb0ab1a17f80517cc1` |
-| Relatório XDo | `1a1bbf9932ce52bd022e5c0fe7f9f8354881a1ca89483efe1266bd8b3e02b35b` |
-| Relatório independente | `8d558e77dde75ef42c26cdc3ef03b525e1a393aa0d0dfe0df143f9e88aeb24ab` |
-| OSV Wolfi, 01h49m03 UTC | `ed16a6cedc8349cb24b852c98e8745683e39944795884f8b041b32acd31257f8` |
+| Relatório integral | `2368f699ff649bd9bfede716812db7523fb4ed73370736d77b21e03c73fcd630` |
+| Relatório XDo | `c48f654debcf2e620295a4ff77af2607350654778b5f68e24af2afe6a59db19a` |
+| Relatório independente | `d64609730561762f72558419a3308ffcc1b46de283662a6f7842e775e9ef2123` |
+| OSV Wolfi, 07h49m01 UTC | `22e4ed3f45404cfe289106986b8e62225120eed9b1844d2f3b4c1f73d727ba09` |
 
-A base do Trivy 0.77.0 foi atualizada às 01h21m17 UTC e descarregada às 04h46m31 UTC. Foram observados 361 pacotes Wolfi, 169 componentes Node, 10 binários Go e dois pacotes Debian 13.8. Zero alertas nas quatro gravidades. O aviso do Trivy sobre SBOM de terceiros exige conferir a cobertura contra o inventário e as fontes. A distribuição anterior baseada em Debian tinha 5 críticas e 141 altas numa análise anterior. Os ecossistemas, os pacotes e as fontes de avisos diferem.
+A base do Trivy 0.77.0 foi atualizada às 07h15m28 UTC e descarregada às 08h09m48 UTC. Foram observados 361 pacotes Wolfi, 169 componentes Node, 10 binários Go e dois pacotes Debian 13.8. Zero alertas nas quatro gravidades. O aviso do Trivy sobre SBOM de terceiros exige conferir a cobertura contra o inventário e as fontes. A distribuição anterior baseada em Debian tinha 5 críticas e 141 altas numa análise anterior. Os ecossistemas, os pacotes e as fontes de avisos diferem.
 
 O arquivo OSV continha 402 733 entradas. Foram encontradas 86 correspondências abertas para 55 CVE distintas, nove altas e zero críticas. A imagem contém as alterações abaixo, mantendo o nome, origem e versão originais nos metadados dos pacotes, com indicação da alteração local. As nove continuam no relatório para revisão. Não inferir que uma nova compilação com dependências diferentes herda estes resultados.
 

@@ -138,48 +138,25 @@ local com parâmetros fixos. Os modelos personalizados de npm init continuam a
 ser código JavaScript executável com os privilégios do utilizador. Utilize apenas
 modelos de confiança. A mudança é exclusiva do npm incorporado na imagem.
 
-O worker também recompila libX11, libXi, libXtst, libXrender e libfontenc com
-correções do X.Org. O build exige os arquivos de origem Debian, os hashes dos
-patches, os símbolos exportados e a ligação ao Xvfb sem acesso à rede externa.
-As correções são locais. Não substituem a avaliação dos alertas pelo fornecedor.
+O [worker atual](docs/worker-security.md) usa Wolfi com glibc. A imagem contém
+Xvfb, ferramentas de compilação e os componentes XDo provenientes de Debian,
+com inventário separado. O Trivy analisa a imagem completa e esses componentes.
+A análise independente dos avisos Wolfi continua obrigatória. Consulte as
+provas, limitações e condições de fecho antes de escolher uma imagem.
 
-O worker recompila libxml2 e libsqlite3-0 a partir das fontes Debian com correções
-de segurança do Ubuntu Noble. O BuildKit verifica os hashes e executa os testes
-sem rede. Se a versão Debian mudar, a instalação para antes de substituir o
-pacote. Reveja os patches e remova os que o Debian já integrou antes de atualizar
-as versões e os hashes. A biblioteca SQLite do daemon é independente.
+**Migração segura.** Suspenda as admissões, confirme que todos os trabalhos
+terminaram e verifique uma cópia do executável e dos dados. Só avance depois
+de cumprir os requisitos de assinatura e de recuperação. Em instalações
+privadas siga o [guia do worker local](docs/instalacoes-privadas.md#worker-privado-por-autorização).
+O serviço exige uma imagem fixada por ID, recusa a execução nativa e separa
+os volumes por autorização. Os comandos têm de funcionar sem acesso à rede.
 
-O worker também recompila bibliotecas X.Org, Xvfb e Expat em Debian 13.
-O Expat usa o código fonte Debian 2.11.0-2 com correções adicionais. Não são
-instalados binários de outra distribuição. Ao rever uma atualização, compare
-os símbolos exportados e execute os testes do Xvfb, das duas variantes do
-Expat e do Python. A versão local do Expat pode ter prioridade sobre futuras
-atualizações de segurança da série 2.9. Verifique os avisos Debian em cada
-reconstrução e substitua a versão local assim que houver cobertura equivalente.
-O Trivy continua a avaliar os pacotes locais sem exceções.
-
-**Antes de instalar a versão corrigida**, selecione **Pause office** na aplicação
-antiga e confirme que todos os jobs ativos terminaram (`apollo-office status`
-deve indicar `0 running`). Desative temporariamente novos hunts do FixFlow.
-Só depois inicie a atualização assinada para 0.10.3. O serviço chama
-`ensure` no arranque e pode reconstruir o worker **antes** de voltar a gravar
-as definições de **Machines → This computer**.
-
-A alteração à definição da imagem muda o seu identificador e desencadeia
-a reconstrução e recriação do contentor `apollo-office` no arranque.
-Depois de a aplicação regressar, confirme em **Machines → This computer** as
-definições do worker e grave-as novamente, se necessário. Os volumes nomeados
-`apollo-office-work` e `apollo-office-cargo` são preservados; as alterações
-feitas manualmente **dentro do contentor** não são preservadas.
-
-Se a construção da nova imagem falhar, a aplicação deverá preservar o
-contentor anterior. Não reative os hunts enquanto a versão Node dentro
-do worker não for confirmada.
-
-Confirme com `docker exec apollo-office node -v` e
-`docker exec apollo-office npm -v` (adicione `sudo` se necessário):
-o contentor deve utilizar Node `v24.24.0` e npm `12.2.3`.
-**Não reconstrua com jobs ativos.**
+No modo anterior, a alteração da receita pode recriar o contentor partilhado
+`apollo-office` durante o arranque. Os volumes nomeados de trabalho e de
+Cargo são preservados. As alterações manuais dentro do contentor podem
+perder-se. Antes de reativar os trabalhos, confirme as definições em
+**Machines → This computer**, o Node.js v24.24.0 e o npm 12.2.3 no worker.
+Não reconstrua com trabalhos ativos.
 
 It prints a one-time login link. Open it and follow the setup: add a machine,
 add a repository you own, then check its test and setup commands. New and
@@ -201,7 +178,7 @@ Incoming reports are disabled by default, including for existing installations.
 Keep this default for outbound-only deployments. The legacy integration below
 requires an explicit `APOLLO_OFFICE_INBOUND_REPORTS=1` in the daemon environment
 and a restart. This enables both POST endpoints, `/v1/report` and `/v1/hook`.
-Automatic polling of failed runs on the default branch is still pending.
+The [private installation profile](docs/instalacoes-privadas.md) polls GitHub Actions on the default branch and rejects inbound reports. Use the following legacy workflow only outside that profile.
 
 Add a workflow that sends failed runs of your CI on the default branch to the
 office. The office has to be reachable from GitHub, for example through a

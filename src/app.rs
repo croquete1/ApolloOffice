@@ -55,6 +55,8 @@ pub struct Lv {
 
 #[derive(Clone, Default)]
 pub struct Rn {
+    /// Captured by the controller when opening the model's worker session.
+    pub worker: Option<(i64, String)>,
     /// Repository whose code runs here; selects its trust-tier container.
     /// Empty only in fixtures without a configured repository.
     pub repo: String,
@@ -77,6 +79,7 @@ pub struct App {
     pub inbound_reports: bool,
     pub actions_poll: bool,
     pub(crate) coordinator: Option<crate::coordination::Coordinator>,
+    pub(crate) private_image: Option<crate::sh::private::Image>,
     pub me: PathBuf,
     pub lv: Mutex<Lv>,
     pub(crate) probes: Arc<Mutex<crate::net::ProbeBook>>,
@@ -362,6 +365,7 @@ impl App {
             inbound_reports: false,
             actions_poll: false,
             coordinator: None,
+            private_image: None,
             me,
             lv: Mutex::new(lv),
             probes: Default::default(),

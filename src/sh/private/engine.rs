@@ -1,0 +1,253 @@
+//! Address only the local daemon and keep the immutable ID across inspection,
+//! start and exec. Never replace or delete an unrecognized object.
+use super::{inspect, App, Ho, Image, Plan, MEMORY, REFUSED, SCOPE, UNAVAILABLE};
+use crate::sh::{run_with_spawn_priority, tool, Rq};
+use serde_json::Value;
+
+pub(super) fn endpoint() -> String {
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: geteuid has no arguments or preconditions.
+        let uid = unsafe { libc::geteuid() };
+        let rootless = format!("unix:///run/user/{uid}/docker.sock");
+        if uid != 0 && std::env::var("DOCKER_HOST").as_ref() == Ok(&rootless) {
+            return rootless;
+        }
+    }
+    if cfg!(windows) {
+        "npipe:////./pipe/docker_engine"
+    } else {
+        "unix:///var/run/docker.sock"
+    }
+    .to_owned()
+}
+
+pub(in crate::sh) fn remove_overrides() -> Vec<String> {
+    std::env::vars_os()
+        .map(|(k, _)| k.to_string_lossy().into_owned())
+        .filter(|k| {
+            let upper = k.to_ascii_uppercase();
+            upper.starts_with("DOCKER_")
+                || upper.ends_with("_PROXY")
+                || upper.starts_with("BUILDKIT_")
+        })
+        .collect()
+}
+
+pub(in crate::sh) fn command(args: &[String]) -> (String, Vec<String>) {
+    // Docker otherwise copies proxy credentials from the CLI config to the container.
+    let config = std::env::temp_dir().join(format!(
+        "ao-docker-{}",
+        hex::encode(rand::random::<[u8; 16]>())
+    ));
+    let mut argv = vec![
+        format!("--host={}", endpoint()),
+        format!("--config={}", config.display()),
+    ];
+    argv.extend_from_slice(args);
+    (tool("docker"), argv)
+}
+
+async fn run(args: &[String]) -> Result<String, String> {
+    let (program, argv) = command(args);
+    let r = run_with_spawn_priority(
+        &program,
+        &argv,
+        Rq {
+            t: 30,
+            keep: true,
+            strip_provider_secrets: true,
+            strip_worker_secrets: true,
+            rm: remove_overrides(),
+            ..Default::default()
+        },
+        false,
+        true,
+    )
+    .await
+    .0;
+    if r.c != 0 || !r.e.is_empty() {
+        return Err(UNAVAILABLE.into());
+    }
+    let line =
+        r.o.strip_suffix("\r\n")
+            .or_else(|| r.o.strip_suffix('\n'))
+            .unwrap_or(&r.o);
+    if line.contains(['\r', '\n', '\0']) || line.trim() != line {
+        return Err(REFUSED.into());
+    }
+    Ok(line.into())
+}
+
+pub(super) async fn docker(args: &[&str]) -> Result<String, String> {
+    run(&args.iter().map(|arg| (*arg).into()).collect::<Vec<_>>()).await
+}
+
+pub(super) async fn object(kind: &str, key: &str) -> Result<Value, String> {
+    let raw = docker(&[kind, "inspect", "--format", "{{json .}}", key]).await?;
+    crate::codex_usage::unique_json(&raw).map_err(|_| REFUSED.into())
+}
+
+pub(super) async fn capacity(h: &Ho) -> Result<i64, String> {
+    if !h.ssh.is_empty() || !h.dk || !h.on {
+        return Err(REFUSED.into());
+    }
+    let raw = docker(&[
+        "info",
+        "--format",
+        "{{.OSType}} {{.NCPU}} {{.MemTotal}} {{.CgroupVersion}} {{json .SecurityOptions}}",
+    ])
+    .await?;
+    let fields = raw.splitn(5, ' ').collect::<Vec<_>>();
+    let ["linux", cpus, mem, "2", options] = fields.as_slice() else {
+        return Err(REFUSED.into());
+    };
+    let security: Vec<String> = serde_json::from_str(options).map_err(|_| REFUSED)?;
+    if !security.iter().any(|s| s == "name=seccomp,profile=builtin")
+        || mem.parse::<i64>().map_err(|_| REFUSED)? < MEMORY + 3 * 1024 * 1024 * 1024
+    {
+        return Err(REFUSED.into());
+    }
+    cpus.parse::<i64>()
+        .ok()
+        .filter(|v| (1..=4096).contains(v))
+        .ok_or_else(|| REFUSED.into())
+}
+
+pub(super) async fn image(h: &Ho, pin: &Image) -> Result<(), String> {
+    if !h.ssh.is_empty() || !h.dk || !h.on {
+        return Err(REFUSED.into());
+    }
+    inspect::image(&object("image", &pin.0).await?, pin)
+}
+
+pub(super) async fn lookup(plan: &Plan) -> Result<Option<String>, String> {
+    let id = docker(&[
+        "ps",
+        "-aq",
+        "--no-trunc",
+        "--filter",
+        &format!("name=^/{}$", plan.name),
+    ])
+    .await?;
+    if id.is_empty() {
+        return Ok(None);
+    }
+    if !super::identifier(&id) {
+        return Err(REFUSED.into());
+    }
+    Ok(Some(id))
+}
+
+async fn exclusive_volume(plan: &Plan, id: &str) -> Result<(), String> {
+    let name = &plan.volume;
+    let filter = format!("volume={name}");
+    let query = ["ps", "-aq", "--no-trunc", "--filter", &filter];
+    let (volume, users) = tokio::try_join!(object("volume", name), docker(&query))?;
+    inspect::volume(&volume, plan)?;
+    if users != id {
+        return Err(REFUSED.into());
+    }
+    Ok(())
+}
+
+async fn state(plan: &Plan, id: &str) -> Result<inspect::State, String> {
+    let (data, ()) = tokio::try_join!(object("container", id), exclusive_volume(plan, id))?;
+    inspect::container(&data, plan, id)
+}
+
+async fn create(a: &App, h: &Ho, plan: &Plan) -> Result<String, String> {
+    image(h, &plan.image).await?;
+    plan.current(a, h)?;
+    let name = docker(&[
+        "volume",
+        "create",
+        "--driver",
+        "local",
+        "--label",
+        &format!("{SCOPE}={}", plan.scope),
+        &plan.volume,
+    ])
+    .await?;
+    if name != plan.volume {
+        return Err(REFUSED.into());
+    }
+    exclusive_volume(plan, "").await?;
+    plan.current(a, h)?;
+    let id = run(&plan.creation()).await?;
+    if !super::identifier(&id) {
+        return Err(REFUSED.into());
+    }
+    Ok(id)
+}
+
+// Docker discards OomKillDisable on cgroup v2. Check the kernel's effective
+// limits and confinement in the same container before admitting a script.
+async fn effective(plan: &Plan, id: &str) -> Result<(), String> {
+    let probe = format!(
+        r#"test "$(id -u):$(id -g)" = '{user}'
+test "$(< /sys/fs/cgroup/memory.max)" = '{memory}'
+test "$(< /sys/fs/cgroup/memory.swap.max)" = 0
+test "$(< /sys/fs/cgroup/pids.max)" = '{pids}'
+test "$(< /sys/fs/cgroup/cpu.max)" = '{quota} 100000'
+grep -Eq '^CapEff:[[:space:]]+0+$' /proc/self/status
+grep -Eq '^CapBnd:[[:space:]]+0+$' /proc/self/status
+grep -Eq '^NoNewPrivs:[[:space:]]+1$' /proc/self/status
+grep -Eq '^Seccomp:[[:space:]]+2$' /proc/self/status
+test ! -e /var/run/docker.sock
+test "$(ls -1 /sys/class/net)" = lo
+grep -Eq ' / ro(,| )' /proc/self/mountinfo
+printf verified"#,
+        user = super::USER,
+        memory = MEMORY,
+        pids = super::MAX_PIDS,
+        quota = plan.cpu * 100_000
+    );
+    if docker(&[
+        "exec",
+        "--workdir",
+        "/",
+        id,
+        "bash",
+        "--noprofile",
+        "--norc",
+        "-ec",
+        &probe,
+    ])
+    .await?
+        != "verified"
+    {
+        return Err(REFUSED.into());
+    }
+    Ok(())
+}
+
+pub(super) async fn existing(plan: &Plan) -> Result<Option<String>, String> {
+    if let Some(id) = lookup(plan).await? {
+        if state(plan, &id).await? == inspect::State::Running {
+            effective(plan, &id).await?;
+            return Ok(Some(id));
+        }
+    }
+    Ok(None)
+}
+
+pub(super) async fn prepare(a: &App, h: &Ho, plan: &Plan) -> Result<String, String> {
+    if capacity(h).await? < plan.cpu {
+        return Err(UNAVAILABLE.into());
+    }
+    let id = match lookup(plan).await? {
+        Some(id) => id,
+        None => create(a, h, plan).await?,
+    };
+    if state(plan, &id).await? == inspect::State::Stopped {
+        plan.current(a, h)?;
+        if docker(&["start", &id]).await? != id
+            || state(plan, &id).await? != inspect::State::Running
+        {
+            return Err(REFUSED.into());
+        }
+    }
+    effective(plan, &id).await?;
+    Ok(id)
+}

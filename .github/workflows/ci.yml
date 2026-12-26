@@ -180,6 +180,7 @@ jobs:
           preflight_ok=1
           bash quality/run_required_rust_test.sh sh::t::real_docker_worker_lifecycle
           bash quality/run_required_rust_test.sh sh::t::real_docker_untrusted_repositories_are_isolated
+          bash quality/run_required_rust_test.sh sh::t::real_docker_private_workers
           python3 quality/worker_node_acceptance.py
           # Analyze the exact image of the disposable worker before replacement.
           python3 quality/worker_security_gate.py
