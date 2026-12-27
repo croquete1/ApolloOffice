@@ -225,6 +225,16 @@ O serviço verifica a origem antes de ler ficheiros e depois da última leitura.
 
 O pedido permite até 32 consultas de dados ao GitHub, 4096 entradas por árvore consultada, 1 MiB por ficheiro e 2 MiB de conteúdo no conjunto. Se a seleção de Python depender dos workflows, admite até quatro ficheiros YAML. Uma resposta parcial, uma origem alterada ou uma permissão revogada impede a sugestão. A deteção não guarda os comandos, não ativa o repositório nem inicia trabalhos.
 
+### Alterar ou remover uma ficha privada
+
+Reabra o painel depois de atualizar o serviço. Ao guardar ou remover um repositório, o browser envia a geração observada nessa ficha. Depois de uma gravação confirmada o painel passa a utilizar a nova geração. Se outro separador tiver guardado ou recriado o registo, reabra a lista e reveja as alterações antes de repetir. Uma resposta em falta exige a mesma confirmação. O painel mantém as alterações feitas durante a gravação assinaladas como pendentes.
+
+No primeiro pedido para ativar uma ficha sem identidade numérica, o serviço só regista os identificadores. Confirme novamente a ativação após rever os comandos. Qualquer edição que deixe o repositório ativo exige nova confirmação da identidade no GitHub, incluindo alterações parciais. Para suspender ou remover, basta a decisão autenticada local, sem consulta ao GitHub. Uma ficha de outro titular proveniente de uma cópia antiga só pode ser removida se estiver em pausa e sem associação. A remoção de um repositório identificado conserva a identidade sem aprovação, mesmo que o nome venha a ser reutilizado.
+
+O endpoint privado `POST /api/repo` exige o campo `generation` para `set`, `del` e `detect`. Use a propriedade `merge_activation` da ficha escolhida em `GET /api/cfg`. Uma resposta `identity_only` confirma apenas a identidade. A gravação devolve `saved` e a nova `generation` após confirmar os campos na transação. São rejeitados campos desconhecidos, valores ambíguos, limites excedidos e comandos com mais de 4000 bytes. Ao indicar um orçamento ou um limite de trabalhos, use zero apenas se quiser retirar esse limite. Uma gravação invalida observações anteriores, incluindo as de trabalho ainda dependente dessa autorização.
+
+Em ambos os perfis, guardar definições deixou de apagar os bloqueios de CI. Corrija a causa da falha e confirme o avanço da branch predefinida. A reconciliação do CI verifica se uma nova revisão substitui a revisão bloqueada antes de limpar o registo.
+
 ## Worker privado por autorização
 
 Cada instalação usa o motor Docker local em modo Linux. A admissão exige o ID integral da imagem e uma [aprovação de segurança assinada](worker-security.md#aprovação-do-worker-antes-de-qualquer-trabalho-privado). Para migrar antes de dispor da aprovação, drene a fila, desative a máquina local e retire **ambas** as variáveis do worker com o serviço parado. O painel pode então arrancar para manutenção. O serviço recusa uma configuração incompleta. Os modos nativo, partilhado e SSH ficam bloqueados para trabalhos privados, incluindo os de repositórios de confiança. Nenhuma credencial de GitHub, do fornecedor ou da VPN deve ser montada no worker.

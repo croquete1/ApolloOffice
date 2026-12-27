@@ -105,9 +105,7 @@ pub(super) fn vpn_form() -> Response<Body> {
     page("<h1>Apollo Office</h1><form action='/auth/vpn' method='post'><label for='c'>Código de acesso VPN</label> <input id='c' name='c' type='password' pattern='[a-f0-9]{32}' minlength='32' maxlength='32' autocomplete='one-time-code' required> <button type='submit'>Entrar</button></form>")
 }
 
-pub(super) fn tunnel_online(signal: &tokio::sync::watch::Receiver<bool>) -> bool {
-    *signal.borrow() && signal.has_changed().is_ok()
-}
+pub(super) use crate::session::tunnel_online;
 
 pub(super) async fn vpn_login(
     a: &Ax,

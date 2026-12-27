@@ -166,6 +166,7 @@ As falhas repetidas de Rustfmt são um problema de processo: aplicar formataçã
 - Nos testes de restauração, trocar dois conjuntos completos e válidos com o mesmo executável e esquema mas dados diferentes. Verificar a identidade capturada antes da atualização, ausência de efeitos com o conjunto alheio, recuperação com o original e compatibilidade explícita dos formatos anteriores.
 - Ao confirmar executáveis de serviço, testar separadamente a resolução e a chamada com um caminho já escolhido. Alterar as permissões do ficheiro e dos diretórios em instalações descartáveis, verificar zero arranques e a retoma após reposição. Distinguir a leitura partilhada permitida para programas do acesso exclusivo aos dados do serviço.
 - Separar registo de identidade, leitura de conteúdo e ativação. Se uma transição de metadados alterar o que um pedido pode fazer, invalidar o pedido inicial na mesma transação e testar a repetição após perda da resposta. Conferir os objetos esperados com um repositório Git de ensaio independente.
+- Gravar definições não prova recuperação do CI. Preservar bloqueios globais e por host, incluindo os de nomes semelhantes. Confirmar a sessão e a ligação após consultas demoradas e no momento de gravar uma decisão privada. Exercitar o pedido autenticado com perda de sessão e de túnel.
 
 ## Gestão de armazenamento local e manutenção do ambiente
 

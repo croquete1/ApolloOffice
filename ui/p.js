@@ -191,12 +191,6 @@
       d.open ? op.add(k) : op.delete(k);
       try { sessionStorage.setItem("ao.ro", JSON.stringify([...op])); } catch {}
     };
-    for (const f of B.querySelectorAll("form.rr")) {
-      const sb = f.querySelector('[data-op="set"]');
-      const dirty = () => { sb.disabled = false; sb.textContent = "Save changes"; f.querySelector(".msg").textContent = ""; };
-      f.addEventListener("input", dirty);
-      f.addEventListener("change", dirty);
-    }
     $("fa").onsubmit = async (e) => {
       e.preventDefault();
       const b = e.target.querySelector("button"), m = $("am");
@@ -212,9 +206,21 @@
         : `Added ${r.full} paused. ` + (r.ci ? `Review the test command ${r.ci}${r.setup ? " (setup: " + r.setup + ")" : ""}.` : "Enter a test command.") + " Select active and save to enable this repository.";
     };
     for (const f of B.querySelectorAll("form[data-r]")) {
+      const save = f.querySelector('[data-op="set"]');
+      const remove = f.querySelector('[data-op="del"]');
+      const message = f.querySelector(".msg");
       let generation = generations.get(f.dataset.r);
-      let edits = 0;
-      const edited = () => { edits += 1; };
+      let edits = 0, pending = false;
+      const resetRemove = () => {
+        delete remove.dataset.sure;
+        remove.textContent = "Remove";
+      };
+      const edited = () => {
+        edits += 1;
+        resetRemove();
+        if (!pending) busy(save, false, "Save changes");
+        message.textContent = "";
+      };
       f.addEventListener("input", edited);
       f.addEventListener("change", edited);
       f.onsubmit = (e) => e.preventDefault();
@@ -222,70 +228,95 @@
         const b = e.target.closest("button[data-op]");
         if (!b) return;
         e.preventDefault();
-        const m = f.querySelector(".msg"), op = b.dataset.op, full = f.dataset.r;
-        if (op === "del") {
-          if (b.dataset.sure !== "1") { b.dataset.sure = "1"; b.textContent = "Click again to remove"; return; }
-          await post({ op: "del", full }, "/api/repo");
-          return repos();
-        }
-        if (op === "detect") {
-          const request = { op, full };
-          if (privateRepo) {
-            if (!validGeneration(generation)) {
-              m.textContent = "Reabra a lista para confirmar o repositório.";
-              return;
-            }
-            request.access = "read_once";
-            request.generation = generation;
-          }
-          const version = edits;
-          busy(b, true, privateRepo ? "A verificar…" : "Detecting…");
-          try {
-            const r = await post(request, "/api/repo");
-            if (!f.isConnected || cur !== "repos" || dr.hidden) return;
-            if (privateRepo && !r.error && r.identity_only === true) {
-              if (!validGeneration(r.generation) || r.generation === generation) {
-                m.textContent = "Reabra a lista para confirmar o repositório.";
-                return;
-              }
-              generation = r.generation;
-              m.textContent = "Identidade registada. Autorize outra vez para ler a configuração.";
-              return;
-            }
-            if (edits !== version) {
-              m.textContent = "O formulário mudou. Mantivemos as suas alterações.";
-              return;
-            }
-            if (r.error) {
-              m.textContent = r.error;
-              return;
-            }
-            if (privateRepo && (typeof r.source_sha !== "string" || !/^[0-9a-f]{40}$/.test(r.source_sha))) {
-              m.textContent = "Não foi possível confirmar a revisão.";
-              return;
-            }
-            if (r.ci) {
-              f.ci.value = r.ci;
-              if (r.setup && !f.setup.value) f.setup.value = r.setup;
-              f.dispatchEvent(new Event("change"));
-              m.textContent = privateRepo
-                ? `Sugestão da revisão ${r.source_sha.slice(0, 12)}. Reveja os comandos antes de guardar.`
-                : "Detected. Save to keep it.";
-            } else {
-              m.textContent = privateRepo ? "Não foi detetado um comando de testes." : "Nothing detected.";
-            }
-          } catch {
-            m.textContent = "Falha na consulta. Verifique a ligação antes de tentar novamente.";
-          } finally {
-            busy(b, false, detectLabel);
-          }
+        if (pending) return;
+        const op = b.dataset.op, full = f.dataset.r;
+        if (op === "del" && remove.dataset.sure !== "1") {
+          remove.dataset.sure = "1";
+          remove.textContent = "Click again to remove";
           return;
         }
-        busy(b, true, "Saving…");
-        const r = await post({ op: "set", full, ...fv(f) }, "/api/repo");
-        if (r.error) { busy(b, false, "Save changes"); m.className = "msg bad2"; m.textContent = r.error; return; }
-        busy(b, true, "Saved");
-        m.className = "msg"; m.textContent = "";
+        resetRemove();
+        if (privateRepo && op === "set") {
+          // An empty input converts to numeric zero, which removes a limit.
+          const blank = [...f.querySelectorAll('input[type="number"]')].find((input) => !input.value);
+          if (blank) {
+            message.textContent = "Indique um limite. Use zero apenas para autorizar a utilização sem limite.";
+            blank.focus();
+            return;
+          }
+        }
+        const request = { ...(op === "set" ? fv(f) : {}), op, full };
+        if (privateRepo) {
+          if (!validGeneration(generation)) {
+            message.textContent = "Reabra a lista para confirmar o repositório.";
+            return;
+          }
+          if (op === "detect") request.access = "read_once";
+          request.generation = generation;
+        }
+        const version = edits;
+        let saved = false;
+        pending = true;
+        message.className = "msg";
+        message.textContent = "";
+        busy(b, true, op === "detect" ? (privateRepo ? "A verificar…" : "Detecting…") : op === "set" ? "Saving…" : "Removing…");
+        try {
+          const r = await post(request, "/api/repo");
+          if (!f.isConnected || cur !== "repos" || dr.hidden) return;
+          if (r.error) {
+            message.className = "msg bad2";
+            message.textContent = r.error;
+            return;
+          }
+          if (op === "del") return repos();
+          if (privateRepo && (op === "set" || r.identity_only === true)) {
+            if (!validGeneration(r.generation) || r.generation === generation
+                || (r.identity_only !== true && r.saved !== true)) {
+              generation = null;
+              message.textContent = "Reabra a lista para confirmar o repositório.";
+              return;
+            }
+            generation = r.generation;
+            if (r.identity_only === true) {
+              message.textContent = op === "detect"
+                ? "Identidade registada. Autorize outra vez para ler a configuração."
+                : "Identidade registada. Reveja as definições e confirme de novo para ativar.";
+              return;
+            }
+          }
+          if (edits !== version) {
+            message.textContent = op === "set"
+              ? "A versão anterior foi guardada. As novas alterações continuam por guardar."
+              : "O formulário mudou. Mantivemos as suas alterações.";
+            return;
+          }
+          if (op === "set") {
+            saved = true;
+            return;
+          }
+          if (privateRepo && (typeof r.source_sha !== "string" || !/^[0-9a-f]{40}$/.test(r.source_sha))) {
+            message.textContent = "Não foi possível confirmar a revisão.";
+            return;
+          }
+          if (r.ci) {
+            f.ci.value = r.ci;
+            if (r.setup && !f.setup.value) f.setup.value = r.setup;
+            f.dispatchEvent(new Event("change"));
+            message.textContent = privateRepo
+              ? `Sugestão da revisão ${r.source_sha.slice(0, 12)}. Reveja os comandos antes de guardar.`
+              : "Detected. Save to keep it.";
+          } else {
+            message.textContent = privateRepo ? "Não foi detetado um comando de testes." : "Nothing detected.";
+          }
+        } catch {
+          message.className = "msg bad2";
+          message.textContent = "Não foi possível confirmar a operação. Reabra a lista antes de tentar novamente.";
+        } finally {
+          pending = false;
+          if (op === "detect") busy(b, false, detectLabel);
+          if (op === "del") busy(b, false, "Remove");
+          if (op === "set" || version !== edits) busy(save, saved, saved ? "Saved" : "Save changes");
+        }
       };
     }
   };

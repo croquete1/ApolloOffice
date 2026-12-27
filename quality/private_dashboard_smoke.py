@@ -17,6 +17,7 @@ def configuration(private: bool) -> dict:
     return {
         "private_installation": private, "asset": "test", "data": "private",
         "repos": [{"full": "owner/project", "on_": 0, "ci": "", "setup": "",
+                   "maxo": 3, "maxd": 5, "bud": 7.5,
                    "merge_activation": "c" * 32}],
         "api": {"on": False, "port": 8000, "inbound_reports": not private},
         "prov": providers, "upd": {"configured": False}, "hook": {"on": True, "t0": 1},
@@ -89,6 +90,47 @@ window.addEventListener("load", async () => {
     await suggest(false);
     check(ci.value === "npm test" && setup.value === "npm ci" && !active.checked, "paused suggestion");
     check(status.textContent.includes("aaaaaaaaaaaa") && !repo.querySelector('[data-op="set"]').disabled, "review");
+    const save = repo.querySelector('[data-op="set"]');
+    const remove = repo.querySelector('[data-op="del"]');
+    const budget = repo.elements.namedItem("bud");
+    budget.value = "";
+    save.click();
+    check(!save.disabled && status.textContent.includes("limite"), "blank limit blocked");
+    budget.value = "7.5";
+    const apply = async (button, whilePending) => {
+      const completed = new Promise(resolve => {
+        const observer = new MutationObserver(() => {
+          if (!button.textContent.endsWith("…")) {
+            observer.disconnect();
+            resolve();
+          }
+        });
+        observer.observe(button, { childList: true });
+      });
+      button.click();
+      check(button.disabled, "busy mutation");
+      if (whilePending) whilePending();
+      await completed;
+    };
+    await apply(save, () => {
+      ci.value = "npm test --verbose";
+      ci.dispatchEvent(new frame.Event("input", {bubbles: true}));
+      save.click();
+      detect.click();
+    });
+    check(!save.disabled && ci.value === "npm test --verbose"
+      && status.textContent.includes("por guardar"), "edits during save");
+    active.click();
+    await apply(save);
+    check(!save.disabled && status.textContent === "stale settings", "stale save");
+    await apply(save);
+    check(!save.disabled && status.textContent.includes("Identidade"), "identity before activation");
+    await apply(save);
+    check(save.disabled && save.textContent === "Saved" && active.checked, "confirmed save");
+    remove.click();
+    await apply(remove);
+    check(repo.isConnected && status.textContent === "stale removal"
+      && !remove.dataset.sure && ci.value === "npm test --verbose", "stale removal");
         const first = nextForm();
         byId("bSet").click();
         await first;
@@ -141,6 +183,7 @@ def run_settings(browser: str, ui: Path, state: dict, width: int) -> None:
     posted = []
     approvals = []
     suggestions = []
+    mutations = []
 
     class Service(SimpleHTTPRequestHandler):
         def __init__(self, *args, **kwargs):
@@ -193,7 +236,19 @@ def run_settings(browser: str, ui: Path, state: dict, width: int) -> None:
                 posted.append({"unexpected": True})
                 return self.send_error(400)
             if self.path == "/api/repo":
-                suggestions.append(json.loads(self.rfile.read(size)))
+                data = json.loads(self.rfile.read(size))
+                if data.get("op") != "detect":
+                    mutations.append(data)
+                    if len(mutations) == 1:
+                        return self.send_value({"saved": True, "generation": "e" * 32})
+                    if len(mutations) == 2:
+                        return self.send_value({"error": "stale settings"}, 409)
+                    if len(mutations) == 3:
+                        return self.send_value({"identity_only": True, "generation": "f" * 32})
+                    if len(mutations) == 4:
+                        return self.send_value({"saved": True, "generation": "a" * 32})
+                    return self.send_value({"error": "stale removal"}, 409)
+                suggestions.append(data)
                 if len(suggestions) == 1:
                     return self.send_value({"identity_only": True, "generation": "d" * 32})
                 if len(suggestions) == 2:
@@ -227,6 +282,16 @@ def run_settings(browser: str, ui: Path, state: dict, width: int) -> None:
                  "generation": generation * 32} for generation in ("c", "d", "d", "d")]
     if suggestions != expected:
         raise AssertionError(f"unexpected repository traffic at {width}px")
+    expected_writes = [("set", "d" * 32, False, "npm test"),
+                       ("set", "e" * 32, True, "npm test --verbose"),
+                       ("set", "e" * 32, True, "npm test --verbose"),
+                       ("set", "f" * 32, True, "npm test --verbose"),
+                       ("del", "a" * 32, None, None)]
+    writes = [(row.get("op"), row.get("generation"), row.get("on_"), row.get("ci"))
+              for row in mutations]
+    if (writes != expected_writes or any(row.get("full") != "owner/project" for row in mutations)
+            or any(row.get("bud") != 7.5 for row in mutations if row.get("op") == "set")):
+        raise AssertionError(f"unexpected save or removal at {width}px")
     if (configured != 3 or len(posted) != 1 or posted[0].get("hunters") != 2
             or blocked.intersection(posted[0])):
         raise AssertionError(f"unexpected settings traffic at {width}px")

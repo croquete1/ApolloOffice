@@ -3,19 +3,31 @@ use super::*;
 use crate::web::repository_for_test as post;
 use axum::http::StatusCode;
 
+mod settings;
+
 #[derive(Default)]
 pub(super) struct Record {
     pub(super) auth_requests: usize,
     reads: RefCell<Vec<String>>,
     objects: std::collections::BTreeMap<String, Value>,
     revoke: Option<Ax>,
+    logout: Option<Ax>,
+    disconnect: Option<tokio::sync::watch::Sender<bool>>,
     moved: bool,
 }
 
 impl Record {
     pub(super) fn read(&self, fixture: &Fixture, path: &str) -> Option<Value> {
         self.reads.borrow_mut().push(path.into());
+        if path == "repos/croquete1/r" {
+            if let Some(app) = &self.logout {
+                crate::session::revoke_all(&app.db).unwrap();
+            }
+        }
         if path.contains("/git/trees/") {
+            if let Some(signal) = &self.disconnect {
+                signal.send(false).unwrap();
+            }
             if let Some(app) = &self.revoke {
                 app.db
                     .0

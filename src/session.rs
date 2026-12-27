@@ -31,7 +31,23 @@ fn require(condition: bool) -> Result<()> {
     condition.then_some(()).ok_or(Error::InvalidQuery)
 }
 
+pub(crate) fn tunnel_online(signal: &tokio::sync::watch::Receiver<bool>) -> bool {
+    *signal.borrow() && signal.has_changed().is_ok()
+}
+
 impl Session {
+    pub(crate) fn dashboard_active(
+        &self,
+        c: &Connection,
+        tunnel: Option<&tokio::sync::watch::Receiver<bool>>,
+    ) -> bool {
+        let online = match self.audience {
+            Audience::Local => tunnel.is_none(),
+            Audience::Vpn { .. } => tunnel.is_some_and(tunnel_online),
+        };
+        online && self.active_in(c)
+    }
+
     pub(crate) fn active(&self, db: &Db) -> bool {
         self.active_in(&db.0.lock().unwrap())
     }

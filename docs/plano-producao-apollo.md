@@ -44,6 +44,8 @@ O [controlo da origem](instalacoes-privadas.md#origem-do-código) vincula o chec
 
 A [deteção de comandos](instalacoes-privadas.md#sugerir-comandos-para-um-repositório-privado) exige consentimento para a leitura, mesmo em pausa. Testar registo sem conteúdo, repetição após perda de resposta, origem externa, revogação a meio da consulta e sugestão válida sem alteração da fila.
 
+Ao [gravar ou remover a ficha](instalacoes-privadas.md#alterar-ou-remover-uma-ficha-privada), rejeitar uma sessão ou geração obsoleta. Exercitar a interrupção da ligação durante a consulta, a preservação dos bloqueios de CI e a reversão da transação se as definições ou os cancelamentos não coincidirem.
+
 Antes de receber credenciais, cada [executável da conta de serviço](instalacoes-privadas.md#executáveis-da-conta-de-serviço) tem de passar a verificação do ficheiro e do caminho. Testar a recusa antes do arranque e a retoma depois de corrigir as permissões em Windows e Linux. Verificar a proveniência e as dependências no equipamento de destino.
 
 **Aprovação.** Demonstrar que um trabalho autorizado termina e que um fork, comentário externo, transferência de propriedade, restauro sem autorização ou revogação durante a espera não inicia novos trabalhos nem publicações. Verificar também a ausência de credenciais nos workers e de acesso entre repositórios.

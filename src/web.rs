@@ -1,9 +1,11 @@
 mod access;
 mod auth;
 mod google;
+mod repository_settings;
 use crate::app::{Ax, WS};
 use crate::db::now;
 use crate::pa;
+use crate::repository::registration::{self, Approval, Edit};
 use crate::session::Audience;
 use axum::body::{to_bytes, Body};
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
@@ -398,9 +400,14 @@ fn owner_job_transition(
     Ok(())
 }
 
-fn remove_repository(db: &crate::db::Db, repo: &str) -> rusqlite::Result<()> {
+fn remove_repository(
+    db: &crate::db::Db,
+    repo: &str,
+    edit: Option<&Edit<'_>>,
+) -> rusqlite::Result<()> {
     let mut c = db.0.lock().unwrap();
     let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    Edit::require(&tx, repo, edit)?;
     let active: bool = tx.query_row(
         "select exists(select 1 from jobs where repo=? and
           (st in ('hunt','repro','fix','ci','review','gate') or
@@ -414,11 +421,39 @@ fn remove_repository(db: &crate::db::Db, repo: &str) -> rusqlite::Result<()> {
     if active {
         return Err(rusqlite::Error::InvalidQuery);
     }
-    tx.execute("delete from rp where full=?", [repo])?;
-    tx.execute(
+    let pending = {
+        let mut statement = tx.prepare(
+            "select id from jobs where repo=?1 and st in ('vet','ready','approve','park','submit')",
+        )?;
+        let ids = statement
+            .query_map([repo], |r| r.get::<_, i64>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        ids
+    };
+    if tx.execute("delete from rp where full=?", [repo])?!=1
+        || tx.execute(
         "update jobs set st='drop', why='repository removed' where repo=? and st in ('vet','ready','approve','park','submit')",
         [repo],
-    )?;
+    )?!=pending.len() || tx.query_row(
+        "select exists(select 1 from rp where full=?1 collate nocase)
+          or exists(select 1 from jobs where repo=?1 and st in ('vet','ready','approve','park','submit'))",
+        [repo],|r|r.get::<_,bool>(0)
+    )? {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
+    {
+        let mut confirmed = tx.prepare(
+            "select 1 from jobs where id=?1 and repo=?2 and st='drop' and why='repository removed'",
+        )?;
+        for id in pending {
+            if !confirmed.exists(rusqlite::params![id, repo])? {
+                return Err(rusqlite::Error::InvalidQuery);
+            }
+        }
+    }
+    if let Some(edit) = edit {
+        edit.removed(&tx)?;
+    }
     tx.commit()?;
     crate::app::chg();
     Ok(())
@@ -455,10 +490,7 @@ fn add_inactive_repo(
     repo: &str,
     ci: &str,
     setup: &str,
-    pin: Option<(
-        &crate::coordination::Coordinator,
-        &crate::gh::OwnedRepository,
-    )>,
+    pin: Option<(&registration::Operator<'_>, &crate::gh::OwnedRepository)>,
 ) -> rusqlite::Result<()> {
     let mut conn = db.0.lock().unwrap();
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -471,14 +503,10 @@ fn add_inactive_repo(
         if remote.full != repo || !ci.is_empty() || !setup.is_empty() {
             return Err(rusqlite::Error::InvalidQuery);
         }
-        crate::repository::detection::pin_paused(&tx, profile, remote)
+        registration::pin_paused(&tx, profile, remote)
             .map_err(|_| rusqlite::Error::InvalidQuery)?;
-    } else if tx.query_row(
-        "select exists(select 1 from private_installation)",
-        [],
-        |r| r.get::<_, bool>(0),
-    )? {
-        return Err(rusqlite::Error::InvalidQuery);
+    } else {
+        registration::legacy(&tx)?;
     }
     if inserted != 1
         || !tx.query_row(
@@ -494,120 +522,77 @@ fn add_inactive_repo(
     Ok(())
 }
 
-fn save_repo_settings(
-    db: &crate::db::Db,
+async fn change_repository(
+    a: &Ax,
     repo: &str,
-    b: &Value,
-    approval: Option<&crate::repository::Activation>,
-) -> rusqlite::Result<()> {
-    let mut c = db.0.lock().unwrap();
-    let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    let active: i64 = tx.query_row("select on_ from rp where full=?", [repo], |row| row.get(0))?;
-    let expected = match b.get("on_") {
-        None => active,
-        Some(Value::Bool(value)) => i64::from(*value),
-        Some(value) => value
-            .as_i64()
-            .filter(|v| matches!(v, 0 | 1))
-            .ok_or(rusqlite::Error::InvalidQuery)?,
+    body: &Value,
+    operator: Option<&registration::Operator<'_>>,
+) -> Response<Body> {
+    let changes = match repository_settings::Changes::parse(body, operator.is_some()) {
+        Ok(changes) => changes,
+        Err(repository_settings::Invalid::Trust) => {
+            return er(StatusCode::CONFLICT, "repository trust is invalid")
+        }
+        Err(repository_settings::Invalid::Value) => {
+            return er(StatusCode::BAD_REQUEST, "invalid repository settings")
+        }
     };
-    match (approval, b.get("on_"), expected) {
-        (Some(grant), Some(_), 1) => grant.save(&tx, repo)?,
-        (None, None, _) | (None, Some(_), 0) => {}
-        _ => return Err(rusqlite::Error::InvalidQuery),
-    }
-    for (k, kind) in [
-        ("iss", 0),
-        ("hunt", 0),
-        ("feat", 0),
-        ("nm", 0),
-        ("on_", 0),
-        ("merge", 0),
-        ("auto_merge", 0),
-        ("local_merge", 0),
-        ("steward_repair", 0),
-        ("steward_close", 0),
-        ("auto_recover_drops", 0),
-        ("maxo", 1),
-        ("maxd", 1),
-        ("bud", 3),
-        ("ci", 2),
-        ("setup", 2),
-        ("rules", 2),
-        ("mode", 2),
-        ("lang", 2),
-        ("skl", 2),
-        ("trust", 2),
-    ] {
-        let v = &b[k];
-        if v.is_null() {
-            continue;
-        }
-        match kind {
-            3 => {
-                let x = v.as_f64().unwrap_or(0.0).clamp(0.0, 100_000.0);
-                tx.execute(
-                    &format!("update rp set {k}=? where full=?"),
-                    rusqlite::params![x, repo],
-                )?;
-            }
-            0 => {
-                let x = v
-                    .as_bool()
-                    .map(|x| x as i64)
-                    .or(v.as_i64())
-                    .unwrap_or(0)
-                    .clamp(0, 1);
-                tx.execute(
-                    &format!("update rp set {k}=? where full=?"),
-                    rusqlite::params![x, repo],
-                )?;
-            }
-            1 => {
-                let x = v.as_i64().unwrap_or(3).clamp(0, 10000);
-                tx.execute(
-                    &format!("update rp set {k}=? where full=?"),
-                    rusqlite::params![x, repo],
-                )?;
-            }
-            _ => {
-                let mut s = v.as_str().unwrap_or("").trim().to_string();
-                if k == "mode" && s != "auto" {
-                    s = "ask".into();
-                }
-                if k == "lang" {
-                    s = pr_lang(&s).into();
-                }
-                // F12.1: the trust tier is never coerced; an invalid value
-                // rejects the whole change.
-                if k == "trust" && !matches!(s.as_str(), "trusted" | "untrusted") {
-                    return Err(rusqlite::Error::InvalidQuery);
-                }
-                s = crate::sh::head(&s, 4000);
-                tx.execute(
-                    &format!("update rp set {k}=? where full=?"),
-                    rusqlite::params![s, repo],
-                )?;
-            }
-        }
-    }
-    tx.execute(
-        "delete from kv where k=? or k like ?",
-        rusqlite::params![format!("cired:{repo}"), format!("cired:{repo}@%")],
-    )?;
-    crate::db::sync_trust_schema_version(&tx)?;
-    if tx.query_row("select on_ from rp where full=?", [repo], |row| {
-        row.get::<_, i64>(0)
-    })? != expected
+    let Ok(edit) = Edit::read(&a.db, operator, repo, body) else {
+        return er(
+            StatusCode::CONFLICT,
+            "repository changed, reload before saving",
+        );
+    };
+    let approval = if changes
+        .enabled()
+        .unwrap_or_else(|| edit.as_ref().is_some_and(Edit::active))
     {
-        return Err(rusqlite::Error::InvalidQuery);
+        let authorization = if let Some(edit) = &edit {
+            edit.authorize(&a.db).await.ok()
+        } else {
+            crate::repository::activation(&a.db, repo)
+                .await
+                .ok()
+                .map(Approval::Verified)
+        };
+        match authorization {
+            Some(Approval::Verified(grant)) => Some(grant),
+            Some(Approval::Registered(identity)) => return js(identity),
+            None => return er(StatusCode::FORBIDDEN, "repository ownership not confirmed"),
+        }
+    } else {
+        None
+    };
+
+    // Check worker reservations under the admission mutex before moving a
+    // repository between trust tiers. Keep it until the write commits.
+    let saved = with_update_transition(a, || {
+        let moving = changes
+            .trust()
+            .is_some_and(|t| crate::sh::repo_trust(a, repo).map_or(true, |current| current != t));
+        if moving
+            && a.act
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|e| e.split_once(' ').is_some_and(|(r, _)| r == repo))
+        {
+            return Err("trust cannot change while a job of this repository is running");
+        }
+        changes
+            .save(&a.db, repo, approval.as_ref(), edit.as_ref())
+            .map_err(|_| "repository settings were not saved")
+    });
+    let generation = match saved {
+        Ok(value) => value,
+        Err(message) => return er(StatusCode::CONFLICT, message),
+    };
+    a.sw.notify_one();
+    a.steward_wake.notify_one();
+    match generation {
+        Some(generation) => js(json!({"saved":true,"generation":generation})),
+        None => cfg_response(a),
     }
-    if let Some(grant) = approval {
-        grant.confirm(&tx, repo)?;
-    }
-    tx.commit()?;
-    crate::app::chg();
-    Ok(())
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -4146,7 +4131,38 @@ pub(crate) async fn api_for_test(a: &Ax, path: &str) -> StatusCode {
 
 #[cfg(test)]
 pub(crate) async fn repository_for_test(a: &Ax, body: Value) -> (StatusCode, Value) {
-    let response = api(a, &Method::POST, "/api/repo", "", body).await;
+    repository_dashboard_for_test(a, body, Audience::Local, None).await
+}
+
+#[cfg(test)]
+pub(crate) async fn repository_dashboard_for_test(
+    a: &Ax,
+    body: Value,
+    scope: Audience,
+    tunnel: Option<tokio::sync::watch::Receiver<bool>>,
+) -> (StatusCode, Value) {
+    let raw = {
+        let mut c = a.db.0.lock().unwrap();
+        let tx = c.transaction().unwrap();
+        let value = scope.issue_session(&tx).unwrap();
+        tx.commit().unwrap();
+        value
+    };
+    let (host, scheme, name) = match &scope {
+        Audience::Local => (format!("127.0.0.1:{}", a.port), "http", "ao"),
+        Audience::Vpn { listener, .. } => (listener.to_string(), "https", "__Host-ao-vpn"),
+    };
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri("/api/repo")
+        .header("host", &host)
+        .header("origin", format!("{scheme}://{host}"))
+        .header("content-type", "application/json")
+        .header("x-ao", "1")
+        .header("cookie", format!("{name}={raw}"))
+        .body(Body::from(body.to_string()))
+        .unwrap();
+    let response = serve_dashboard(a.clone(), req, scope, tunnel).await;
     let status = response.status();
     let raw = axum::body::to_bytes(response.into_body(), 1024 * 1024)
         .await
@@ -4177,6 +4193,86 @@ fn state_response(a: &Ax) -> Response<Body> {
                 "state is temporarily unavailable",
             )
         }
+    }
+}
+
+async fn repository_request(
+    a: &Ax,
+    b: Value,
+    session: &crate::session::Session,
+    tunnel: Option<&tokio::sync::watch::Receiver<bool>>,
+) -> Response<Body> {
+    let operator = a
+        .coordinator
+        .as_ref()
+        .map(|coordinator| registration::Operator {
+            coordinator,
+            session,
+            tunnel,
+        });
+    let op = b["op"].as_str().unwrap_or("");
+    let Some(r) = rid(b["full"].as_str().unwrap_or("")) else {
+        return er(StatusCode::BAD_REQUEST, "use owner/name");
+    };
+    if operator.is_none() && registration::legacy(&a.db.0.lock().unwrap()).is_err() {
+        return er(StatusCode::FORBIDDEN, "private configuration unavailable");
+    }
+    match op {
+        "add" => {
+            let (identity, c, s) = if let Some(profile) = &operator {
+                let Ok(remote) = registration::identity(&a.db, profile, &r).await else {
+                    return er(StatusCode::FORBIDDEN, "repository ownership not confirmed");
+                };
+                (remote, String::new(), String::new())
+            } else {
+                let Ok(remote) = crate::gh::verify_owned_repository(&r).await else {
+                    return er(StatusCode::FORBIDDEN, "repository ownership not confirmed");
+                };
+                let (c, s) = crate::gh::detect(&remote.full).await;
+                (remote, c, s)
+            };
+            let r = &identity.full;
+            let pin = operator.as_ref().map(|profile| (profile, &identity));
+            if add_inactive_repo(&a.db, r, &c, &s, pin).is_err() {
+                return er(StatusCode::CONFLICT, "repository was not added");
+            }
+            a.sw.notify_one();
+            cfg_json_response(a, json!({"full": r, "ci": c, "setup": s}))
+        }
+        "set" => change_repository(a, &r, &b, operator.as_ref()).await,
+        "detect" => {
+            if let Some(profile) = &operator {
+                return match crate::repository::detection::preview(&a.db, profile, &r, &b).await {
+                    Ok(suggestion) => js(suggestion),
+                    Err(_) => er(
+                        StatusCode::FORBIDDEN,
+                        "Repository or source not confirmed. Reload before trying again.",
+                    ),
+                };
+            }
+            let Ok(identity) = crate::gh::verify_owned_repository(&r).await else {
+                return er(StatusCode::FORBIDDEN, "repository ownership not confirmed");
+            };
+            let (c, s) = crate::gh::detect(&identity.full).await;
+            js(json!({"ci": c, "setup": s}))
+        }
+        "del" => {
+            let Ok(edit) = Edit::read(&a.db, operator.as_ref(), &r, &b) else {
+                return er(
+                    StatusCode::CONFLICT,
+                    "repository changed, reload before removal",
+                );
+            };
+            let _transition = a.update_transition.lock().unwrap();
+            if !repository_removal_idle(a, &r) {
+                return er(StatusCode::CONFLICT, "wait for repository work to finish");
+            }
+            if remove_repository(&a.db, &r, edit.as_ref()).is_err() {
+                return er(StatusCode::CONFLICT, "repository was not removed");
+            }
+            cfg_response(a)
+        }
+        _ => er(StatusCode::BAD_REQUEST, "unknown op"),
     }
 }
 
@@ -4398,129 +4494,6 @@ async fn api(a: &Ax, m: &Method, p: &str, q: &str, b: Value) -> Response<Body> {
                 _ => return er(StatusCode::BAD_REQUEST, "unknown action"),
             }
             state_response(a)
-        }
-        ("POST", "/api/repo") => {
-            let op = b["op"].as_str().unwrap_or("");
-            let Some(r) = rid(b["full"].as_str().unwrap_or("")) else {
-                return er(StatusCode::BAD_REQUEST, "use owner/name");
-            };
-            match op {
-                "add" => {
-                    let (identity, c, s) = if let Some(profile) = &a.coordinator {
-                        let Ok(remote) =
-                            crate::repository::detection::identity(&a.db, profile, &r).await
-                        else {
-                            return er(StatusCode::FORBIDDEN, "repository ownership not confirmed");
-                        };
-                        (remote, String::new(), String::new())
-                    } else {
-                        let Ok(remote) = crate::gh::verify_owned_repository(&r).await else {
-                            return er(StatusCode::FORBIDDEN, "repository ownership not confirmed");
-                        };
-                        let (c, s) = crate::gh::detect(&remote.full).await;
-                        (remote, c, s)
-                    };
-                    let r = &identity.full;
-                    let pin = a.coordinator.as_ref().map(|profile| (profile, &identity));
-                    if add_inactive_repo(&a.db, r, &c, &s, pin).is_err() {
-                        return er(StatusCode::CONFLICT, "repository was not added");
-                    }
-                    a.sw.notify_one();
-                    cfg_json_response(a, json!({"full": r, "ci": c, "setup": s}))
-                }
-                "set" => {
-                    let mut approval = None;
-                    if let Some(enabled) = b.get("on_") {
-                        match (enabled.as_bool(), enabled.as_i64()) {
-                            (Some(false), _) | (_, Some(0)) => {}
-                            (Some(true), _) | (_, Some(1)) => {
-                                let Ok(verified) = crate::repository::activation(&a.db, &r).await
-                                else {
-                                    return er(
-                                        StatusCode::FORBIDDEN,
-                                        "repository ownership not confirmed",
-                                    );
-                                };
-                                approval = Some(verified);
-                            }
-                            _ => {
-                                return er(StatusCode::BAD_REQUEST, "invalid repository activation")
-                            }
-                        }
-                    }
-                    // Never move a repository between worker containers while
-                    // one of its jobs is running. The check and the write share
-                    // the admission mutex, so no job can be admitted in between.
-                    enum Saved {
-                        Ok,
-                        Busy,
-                        Failed,
-                    }
-                    let saved = with_update_transition(a, || {
-                        let changes_trust = b["trust"].as_str().is_some_and(|t| {
-                            crate::sh::repo_trust(a, &r).map_or(true, |current| current != t)
-                        });
-                        if changes_trust
-                            && a.act
-                                .lock()
-                                .unwrap()
-                                .iter()
-                                .any(|e| e.split_once(' ').is_some_and(|(repo, _)| repo == r))
-                        {
-                            return Saved::Busy;
-                        }
-                        if save_repo_settings(&a.db, &r, &b, approval.as_ref()).is_ok() {
-                            Saved::Ok
-                        } else {
-                            Saved::Failed
-                        }
-                    });
-                    match saved {
-                        Saved::Ok => {}
-                        Saved::Busy => {
-                            return er(
-                                StatusCode::CONFLICT,
-                                "trust cannot change while a job of this repository is running",
-                            )
-                        }
-                        Saved::Failed => {
-                            return er(StatusCode::CONFLICT, "repository settings were not saved")
-                        }
-                    }
-                    a.sw.notify_one();
-                    a.steward_wake.notify_one();
-                    cfg_response(a)
-                }
-                "detect" => {
-                    if let Some(profile) = &a.coordinator {
-                        return match crate::repository::detection::preview(&a.db, profile, &r, &b)
-                            .await
-                        {
-                            Ok(suggestion) => js(suggestion),
-                            Err(_) => er(
-                                StatusCode::FORBIDDEN,
-                                "Repository or source not confirmed. Reload before trying again.",
-                            ),
-                        };
-                    }
-                    let Ok(identity) = crate::gh::verify_owned_repository(&r).await else {
-                        return er(StatusCode::FORBIDDEN, "repository ownership not confirmed");
-                    };
-                    let (c, s) = crate::gh::detect(&identity.full).await;
-                    js(json!({"ci": c, "setup": s}))
-                }
-                "del" => {
-                    let _transition = a.update_transition.lock().unwrap();
-                    if !repository_removal_idle(a, &r) {
-                        return er(StatusCode::CONFLICT, "wait for repository work to finish");
-                    }
-                    if remove_repository(&a.db, &r).is_err() {
-                        return er(StatusCode::CONFLICT, "repository was not removed");
-                    }
-                    cfg_response(a)
-                }
-                _ => er(StatusCode::BAD_REQUEST, "unknown op"),
-            }
         }
         ("POST", "/api/host") => {
             let op = b["op"].as_str().unwrap_or("");
@@ -5216,6 +5189,9 @@ async fn dashboard(
         if p == "/api/google" && m == Method::POST {
             return google::configure(&a, &hd, &b, session);
         }
+        if p == "/api/repo" && m == Method::POST {
+            return repository_request(&a, b, &session, tunnel.as_ref()).await;
+        }
         return api(&a, &m, &p, &q, b).await;
     }
     let f = if p == "/" {
@@ -5250,6 +5226,17 @@ async fn dashboard(
 #[cfg(test)]
 mod t {
     use super::*;
+    fn save_repo_settings(
+        db: &crate::db::Db,
+        repo: &str,
+        body: &Value,
+        approval: Option<&crate::repository::Activation>,
+    ) -> rusqlite::Result<()> {
+        repository_settings::Changes::parse(body, false)
+            .map_err(|_| rusqlite::Error::InvalidQuery)?
+            .save(db, repo, approval, None)
+            .map(drop)
+    }
 
     pub(super) async fn dashboard_socket(
         port: u16,
@@ -7129,7 +7116,7 @@ mod t {
             assert_eq!(db.jg(id).unwrap().st, "ready");
             assert_eq!(db.jg(id).unwrap().d, data);
             assert_eq!(db.kg(&format!("kill:{id}")), true);
-            assert!(remove_repository(&db, "o/r").is_err());
+            assert!(remove_repository(&db, "o/r", None).is_err());
         }
         assert_eq!(db.n("select count(*) from rp where full='o/r'", pa![]), 1);
     }
@@ -7142,14 +7129,14 @@ mod t {
              insert into jobs(repo,st) values('o/r','ready'),('o/r','park'),('other/r','ready');
              create trigger fail_drop before update of st on jobs begin select raise(abort,'injected'); end;",
         ).unwrap();
-        assert!(remove_repository(&db, "o/r").is_err());
+        assert!(remove_repository(&db, "o/r", None).is_err());
         assert_eq!(db.n("select count(*) from rp", pa![]), 2);
         assert_eq!(db.n("select count(*) from jobs where st='drop'", pa![]), 0);
         db.0.lock()
             .unwrap()
             .execute_batch("drop trigger fail_drop")
             .unwrap();
-        remove_repository(&db, "o/r").unwrap();
+        remove_repository(&db, "o/r", None).unwrap();
         assert_eq!(db.n("select count(*) from rp where full='o/r'", pa![]), 0);
         assert_eq!(db.n("select count(*) from jobs where st='drop'", pa![]), 2);
         assert_eq!(
@@ -7268,29 +7255,21 @@ mod t {
             1,
             "x".into(),
         ));
-        let request = || {
-            api(
-                &a,
-                &Method::POST,
-                "/api/repo",
-                "",
-                json!({"op":"del","full":"o/r"}),
-            )
-        };
+        let request = || repository_for_test(&a, json!({"op":"del","full":"o/r"}));
         a.lk.lock().unwrap().insert(1);
-        assert_eq!(request().await.status(), StatusCode::CONFLICT);
+        assert_eq!(request().await.0, StatusCode::CONFLICT);
         a.lk.lock().unwrap().clear();
         a.vtk.lock().unwrap().insert(2);
-        assert_eq!(request().await.status(), StatusCode::CONFLICT);
+        assert_eq!(request().await.0, StatusCode::CONFLICT);
         a.vtk.lock().unwrap().clear();
         a.merge_in_progress.lock().unwrap().insert("o/r".into());
-        assert_eq!(request().await.status(), StatusCode::CONFLICT);
+        assert_eq!(request().await.0, StatusCode::CONFLICT);
         a.merge_in_progress.lock().unwrap().clear();
         a.db.run("update jobs set st='fix' where id=1", pa![]);
-        assert_eq!(request().await.status(), StatusCode::CONFLICT);
+        assert_eq!(request().await.0, StatusCode::CONFLICT);
         a.db.run("update jobs set st='ready' where id=1", pa![]);
         a.lk.lock().unwrap().insert(4);
-        assert_eq!(request().await.status(), StatusCode::OK);
+        assert_eq!(request().await.0, StatusCode::OK);
         assert_eq!(a.db.n("select count(*) from rp where full='o/r'", pa![]), 0);
         assert_eq!(a.db.jg(3).unwrap().st, "drop");
         assert_eq!(a.db.jg(4).unwrap().st, "ready");
@@ -7795,15 +7774,9 @@ mod t {
         let request = {
             let a = a.clone();
             tokio::spawn(async move {
-                api(
-                    &a,
-                    &Method::POST,
-                    "/api/repo",
-                    "",
-                    json!({"op":"set","full":"o/r","trust":"untrusted"}),
-                )
-                .await
-                .status()
+                repository_for_test(&a, json!({"op":"set","full":"o/r","trust":"untrusted"}))
+                    .await
+                    .0
             })
         };
         std::thread::sleep(std::time::Duration::from_millis(200));
@@ -7946,15 +7919,9 @@ mod t {
             let a = a.clone();
             let trust = trust.to_string();
             async move {
-                api(
-                    &a,
-                    &Method::POST,
-                    "/api/repo",
-                    "",
-                    json!({"op":"set","full":"o/r","trust":trust}),
-                )
-                .await
-                .status()
+                repository_for_test(&a, json!({"op":"set","full":"o/r","trust":trust}))
+                    .await
+                    .0
             }
         };
         assert_eq!(set("bogus").await, StatusCode::CONFLICT);
@@ -9158,7 +9125,7 @@ mod t {
         assert!(!ticket.current(&db, Some(2)));
         assert!(Grant::read(&db, "o/r", Some(2)).is_ok());
         assert_eq!(db.n("select count(*) from jobs where st='ready'", pa![]), 2);
-        remove_repository(&db, "o/r").unwrap();
+        remove_repository(&db, "o/r", None).unwrap();
         add_inactive_repo(&db, "o/r", "true", "", None).unwrap();
         let substitute = fixture_activation(&db, "o/r", 11, 33);
         assert!(save_repo_settings(&db, "o/r", &activate, Some(&substitute)).is_err());
