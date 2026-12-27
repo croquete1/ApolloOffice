@@ -235,6 +235,17 @@ O endpoint privado `POST /api/repo` exige o campo `generation` para `set`, `del`
 
 Em ambos os perfis, guardar definições deixou de apagar os bloqueios de CI. Corrija a causa da falha e confirme o avanço da branch predefinida. A reconciliação do CI verifica se uma nova revisão substitui a revisão bloqueada antes de limpar o registo.
 
+### Transferir definições entre instalações
+
+Em **Settings → System → Transferir configuração**, guarde o ficheiro numa pasta privada. Reveja os comandos, as instruções dos repositórios, os modelos e os limites de despesa antes de confirmar a importação. O ficheiro contém texto livre. Pode incluir informação confidencial colocada pelo utilizador nos comandos ou nas instruções. Para recuperar a base de dados, as filas e os recibos, use a [cópia de recuperação assinada](distribuicao-privada.md).
+
+- O ficheiro JSON aceita até 1 MiB, 500 repositórios e 50 máquinas. A instalação privada só admite a máquina `local` com Docker, sem SSH nem execução direta. A conta tem de ser a do titular e o repositório de coordenação fica excluído. Uma linha inválida, um nome repetido ou um conjunto final que exceda os limites impede a gravação completa.
+- Os campos portáteis são os modelos autorizados, o número de Hunters, os limites diários, a tabela de preços e o horário. Ficam na instalação as credenciais do serviço, os endereços de notificação, as políticas de utilização de recursos, as opções locais de execução e a decisão de instalar atualizações. Para importar modelos, autorize-os primeiro no destino. Uma cópia antiga pode incluir interruptores locais, que não substituem os do destino.
+- As fichas e as máquinas existentes mantêm os valores locais. As novas entram em pausa, sem aprovação nem autorização para fechar pedidos. Reveja o conteúdo e confirme [a identidade e a ativação](#alterar-ou-remover-uma-ficha-privada) de cada repositório. Verifique a aprovação assinada do worker antes de ativar a máquina.
+- Para migrar uma cópia antiga, preserve o original. Elimine da cópia de trabalho as máquinas remotas, as fichas de outros titulares e os campos de credenciais. Conserve as listas completas dos registos a importar. Se a exportação falhar, corrija a ficha, o nível de confiança, o tamanho ou a disponibilidade da base antes de repetir.
+
+O painel transfere os bytes originais de `GET /api/export` para o ficheiro e envia o ficheiro diretamente para `POST /api/import`. A importação exige a sessão da instalação de destino, origem válida, JSON e `X-AO: 1`. O sucesso devolve `ok` e `m`. Releia `GET /api/cfg` para atualizar clientes que consumiam `cfg` na resposta. Se a ligação se perder, confira as definições guardadas antes de repetir.
+
 ## Worker privado por autorização
 
 Cada instalação usa o motor Docker local em modo Linux. A admissão exige o ID integral da imagem e uma [aprovação de segurança assinada](worker-security.md#aprovação-do-worker-antes-de-qualquer-trabalho-privado). Para migrar antes de dispor da aprovação, drene a fila, desative a máquina local e retire **ambas** as variáveis do worker com o serviço parado. O painel pode então arrancar para manutenção. O serviço recusa uma configuração incompleta. Os modos nativo, partilhado e SSH ficam bloqueados para trabalhos privados, incluindo os de repositórios de confiança. Nenhuma credencial de GitHub, do fornecedor ou da VPN deve ser montada no worker.

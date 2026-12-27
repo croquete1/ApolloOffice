@@ -46,6 +46,8 @@ A [deteção de comandos](instalacoes-privadas.md#sugerir-comandos-para-um-repos
 
 Ao [gravar ou remover a ficha](instalacoes-privadas.md#alterar-ou-remover-uma-ficha-privada), rejeitar uma sessão ou geração obsoleta. Exercitar a interrupção da ligação durante a consulta, a preservação dos bloqueios de CI e a reversão da transação se as definições ou os cancelamentos não coincidirem.
 
+Na [transferência de definições](instalacoes-privadas.md#transferir-definições-entre-instalações), confirmar que os dois serviços conservam as suas sessões, políticas e autorizações. Verificar os limites do conjunto final, o restauro em pausa e a reversão integral após falha do SQLite. Ensaiar a operação em cada sentido sobre HTTPS.
+
 Antes de receber credenciais, cada [executável da conta de serviço](instalacoes-privadas.md#executáveis-da-conta-de-serviço) tem de passar a verificação do ficheiro e do caminho. Testar a recusa antes do arranque e a retoma depois de corrigir as permissões em Windows e Linux. Verificar a proveniência e as dependências no equipamento de destino.
 
 **Aprovação.** Demonstrar que um trabalho autorizado termina e que um fork, comentário externo, transferência de propriedade, restauro sem autorização ou revogação durante a espera não inicia novos trabalhos nem publicações. Verificar também a ausência de credenciais nos workers e de acesso entre repositórios.

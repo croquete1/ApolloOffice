@@ -1,6 +1,8 @@
 # Apollo Office — Roadmap de continuidade e handoff para Codex
 
-**27/12/2026 · security/debian-worker · #689** — O [CI de d77e12a](https://github.com/croquete1/ApolloOffice/actions/runs/52088196327) para `d77e12a8779731f56a912d1cc96d776434fa8c22` passou em Windows. Às 10h00 UTC o Ubuntu ainda executava o ciclo real do worker. A revisão independente e a integração continuam pendentes.
+**27/12/2026 · security/debian-worker · #689** — O [CI de d77e12a](https://github.com/croquete1/ApolloOffice/actions/runs/52088196327) para `d77e12a8779731f56a912d1cc96d776434fa8c22` passou em Windows. Às 11h12 UTC o Ubuntu ainda executava o ciclo real do worker. A revisão independente e a integração continuam pendentes.
+
+Sobre `9c0f4ab2d77320697a219c7cd71a8a0ed76050b1`, a [transferência de definições](docs/instalacoes-privadas.md#transferir-definições-entre-instalações) valida o ficheiro original e o resultado combinado. Os dois perfis recusam a gravação parcial. A instalação privada conserva autorizações, credenciais e políticas de execução no destino. Os testes em Windows e Linux confirmaram o restauro em pausa entre duas sessões HTTPS em loopback e a recusa após perda do sinal de túnel simulado. Falta a prova entre os equipamentos dedicados.
 
 Sobre `6988392299d717f8dc76122065aa1f695011e6c3`, a [edição de repositórios](docs/instalacoes-privadas.md#alterar-ou-remover-uma-ficha-privada) exige a geração atual e confirma todos os campos antes de responder. A perda da sessão ou do sinal VPN durante a consulta interrompe a operação. A gravação conserva os bloqueios de CI de cada repositório, mesmo com nomes semelhantes. A remoção confirma os cancelamentos e a retenção da identidade sem aprovação. Os testes usam pedidos autenticados e transporte GitHub controlado. A prova de túnel real continua pendente.
 

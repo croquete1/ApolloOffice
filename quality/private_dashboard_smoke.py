@@ -145,9 +145,50 @@ window.addEventListener("load", async () => {
             check(!form.elements.namedItem(key), "private field " + key);
         }
         check(form.querySelector("[data-key=cc]"), "permitted credential");
-        form.elements.hunters.value = "2";
-        const saved = nextForm();
-        form.requestSubmit();
+    const files = [];
+    const links = [];
+    const oldURL = frame.URL.createObjectURL;
+    const oldClick = frame.HTMLAnchorElement.prototype.click;
+    frame.URL.createObjectURL = blob => { files.push(blob); return oldURL.call(frame.URL, blob); };
+    frame.HTMLAnchorElement.prototype.click = function() { links.push(this.download); };
+    try {
+      await byId("ex").onclick();
+      check(!links.length && !files.length && byId("xm").classList.contains("bad2"), "failed export");
+      await byId("ex").onclick();
+      check(files.length === 1 && links.length === 1 && links[0].endsWith(".json"), "download");
+      check((await files[0].text()).includes("9007199254740993"), "exact exported bytes");
+    } finally {
+      frame.URL.createObjectURL = oldURL;
+      frame.HTMLAnchorElement.prototype.click = oldClick;
+    }
+    const select = async bytes => {
+      const transfer = new frame.DataTransfer();
+      transfer.items.add(new frame.File([bytes], "test.json", {type:"application/json"}));
+      const input = byId("imf");
+      input.files = transfer.files;
+      await input.onchange();
+      check(!input.value && !byId("im").disabled && !byId("ex").disabled, "reset file");
+    };
+    const previous = frame.confirm;
+    try {
+      frame.confirm = () => false;
+      await select(files[0]);
+      frame.confirm = () => true;
+      await select(new Uint8Array(1024 * 1024 + 1));
+      check(byId("xm").textContent.includes("1 MiB"), "file limit");
+      await select('{"set":{},"set":{}}');
+      check(byId("xm").classList.contains("bad2") && byId("fs") === form, "duplicate fields");
+      await select(new Uint8Array([0x7b, 0x22, 0xff, 0x22, 0x7d]));
+      check(byId("xm").classList.contains("bad2") && byId("fs") === form, "invalid bytes");
+      await select(files[0]);
+      check(byId("xm").textContent === "restored" && byId("fs") !== form, "upload");
+    } finally {
+      frame.confirm = previous;
+    }
+    const restored = byId("fs");
+    restored.elements.hunters.value = "2";
+    const saved = nextForm();
+    restored.requestSubmit();
         await saved;
         check(byId("sm").textContent === "Saved.", "save");
         check(byId("hn") && byId("htv") && byId("fs").elements.ntfy, "legacy positive control");
@@ -184,6 +225,10 @@ def run_settings(browser: str, ui: Path, state: dict, width: int) -> None:
     approvals = []
     suggestions = []
     mutations = []
+    exports = []
+    imports = []
+    sample = {"apollo_office": "0.10.16", "t": 1, "set": {"tokday": 9007199254740993},
+              "repos": [], "hosts": []}
 
     class Service(SimpleHTTPRequestHandler):
         def __init__(self, *args, **kwargs):
@@ -221,6 +266,11 @@ def run_settings(browser: str, ui: Path, state: dict, width: int) -> None:
                 })
             if path == "/api/failures":
                 return self.send_value({"blocked": [], "jobs": []})
+            if path == "/api/export":
+                exports.append(True)
+                if len(exports) == 1:
+                    return self.send_value({"error": "inventory unavailable"}, 503)
+                return self.send_value(sample)
             if path == "/api/cfg":
                 configured += 1
                 return self.send_value(configuration(private=not posted))
@@ -230,11 +280,16 @@ def run_settings(browser: str, ui: Path, state: dict, width: int) -> None:
 
         def do_POST(self):
             size = int(self.headers.get("Content-Length", 0))
-            if (self.path not in ("/api/set", "/api/act", "/api/repo") or not 1 <= size <= 4096
+            if (self.path not in ("/api/set", "/api/act", "/api/repo", "/api/import") or not 1 <= size <= 4096
                     or self.headers.get("X-AO") != "1" or self.headers.get("Origin") != origin
                     or self.headers.get_content_type() != "application/json"):
                 posted.append({"unexpected": True})
                 return self.send_error(400)
+            if self.path == "/api/import":
+                imports.append(self.rfile.read(size))
+                if len(imports) < 3:
+                    return self.send_value({"error": "invalid copy"}, 400)
+                return self.send_value({"ok": True, "m": "restored"})
             if self.path == "/api/repo":
                 data = json.loads(self.rfile.read(size))
                 if data.get("op") != "detect":
@@ -292,7 +347,9 @@ def run_settings(browser: str, ui: Path, state: dict, width: int) -> None:
     if (writes != expected_writes or any(row.get("full") != "owner/project" for row in mutations)
             or any(row.get("bud") != 7.5 for row in mutations if row.get("op") == "set")):
         raise AssertionError(f"unexpected save or removal at {width}px")
-    if (configured != 3 or len(posted) != 1 or posted[0].get("hunters") != 2
+    if len(exports) != 2 or imports != [b'{"set":{},"set":{}}', b'{"\xff"}', json.dumps(sample).encode()]:
+        raise AssertionError(f"unexpected file transfer at {width}px")
+    if (configured != 4 or len(posted) != 1 or posted[0].get("hunters") != 2
             or blocked.intersection(posted[0])):
         raise AssertionError(f"unexpected settings traffic at {width}px")
     if approvals != [{"a": "approve", "id": 71, "revision": "b" * 64,

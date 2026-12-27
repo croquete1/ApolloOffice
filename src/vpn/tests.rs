@@ -17,6 +17,7 @@ const INSTANCE: &str = "0123456789abcdef0123456789abcdef";
 
 struct Fixture {
     db: Db,
+    instance: String,
     public_root: String,
     listener: SocketAddrV4,
     client: TlsConnector,
@@ -35,6 +36,15 @@ impl Drop for Fixture {
 type Stream = BufReader<TlsStream<TcpStream>>;
 impl Fixture {
     async fn start() -> Self {
+        Self::start_for(None).await
+    }
+
+    async fn start_for(app: Option<crate::app::Ax>) -> Self {
+        let instance = app
+            .as_ref()
+            .and_then(|a| a.coordinator.as_ref())
+            .map_or(INSTANCE, |coordinator| coordinator.instance())
+            .to_owned();
         let dir =
             std::env::temp_dir().join(format!("apollo-vpn-test-{:032x}", rand::random::<u128>()));
         std::fs::create_dir(&dir).unwrap();
@@ -56,7 +66,7 @@ impl Fixture {
             listener,
             interface: "test".into(),
             peers: [Ipv4Addr::LOCALHOST].into_iter().collect(),
-            instance: INSTANCE.into(),
+            instance: instance.clone(),
         };
         let mut config = Config {
             network,
@@ -92,15 +102,23 @@ impl Fixture {
         .with_root_certificates(roots)
         .with_no_client_auth();
         let client = TlsConnector::from(Arc::new(client));
-        let db = Db::mem();
-        assert_eq!(
-            db.run(
-                "insert into private_installation values(1,?)",
-                crate::pa![INSTANCE]
-            ),
-            1
-        );
-        let app = Arc::new(App::new(db.clone(), dir.clone(), 1, dir.join("app")));
+        let app = if let Some(mut app) = app {
+            let state = Arc::get_mut(&mut app).unwrap();
+            state.dd = dir.clone();
+            state.me = dir.join("app");
+            app
+        } else {
+            let db = Db::mem();
+            assert_eq!(
+                db.run(
+                    "insert into private_installation values(1,?)",
+                    crate::pa![INSTANCE]
+                ),
+                1
+            );
+            Arc::new(App::new(db, dir.clone(), 1, dir.join("app")))
+        };
+        let db = app.db.clone();
         let (monitor, signal) = watch::channel(true);
         let slots = Arc::new(Semaphore::new(CONNECTIONS));
         let permits = slots.clone();
@@ -121,6 +139,7 @@ impl Fixture {
         });
         Self {
             db,
+            instance,
             public_root: std::fs::read_to_string(dir.join("root.crt")).unwrap(),
             listener,
             client,
@@ -133,7 +152,7 @@ impl Fixture {
 
     fn scope(&self) -> Audience {
         Audience::Vpn {
-            instance: INSTANCE.into(),
+            instance: self.instance.clone(),
             listener: self.listener,
             peer: Ipv4Addr::LOCALHOST,
         }
@@ -191,6 +210,79 @@ impl Fixture {
         cookie.to_string()
     }
 }
+#[tokio::test]
+async fn configuration_transfer_preserves_authority_over_two_tls_sessions() {
+    use tokio::io::AsyncReadExt;
+    let ((a, _), (b, grant)) = crate::coordination::tests::two_installations();
+    let source = Fixture::start_for(Some(a)).await;
+    let destination = Fixture::start_for(Some(b)).await;
+    assert_ne!(source.instance, destination.instance);
+    source
+        .db
+        .0
+        .lock()
+        .unwrap()
+        .execute_batch(
+            "insert into rp(full,on_,ci,steward_close) values('croquete1/new',1,'cargo test',1);
+         insert into repository_bindings values('croquete1/new',16768315,82,1);
+         insert into hs(id,dk,on_,t0) values('local',1,1,1);",
+        )
+        .unwrap();
+    let first = source.login().await;
+    let second = destination.login().await;
+    let request = format!("GET /api/export HTTP/1.1\r\nHost: @host\r\nCookie: {first}\r\n\r\n");
+    let (headers, mut stream) = source.request(&request, 200).await;
+    assert!(headers.contains("cache-control: no-store"));
+    let size = headers
+        .lines()
+        .find_map(|s| s.strip_prefix("content-length: "))
+        .unwrap()
+        .parse::<usize>()
+        .unwrap();
+    assert!((1..=1024 * 1024).contains(&size));
+    let mut bytes = vec![0; size];
+    stream.read_exact(&mut bytes).await.unwrap();
+    let file = String::from_utf8(bytes).unwrap();
+    assert!(!file.contains("repository_id") && !file.contains("merge_activation"));
+    let upload = |cookie: &str| {
+        format!(
+        "POST /api/import HTTP/1.1\r\nHost: @host\r\nOrigin: https://@host\r\nCookie: {cookie}\r\nContent-Type: application/json\r\nX-AO: 1\r\nContent-Length: {size}\r\n\r\n{file}"
+    )
+    };
+    destination.request(&upload(&first), 401).await;
+    let body = upload(&second);
+    destination
+        .request(&body.replace("Origin: https://@host\r\n", ""), 403)
+        .await;
+    destination
+        .request(&body.replace("X-AO: 1\r\n", ""), 403)
+        .await;
+    assert_eq!(destination.db.n("select count(*) from rp", crate::pa![]), 1);
+    destination.request(&body, 200).await;
+    assert!(grant.current(&destination.db, None));
+    assert_eq!(destination.db.n("select count(*) from rp where full='croquete1/new' and on_=0 and steward_close=0 and ci='cargo test'",crate::pa![]),1);
+    assert_eq!(
+        destination
+            .db
+            .n("select count(*) from repository_bindings", crate::pa![]),
+        1
+    );
+    assert_eq!(
+        destination.db.n(
+            "select count(*) from hs where id='local' and dk=1 and raw=0 and on_=0",
+            crate::pa![]
+        ),
+        1
+    );
+    destination.monitor.send(false).unwrap();
+    destination.request(&body, 403).await;
+    destination
+        .request(&request.replace(&first, &second), 403)
+        .await;
+    assert!(grant.current(&destination.db, None));
+    source.request(&request, 200).await;
+}
+
 #[tokio::test]
 async fn dashboard_handles_only_scoped_browser_requests_over_tls() {
     use tokio::io::AsyncReadExt;

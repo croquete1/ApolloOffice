@@ -98,6 +98,58 @@ impl Changes {
         Ok(Self(changes))
     }
 
+    pub(super) fn from_backup(row: &Value, private: bool) -> Result<Self> {
+        let fields = row.as_object().ok_or(Error::InvalidQuery)?;
+        if private
+            && fields
+                .keys()
+                .any(|k| k != "full" && !RPF.contains(&k.as_str()))
+        {
+            return Err(Error::InvalidQuery);
+        }
+        let mut values = Fields::new();
+        for &field in RPF {
+            let Some(value) = fields.get(field) else {
+                continue;
+            };
+            // Legacy files without a tier or with a numeric language used
+            // the schema defaults. Never treat a bad tier as "trusted".
+            if !private && (value.is_null() || field == "lang" && !value.is_string()) {
+                continue;
+            }
+            if private && value.as_str().is_some_and(|s| s.trim() != s) {
+                return Err(Error::InvalidQuery);
+            }
+            let parsed = setting(field, value, private).map_err(|_| Error::InvalidQuery)?;
+            values.insert(field, parsed);
+        }
+        // Neither authorization can be transferred from another service.
+        for key in ["on_", "steward_close"] {
+            values.insert(key, Sql::Integer(0));
+        }
+        Ok(Self(values))
+    }
+
+    pub(super) fn insert_paused(&self, c: &Connection, repo: &str, at: i64) -> Result<()> {
+        if c.execute(
+            "insert into rp(full,t0,on_,steward_close) values(?,?,0,0)",
+            params![repo, at],
+        )? != 1
+        {
+            return Err(Error::InvalidQuery);
+        }
+        let mut expected = snapshot(c, repo)?;
+        expected.extend(self.0.clone());
+        self.apply(c, repo)?;
+        crate::repository::observe(c, repo)?;
+        if snapshot(c,repo)? != expected
+            || !c.query_row("select t0=?1 and not exists(select 1 from repository_bindings where full=?2 and approved<>0)
+                from rp where full=?2", params![at, repo], |r|r.get::<_,bool>(0))? {
+            return Err(Error::InvalidQuery);
+        }
+        Ok(())
+    }
+
     pub(super) fn enabled(&self) -> Option<bool> {
         self.0.get("on_").map(|v| v == &Sql::Integer(1))
     }

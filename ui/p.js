@@ -424,6 +424,88 @@
   };
   A.role = role;
 
+  const bindTransfers = () => {
+    const limit = 1024 * 1024;
+    const save = $("ex"), open = $("im"), file = $("imf"), status = $("xm");
+    const active = () => cur === "set" && $("xm") === status;
+    const tell = (target, message, failed = false) => {
+      target.className = failed ? "msg bad2" : "msg";
+      target.textContent = message;
+    };
+    const pending = (on) => { save.disabled = open.disabled = file.disabled = on; };
+    const request = async (path, body) => {
+      const options = { mode: "same-origin", redirect: "error", cache: "no-store" };
+      if (body) {
+        options.method = "POST";
+        options.headers = { "content-type": "application/json", "x-ao": "1" };
+        options.body = body;
+      }
+      const response = await fetch(path, options);
+      const type = response.headers.get("content-type")?.split(";")[0].trim().toLowerCase();
+      if (type !== "application/json") throw new Error("format");
+      return response;
+    };
+    save.onclick = async () => {
+      if (save.disabled) return;
+      pending(true);
+      try {
+        const response = await request("/api/export");
+        if (!response.ok) throw new Error("export");
+        const blob = await response.blob();
+        if (!blob.size || blob.size > limit) throw new Error("size");
+        const data = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(await blob.arrayBuffer()));
+        if (typeof data?.apollo_office !== "string" || !Array.isArray(data.repos)
+            || !Array.isArray(data.hosts) || !data.set || typeof data.set !== "object"
+            || Array.isArray(data.set) || data.error) throw new Error("incomplete");
+        if (!active()) return;
+        // Download the server bytes, preserving numeric identifiers and the upload limit.
+        const url = URL.createObjectURL(blob);
+        const link = document.createElement("a");
+        link.href = url;
+        link.download = "apollo-office-" + new Date().toISOString().slice(0, 10) + ".json";
+        document.body.appendChild(link);
+        try { link.click(); } finally {
+          link.remove();
+          setTimeout(() => URL.revokeObjectURL(url), 1000);
+        }
+        tell(status, "Transferência iniciada.");
+      } catch {
+        tell(status, "Não foi possível obter uma cópia completa. Verifique a configuração e a sessão.", true);
+      } finally { pending(false); }
+    };
+    open.onclick = () => file.click();
+    file.onchange = async () => {
+      const source = file.files[0];
+      file.value = "";
+      if (!source || file.disabled) return;
+      if (!source.size || source.size > limit) {
+        tell(status, "Selecione um ficheiro JSON não vazio até 1 MiB.", true);
+        return;
+      }
+      if (!confirm("Importar as definições deste ficheiro, incluindo limites de despesa e modelos? Os repositórios e máquinas existentes mantêm as definições locais. As novas entradas ficam inativas.")) return;
+      pending(true);
+      let confirmed = false;
+      try {
+        // Send the original bytes. Parsing and re-encoding here would discard duplicate keys.
+        const response = await request("/api/import", source);
+        const result = await response.json();
+        if (!active()) return;
+        if (response.status === 400 && result?.error) {
+          tell(status, "Importação recusada. Verifique o ficheiro e as permissões desta instalação.", true);
+          return;
+        }
+        if (!response.ok || result?.ok !== true || typeof result.m !== "string") throw new Error("import");
+        confirmed = true;
+        await settings();
+        if (cur === "set" && $("xm")) tell($("xm"), result.m);
+      } catch {
+        if (active()) tell(status, confirmed
+          ? "Definições importadas. Reabra o painel para as consultar."
+          : "Não foi possível confirmar a importação. Verifique as definições antes de repetir.", true);
+      } finally { pending(false); }
+    };
+  };
+
   let mainCheck = null;
   const settings = async () => {
     cfg = await get("/api/cfg");
@@ -507,8 +589,8 @@
         <div class="hint">Use only a trusted local sender. Prefer the <code>X-Hook-Key</code> header and remove the key from the URL when using that header. Never publish the local dashboard or its credentials.</div>
         <div class="acts"><button type="button" id="hn">${cfg.hook.on ? "Replace link" : "Create link"}</button>${cfg.hook.on ? `<button type="button" class="dng" id="ho">Revoke</button>` : ""}</div></div></div>` : cfg.hook.on && !remote ? '<div data-tab="int" class="sec"><h4>Error trackers</h4><div class="box"><p class="hint">The stored key is inactive. Revoke it to remove it.</p><button type="button" class="dng" id="ho">Revoke</button></div></div>' : ""}
       <div data-tab="sys" class="sec"><h4>Atualizações</h4><div class="box">${tg("updates", u.configured && s.updates, "instalar apenas releases assinadas deste fork quando o escritório estiver inativo")}<div class="msg" id="um">${ust}</div><div class="acts">${u.configured ? '<button type="button" id="uc">Verificar versão assinada</button>' : ""}${nu ? `<button type="button" class="pri" id="ua">Instalar versão assinada</button>` : ""}</div><div class="hint">Verificar não instala. A instalação pelo botão exige uma versão superior publicada e assinada com a chave de confiança do fork.</div><div class="msg" id="umain" aria-live="polite">${esc(mainMessage())}</div><div class="acts"><button type="button" id="umc">Comparar com a main do GitHub</button></div><div class="hint">A main pode conter correções ainda não publicadas como release assinada. ${cfg.private_installation ? "Instale apenas versões assinadas e verificadas com a chave de confiança do fork." : "Em instalações de desenvolvimento no CachyOS, o comando local <code>python3 ~/Downloads/atualizar-apollo-fixflow.py</code> usa a main. Confirme a origem do script e pause o escritório. Para produção, use o canal assinado."} A consulta da main não modifica o executável.</div></div></div>
-      <div data-tab="sys" class="sec"><h4>Export and import</h4><div class="box"><div class="ck">Settings, repositories, machines and models as a JSON file. API keys, tokens, logins and notification addresses are not included.</div>
-        <div class="acts"><button type="button" id="ex">Export</button><button type="button" id="im">Import…</button><input type="file" id="imf" accept="application/json,.json" hidden></div><div class="msg" id="xm"></div></div></div>
+      <div data-tab="sys" class="sec"><h4>Transferir configuração</h4><div class="box"><div class="ck">O ficheiro JSON contém definições, modelos e comandos dos repositórios. Proteja esta cópia. As credenciais do serviço e os endereços de notificação ficam de fora.</div>
+        <div class="acts"><button type="button" id="ex">Exportar</button><button type="button" id="im">Importar…</button><input type="file" id="imf" accept="application/json,.json" hidden></div><div class="msg" id="xm" role="status"></div></div></div>
       <div data-tab="sys" class="sec"><h4>This installation</h4><div class="box"><div class="fm" style="margin:0">
         ${cfg.private_installation ? '<div class="hint">The service account manages private startup.</div>' : `<label>Start at login</label>${tg("auto", cfg.auto, "start ApolloOffice when I log in")}`}
 
@@ -553,26 +635,7 @@
       if (!on && e.target.checked !== on) $("bnh").textContent = "The browser blocked notifications for this page.";
       try { localStorage.setItem("ao.nt", on ? "1" : "0"); } catch {}
     };
-    $("ex").onclick = async () => {
-      const d = await get("/api/export");
-      const u = URL.createObjectURL(new Blob([JSON.stringify(d, null, 2)], { type: "application/json" }));
-      const a = document.createElement("a");
-      a.href = u; a.download = "apollo-office-" + new Date().toISOString().slice(0, 10) + ".json";
-      document.body.appendChild(a); a.click(); a.remove();
-      setTimeout(() => URL.revokeObjectURL(u), 1000);
-      $("xm").className = "msg"; $("xm").textContent = "Exported.";
-    };
-    $("im").onclick = () => $("imf").click();
-    $("imf").onchange = async (e) => {
-      const f = e.target.files[0];
-      if (!f) return;
-      let d;
-      try { d = JSON.parse(await f.text()); } catch { $("xm").className = "msg bad2"; $("xm").textContent = "This file is not valid JSON."; return; }
-      const r = await post(d, "/api/import");
-      if (r.error) { $("xm").className = "msg bad2"; $("xm").textContent = r.error; return; }
-      await settings();
-      $("xm").className = "msg"; $("xm").textContent = r.m;
-    };
+    bindTransfers();
     for (const b of B.querySelectorAll("[data-dz]")) b.onclick = async () => {
       const op = b.dataset.dz, m = $("dzm");
       if (op === "wipe" && $("dzw").value.trim() !== "delete") { m.className = "msg bad2"; m.textContent = "Type delete into the field first."; return; }

@@ -2,6 +2,9 @@ mod access;
 mod auth;
 mod google;
 mod repository_settings;
+mod transfer;
+#[cfg(test)]
+mod transfer_tests;
 use crate::app::{Ax, WS};
 use crate::db::now;
 use crate::pa;
@@ -14,6 +17,8 @@ use axum::http::{HeaderMap, Method, Request, Response, StatusCode};
 use axum::response::IntoResponse;
 use rust_embed::RustEmbed;
 use serde_json::{json, Value};
+
+const DASHBOARD_BODY_LIMIT: usize = 1 << 20;
 
 #[derive(RustEmbed)]
 #[folder = "ui/"]
@@ -2835,21 +2840,25 @@ pub fn hints(rows: &[Value]) -> Vec<String> {
     o
 }
 
-fn save_settings(tx: &rusqlite::Transaction<'_>, b: &Value) -> rusqlite::Result<()> {
-    let raw: String = tx.query_row(
-        "select coalesce((select v from kv where k='set'),'{}')",
-        [],
-        |r| r.get(0),
-    )?;
-    let mut s: Value = serde_json::from_str(&raw).map_err(|_| rusqlite::Error::InvalidQuery)?;
-    if !s.is_object() {
-        s = json!({});
+static SETTING_MODEL: std::sync::LazyLock<regex::Regex> =
+    std::sync::LazyLock::new(|| regex::Regex::new(r"^[A-Za-z0-9._:/\[\]-]{0,120}$").unwrap());
+static SETTING_PRICE_KEY: std::sync::LazyLock<regex::Regex> =
+    std::sync::LazyLock::new(|| regex::Regex::new(r"^[a-z0-9._:/-]{1,100}$").unwrap());
+static SETTING_TIME: std::sync::LazyLock<regex::Regex> =
+    std::sync::LazyLock::new(|| regex::Regex::new(r"^([01][0-9]|2[0-3]):[0-5][0-9]$").unwrap());
+
+fn save_settings(tx: &rusqlite::Transaction<'_>, b: &Value) -> rusqlite::Result<String> {
+    let mut s = transfer::stored_settings(tx)?;
+    if ["cc", "ollama"]
+        .iter()
+        .any(|key| s["prov"].get(key).is_some_and(|v| !v.is_object()))
+    {
+        return Err(rusqlite::Error::InvalidQuery);
     }
     if let Some(m) = b["md"].as_object() {
-        let valid_model = regex::Regex::new(r"^[A-Za-z0-9._:/\[\]-]{0,120}$").unwrap();
         for (k, v) in m {
             if let Some(x) = v.as_str() {
-                if valid_model.is_match(x.trim()) {
+                if SETTING_MODEL.is_match(x.trim()) {
                     s["md"][k] = json!(x.trim());
                 }
             }
@@ -2912,7 +2921,6 @@ fn save_settings(tx: &rusqlite::Transaction<'_>, b: &Value) -> rusqlite::Result<
         s["budday"] = json!(x.clamp(0.0, 100_000.0));
     }
     if let Some(o) = b["px"].as_object() {
-        let valid_price_key = regex::Regex::new(r"^[a-z0-9._:/-]{1,100}$").unwrap();
         let mut px = json!({});
         for (k, v) in o.iter().take(100) {
             let k = k.trim().to_lowercase();
@@ -2925,7 +2933,7 @@ fn save_settings(tx: &rusqlite::Transaction<'_>, b: &Value) -> rusqlite::Result<
                         .collect()
                 })
                 .unwrap_or_default();
-            if valid_price_key.is_match(&k) && (x.len() == 2 || x.len() == 4) {
+            if SETTING_PRICE_KEY.is_match(&k) && (x.len() == 2 || x.len() == 4) {
                 px[k] = json!(x);
             }
         }
@@ -2941,20 +2949,24 @@ fn save_settings(tx: &rusqlite::Transaction<'_>, b: &Value) -> rusqlite::Result<
         }
     }
     if let Some(w) = b["wh"].as_object() {
-        let re = regex::Regex::new(r"^([01]\d|2[0-3]):[0-5]\d$").unwrap();
         let (f, t) = (
             w.get("from").and_then(|x| x.as_str()).unwrap_or(""),
             w.get("to").and_then(|x| x.as_str()).unwrap_or(""),
         );
-        if re.is_match(f) && re.is_match(t) {
+        if SETTING_TIME.is_match(f) && SETTING_TIME.is_match(t) {
             s["wh"] = json!({"on": w.get("on").and_then(|x| x.as_bool()).unwrap_or(false), "from": f, "to": t});
         }
     }
-    tx.execute(
+    let expected = s.to_string();
+    if tx.execute(
         "insert into kv(k,v) values('set',?) on conflict(k) do update set v=excluded.v",
-        [s.to_string()],
-    )?;
-    Ok(())
+        [&expected],
+    )? != 1
+    {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
+    transfer::verify_settings(tx, &expected)?;
+    Ok(expected)
 }
 
 fn public_settings(a: &Ax, mut settings: Value) -> Value {
@@ -3042,205 +3054,6 @@ const RPF: &[&str] = &[
     "skl",
     "trust",
 ];
-const HSF: &[&str] = &[
-    "id", "ssh", "dk", "ln", "ci", "gb", "raw", "no", "cpu", "trust",
-];
-
-fn export(a: &Ax) -> Value {
-    let mut s = public_settings(a, a.db.kg("set"));
-    if let Some(o) = s.as_object_mut() {
-        o.remove("ntfy");
-        o.remove("discord");
-    }
-    let pick = |r: &Value, ks: &[&str]| {
-        Value::Object(ks.iter().map(|k| (k.to_string(), r[*k].clone())).collect())
-    };
-    json!({
-        "apollo_office": crate::app::V,
-        "t": now(),
-        "set": s,
-        "repos": a.db.all("select * from rp order by full", pa![]).iter().map(|r| { let mut x = pick(r, RPF); x["full"] = r["full"].clone(); x }).collect::<Vec<_>>(),
-        "hosts": a.db.all("select * from hs order by id", pa![]).iter().map(|r| pick(r, HSF)).collect::<Vec<_>>(),
-    })
-}
-
-fn import(a: &Ax, b: &Value) -> Result<String, String> {
-    if !b["apollo_office"].is_string() {
-        return Err("this is not an ApolloOffice export".into());
-    }
-    let s = &b["set"];
-    let mut x = json!({});
-    for k in ["md", "hunters", "tokday", "budday", "updates", "px", "wh"] {
-        if !s[k].is_null() {
-            x[k] = s[k].clone();
-        }
-    }
-    if let Some(v) = s["prov"]["ollama"]["base"].as_str() {
-        x["ollama"] = json!(v);
-    }
-    if let Some(v) = s["prov"]["ollama"]["ctx"].as_i64() {
-        x["octx"] = json!(v);
-    }
-    if let Some(v) = s["prov"]["cc"]["kc"].as_str() {
-        x["cckc"] = json!(v);
-    }
-    let (nr, nh) = import_config(a, b, &x)
-        .map_err(|e| format!("configuration import failed; no changes saved: {e}"))?;
-    crate::app::chg();
-    a.tick();
-    a.sw.notify_one();
-    Ok(format!("Imported settings, {nr} new repositories and {nh} new machines. Machines come in switched off: check them under Machines, then switch them on."))
-}
-
-fn import_config(a: &Ax, b: &Value, x: &Value) -> rusqlite::Result<(usize, usize)> {
-    private_settings(a, x)?;
-    let _transition = a.update_transition.lock().unwrap();
-    if a.drain.load(std::sync::atomic::Ordering::SeqCst) || !a.host_setup.lock().unwrap().is_empty()
-    {
-        return Err(rusqlite::Error::InvalidQuery);
-    }
-    let mut c = a.db.0.lock().unwrap();
-    let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    save_settings(&tx, x)?;
-    let mut nr = 0;
-    for r in b["repos"]
-        .as_array()
-        .cloned()
-        .unwrap_or_default()
-        .iter()
-        .take(500)
-    {
-        let Some(f) = rid(r["full"].as_str().unwrap_or("")) else {
-            continue;
-        };
-        if crate::gh::reserved_repository(&f) {
-            continue;
-        }
-        if tx.query_row(
-            "select count(*) from rp where full=? collate nocase",
-            [&f],
-            |row| row.get::<_, i64>(0),
-        )? > 0
-        {
-            continue;
-        }
-        tx.execute(
-            "insert into rp(full,t0,on_) values(?,?,0)",
-            rusqlite::params![f, now()],
-        )?;
-        for k in RPF {
-            // Automatic closing must be enabled explicitly on each
-            // installation after importing a backup.
-            if matches!(*k, "steward_close" | "on_") {
-                continue;
-            }
-            let v = &r[*k];
-            if *k == "trust" && !v.is_null() && !v.is_string() {
-                return Err(rusqlite::Error::InvalidQuery);
-            }
-            // Impedir que valores numéricos contaminem o idioma persistido.
-            if *k == "lang" && !v.is_string() {
-                continue;
-            }
-            match v {
-                Value::Number(n) if n.is_i64() && *k != "bud" => {
-                    tx.execute(
-                        &format!("update rp set {k}=? where full=?"),
-                        rusqlite::params![n.as_i64().unwrap().clamp(0, 10000), f],
-                    )?;
-                }
-                Value::Number(n) => {
-                    tx.execute(
-                        &format!("update rp set {k}=? where full=?"),
-                        rusqlite::params![n.as_f64().unwrap_or(0.0).clamp(0.0, 100_000.0), f],
-                    )?;
-                }
-                Value::String(t) if *k == "trust" => {
-                    if !matches!(t.as_str(), "trusted" | "untrusted") {
-                        return Err(rusqlite::Error::InvalidQuery);
-                    }
-                    tx.execute(
-                        "update rp set trust=? where full=?",
-                        rusqlite::params![t, f],
-                    )?;
-                }
-                Value::String(t) if ["ci", "setup", "rules", "mode", "lang"].contains(k) => {
-                    let t = if *k == "mode" && t != "auto" {
-                        "ask".to_string()
-                    } else if *k == "lang" {
-                        pr_lang(t).to_string()
-                    } else {
-                        crate::sh::head(t.trim(), 4000)
-                    };
-                    tx.execute(
-                        &format!("update rp set {k}=? where full=?"),
-                        rusqlite::params![t, f],
-                    )?;
-                }
-                _ => {}
-            }
-        }
-        if !tx.query_row("select on_=0 from rp where full=?", [&f], |row| {
-            row.get::<_, bool>(0)
-        })? {
-            return Err(rusqlite::Error::InvalidQuery);
-        }
-        nr += 1;
-    }
-    let mut nh = 0;
-    let idr = regex::Regex::new(r"^[A-Za-z0-9._-]{1,40}$").unwrap();
-    let shr = regex::Regex::new(r"^[A-Za-z0-9._@-]{0,100}$").unwrap();
-    for h in b["hosts"]
-        .as_array()
-        .cloned()
-        .unwrap_or_default()
-        .iter()
-        .take(50)
-    {
-        let id = h["id"].as_str().unwrap_or("");
-        let ssh = if id == "local" {
-            ""
-        } else {
-            h["ssh"].as_str().unwrap_or("")
-        };
-        if !idr.is_match(id)
-            || !shr.is_match(ssh)
-            || tx.query_row("select count(*) from hs where id=?", [id], |row| {
-                row.get::<_, i64>(0)
-            })? > 0
-        {
-            continue;
-        }
-        let i = |k: &str, d: i64, lo: i64, hi: i64| h[k].as_i64().unwrap_or(d).clamp(lo, hi);
-        // F12.1: a machine's accepted tiers are restored exactly; a backup
-        // from before trust tiers means "any". Anything else aborts the import.
-        let trust = match &h["trust"] {
-            Value::Null => "any".to_string(),
-            Value::String(t) if matches!(t.as_str(), "any" | "trusted" | "untrusted") => t.clone(),
-            _ => return Err(rusqlite::Error::InvalidQuery),
-        };
-        tx.execute(
-            "insert into hs(id,ssh,dk,ln,ci,gb,raw,on_,t0,no,cpu,trust) values(?,?,?,?,?,?,?,0,?,?,?,?)",
-            rusqlite::params![
-                id.to_string(),
-                ssh.to_string(),
-                i("dk", 0, 0, 1),
-                i("ln", 1, 1, 8),
-                i("ci", 1, 1, 8),
-                i("gb", 50, 5, 10000),
-                i("raw", 0, 0, 1),
-                now(),
-                crate::sh::head(h["no"].as_str().unwrap_or(""), 2000),
-                i("cpu", 0, 0, 256),
-                trust
-            ],
-        )?;
-        nh += 1;
-    }
-    crate::db::sync_trust_schema_version(&tx)?;
-    tx.commit()?;
-    Ok((nr, nh))
-}
 
 async fn health(a: &Ax, f: bool) -> Value {
     if let Some(v) = crate::gh::cg(a, "health", 300_000).filter(|_| !f && a.coordinator.is_none()) {
@@ -4141,26 +3954,49 @@ pub(crate) async fn repository_dashboard_for_test(
     scope: Audience,
     tunnel: Option<tokio::sync::watch::Receiver<bool>>,
 ) -> (StatusCode, Value) {
-    let raw = {
-        let mut c = a.db.0.lock().unwrap();
-        let tx = c.transaction().unwrap();
-        let value = scope.issue_session(&tx).unwrap();
-        tx.commit().unwrap();
-        value
-    };
+    dashboard_for_test(
+        a,
+        Method::POST,
+        "/api/repo",
+        body.to_string(),
+        scope,
+        tunnel,
+    )
+    .await
+}
+
+#[cfg(test)]
+fn test_session(a: &Ax, scope: &Audience) -> String {
+    let mut c = a.db.0.lock().unwrap();
+    let tx = c.transaction().unwrap();
+    let value = scope.issue_session(&tx).unwrap();
+    tx.commit().unwrap();
+    value
+}
+
+#[cfg(test)]
+async fn dashboard_for_test(
+    a: &Ax,
+    method: Method,
+    path: &str,
+    body: String,
+    scope: Audience,
+    tunnel: Option<tokio::sync::watch::Receiver<bool>>,
+) -> (StatusCode, Value) {
+    let raw = test_session(a, &scope);
     let (host, scheme, name) = match &scope {
         Audience::Local => (format!("127.0.0.1:{}", a.port), "http", "ao"),
         Audience::Vpn { listener, .. } => (listener.to_string(), "https", "__Host-ao-vpn"),
     };
     let req = Request::builder()
-        .method(Method::POST)
-        .uri("/api/repo")
+        .method(method)
+        .uri(path)
         .header("host", &host)
         .header("origin", format!("{scheme}://{host}"))
         .header("content-type", "application/json")
         .header("x-ao", "1")
         .header("cookie", format!("{name}={raw}"))
-        .body(Body::from(body.to_string()))
+        .body(Body::from(body))
         .unwrap();
     let response = serve_dashboard(a.clone(), req, scope, tunnel).await;
     let status = response.status();
@@ -4871,11 +4707,6 @@ async fn api(a: &Ax, m: &Method, p: &str, q: &str, b: Value) -> Response<Body> {
             }
         }
         ("GET", "/api/health") => js(health(a, qv("f") == "1").await),
-        ("GET", "/api/export") => js(export(a)),
-        ("POST", "/api/import") => match import(a, &b) {
-            Ok(m) => cfg_json_response(a, json!({"ok": true, "m": m})),
-            Err(e) => er(StatusCode::BAD_REQUEST, &e),
-        },
         ("POST", "/api/danger") => {
             let op = b["op"].as_str().unwrap_or("");
             match op {
@@ -5166,15 +4997,23 @@ async fn dashboard(
             return er(StatusCode::FORBIDDEN, "forbidden");
         }
         let b = if m == Method::POST {
-            let Ok(Ok(bytes)) =
-                tokio::time::timeout(std::time::Duration::from_secs(10), to_bytes(b, 1 << 20))
-                    .await
+            let Ok(Ok(bytes)) = tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                to_bytes(b, DASHBOARD_BODY_LIMIT),
+            )
+            .await
             else {
                 return er(StatusCode::BAD_REQUEST, "body");
             };
             let Some(value) = std::str::from_utf8(&bytes)
                 .ok()
-                .and_then(|raw| crate::codex_usage::unique_json(raw).ok())
+                .and_then(|raw| {
+                    if matches!(p.as_str(), "/api/import" | "/api/set" | "/api/repo") {
+                        transfer::configuration_json(raw)
+                    } else {
+                        crate::codex_usage::unique_json(raw).ok()
+                    }
+                })
                 .filter(Value::is_object)
             else {
                 return er(StatusCode::BAD_REQUEST, "body");
@@ -5191,6 +5030,17 @@ async fn dashboard(
         }
         if p == "/api/repo" && m == Method::POST {
             return repository_request(&a, b, &session, tunnel.as_ref()).await;
+        }
+        if (p == "/api/export" && m == Method::GET) || (p == "/api/import" && m == Method::POST) {
+            let access = transfer::Access {
+                session,
+                tunnel: tunnel.as_ref(),
+            };
+            return if m == Method::GET {
+                access.download(&a)
+            } else {
+                access.upload(&a, &b)
+            };
         }
         return api(&a, &m, &p, &q, b).await;
     }
@@ -5226,6 +5076,21 @@ async fn dashboard(
 #[cfg(test)]
 mod t {
     use super::*;
+    fn transfer_access(a: &Ax) -> transfer::Access<'static> {
+        let raw = test_session(a, &Audience::Local);
+        transfer::Access {
+            session: Audience::Local.authenticate(&a.db, &raw).unwrap(),
+            tunnel: None,
+        }
+    }
+
+    fn import(a: &Ax, b: &Value) -> rusqlite::Result<(usize, usize)> {
+        transfer_access(a).import(a, b)
+    }
+
+    fn export(a: &Ax) -> Value {
+        transfer_access(a).export(a).unwrap()
+    }
     fn save_repo_settings(
         db: &crate::db::Db,
         repo: &str,

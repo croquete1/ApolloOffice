@@ -21,7 +21,7 @@ impl Operator<'_> {
     }
 }
 
-fn allowed_name(full: &str) -> bool {
+pub(crate) fn allowed_name(full: &str) -> bool {
     super::valid_name(full)
         && !gh::reserved_repository(full)
         && full
