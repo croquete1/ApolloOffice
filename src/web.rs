@@ -2357,12 +2357,17 @@ async fn provider_version(a: &Ax, id: &str) -> crate::sh::Out {
 }
 
 async fn checks(a: &Ax) -> Value {
-    use crate::sh::{run, tool, Rq};
+    use crate::sh::{run, HostTool, Out, Rq};
     let private = a.coordinator.is_some();
-    let v = |p: &str, x: &[&str]| {
-        let p = p.to_string();
+    let v = |tool: HostTool, x: &[&str]| {
         let x: Vec<String> = x.iter().map(|s| s.to_string()).collect();
         async move {
+            let Some(p) = tool.resolve(private) else {
+                return Out {
+                    c: -1,
+                    ..Default::default()
+                };
+            };
             run(
                 &p,
                 &x,
@@ -2380,7 +2385,7 @@ async fn checks(a: &Ax) -> Value {
             let ok = crate::gh::authenticated_owner().await;
             json!({"ok":ok,"m":if ok { "GitHub owner authenticated" } else { "GitHub owner unavailable" }})
         } else {
-            let h = v(&tool("gh"), &["api", "user", "--jq", ".login"]).await;
+            let h = v(HostTool::Gh, &["api", "user", "--jq", ".login"]).await;
             json!({"ok":h.c == 0,"m":if h.c == 0 { format!("logged in as {}",h.o.trim()) } else { "Install the GitHub CLI and run: gh auth login".into() }})
         }
     };
@@ -2389,16 +2394,20 @@ async fn checks(a: &Ax) -> Value {
             let ok = crate::sh::private::local_engine().await;
             json!({"ok":ok,"m":if ok { "Local Linux engine available" } else { "Local Linux engine required for private jobs" }})
         } else {
-            let d = v(&tool("docker"), &["info", "--format", "{{.ServerVersion}}"]).await;
+            let d = v(
+                HostTool::Docker,
+                &["info", "--format", "{{.ServerVersion}}"],
+            )
+            .await;
             json!({"ok":d.c == 0,"m":if d.c == 0 {format!("Docker {}",d.o.trim())} else { "Docker is not running (optional, recommended)".into() }})
         }
     };
     let (g, h, c, d, b, codex) = tokio::join!(
-        v(&tool("git"), &["--version"]),
+        v(HostTool::Git, &["--version"]),
         github,
         provider_version(a, "cc"),
         docker,
-        v(&crate::sh::bash(), &["-c", "echo ok"]),
+        v(HostTool::Bash, &["-c", "echo ok"]),
         provider_version(a, "codex")
     );
     json!({

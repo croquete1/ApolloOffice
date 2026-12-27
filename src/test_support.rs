@@ -5,12 +5,24 @@ use tokio::sync::{Mutex, MutexGuard};
 pub(crate) mod tls;
 
 pub(crate) fn protected_directory() -> (PathBuf, TempDirGuard) {
-    let root = std::env::temp_dir()
-        .canonicalize()
-        .unwrap()
-        .join(format!("apollo-fixture-{:032x}", rand::random::<u128>()));
+    protected_directory_under(std::env::temp_dir())
+}
+
+pub(crate) fn helper_directory() -> (PathBuf, TempDirGuard) {
+    // Shared ACLs on the Windows temp directory are not suitable for
+    // runnable fixtures. Create a fresh private child of the user profile.
     #[cfg(windows)]
-    let root = std::env::temp_dir().join(root.file_name().unwrap());
+    {
+        protected_directory_under(dirs::data_local_dir().unwrap())
+    }
+    #[cfg(unix)]
+    protected_directory()
+}
+
+fn protected_directory_under(base: PathBuf) -> (PathBuf, TempDirGuard) {
+    #[cfg(unix)]
+    let base = base.canonicalize().unwrap();
+    let root = base.join(format!("apollo-fixture-{:032x}", rand::random::<u128>()));
     #[cfg(windows)]
     crate::windows_storage::prepare(&root, true).unwrap();
     #[cfg(unix)]

@@ -87,7 +87,7 @@ fn safe_path(file: &Path) -> bool {
 
 // A newly initialized, service-owned bare repository never needs a local
 // URL rewrite, include, filter, helper, graft, alternate or remote.
-pub(in crate::pipe) async fn validate_mirror(mirror: &Path) -> bool {
+pub(in crate::pipe) async fn validate_mirror(mirror: &Path, git: &str) -> bool {
     let path = mirror.join("config");
     if !safe_path(mirror)
         || !safe_path(&path)
@@ -103,7 +103,7 @@ pub(in crate::pipe) async fn validate_mirror(mirror: &Path) -> bool {
     let mut req = request(true, 30, vec![]);
     req.cwd = Some(mirror.to_owned());
     let out = crate::sh::run(
-        &crate::sh::tool("git"),
+        git,
         &[
             "config",
             "--file",

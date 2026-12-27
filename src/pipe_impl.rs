@@ -191,6 +191,9 @@ async fn lg(a: &Ax, r: &str, av: &[&str], tok: bool, t: u64) -> Out {
     if private && (!crate::sh::valid_repo(r) || (tok && !source::remote(r, av))) {
         return refused();
     }
+    let Some(git) = crate::sh::HostTool::Git.resolve(private) else {
+        return refused();
+    };
     if !m.join("HEAD").exists() {
         if private {
             if std::fs::create_dir(&m).is_err() {
@@ -200,7 +203,7 @@ async fn lg(a: &Ax, r: &str, av: &[&str], tok: bool, t: u64) -> Out {
             let _ = std::fs::create_dir_all(&m);
         }
         let result = crate::sh::run(
-            &crate::sh::tool("git"),
+            &git,
             &[
                 "init".into(),
                 "-q".into(),
@@ -214,7 +217,7 @@ async fn lg(a: &Ax, r: &str, av: &[&str], tok: bool, t: u64) -> Out {
             return result;
         }
     }
-    if private && !source::validate_mirror(&m).await {
+    if private && !source::validate_mirror(&m, &git).await {
         return refused();
     }
     let env = if tok {
@@ -248,7 +251,7 @@ async fn lg(a: &Ax, r: &str, av: &[&str], tok: bool, t: u64) -> Out {
     if tok && !private_flow::git_transport(&mut v, av.first().copied().unwrap_or_default()) {
         return refused();
     }
-    crate::sh::run(&crate::sh::tool("git"), &v, request).await
+    crate::sh::run(&git, &v, request).await
 }
 
 async fn lok(a: &Ax, r: &str, av: &[&str], tok: bool, t: u64) -> R<String> {

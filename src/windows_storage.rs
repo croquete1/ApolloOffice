@@ -16,26 +16,25 @@ use windows_sys::Win32::{
     Security::{
         Authorization::{
             ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
-            GetSecurityInfo, SDDL_REVISION_1, SE_FILE_OBJECT,
+            SDDL_REVISION_1,
         },
-        EqualSid, GetAce, GetSecurityDescriptorControl, GetTokenInformation, IsValidAcl,
-        IsValidSid, IsWellKnownSid, TokenUser, WinBuiltinAdministratorsSid, WinLocalSystemSid,
-        ACCESS_ALLOWED_ACE, ACL, CONTAINER_INHERIT_ACE, DACL_SECURITY_INFORMATION, INHERITED_ACE,
-        OBJECT_INHERIT_ACE, OWNER_SECURITY_INFORMATION, PSID, SECURITY_ATTRIBUTES,
-        SECURITY_MAX_SID_SIZE, SE_DACL_PROTECTED, TOKEN_QUERY, TOKEN_USER,
+        GetTokenInformation, IsValidSid, TokenUser, PSID, SECURITY_ATTRIBUTES,
+        SECURITY_MAX_SID_SIZE, TOKEN_QUERY, TOKEN_USER,
     },
     Storage::FileSystem::{
         CreateDirectoryW, GetDriveTypeW, GetFileInformationByHandle, GetVolumeInformationW,
-        BY_HANDLE_FILE_INFORMATION, FILE_ALL_ACCESS, FILE_ATTRIBUTE_REPARSE_POINT,
-        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
-        READ_CONTROL,
+        BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, READ_CONTROL,
     },
     System::{
-        SystemServices::{ACCESS_ALLOWED_ACE_TYPE, FILE_PERSISTENT_ACLS},
+        SystemServices::FILE_PERSISTENT_ACLS,
         Threading::{GetCurrentProcess, OpenProcessToken},
         WindowsProgramming::DRIVE_FIXED,
     },
 };
+
+mod permissions;
+pub(crate) use permissions::protected_helper;
 
 fn invalid() -> Error {
     Error::new(
@@ -174,89 +173,8 @@ impl Account {
         }
     }
 
-    // SAFETY: sid must point into a live, validated security descriptor.
-    unsafe fn trusted(&self, sid: PSID) -> bool {
-        unsafe {
-            !sid.is_null()
-                && IsValidSid(sid) != 0
-                && (EqualSid(self.sid(), sid) != 0
-                    || IsWellKnownSid(sid, WinLocalSystemSid) != 0
-                    || IsWellKnownSid(sid, WinBuiltinAdministratorsSid) != 0)
-        }
-    }
-
     fn verify(&self, file: &File, dir: bool, root: bool) -> io::Result<()> {
-        let mut owner = null_mut();
-        let mut acl: *mut ACL = null_mut();
-        let mut raw = null_mut();
-        // SAFETY: the live file handle supplies a descriptor. The returned
-        // owner and DACL point into the same allocation retained below.
-        unsafe {
-            let code = GetSecurityInfo(
-                file.as_raw_handle(),
-                SE_FILE_OBJECT,
-                OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
-                &mut owner,
-                null_mut(),
-                &mut acl,
-                null_mut(),
-                &mut raw,
-            );
-            if code != 0 {
-                return Err(Error::from_raw_os_error(code as i32));
-            }
-            let descriptor = Local(raw);
-            let mut control = 0;
-            let mut revision = 0;
-            check(GetSecurityDescriptorControl(
-                descriptor.0,
-                &mut control,
-                &mut revision,
-            ))?;
-            if (root && control & SE_DACL_PROTECTED == 0)
-                || !self.trusted(owner)
-                || acl.is_null()
-                || IsValidAcl(acl) == 0
-            {
-                return Err(invalid());
-            }
-            let mut account_access = false;
-            for index in 0..(*acl).AceCount {
-                let mut raw_ace = null_mut();
-                check(GetAce(acl, index.into(), &mut raw_ace))?;
-                let header = &*raw_ace.cast::<windows_sys::Win32::Security::ACE_HEADER>();
-                let inherited = if dir {
-                    OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE
-                } else {
-                    0
-                };
-                let offset = std::mem::offset_of!(ACCESS_ALLOWED_ACE, SidStart);
-                if header.AceType as u32 != ACCESS_ALLOWED_ACE_TYPE
-                    || (header.AceFlags as u32 & !INHERITED_ACE) != inherited
-                    || (header.AceSize as usize) < offset + 8
-                {
-                    return Err(invalid());
-                }
-                // Validate the SID extent (8-byte header plus sub-authorities)
-                // within the ACE before passing the pointer back to Win32.
-                let ace = &*raw_ace.cast::<ACCESS_ALLOWED_ACE>();
-                let sid = raw_ace.cast::<u8>().add(offset);
-                let bytes = 8 + 4 * usize::from(*sid.add(1));
-                if bytes + offset != header.AceSize as usize
-                    || bytes > SECURITY_MAX_SID_SIZE as usize
-                    || !self.trusted(sid.cast())
-                {
-                    return Err(invalid());
-                }
-                if EqualSid(self.sid(), sid.cast()) != 0 && ace.Mask == FILE_ALL_ACCESS {
-                    account_access = true
-                }
-            }
-            if !account_access {
-                return Err(invalid());
-            }
-        }
-        Ok(())
+        permissions::private(self, file, dir, root)
     }
 }
 
@@ -275,7 +193,7 @@ pub(crate) fn private_file(file: &File) -> io::Result<()> {
     Account::current()?.verify(file, false, false)
 }
 
-fn inspect(account: &Account, path: &Path, dir: bool, root: bool) -> io::Result<()> {
+fn open_entry(path: &Path, dir: bool) -> io::Result<File> {
     let file = OpenOptions::new()
         .access_mode(READ_CONTROL | FILE_READ_ATTRIBUTES)
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
@@ -286,6 +204,11 @@ fn inspect(account: &Account, path: &Path, dir: bool, root: bool) -> io::Result<
     {
         return Err(invalid());
     }
+    Ok(file)
+}
+
+fn inspect(account: &Account, path: &Path, dir: bool, root: bool) -> io::Result<()> {
+    let file = open_entry(path, dir)?;
     if !dir {
         unique(&file)?
     }

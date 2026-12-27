@@ -13,7 +13,7 @@ pub(crate) struct Fixture {
 
 impl Fixture {
     pub(crate) fn new(a: &mut Ax) -> Self {
-        let (root, _cleanup) = crate::test_support::protected_directory();
+        let (root, _cleanup) = crate::test_support::helper_directory();
         let app = Arc::get_mut(a).unwrap();
         app.dd = root.join("data");
         crate::service_file::directory(&app.dd, true).unwrap();

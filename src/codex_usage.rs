@@ -305,7 +305,7 @@ async fn request(bin: &str, private: bool) -> Result<Value, String> {
     // não iniciar turns e nunca aceder ao ficheiro auth.json.
     let mut program = crate::sh::isolated_command(bin);
     if private {
-        crate::sh::private_helper_env(&mut program);
+        crate::sh::prepare_private_helper(&mut program)?;
     }
     let mut child = Command::from(program)
         .arg("app-server")

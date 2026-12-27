@@ -38,7 +38,7 @@ O [CI de 78abed2](https://github.com/croquete1/ApolloOffice/actions/runs/5203617
 
 ### Receita 2026.12.27.2 com Cargo reconstruído
 
-O Trivy 0.77.0 usou a base de 27/12 às 01h17m07 UTC, descarregada às 07h46m19 UTC. A imagem contém 361 pacotes Wolfi, 169 componentes Node e dez binários Go. A análise separada do XDo identificou dois pacotes Debian. Zero alertas de qualquer gravidade nas duas leituras. Os grafos Rust contêm 315 entradas do Cargo, 259 do fnm e 651 do pnpm. O Trivy confirmou gix 0.91.0 e gix-transport 0.63.0. Não surgiu `chrono`. A leitura das camadas percorreu 1 476 ficheiros ELF, 224 arquivos e o cabeçalho verificado de libstdc++. Confirmaram-se os 15 ficheiros ativos no contentor parado.
+O Trivy 0.77.0 usou a base de 27/12 às 07h16m26 UTC, descarregada às 09h21m50 UTC. A imagem contém 361 pacotes Wolfi, 169 componentes Node e dez binários Go. A análise separada do XDo identificou dois pacotes Debian. Zero alertas de qualquer gravidade nas duas leituras. Os grafos Rust contêm 315 entradas do Cargo, 259 do fnm e 651 do pnpm. O Trivy confirmou gix 0.91.0 e gix-transport 0.63.0. Não surgiu `chrono`. A leitura das camadas percorreu 1 476 ficheiros ELF, 224 arquivos e o cabeçalho verificado de libstdc++. Confirmaram-se os 15 ficheiros ativos no contentor parado.
 
 O auditor de Windows e uma compilação separada para Linux verificaram os mesmos três executáveis sem os iniciar. Coincidiram os hashes e os grafos de dependências incorporados. Ambos consultaram a revisão RustSec `3efcfee55d810116c8a14adfd04077b56cf006b0`, com 1 691 avisos. As duas verificações usaram `--deny warnings` e confirmaram a correspondência dos grafos de execução com o Trivy. Os quatro ficheiros de dependências também passaram nos dois sistemas. O ensaio Linux correu num contentor local sem privilégios.
 
@@ -48,13 +48,17 @@ O [ensaio Ubuntu de 554a641](https://github.com/croquete1/ApolloOffice/actions/r
 
 O teste seguinte falhou ao tentar apagar `/usr/local/bin/fnm` com o utilizador 65532. O [ensaio de recuperação](../quality/worker_build_failure_acceptance.py) usa agora uma cópia de referência só de leitura e um diretório vazio temporário montado no mesmo destino. Exige o mesmo utilizador, a ausência inicial de qualquer `fnm` no PATH, a instalação do mesmo binário e a versão esperada. A secção de instalação é extraída da receita. Os cinco cenários correram sem rede externa ou reutilização em cache dos passos. A imagem de serviço mantém as suas permissões.
 
-O controlo de distribuição terminou com código 1. O arquivo OSV de 27/12 às 07h33m56 UTC contém 402 733 entradas. Foram registadas 86 correspondências, 55 CVE, nove altas, zero críticas e zero por classificar. Os nove identificadores mantêm-se na tabela de intervenções abaixo. O relatório indica `worker_security_passed=false`. A releitura offline reproduziu a decisão. Em ambos os sistemas, `worker-manifest` recusou o relatório real sem emitir texto para assinatura. O mesmo comando aceitou o controlo positivo sintético. Não assinar esta imagem.
+O [CI de 414e7b2](https://github.com/croquete1/ApolloOffice/actions/runs/52071175499) confirmou os cinco cenários e o ciclo Docker em Ubuntu. A imagem `sha256:b6e77cb26b20999f258b69be8bfc342ca3d90aaf4b5fdf1aad0d750674ba7668` foi analisada com a base Trivy de 27/12 às 07h16m26 UTC e o arquivo OSV das 07h49m05 UTC. O [relatório de 62 ficheiros](https://github.com/croquete1/ApolloOffice/actions/runs/52071175499/artifacts/17966661019) tem SHA-256 `19a0ad87881141c4bb56533243a214366c6319f3e173f5536a18575e846c368c`. A releitura verificou os grafos e os resultados das duas análises. Em comparação com a recolha local das 07h46 UTC, coincidiram os nomes e versões dos pacotes, as 86 correspondências e os 55 registos CVE. Trivy continuou a zero e a análise independente manteve nove altas. O êxito do ensaio com fnm permite testar a imagem. A autorização de distribuição continua bloqueada.
 
-A nova recolha usou a mesma configuração de imagem e a mesma versão da base Trivy da análise das 04h31 UTC. Mudou o arquivo OSV. As correspondências relevantes e os hashes dos 55 documentos CVE coincidiram com os da recolha anterior, cujo parecer tem SHA-256 `3089a1949406d7791a50bf229c1b5ff159e56a002ddfe0d285be9b1ef7e4241a`. Duas tentativas intermédias ficaram sem decisão, uma por falta de suporte a `audit bin` e outra por HTTP 429. A nova análise começou numa pasta vazia e obteve os 55 registos em cerca de 69 segundos, sem repetições.
+O controlo de distribuição terminou com código 1. O arquivo OSV de 27/12 às 07h49m05 UTC contém 402 733 entradas. Foram registadas 86 correspondências, 55 CVE, nove altas, zero críticas e zero por classificar. Os nove identificadores mantêm-se na tabela de intervenções abaixo. O relatório indica `worker_security_passed=false`. Em ambos os sistemas, `worker-manifest` recusou o relatório real sem emitir texto para assinatura. O mesmo comando aceitou o controlo positivo sintético. Não assinar esta imagem.
+
+A nova recolha local usou as mesmas bases do CI de `414e7b2`. A comparação com a recolha local das 07h46 UTC, de SHA-256 `93b9966c9f7fe97b5cc56ffd8198e7beb54eb3c9a798b5bcf8c6b5774d4fc07c`, confirmou a mesma configuração de imagem e nenhuma alteração nas correspondências relevantes ou nos 55 registos CVE. A releitura offline reproduziu a decisão com o arquivo OSV e os registos guardados.
 
 Na consulta de 27/12 ao índice x86_64 do fornecedor, só estavam disponíveis Expat 2.11.0-r0, SQLite 3.55.0-r0 e Xvfb 26.1.0-r0 nas linhas usadas. O pacote de desenvolvimento de ICU continuava em 79.1-r3. A declaração [CVE-2026-137326](https://www.cve.org/CVERecord?id=CVE-2026-137326) abrange até 79.1 inclusive. As bibliotecas 77 e 78 também não fornecem a ABI 79 exigida pelos consumidores.
 
 Para [CVE-2026-102010](https://security-tracker.debian.org/tracker/CVE-2026-102010), compararam-se os cabeçalhos distribuídos com a [correção do GCC](https://github.com/gcc-mirror/gcc/commit/4fcaf5b1154d9cb929c5e47b509f59a801e94a5c). A instalação de ensaio usou APK com validação do índice, sem scripts, num diretório temporário. Os pacotes `libstdc++-14-dev` 14.4.0-r2, `libstdc++-15-dev` 15.3.0-r2 e `libstdc++-dev` 16.2.0-r5 contêm o bloco original de `erase_fn_imps.hpp` uma vez e nenhuma cópia do trecho corrigido. O cabeçalho do worker contém apenas o trecho corrigido. A ausência de entradas Wolfi para as variantes 14 e 15 não constitui confirmação de correção. Mantém-se o bloqueio.
+
+Às 09h20 UTC de 27/12, as receitas públicas de [Expat](https://github.com/wolfi-dev/os/blob/main/expat.yaml), [SQLite](https://github.com/wolfi-dev/os/blob/main/sqlite.yaml), [ICU](https://github.com/wolfi-dev/os/blob/main/icu.yaml), [GCC](https://github.com/wolfi-dev/os/blob/main/gcc.yaml) e [X.Org](https://github.com/wolfi-dev/os/blob/main/xorg-server.yaml) indicavam as mesmas versões e revisões do índice x86_64 consultado no worker. Volte a consultar o índice autenticado antes de reconstruir. As receitas no ramo principal podem mudar.
 
 | Objeto de 27/12 | SHA-256 |
 | --- | --- |
@@ -63,14 +67,14 @@ Para [CVE-2026-102010](https://security-tracker.debian.org/tracker/CVE-2026-1020
 | Imagem local | `cdd8da2212880708df97cef9f8cca71e0613564441612b3c798b3e9f7635a9c6` |
 | Configuração linux/amd64 | `76fadedfb4c38bdb037d225d3e0206657a3f692aa82f7004c2326dcc6fb4eba2` |
 | Arquivo Docker | `9945033b62d12c8b0e45fe383f8b7826648aeef23c48517b3589a0a808d47e53` |
-| Análise da imagem | `03fa7cc0a582b33d930cb7b370e6bcc5f95e04cc08c8a7af3166359250df65a1` |
-| Análise do XDo | `532bd7cf115818f11ba9143a28b1115b9f47ea47a9bcf550d13f66da3850f9a8` |
-| Resultado Trivy verificado | `187919c0db978d0e18637c13097c26498169ff5c154ad22e8f438e8028afba01` |
+| Análise da imagem | `4221a1d10ead1175b4da75eb0d8a38584541d48997e7de641bd8c9bb7524c2e1` |
+| Análise do XDo | `18bf3be3d28d148296d47aee79cd138aa00fee50d0b16d78052f30452d0b6e14` |
+| Resultado Trivy verificado | `108e08c7fd282a55346241e3e4b2829b9f2e02cc6496a0d82b3ee6c070001da3` |
 | Inventário das camadas | `aa7268e914a746611b0dad00c9b9eb1910a4cbe498dcce959d3568cb778d297e` |
-| Grafos Rust | `71dae1fb51ed4a4718947a913d4fbd45deabca3f32d37ebefca87dfc989f0b4e` |
-| OSV Wolfi | `32df7025cd385babe556958c3d8accdfa3c269fd36804096bfd3124f9a51026b` |
-| Relatório independente | `823a58b0f08976fbd1a00724cf5a6a9b20becc26a8bd348eee308c3d599edb30` |
-| Decisão local de recusa | `93b9966c9f7fe97b5cc56ffd8198e7beb54eb3c9a798b5bcf8c6b5774d4fc07c` |
+| Grafos Rust | `7fc4ec5e69085bfc4a568644323f3f6a3cec1fd9a442811d43fe2b0b2e53543f` |
+| OSV Wolfi | `90f082536f3cd8da08013c1b55075818082f11302772f4fe286d15f2bc435bce` |
+| Relatório independente | `61a6ab2946bbb4866196bfed6b16b3becd452671490c9e55c2532ffb0cc33cd0` |
+| Decisão local de recusa | `d9e5c9447e89c4c87b6fe13eec9cda322ca1c27d74f616ea3f7f7a467e5a9a95` |
 
 ### Verificação de bases alternativas em 27/12/2026
 

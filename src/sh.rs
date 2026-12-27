@@ -7,8 +7,14 @@ use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
 pub(crate) mod bundle;
+mod helper;
+pub(crate) use helper::{protected_executable, HostTool};
 pub(crate) mod private;
 mod provider_stream;
+
+#[cfg(all(test, any(windows, target_os = "linux")))]
+#[path = "../tests/fixtures/private-helper.rs"]
+mod executable_fixture;
 
 #[cfg(all(test, windows))]
 pub(crate) fn paired_docker_client() -> (String, Vec<String>) {
@@ -64,45 +70,6 @@ pub fn which(n: &str) -> Option<PathBuf> {
     None
 }
 
-/// Validate explicit private helpers without opening network locations or
-/// accepting file associations, scripts launched by cmd.exe or symlinks.
-pub(crate) fn protected_executable(path: &Path) -> bool {
-    if !path.is_absolute() {
-        return false;
-    }
-    #[cfg(windows)]
-    if !path
-        .extension()
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
-        || crate::windows_storage::validate_local_path(path).is_err()
-    {
-        return false;
-    }
-    let Ok(meta) = path.symlink_metadata() else {
-        return false;
-    };
-    if !meta.is_file() {
-        return false;
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        meta.file_attributes()
-            & windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT
-            == 0
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        // SAFETY: geteuid has no arguments.
-        let uid = unsafe { libc::geteuid() };
-        path.canonicalize().is_ok_and(|p| p == path)
-            && (meta.uid() == uid || meta.uid() == 0)
-            && meta.mode() & 0o6022 == 0
-            && meta.mode() & 0o111 != 0
-    }
-}
-
 pub fn tool(n: &str) -> String {
     let k = format!("APOLLO_OFFICE_{}", n.to_uppercase());
     if let Ok(v) = std::env::var(&k) {
@@ -119,29 +86,9 @@ pub fn bash() -> String {
     if let Ok(v) = std::env::var("APOLLO_OFFICE_BASH") {
         return v;
     }
-    if cfg!(windows) {
-        if let Some(g) = which("git") {
-            for r in [
-                g.parent().and_then(|p| p.parent()),
-                g.parent().and_then(|p| p.parent()).and_then(|p| p.parent()),
-            ]
-            .into_iter()
-            .flatten()
-            {
-                let b = r.join("bin").join("bash.exe");
-                if b.is_file() {
-                    return b.display().to_string();
-                }
-            }
-        }
-        for c in [
-            r"C:\Program Files\Git\bin\bash.exe",
-            r"C:\Program Files (x86)\Git\bin\bash.exe",
-        ] {
-            if Path::new(c).is_file() {
-                return c.into();
-            }
-        }
+    #[cfg(windows)]
+    if let Some(path) = helper::git_bash(which("git").as_deref(), Path::is_file) {
+        return path.display().to_string();
     }
     "bash".into()
 }
@@ -236,7 +183,14 @@ const SERVICE_SETTINGS: &[&str] = &[
 /// Keep only OS paths and locale for an authorized CLI. Pass the selected
 /// account token explicitly afterwards. Never inherit provider routing,
 /// proxy, plugin, development, Git or cloud credentials from the controller.
-pub(crate) fn private_helper_env(command: &mut std::process::Command) {
+pub(crate) fn prepare_private_helper(
+    command: &mut std::process::Command,
+) -> Result<(), &'static str> {
+    // Resolution may have preceded asynchronous work. Check the actual
+    // command again before attaching any private settings or launching it.
+    if !protected_executable(Path::new(command.get_program())) {
+        return Err("Private executable unavailable");
+    }
     command.env_clear();
     for key in [
         "PATH",
@@ -261,6 +215,7 @@ pub(crate) fn private_helper_env(command: &mut std::process::Command) {
             command.env(key, value);
         }
     }
+    Ok(())
 }
 
 fn remove_service_settings(command: &mut std::process::Command) {
@@ -632,7 +587,16 @@ async fn run_command(
     .kill_on_drop(true);
     // Worker code and subscription-only calls must not inherit provider secrets.
     if r.private_helper {
-        private_helper_env(c.as_std_mut());
+        if let Err(message) = prepare_private_helper(c.as_std_mut()) {
+            return (
+                Out {
+                    c: -1,
+                    e: message.into(),
+                    ..Default::default()
+                },
+                false,
+            );
+        }
     } else if r.strip_provider_secrets {
         for (k, _) in std::env::vars_os() {
             let name = k.to_string_lossy();
@@ -2185,8 +2149,15 @@ pub async fn gh_input_with_spawn(
             }
         }
     }
+    let Some(program) = HostTool::Gh.resolve(private) else {
+        gh_counters()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .finish(false, false);
+        return Err(("GitHub CLI unavailable".into(), false));
+    };
     let (r, started) = run_with_spawn_priority(
-        &tool("gh"),
+        &program,
         &v,
         Rq {
             i: input,
@@ -4883,6 +4854,52 @@ mod tests {
         c.attempts = u64::MAX;
         c.begin(&["pr", "view"]);
         assert_eq!(c.attempts, u64::MAX);
+    }
+
+    #[cfg(any(windows, target_os = "linux"))]
+    #[tokio::test]
+    async fn private_dispatch_rechecks_permissions_before_spawn() {
+        use super::{executable_fixture, protected_executable, run_with_spawn_priority, Rq};
+
+        let (root, _guard) = crate::test_support::helper_directory();
+        let path = executable_fixture::build(&root);
+        let marker = path.parent().unwrap().join("calls");
+        let program = path.to_str().unwrap();
+        let args = ["--version".to_owned()];
+        let launch = || {
+            run_with_spawn_priority(
+                program,
+                &args,
+                Rq {
+                    t: 10,
+                    private_helper: true,
+                    ..Default::default()
+                },
+                false,
+                true,
+            )
+        };
+        assert!(protected_executable(&path));
+        let (out, spawned) = launch().await;
+        assert!(
+            spawned && out.c == 0 && out.o.trim() == "fixture",
+            "{out:?}"
+        );
+        assert_eq!(std::fs::read(&marker).unwrap(), b"1");
+        #[cfg(windows)]
+        executable_fixture::grant(&path, Some("WD"));
+        #[cfg(target_os = "linux")]
+        executable_fixture::grant(&path, Some(0o720));
+        let (out, spawned) = launch().await;
+        assert!(!spawned && out.c == -1 && out.o.is_empty(), "{out:?}");
+        assert_eq!(std::fs::read(&marker).unwrap(), b"1");
+        executable_fixture::grant(&path, None);
+        let (out, spawned) = launch().await;
+        assert!(
+            spawned && out.c == 0 && out.o.trim() == "fixture",
+            "{out:?}"
+        );
+        assert_eq!(std::fs::read(marker).unwrap(), b"11");
     }
 
     #[test]

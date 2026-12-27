@@ -4,6 +4,9 @@ use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+#[path = "inspect_host/launch.rs"]
+mod launch;
+
 const PRIVATE: &str = "private-fixture-must-not-be-in-output";
 
 fn new_dir() -> PathBuf {

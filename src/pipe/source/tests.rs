@@ -308,7 +308,8 @@ async fn real_fetch_after_branch_advance_imports_only_the_approved_object() {
     assert!(crate::pipe::templates::at(&a, &j.repo, &second)
         .await
         .is_err());
-    assert!(validate_mirror(&mirror).await);
+    let git = crate::sh::HostTool::Git.resolve(true).unwrap();
+    assert!(validate_mirror(&mirror, &git).await);
     git_at(
         &mirror,
         &[
@@ -318,7 +319,7 @@ async fn real_fetch_after_branch_advance_imports_only_the_approved_object() {
         ],
     )
     .await;
-    assert!(!validate_mirror(&mirror).await);
+    assert!(!validate_mirror(&mirror, &git).await);
     assert_ne!(
         lg(&a, &j.repo, &["rev-parse", "refs/ao/in/33"], false, 30)
             .await
