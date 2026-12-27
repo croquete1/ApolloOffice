@@ -13,6 +13,7 @@ import http.client
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import signal
 import socket
@@ -342,9 +343,45 @@ def apply(binary, root, env, port, new, automatic):
     return record
 
 
+def check_recovery_record(binary, root, env, record, require_bound):
+    bound = "recovery_sha256" in record
+    require(bound or not require_bound, "previous build did not bind the recovery receipt")
+    prefix = "update-backup-v2-" if bound else "update-backup-"
+    name = record["recovery"]
+    require(re.fullmatch(prefix + "[0-9a-f]{32}", name), "invalid recovery directory name")
+    receipt = root / "data" / name / "recovery.json"
+    stored = loads(receipt.read_bytes())
+    version = stored["format"]
+    require(type(version) is int and version == (2 if bound else 1), "wrong recovery format")
+    if bound:
+        pin = record["recovery_sha256"]
+        require(checksum(receipt) == pin, "confirmed a different recovery receipt")
+        require(stored["previous_release_sha256"] == checksum(receipt.parent / "installed-release.json"),
+                "recovery did not bind the previous signed release")
+        status = invoke(binary, root, env, "status")
+        require(f"Last confirmed recovery: {name}  Receipt SHA-256: {pin}".encode() in status,
+                "status did not report the captured identity")
+        target = root / "rejected-export"
+        for flags in ([], ["--receipt-sha256", "0" * 64]):
+            invoke(binary, root, env, "recover-update", "--backup", receipt.parent,
+                   "--destination", target, *flags, success=False)
+            require(not target.exists(), "created an unverified export")
+    print(ASSET, "verified recovery format", version, flush=True)
+
+
+def export_pair(binary, root, env, record, backup, target):
+    flags = ["--receipt-sha256", record["recovery_sha256"]] if "recovery_sha256" in record else []
+    invoke(binary, root, env, "recover-update", "--backup", backup, "--destination", target, *flags)
+    for name in ("recovery.json", "office.db", "office.exe" if os.name == "nt" else "office"):
+        require(checksum(backup / name) == checksum(target / name), "recovery export mismatch")
+
+
 def pending_marker(old, record, starts):
-    return {"format": 1, "from": old["v"], "recovery": record["recovery"],
-            "starts": starts, "executable_sha256": record["executable_sha256"]}
+    marker = {"format": 1, "from": old["v"], "recovery": record["recovery"],
+              "starts": starts, "executable_sha256": record["executable_sha256"]}
+    if "recovery_sha256" in record:
+        marker.update(format=2, recovery_sha256=record["recovery_sha256"])
+    return marker
 
 
 def reject_inherited_backup(candidate, fixture, env, port, record, untouched):
@@ -357,9 +394,11 @@ def reject_inherited_backup(candidate, fixture, env, port, record, untouched):
     rejected = subprocess.run([candidate, "--data", data, "--port", str(port), "--quiet"],
                               cwd=fixture, env=env, stdin=subprocess.DEVNULL,
                               capture_output=True, timeout=40)
-    require(rejected.returncode != 0 and b"Private Docker worker unavailable" in rejected.stderr
+    require(rejected.returncode != 0 and b"unsafe" in rejected.stderr.split(b"; rolling back the update in place")[0]
+            and b"; rolling back the update in place" in rejected.stderr
+            and b"Private Docker worker unavailable" not in rejected.stderr
             and b"update rollback failed: unsafe" in rejected.stderr,
-            "expected rejection of unsafe recovery storage")
+            "expected rejection of unsafe recovery storage before Docker and during rollback")
     require(checksum(candidate) == record["executable_sha256"]
             and (data / "office.db").read_bytes() == untouched
             and not list(data.glob("update-failed-*"))
@@ -399,7 +438,7 @@ def worker_recovery(binary, root, env, port, old, record):
     # Re-seed a first boot from a real protected export. The recovery CLI
     # exports the previous release, so restore the candidate proof as well.
     protected = data / backup.name
-    invoke(binary, root, env, "recover-update", "--backup", backup, "--destination", protected)
+    export_pair(binary, root, env, record, backup, protected)
     shutil.copy(backup / "next-release.json", protected / "next-release.json")
     pending.write_text(first, encoding="ascii")
     with service(candidate, fixture, isolated_env, port) as log:
@@ -421,13 +460,39 @@ def recovery(binary, root, env, port, old, record):
     data = root / "data"
     snapshot = data / record["recovery"]
     require(snapshot in list(data.glob("update-backup-*")), "missing retained recovery pair")
-    invoke(binary, root, env, "recover-update", "--backup", snapshot, "--destination", root / "export")
+    export_pair(binary, root, env, record, snapshot, root / "export")
     require((root / "export" / "installed-release.json").is_file(), "missing signed recovery evidence")
+    if "recovery_sha256" in record:
+        # A detached export has no next-release.json or service settings.
+        # Its signed origin must survive even if the proof file goes missing.
+        exported = root / "export"
+        proof = exported / "installed-release.json"
+        held = root / "held-release.json"
+        proof.rename(held)
+        destination = root / "verified-copy"
+        invoke(binary, root, env, "recover-update", "--backup", exported,
+               "--receipt-sha256", record["recovery_sha256"], "--destination", destination, success=False)
+        require(not destination.exists(), "missing proof still produced an export")
+        held.rename(proof)
+        export_pair(binary, root, env, record, exported, destination)
+        require(checksum(proof) == checksum(destination / "installed-release.json"), "changed signed origin")
+        print(ASSET, "detached export required the captured signed proof", flush=True)
     # Seed only the interrupted-start condition, after a real update/backup.
     with closing(sqlite3.connect(data / "office.db")) as db, db:
         db.execute("update kv set v='42' where k='acceptance_sentinel'")
     pending = pending_marker(old, record, 1)
     (data / "update-pending.json").write_text(json.dumps(pending), encoding="ascii")
+    if "recovery_sha256" in record:
+        raw = snapshot / "recovery.json"
+        original = raw.read_bytes()
+        before = checksum(data / "office.db")
+        raw.write_bytes(original + b"\n")
+        invoke(binary, root, env, "--quiet", "--port", str(port), success=False)
+        require(checksum(data / "office.db") == before and not list(data.glob("update-failed-*"))
+                and checksum(binary) == record["executable_sha256"]
+                and loads((data / "update-pending.json").read_bytes()) == pending,
+                "rollback accepted a different receipt")
+        raw.write_bytes(original)
     receipt = snapshot / "installed-release.json"
     saved = receipt.read_bytes()
     receipt.write_bytes(b"{}")
@@ -454,6 +519,8 @@ def recovery(binary, root, env, port, old, record):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--verifier", type=Path, required=True)
+    parser.add_argument("--require-bound-recovery", action="store_true",
+                        help="fail if the previous installer did not capture a format 2 receipt")
     parser.add_argument("--automatic", action="store_true", help="use the real automatic watcher instead of the manual update")
     parser.add_argument("--comparison-approval", type=Path,
                         help="also drill offline comparison with a disposable signed test worker approval")
@@ -504,6 +571,7 @@ def main():
                 exercise(binary, root, env)
             vault_drill(binary, root, env, port)
         record = apply(binary, root, env, port, candidate, args.automatic)
+        check_recovery_record(binary, root, env, record, args.require_bound_recovery)
         from private_inventory_acceptance import installation, vpn_identity
         installation(binary, root, env, candidate, ASSET)
         if args.comparison_approval:

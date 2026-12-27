@@ -28,6 +28,11 @@ fn exists(path: &Path) -> io::Result<bool> {
 }
 
 impl Proof {
+    pub(super) fn fingerprint(&self) -> String {
+        use sha2::{Digest, Sha256};
+        hex::encode(Sha256::digest(self.0.to_string().as_bytes()))
+    }
+
     pub(super) fn from_state(state: &Value) -> Self {
         Self(json!({"manifest_body":state["manifest_body"],"manifest_sig":state["manifest_sig"]}))
     }
@@ -155,7 +160,11 @@ pub(super) fn candidate(
 pub(crate) fn boot(dd: &Path, me: &Path, pending: bool) -> io::Result<()> {
     if pending {
         let marker = super::read_pending_install(dd)?.ok_or_else(invalid)?;
-        candidate(dd, me, &marker, true)?;
+        if marker.starts != 1 || super::recovery_hash(me)? != marker.executable_sha256 {
+            return Err(invalid());
+        }
+        let signed = candidate(dd, me, &marker, true)?;
+        marker.verified_recovery(dd, signed.is_some())?;
     } else if required(dd)? {
         authenticated(dd, CURRENT, me, true)?;
     }
@@ -179,16 +188,17 @@ pub(super) fn backup(
     next: Option<&Proof>,
     staged: &Path,
     previous: &Path,
-) -> io::Result<()> {
+) -> io::Result<Option<Proof>> {
     if let Some(next) = next {
         let prior = installed(dd, previous)?;
         prior.write(dir, CURRENT)?;
         next.verify(staged)?;
         next.write(dir, NEXT)?;
+        return Ok(Some(prior));
     } else if required(dd)? {
         return Err(invalid());
     }
-    Ok(())
+    Ok(None)
 }
 
 pub(super) fn previous(dir: &Path, required: bool) -> io::Result<Option<Proof>> {

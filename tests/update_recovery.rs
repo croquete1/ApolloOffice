@@ -48,17 +48,21 @@ fn recovery_command_exports_verified_pair_without_opening_live_database() {
         "executable_sha256": hex::encode(Sha256::digest(b"previous executable"))
     });
     std::fs::write(backup.join("recovery.json"), receipt.to_string()).unwrap();
-    let run = |target: &std::path::Path| {
-        Command::new(env!("CARGO_BIN_EXE_apollo-office"))
+    let recover = |target: &std::path::Path, pin: Option<&str>| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_apollo-office"));
+        command
             .arg("--data")
             .arg(&live)
             .args(["recover-update", "--backup"])
             .arg(&backup)
             .arg("--destination")
-            .arg(target)
-            .output()
-            .unwrap()
+            .arg(target);
+        if let Some(sha) = pin {
+            command.args(["--receipt-sha256", sha]);
+        }
+        command.output().unwrap()
     };
+    let run = |target: &std::path::Path| recover(target, None);
     let first = run(&destination);
     assert!(first.status.success(), "{:?}", first.stderr);
     assert_eq!(
@@ -80,6 +84,34 @@ fn recovery_command_exports_verified_pair_without_opening_live_database() {
     let rejected = fixture.0.join("rejected");
     assert!(!run(&rejected).status.success());
     assert!(!rejected.exists());
+
+    std::fs::write(backup.join(executable), b"previous executable").unwrap();
+    let mut bound = receipt;
+    bound["format"] = serde_json::json!(2);
+    let bytes = serde_json::to_vec_pretty(&bound).unwrap();
+    let pin = hex::encode(Sha256::digest(&bytes));
+    let path = backup.join("recovery.json");
+    std::fs::write(&path, &bytes).unwrap();
+    let bound_export = fixture.0.join("bound");
+    for wrong in [None, Some("bad"), Some("0".repeat(64).as_str())] {
+        assert!(!recover(&bound_export, wrong).status.success());
+        assert!(!bound_export.exists());
+    }
+    // Even semantically identical JSON must match the captured bytes.
+    std::fs::write(&path, bound.to_string()).unwrap();
+    assert!(!recover(&bound_export, Some(&pin)).status.success());
+    assert!(!bound_export.exists());
+    std::fs::write(&path, &bytes).unwrap();
+    let result = recover(&bound_export, Some(&pin));
+    assert!(result.status.success(), "{:?}", result.stderr);
+    assert_eq!(
+        std::fs::read(bound_export.join("recovery.json")).unwrap(),
+        bytes
+    );
+    assert_eq!(
+        std::fs::read(bound_export.join("office.db")).unwrap(),
+        std::fs::read(&database).unwrap()
+    );
     assert_eq!(
         std::fs::read(live.join("office.db")).unwrap(),
         b"live sentinel"

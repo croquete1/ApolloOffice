@@ -18,6 +18,8 @@ mod proof;
 pub(crate) use proof::{boot, register};
 #[cfg(any(windows, target_os = "linux"))]
 pub(crate) use proof::{inspect_installed, InstalledRelease};
+mod recovery;
+pub use recovery::export_recovery;
 mod storage;
 use channel::channel;
 #[cfg(test)]
@@ -797,7 +799,8 @@ fn create_recovery_dir(path: &Path) -> std::io::Result<()> {
 /// The directory is new and private; never overwrite an earlier recovery copy.
 fn backup_update_database(a: &Ax) -> std::io::Result<PathBuf> {
     let dir = a.dd.join(format!(
-        "update-backup-{}",
+        "{}{}",
+        recovery::PREFIX,
         hex::encode(rand::random::<[u8; 16]>())
     ));
     create_recovery_dir(&dir)?;
@@ -870,107 +873,6 @@ fn recovery_hash(path: &Path) -> std::io::Result<String> {
     Ok(hex::encode(hash.finalize()))
 }
 
-fn recovery_receipt(dir: &Path) -> std::io::Result<Value> {
-    storage::directory(dir)?;
-    let database = dir.join("office.db");
-    let executable = recovery_executable(dir);
-    // A logical snapshot is self-contained; never accept external journals.
-    for suffix in ["office.db-wal", "office.db-shm", "office.db-journal"] {
-        match std::fs::symlink_metadata(dir.join(suffix)) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e),
-            Ok(_) => return Err(std::io::Error::other("recovery database has sidecars")),
-        }
-    }
-    let db_hash = recovery_hash(&database)?;
-    let executable_hash = recovery_hash(&executable)?;
-    let c = crate::db::security::open(&database, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-    let integrity: String = c
-        .query_row("pragma quick_check", [], |row| row.get(0))
-        .map_err(std::io::Error::other)?;
-    let version: i64 = c
-        .pragma_query_value(None, "user_version", |row| row.get(0))
-        .map_err(std::io::Error::other)?;
-    if integrity != "ok" {
-        return Err(std::io::Error::other("recovery database integrity failed"));
-    }
-    Ok(json!({
-        "format": 1,
-        "asset": asset(),
-        "schema": version,
-        "database_sha256": db_hash,
-        "executable_sha256": executable_hash
-    }))
-}
-
-fn write_recovery_receipt(dir: &Path) -> std::io::Result<()> {
-    let receipt = recovery_receipt(dir)?;
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(dir.join("recovery.json"))?;
-    file.write_all(receipt.to_string().as_bytes())?;
-    file.sync_all()?;
-    Ok(())
-}
-
-fn read_recovery_receipt(dir: &Path) -> std::io::Result<Value> {
-    storage::directory(dir)?;
-    let path = dir.join("recovery.json");
-    if !std::fs::symlink_metadata(&path)?.file_type().is_file() {
-        return Err(std::io::Error::other("invalid recovery receipt file"));
-    }
-    let bytes = read_bounded_update(storage::open(&path)?, 16 * 1024)?;
-    let raw = std::str::from_utf8(&bytes).map_err(std::io::Error::other)?;
-    let expected = crate::codex_usage::unique_json(raw).map_err(std::io::Error::other)?;
-    if expected != recovery_receipt(dir)? {
-        return Err(std::io::Error::other("recovery receipt mismatch"));
-    }
-    Ok(expected)
-}
-
-// Export only into a new directory. No live database, executable, or
-// credentials are replaced; the operator can inspect the restored pair first.
-pub fn export_recovery(source: &Path, destination: &Path) -> std::io::Result<()> {
-    let expected = read_recovery_receipt(source)?;
-    let signed = proof::previous(source, false)?;
-    create_recovery_dir(destination)?;
-    for (from, to) in [
-        (source.join("office.db"), destination.join("office.db")),
-        (
-            recovery_executable(source),
-            recovery_executable(destination),
-        ),
-    ] {
-        let mut input = storage::open(&from)?;
-        let mut output = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&to)?;
-        std::io::copy(&mut input, &mut output)?;
-        output.set_permissions(input.metadata()?.permissions())?;
-        output.sync_all()?;
-    }
-    if expected != recovery_receipt(destination)? {
-        return Err(std::io::Error::other("exported recovery pair mismatch"));
-    }
-    if let Some(signed) = signed {
-        signed.activate(destination)?;
-        proof::previous(destination, true)?;
-    }
-    write_recovery_receipt(destination)?;
-    #[cfg(unix)]
-    {
-        std::fs::File::open(destination)?.sync_all()?;
-        let parent = destination
-            .parent()
-            .filter(|path| !path.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        std::fs::File::open(parent)?.sync_all()?;
-    }
-    Ok(())
-}
-
 // Pending-install marker. Written durably before the executable is replaced
 // and removed only after the new executable confirms health on startup, before
 // any worker or external effect can run. A start that cannot confirm health
@@ -986,8 +888,13 @@ fn sync_dir(dir: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-fn valid_recovery_name(name: &str) -> bool {
-    name.strip_prefix("update-backup-").is_some_and(|hex| {
+fn valid_recovery_name(name: &str, bound: bool) -> bool {
+    let prefix = if bound {
+        recovery::PREFIX
+    } else {
+        "update-backup-"
+    };
+    name.strip_prefix(prefix).is_some_and(|hex| {
         hex.len() == 32
             && hex
                 .bytes()
@@ -1002,32 +909,55 @@ fn valid_sha256(value: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
+// Display only the captured, strictly formatted values. Do not derive a
+// replacement pin from the directory being recovered.
+pub(crate) fn confirmed_recovery(record: &Value) -> Option<(&str, &str)> {
+    let name = record.get("recovery")?.as_str()?;
+    let pin = record.get("recovery_sha256")?.as_str()?;
+    (valid_recovery_name(name, true) && valid_sha256(pin)).then_some((name, pin))
+}
+
 #[derive(Debug, Clone, PartialEq)]
 struct PendingInstall {
     recovery: String,
+    recovery_sha256: Option<String>,
     from: String,
     executable_sha256: String,
     starts: u64,
 }
 
 impl PendingInstall {
+    fn verified_recovery(
+        &self,
+        dd: &Path,
+        signed: bool,
+    ) -> std::io::Result<(recovery::Receipt, Option<proof::Proof>)> {
+        let dir = dd.join(&self.recovery);
+        recovery::verify(&dir, self.recovery_sha256.as_deref(), signed)
+    }
+
+    fn record_recovery(&self, record: &mut Value) {
+        record["recovery"] = json!(self.recovery);
+        if let Some(sha) = &self.recovery_sha256 {
+            record["recovery_sha256"] = json!(sha);
+        }
+    }
+
     fn to_json(&self) -> Value {
-        json!({
-            "format": 1,
-            "recovery": self.recovery,
+        let mut marker = json!({
+            "format": if self.recovery_sha256.is_some() {2} else {1},
             "from": self.from,
             "executable_sha256": self.executable_sha256,
             "starts": self.starts
-        })
+        });
+        self.record_recovery(&mut marker);
+        marker
     }
 
     fn parse(raw: &str) -> std::io::Result<PendingInstall> {
         let invalid = || std::io::Error::other("invalid pending update marker");
         let value = crate::codex_usage::unique_json(raw).map_err(|_| invalid())?;
         let object = value.as_object().ok_or_else(invalid)?;
-        if object.len() != 5 || object.get("format") != Some(&json!(1)) {
-            return Err(invalid());
-        }
         let text = |key: &str| {
             object
                 .get(key)
@@ -1035,7 +965,19 @@ impl PendingInstall {
                 .map(str::to_string)
                 .ok_or_else(invalid)
         };
+        let recovery_sha256 = match (object.get("format").and_then(Value::as_u64), object.len()) {
+            (Some(1), 5) => None,
+            (Some(2), 6) => {
+                let sha = text("recovery_sha256")?;
+                if !valid_sha256(&sha) {
+                    return Err(invalid());
+                }
+                Some(sha)
+            }
+            _ => return Err(invalid()),
+        };
         let pending = PendingInstall {
+            recovery_sha256,
             recovery: text("recovery")?,
             from: text("from")?,
             executable_sha256: text("executable_sha256")?,
@@ -1044,7 +986,7 @@ impl PendingInstall {
                 .and_then(Value::as_u64)
                 .ok_or_else(invalid)?,
         };
-        if !valid_recovery_name(&pending.recovery)
+        if !valid_recovery_name(&pending.recovery, pending.recovery_sha256.is_some())
             || !valid_sha256(&pending.executable_sha256)
             || pending.from.is_empty()
             || pending.from.len() > 64
@@ -1126,16 +1068,14 @@ pub fn begin_startup(dd: &Path, me: &Path) -> std::io::Result<StartupUpdate> {
         write_pending_install(dd, &pending)?;
         return Ok(StartupUpdate::Pending);
     }
-    let recovery = dd.join(&pending.recovery);
-    let receipt = read_recovery_receipt(&recovery)?;
-    if receipt["executable_sha256"].as_str() == Some(current.as_str()) {
+    let (receipt, _) = pending.verified_recovery(dd, proof::required(dd)?)?;
+    if receipt.executable_sha256 == current {
         if pending.starts != 0 {
             // The new executable may have migrated the database before dying.
             // Restoring only the executable does not prove a safe rollback.
             return Ok(StartupUpdate::RollBack);
         }
         // Replacement or launch failed before the new executable started.
-        proof::previous(&recovery, proof::required(dd)?)?;
         remember_failure(dd, &pending.executable_sha256)?;
         remove_pending_install(dd)?;
         eprintln!("unconfirmed update did not take effect; marker cleared");
@@ -1158,12 +1098,9 @@ pub fn confirm_install(a: &Ax) -> std::io::Result<()> {
             "pending update does not match this start",
         ));
     }
-    let receipt = read_recovery_receipt(&a.dd.join(&pending.recovery))?;
     let signed = proof::candidate(&a.dd, &a.me, &pending, true)?;
-    proof::previous(&a.dd.join(&pending.recovery), signed.is_some())?;
-    let snapshot_schema = receipt["schema"]
-        .as_i64()
-        .ok_or_else(|| std::io::Error::other("invalid recovery schema"))?;
+    let (receipt, _) = pending.verified_recovery(&a.dd, signed.is_some())?;
+    let snapshot_schema = receipt.schema;
     {
         let c =
             a.db.0
@@ -1184,13 +1121,13 @@ pub fn confirm_install(a: &Ax) -> std::io::Result<()> {
             ));
         }
     }
-    let record = json!({
+    let mut record = json!({
         "version": crate::app::V,
         "from": pending.from,
         "executable_sha256": pending.executable_sha256,
-        "recovery": pending.recovery,
         "at": now()
     });
+    pending.record_recovery(&mut record);
     a.db.try_ks("upd_confirmed", &record)
         .map_err(std::io::Error::other)?;
     if a.db.kg("upd_confirmed") != record {
@@ -1264,16 +1201,8 @@ pub fn rollback_in_place(dd: &Path, me: &Path) -> std::io::Result<PathBuf> {
     let pending = read_pending_install(dd)?
         .ok_or_else(|| std::io::Error::other("no pending update to roll back"))?;
     let recovery = dd.join(&pending.recovery);
-    let receipt = read_recovery_receipt(&recovery)?;
-    if receipt["asset"].as_str() != Some(asset()) {
-        return Err(std::io::Error::other(
-            "recovery pair is for another platform",
-        ));
-    }
-    let previous_sha = receipt["executable_sha256"]
-        .as_str()
-        .ok_or_else(|| std::io::Error::other("invalid recovery receipt"))?
-        .to_string();
+    let (receipt, signed) = pending.verified_recovery(dd, proof::required(dd)?)?;
+    let previous_sha = receipt.executable_sha256;
     let current = recovery_hash(me)?;
     if current != pending.executable_sha256 && current != previous_sha {
         return Err(std::io::Error::other(
@@ -1281,13 +1210,10 @@ pub fn rollback_in_place(dd: &Path, me: &Path) -> std::io::Result<PathBuf> {
         ));
     }
     // Prepare and verify both private copies before disturbing live data.
-    let signed = proof::previous(&recovery, proof::required(dd)?)?;
     if signed.is_some() {
         storage::installed(me)?;
     }
-    let database_sha = receipt["database_sha256"]
-        .as_str()
-        .ok_or_else(|| std::io::Error::other("invalid database hash"))?;
+    let database_sha = receipt.database_sha256.as_str();
     let database = storage::checked_copy(&recovery.join("office.db"), dd, database_sha)?;
     let binary = if current != previous_sha {
         Some(storage::checked_copy(
@@ -1411,17 +1337,15 @@ fn replace_verified_update(
         ));
     }
     let backup = backup_update_database(a)?;
+    let database_sha = recovery_hash(&backup)?;
     let me = &a.me;
+    let previous_sha = recovery_hash(me)?;
     // Keep a version-specific executable beside its database snapshot.
     // The rolling .old file alone is overwritten by a subsequent update.
     let recovery_dir = backup
         .parent()
         .ok_or_else(|| std::io::Error::other("no backup directory"))?;
-    let executable = recovery_dir.join(if cfg!(windows) {
-        "office.exe"
-    } else {
-        "office"
-    });
+    let executable = recovery_executable(recovery_dir);
     let mut source = storage::open(me)?;
     let mut target = std::fs::OpenOptions::new()
         .write(true)
@@ -1432,20 +1356,25 @@ fn replace_verified_update(
     target.sync_all()?;
     drop(target);
     drop(source);
-    proof::backup(&a.dd, recovery_dir, proof, f0, &executable)?;
-    write_recovery_receipt(recovery_dir)?;
-    let receipt = read_recovery_receipt(recovery_dir)?;
-    let previous_sha = receipt["executable_sha256"]
-        .as_str()
-        .ok_or_else(|| std::io::Error::other("invalid recovery executable hash"))?;
+    let previous = proof::backup(&a.dd, recovery_dir, proof, f0, &executable)?;
+    let pin = recovery::seal(
+        recovery_dir,
+        &database_sha,
+        &previous_sha,
+        previous.as_ref(),
+    )?;
     #[cfg(unix)]
     std::fs::File::open(recovery_dir)?.sync_all()?;
-    eprintln!("recovery pair retained at {}", recovery_dir.display());
+    eprintln!(
+        "recovery pair retained at {} (receipt SHA-256 {pin})",
+        recovery_dir.display()
+    );
     let pending = PendingInstall {
+        recovery_sha256: Some(pin),
         recovery: recovery_dir
             .file_name()
             .and_then(|name| name.to_str())
-            .filter(|name| valid_recovery_name(name))
+            .filter(|name| valid_recovery_name(name, true))
             .ok_or_else(|| std::io::Error::other("invalid recovery directory"))?
             .to_string(),
         from: crate::app::V.to_string(),
@@ -1453,8 +1382,8 @@ fn replace_verified_update(
         starts: 0,
     };
     write_pending_install(&a.dd, &pending)?;
-    let replaced = replace_executable(me, bin, previous_sha);
-    if replaced.is_err() && previous_executable_confirmed(me, previous_sha) {
+    let replaced = replace_executable(me, bin, &previous_sha);
+    if replaced.is_err() && previous_executable_confirmed(me, &previous_sha) {
         // Only positive evidence of the original executable permits clearing
         // the marker. An unreadable or unrelated executable is uncertain.
         remove_pending_install(&a.dd)?;
@@ -1528,13 +1457,9 @@ fn verify_launch(dd: &Path, me: &Path) -> std::io::Result<String> {
     if pending.starts != 0 || recovery_hash(me)? != pending.executable_sha256 {
         return Err(std::io::Error::other("unconfirmed update identity"));
     }
-    let dir = dd.join(&pending.recovery);
     let next = proof::candidate(dd, me, &pending, false)?;
-    proof::previous(&dir, next.is_some())?;
-    read_recovery_receipt(&dir)?["executable_sha256"]
-        .as_str()
-        .map(str::to_owned)
-        .ok_or_else(|| std::io::Error::other("incorrect recovery identity"))
+    let (receipt, _) = pending.verified_recovery(dd, next.is_some())?;
+    Ok(receipt.executable_sha256)
 }
 
 /// Relaunch after a successful installation only. A failed launch is an error,
@@ -1583,6 +1508,8 @@ pub fn relaunch(dd: &Path, me: &Path) -> ! {
 mod t {
     use super::*;
     use ed25519_dalek::{Signer, SigningKey};
+
+    mod recovery_binding;
 
     #[test]
     fn update_writer_reservation_allows_snapshot_but_rejects_other_writers() {
@@ -1735,7 +1662,8 @@ mod t {
             c.pragma_update(None, "user_version", 18).unwrap();
         }
         let restored = root.join("restored");
-        export_recovery(&backups[0], &restored).unwrap();
+        let pin = pending(&a.dd).recovery_sha256.unwrap();
+        export_recovery(&backups[0], &restored, Some(&pin)).unwrap();
         assert_eq!(
             std::fs::read(recovery_executable(&restored)).unwrap(),
             b"old executable"
@@ -1753,7 +1681,7 @@ mod t {
             .unwrap();
         assert_eq!((tier.as_str(), version), ("untrusted", 17));
         drop(c);
-        assert!(export_recovery(&backups[0], &restored).is_err());
+        assert!(export_recovery(&backups[0], &restored, Some(&pin)).is_err());
         let live_version: i64 =
             a.db.0
                 .lock()
@@ -1764,7 +1692,7 @@ mod t {
         // Tampering with the backup must not create another export.
         std::fs::write(&paired_executable, b"corrupt").unwrap();
         let rejected = root.join("rejected");
-        assert!(export_recovery(&backups[0], &rejected).is_err());
+        assert!(export_recovery(&backups[0], &rejected, Some(&pin)).is_err());
         assert!(!rejected.exists());
     }
 

@@ -72,6 +72,17 @@ Para [CVE-2026-102010](https://security-tracker.debian.org/tracker/CVE-2026-1020
 | Relatório independente | `823a58b0f08976fbd1a00724cf5a6a9b20becc26a8bd348eee308c3d599edb30` |
 | Decisão local de recusa | `93b9966c9f7fe97b5cc56ffd8198e7beb54eb3c9a798b5bcf8c6b5774d4fc07c` |
 
+### Verificação de bases alternativas em 27/12/2026
+
+A [cobertura oficial do Trivy](https://trivy.dev/docs/latest/coverage/os/) inclui Azure Linux 3, SLE 15 e Photon 4. A [receita oficial de Git em Azure Linux 3](https://github.com/microsoft/azurelinux/blob/3.0/SPECS/git/git.spec) exige `openssh-clients` e fornece `git-core` no mesmo pacote. O worker proíbe o cliente SSH.
+
+| Imagem oficial Linux amd64 | Controlo positivo | Motivo de exclusão |
+| --- | --- | --- |
+| [SLE BCI 15 SP7 Base](https://www.suse.com/products/base-container-images/) `sha256:c6e61ec4c844d259ac5a9fabf14233cafa86da36910f27083689ae4d8745c068` | Com o catálogo público SLE_BCI atualizado, `zypper` resolveu Git, Python e pkg-config. A simulação de `git-core` instalaria seis pacotes sem SSH. | A procura por ficheiro e a resolução conjunta de Git, `/usr/bin/Xvfb` e `/usr/bin/xauth` não encontraram os dois componentes gráficos. A simulação terminou com código 104. |
+| [Photon OS 4.0](https://github.com/vmware/photon/tree/4.0) `sha256:2f5d414f089024e6a79ac5c832ce6b8ea28fd618fc812e4af7b86bc548957a6e` | Nos catálogos release, updates e extras, `tdnf provides` encontrou os caminhos de Git e Python. | Sem fornecedor para Xvfb, xauth, xvfb-run ou Xwayland. A lista de ficheiros de `xorg-applications` só incluiu utilitários de fontes e os manuais. |
+
+A consulta abrangeu os catálogos públicos configurados nas imagens. Não houve compilação nem varredura de uma imagem completa nestas bases. Reavaliar se surgirem pacotes cobertos que preservem os comandos, a ABI e os controlos independentes.
+
 ### Consulta anterior de 27/12/2026
 
 Analisei novamente a imagem local `sha256:7667aa9b6fffa7a52252f767ea621c4db87e15f27f6db231a765c17ae4d418eb` sem reconstrução. Configuração `sha256:966022e518c25645638eea6480620672d715ad7ae0c7ec0e2735146c501b514f` e arquivo Docker `sha256:d797b2f72e75c00785e019bb4cb7e449c5881e6dac7157236daba459572826ca`. A base do Trivy 0.77.0 de 26/12 às 19h10m49 UTC foi descarregada em 27/12 às 00h45m57 UTC. Zero alertas. A única diferença de versão no inventário APK face ao CI de 507e74d foi `libdav1d` (1.5.5-r0 local e 1.6.0-r0 no CI).

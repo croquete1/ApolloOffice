@@ -163,6 +163,7 @@ As falhas repetidas de Rustfmt são um problema de processo: aplicar formataçã
 - Em protocolos com um orçamento fixo de pedidos, medir a primeira reserva de ponta a ponta e a recuperação. Só partilhar uma leitura da referência entre duas transições consecutivas quando as duas pertencem à mesma transação local, com validação exata, sem I/O remoto intermédio. Testar a falha na segunda escrita, reabrir a base e provar que a primeira operação remota não se repetiu.
 - Antes de exportar uma imagem, verificar também as capacidades opcionais do auditor com os argumentos efetivos. Conservar o caminho absoluto e confirmar os bytes do executável nas invocações seguintes. Perante limitação da fonte, respeitar a espera indicada dentro do orçamento e impedir que uma recolha parcial produza uma decisão.
 - Ao consumir uma lista remota, distinguir resposta integral, página numerada e histórico até um ponto conhecido. Confrontar as indicações de paginação com a operação real, os filtros e a identidade autorizada. Testar pelo transporte o número e o destino dos pedidos, a preservação do último lote após erro e a retoma sem duplicação.
+- Nos testes de restauração, trocar dois conjuntos completos e válidos com o mesmo executável e esquema mas dados diferentes. Verificar a identidade capturada antes da atualização, ausência de efeitos com o conjunto alheio, recuperação com o original e compatibilidade explícita dos formatos anteriores.
 
 ## Gestão de armazenamento local e manutenção do ambiente
 

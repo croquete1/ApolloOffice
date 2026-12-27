@@ -119,6 +119,9 @@ enum C {
         backup: PathBuf,
         #[arg(long)]
         destination: PathBuf,
+        /// SHA-256 recorded when the snapshot was created. Required for format 2.
+        #[arg(long)]
+        receipt_sha256: Option<String>,
     },
     #[command(about = "Verify the embedded identity of this release build")]
     ReleaseIdentity,
@@ -536,8 +539,9 @@ async fn run() -> anyhow::Result<Exit> {
         Some(C::RecoverUpdate {
             backup,
             destination,
+            receipt_sha256,
         }) => {
-            upd::export_recovery(&backup, &destination)?;
+            upd::export_recovery(&backup, &destination, receipt_sha256.as_deref())?;
             println!("Recovery pair exported to {}", destination.display());
             return Ok(Exit::Done);
         }
@@ -547,6 +551,9 @@ async fn run() -> anyhow::Result<Exit> {
             upd::boot(&dd, &me, false)?;
             let d = open(&dd)?;
             println!("ApolloOffice {}  Data: {}", app::V, dd.display());
+            if let Some((name, sha)) = upd::confirmed_recovery(&d.kg("upd_confirmed")) {
+                println!("Last confirmed recovery: {name}  Receipt SHA-256: {sha}");
+            }
             println!(
                 "Repos: {}  Machines: {}",
                 d.n("select count(*) from rp", pa![]),
