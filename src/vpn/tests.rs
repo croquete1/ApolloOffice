@@ -106,6 +106,7 @@ fn certificates(dir: &Path) {
 
 struct Fixture {
     db: Db,
+    public_root: String,
     listener: SocketAddrV4,
     client: TlsConnector,
     monitor: watch::Sender<bool>,
@@ -209,6 +210,7 @@ impl Fixture {
         });
         Self {
             db,
+            public_root: std::fs::read_to_string(dir.join("root.crt")).unwrap(),
             listener,
             client,
             monitor,
@@ -351,6 +353,92 @@ async fn dashboard_handles_only_scoped_browser_requests_over_tls() {
         assert!(closed.len() < 8 * 1024 * 1024);
     };
     timeout(Duration::from_secs(30), test).await.unwrap()
+}
+
+// Pass only the ephemeral CA certificate and a single-use fixture code.
+// The browser goes through the actual form, HTTP handlers and WebSocket.
+async fn browser_session(
+    f: &Fixture,
+) -> (
+    tokio::process::Child,
+    BufReader<tokio::process::ChildStdout>,
+) {
+    use std::process::Stdio;
+    let code = f.scope().issue_code(&f.db).unwrap();
+    let request = serde_json::json!({"root":f.public_root,"port":f.listener.port(),"code":code});
+    let python = if cfg!(windows) { "python" } else { "python3" };
+    let mut command = tokio::process::Command::new(python);
+    command.env_clear();
+    for key in [
+        "PATH",
+        "SystemRoot",
+        "WINDIR",
+        "TEMP",
+        "TMP",
+        "HOME",
+        "APPDATA",
+        "LOCALAPPDATA",
+        "USERPROFILE",
+        "LANG",
+        "APOLLO_TEST_FIREFOX",
+        "APOLLO_TEST_NSS_IMAGE",
+    ] {
+        if let Some(value) = std::env::var_os(key) {
+            command.env(key, value);
+        }
+    }
+    let mut child = command
+        .args(["-I", "-S", "quality/private_vpn_browser.py"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(format!("{request}\n").as_bytes())
+        .await
+        .unwrap();
+    let mut output = BufReader::new(child.stdout.take().unwrap());
+    let mut line = String::new();
+    output.read_line(&mut line).await.unwrap();
+    assert_eq!(line.trim_end(), "BROWSER_AUTHENTICATED");
+    (child, output)
+}
+
+#[tokio::test]
+async fn tunnel_loss_rejects_live_and_future_logins() {
+    let f = Fixture::start().await;
+    timeout(Duration::from_secs(130), async {
+        let local = Audience::Local.issue_code(&f.db).unwrap();
+        let pending = f.scope().issue_code(&f.db).unwrap();
+        let cookie = f.login().await;
+        let req=format!("GET /api/state HTTP/1.1\r\nHost: @host\r\nCookie: {cookie}\r\n\r\n");
+        f.request(&req,200).await;
+        let browser = if std::env::var_os("APOLLO_TEST_FIREFOX").is_some() {
+            Some(browser_session(&f).await)
+        } else {
+            None
+        };
+        f.monitor.send(false).unwrap();
+        f.request(&req,403).await;
+        f.request("GET /auth/vpn HTTP/1.1\r\nHost: @host\r\n\r\n",403).await;
+        let login=format!("POST /auth/vpn HTTP/1.1\r\nHost: @host\r\nOrigin: https://@host\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: 34\r\n\r\nc={pending}");
+        f.request(&login,403).await;
+        session::revoke_vpn(&f.db).unwrap();
+        assert!(f.scope().redeem(&f.db,&pending).unwrap().is_none());
+        assert!(Audience::Local.redeem(&f.db,&local).unwrap().is_some());
+        if let Some((mut child,mut output)) = browser {
+            child.stdin.take().unwrap().write_all(b"TUNNEL_CLOSED\n").await.unwrap();
+            let mut line = String::new();
+            output.read_line(&mut line).await.unwrap();
+            assert!(child.wait().await.unwrap().success());
+            assert_eq!(line.trim_end(),"BROWSER_REVOKED");
+            println!("APOLLO_VPN_BROWSER_COMPLETE");
+        }
+    }).await.expect("tunnel shutdown with TLS and browser");
 }
 
 #[tokio::test]

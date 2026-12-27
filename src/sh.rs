@@ -59,6 +59,45 @@ pub fn which(n: &str) -> Option<PathBuf> {
     None
 }
 
+/// Validate explicit private helpers without opening network locations or
+/// accepting file associations, scripts launched by cmd.exe or symlinks.
+pub(crate) fn protected_executable(path: &Path) -> bool {
+    if !path.is_absolute() {
+        return false;
+    }
+    #[cfg(windows)]
+    if !path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
+        || crate::windows_storage::validate_local_path(path).is_err()
+    {
+        return false;
+    }
+    let Ok(meta) = path.symlink_metadata() else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        meta.file_attributes()
+            & windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT
+            == 0
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        // SAFETY: geteuid has no arguments.
+        let uid = unsafe { libc::geteuid() };
+        path.canonicalize().is_ok_and(|p| p == path)
+            && (meta.uid() == uid || meta.uid() == 0)
+            && meta.mode() & 0o6022 == 0
+            && meta.mode() & 0o111 != 0
+    }
+}
+
 pub fn tool(n: &str) -> String {
     let k = format!("APOLLO_OFFICE_{}", n.to_uppercase());
     if let Ok(v) = std::env::var(&k) {
@@ -1623,7 +1662,16 @@ async fn hxr(
     };
     command.extend(["bash".into(), "-s".into()]);
     let (p, v) = if a.coordinator.is_some() {
-        private::command(&command[1..])
+        match private::command(&command[1..]) {
+            Ok(value) => value,
+            Err(e) => {
+                return Out {
+                    c: -1,
+                    e,
+                    ..Default::default()
+                }
+            }
+        }
     } else if h.ssh.is_empty() {
         let program = command.remove(0);
         (

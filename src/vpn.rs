@@ -60,6 +60,21 @@ pub(crate) struct Server {
     identity: tls::Identity,
 }
 
+/// Check the tunnel and socket policy. Do not bind a listener or read a
+/// private key, and do not include addresses or account IDs in the report.
+#[cfg(any(windows, target_os = "linux"))]
+pub(crate) async fn inspect_network() -> Result<serde_json::Value> {
+    let net = Config::load()?.context("VPN not configured")?.network;
+    let index = interface::inspect(&net).await?;
+    let socket = Socket::new(Domain::IPV4, Type::STREAM, None)?;
+    interface::restrict(&socket, &net)?;
+    ensure!(interface::current(&net, index), "VPN interface changed");
+    Ok(
+        serde_json::json!({"interface":"wireguard","configured_peers":net.peers.len(),
+        "socket_policy":"verified","scope":"local_interface_only"}),
+    )
+}
+
 pub(crate) async fn prepare(a: &Ax) -> Result<Option<Server>> {
     let config = Config::load()?;
     let Some(config) = config else {

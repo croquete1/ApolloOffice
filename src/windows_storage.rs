@@ -71,6 +71,41 @@ impl Drop for Local {
     }
 }
 
+fn process_token() -> io::Result<OwnedHandle> {
+    let mut token = null_mut();
+    // SAFETY: OpenProcessToken returns an owned handle on success.
+    unsafe {
+        check(OpenProcessToken(
+            GetCurrentProcess(),
+            TOKEN_QUERY,
+            &mut token,
+        ))?;
+        Ok(OwnedHandle::from_raw_handle(token))
+    }
+}
+
+pub(crate) fn elevated() -> io::Result<bool> {
+    use windows_sys::Win32::Security::{TokenElevation, TOKEN_ELEVATION};
+    let token = process_token()?;
+    let mut value = TOKEN_ELEVATION::default();
+    let mut returned = 0;
+    let length = size_of::<TOKEN_ELEVATION>() as u32;
+    // SAFETY: the live token grants query access and the exact structure is writable.
+    unsafe {
+        check(GetTokenInformation(
+            token.as_raw_handle(),
+            TokenElevation,
+            addr_of_mut!(value).cast(),
+            length,
+            &mut returned,
+        ))?;
+    }
+    if returned != length {
+        return Err(invalid());
+    }
+    Ok(value.TokenIsElevated != 0)
+}
+
 // TOKEN_USER contains a pointer into this allocation, which must not move.
 #[repr(C)]
 struct Account {
@@ -80,21 +115,14 @@ struct Account {
 
 impl Account {
     fn current() -> io::Result<Box<Self>> {
-        let mut token = null_mut();
+        let token = process_token()?;
         let mut buf = Box::new(Self {
             user: TOKEN_USER::default(),
             storage: [0; SECURITY_MAX_SID_SIZE as usize],
         });
         let mut bytes = 0;
-        // SAFETY: OpenProcessToken returns an owned handle on success.
-        // The aligned buffer covers TOKEN_USER followed by a maximum SID.
+        // SAFETY: the aligned buffer covers TOKEN_USER followed by a maximum SID.
         unsafe {
-            check(OpenProcessToken(
-                GetCurrentProcess(),
-                TOKEN_QUERY,
-                &mut token,
-            ))?;
-            let token = OwnedHandle::from_raw_handle(token);
             check(GetTokenInformation(
                 token.as_raw_handle(),
                 TokenUser,

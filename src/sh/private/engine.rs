@@ -1,7 +1,7 @@
 //! Address only the local daemon and keep the immutable ID across inspection,
 //! start and exec. Never replace or delete an unrecognized object.
 use super::{inspect, App, Ho, Image, Plan, MEMORY, REFUSED, SCOPE, UNAVAILABLE};
-use crate::sh::{run_with_spawn_priority, tool, Rq};
+use crate::sh::{protected_executable, run_with_spawn_priority, Rq};
 use serde_json::Value;
 
 pub(super) fn endpoint() -> String {
@@ -34,7 +34,32 @@ pub(in crate::sh) fn remove_overrides() -> Vec<String> {
         .collect()
 }
 
-pub(in crate::sh) fn command(args: &[String]) -> (String, Vec<String>) {
+fn docker_executable() -> Result<String, String> {
+    let explicit = std::env::var_os("APOLLO_OFFICE_DOCKER");
+    let path = if let Some(value) = explicit {
+        let path = std::path::PathBuf::from(value);
+        if !protected_executable(&path) {
+            return Err(UNAVAILABLE.into());
+        }
+        path
+    } else {
+        let paths = std::env::var_os("PATH").ok_or(UNAVAILABLE)?;
+        let name = if cfg!(windows) {
+            "docker.exe"
+        } else {
+            "docker"
+        };
+        std::env::split_paths(&paths)
+            .map(|p| p.join(name))
+            .find(|p| protected_executable(p))
+            .ok_or(UNAVAILABLE)?
+    };
+    path.into_os_string()
+        .into_string()
+        .map_err(|_| REFUSED.into())
+}
+
+pub(in crate::sh) fn command(args: &[String]) -> Result<(String, Vec<String>), String> {
     // Docker otherwise copies proxy credentials from the CLI config to the container.
     let config = std::env::temp_dir().join(format!(
         "ao-docker-{}",
@@ -45,11 +70,11 @@ pub(in crate::sh) fn command(args: &[String]) -> (String, Vec<String>) {
         format!("--config={}", config.display()),
     ];
     argv.extend_from_slice(args);
-    (tool("docker"), argv)
+    Ok((docker_executable()?, argv))
 }
 
 async fn run(args: &[String]) -> Result<String, String> {
-    let (program, argv) = command(args);
+    let (program, argv) = command(args)?;
     let r = run_with_spawn_priority(
         &program,
         &argv,
@@ -150,11 +175,15 @@ const INFO: &str = concat!(
     "{{json .ServerVersion}}]",
 );
 
-pub(super) async fn verified(pin: &Image) -> Result<Engine, String> {
+pub(super) async fn local_info() -> Result<Engine, String> {
     if !super::local_endpoint() {
         return Err(REFUSED.into());
     }
-    let engine = host_info(&docker(&["info", "--format", INFO]).await?)?;
+    host_info(&docker(&["info", "--format", INFO]).await?)
+}
+
+pub(super) async fn verified(pin: &Image) -> Result<Engine, String> {
+    let engine = local_info().await?;
     let image = object("image", &pin.0).await?;
     inspect::image(&image, pin, engine.architecture)?;
     Ok(engine)

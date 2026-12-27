@@ -84,9 +84,21 @@ pub(crate) async fn check_host(a: &App, h: &Ho) -> Result<i64, String> {
 /// A matching tool revision is a compatibility check, not a scan verdict.
 pub(crate) async fn verify_image(image: &Image) -> Result<Value, String> {
     let info = engine::verified(image).await?;
-    Ok(json!({
-        "image_id": image.0,
-        "worker_tools": inspect::REVISION,
+    Ok(engine_report(info, Some(image)))
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+pub(crate) async fn inspect_engine() -> Result<Value, String> {
+    if let Some(image) = Image::configured(true)? {
+        return verify_image(&image).await;
+    }
+    Ok(engine_report(engine::local_info().await?, None))
+}
+
+fn engine_report(info: engine::Engine, image: Option<&Image>) -> Value {
+    json!({
+        "image_id": image.map(|pin| &pin.0),
+        "worker_tools": image.map(|_| inspect::REVISION),
         "docker_server": info.version,
         "linux_kernel": info.kernel,
         "architecture": info.architecture,
@@ -94,7 +106,7 @@ pub(crate) async fn verify_image(image: &Image) -> Result<Value, String> {
         "memory_bytes": info.memory,
         "cgroup_version": 2,
         "seccomp": "builtin",
-    }))
+    })
 }
 
 /// Dashboard connectivity probe. Job admission still requires check_host.
@@ -404,7 +416,7 @@ pub(super) async fn maintenance(a: &App, h: &Ho, limit_kib: u64) -> Result<super
                 "exec", "-i", &id, "timeout", "-k", "5", "120s", "bash", "-s",
             ]
             .map(str::to_owned),
-        );
+        )?;
         plan.current(a, h)?;
         let out = super::run_with_spawn_priority(
             &program,
@@ -413,6 +425,7 @@ pub(super) async fn maintenance(a: &App, h: &Ho, limit_kib: u64) -> Result<super
                 i: Some(script.clone()),
                 t: 140,
                 keep: true,
+                private_helper: true,
                 strip_provider_secrets: true,
                 strip_worker_secrets: true,
                 rm: remove_overrides(),

@@ -303,39 +303,8 @@ pub(crate) fn cli(a: &Ax, id: &str) -> R<String> {
     }
     let program = std::env::var(setting).map_err(|_| denied())?;
     let path = Path::new(&program);
-    if !path.is_absolute() {
+    if !crate::sh::protected_executable(path) {
         return Err(denied());
-    }
-    let meta = path.symlink_metadata().map_err(|_| denied())?;
-    if !meta.is_file() {
-        return Err(denied());
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        crate::windows_storage::validate_local_path(path).map_err(|_| denied())?;
-        if meta.file_attributes()
-            & windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT
-            != 0
-            || !path
-                .extension()
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
-        {
-            return Err(denied());
-        }
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        // SAFETY: geteuid has no arguments.
-        let uid = unsafe { libc::geteuid() };
-        if !path.canonicalize().is_ok_and(|p| p == path)
-            || (meta.uid() != uid && meta.uid() != 0)
-            || meta.mode() & 0o6022 != 0
-            || meta.mode() & 0o111 == 0
-        {
-            return Err(denied());
-        }
     }
     Ok(program)
 }

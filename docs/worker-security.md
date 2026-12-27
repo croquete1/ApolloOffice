@@ -4,6 +4,23 @@ O serviço Windows e o serviço Linux usam o mesmo [worker Linux](../src/worker.
 
 ## Disponibilidade do inventário
 
+O [CI de 507e74d](https://github.com/croquete1/ApolloOffice/actions/runs/51967803987) passou em Windows e Ubuntu. O [artefacto](https://github.com/croquete1/ApolloOffice/actions/runs/51967803987/artifacts/17924480178) contém 62 ficheiros e tem SHA-256 `692238da30efc136823dd410e5e565bf5e3afc95aeff2ef4e28f5f0e75989754`. Imagem `sha256:7a0a98bde214a542faedada942cabff2f019815cc4919ac0af01f528a320dafe`, configuração `sha256:21bb1fe6c9731af8f8ccb0629f27d7d3d32a620c09a397b5bcd6b4749554f9ca`, arquivo Docker `sha256:2ddc1fac35cc0aa8198c29b598fb8b497e5054d03ebd015599c19d31ec1ac837`. Base Trivy de 26/12/2026 às 13h10m01 UTC, descarregada às 16h55m33 UTC. A verificação dos relatórios, dos grafos Rust, do inventário e dos 55 CVE reproduziu zero alertas do Trivy e nove avisos altos independentes.
+
+### Nova consulta de 27/12/2026
+
+Analisei novamente a imagem local `sha256:7667aa9b6fffa7a52252f767ea621c4db87e15f27f6db231a765c17ae4d418eb` sem reconstrução. Configuração `sha256:966022e518c25645638eea6480620672d715ad7ae0c7ec0e2735146c501b514f` e arquivo Docker `sha256:d797b2f72e75c00785e019bb4cb7e449c5881e6dac7157236daba459572826ca`. A base do Trivy 0.77.0 de 26/12 às 19h10m49 UTC foi descarregada em 27/12 às 00h45m57 UTC. Zero alertas. A única diferença de versão no inventário APK face ao CI de 507e74d foi `libdav1d` (1.5.5-r0 local e 1.6.0-r0 no CI).
+
+| SHA-256 | CI de 507e74d | Consulta local de 27/12 |
+| --- | --- | --- |
+| Relatório integral | `54cbd9e638cb82e31b91e69e120a26567bbd9b868029bbc9ee913e3f903637dc` | `2e636374a029234a7ebbb32c3ba1416a9cd5f6a91493988888910e4c7f530dc1` |
+| XDo | `cb2740c52ddc35477f0bd713da4d58d4e40d07fdfec1a408617921622d936212` | `5e75a7ce9ff6627effd69802bf4d6e979ab4c497351db1ccd6500e9e8aaf4894` |
+| Arquivo OSV | `29db46461c4363f8e14c0662509559d31fd6f6e3d9644fce0ff1b5395dc93c10` | `5f78e887ae587c94a0009712e974499fe4c86f433b9aa03e4ebc46154d271539` |
+| Relatório independente | `539df7e4a4271cfb93fcc67771dcfae4655a99598bad14b8108533f6c7b1a2db` | `46d83fffa5024a6f2bd45e72f00c3a8d6d6d81061e0fe32c35f2f5e42a5f2e95` |
+
+A consulta local obteve o arquivo OSV de 26/12 às 19h33m58 UTC e os registos de 55 CVE. Voltou a identificar 86 avisos em aberto entre 402 733 entradas e os mesmos nove avisos altos. O índice assinado consultado no próprio dia ainda indicava Expat 2.11.0-r0, SQLite 3.55.0-r0, ICU 79.1-r3, libstdc++ 16.2.0-r5 e Xvfb 26.1.0-r0. Continuar a avaliar as bibliotecas incorporadas, os consumidores diretos e as correções disponíveis. Nenhum aviso foi dispensado.
+
+### Evidência anterior
+
 O [CI de da9e574](https://github.com/croquete1/ApolloOffice/actions/runs/51955190801) passou em Windows e Ubuntu. O [artefacto verificado](https://github.com/croquete1/ApolloOffice/actions/runs/51955190801/artifacts/17919172004) contém 62 ficheiros e tem SHA-256 `bfd0205d74b8b65d43a2cb428a7199dffc4fbd2f983d319458952c42a720631b`. Imagem `sha256:fa29e8095867ed248a1fa10fad5c70de55a05a090c4a1f3eef94d3007dc4242c`, configuração `sha256:860639653128b89cc839f2f8469326532ec58a696a7a31388485011dd1c31a04`, arquivo Docker `sha256:8787ea008a93541fc9e05354f8e17f54525d15b57516a51321981a2afc87032a`. A base do Trivy de 26/12/2026 às 13h10m01 UTC foi descarregada às 15h09m44 UTC. A repetição da análise dos relatórios confirmou zero alertas do Trivy, os grafos Rust de fnm e pnpm e os mesmos nove avisos altos independentes. A única diferença de versão face à captura local das 13h27 é `libdav1d` (1.5.5-r0 local, 1.6.0-r0 no CI). Os hashes da imagem e dos metadados APK diferem. SHA-256 do relatório integral `60c576e9002de750bfb8e21367291e31a003de7232706da1b1178624d16ddbae`, XDo `3505f728a781f377fbc59d14f6c9821a90b841e980460280d65bd5f37332b38a`, auditoria Rust `32288a7dc60f09a155b211238d42ac9b3d9b2709182f63d707dcc1b847cc3273`, comparação independente `2409d7f3a5b022cc275d4b102c6d8d27213a93fa18884909ad6cc281ffbb8467` e arquivo OSV `29db46461c4363f8e14c0662509559d31fd6f6e3d9644fce0ff1b5395dc93c10`.
 
 O [CI de 7e32f0d](https://github.com/croquete1/ApolloOffice/actions/runs/51941684651) passou em Windows. Em Ubuntu, o Trivy registou zero críticas e altas. A consulta do nono CVE devolveu HTTP 503 e impediu a conclusão. Os 12 ficheiros do [artefacto parcial](https://github.com/croquete1/ApolloOffice/actions/runs/51941684651/artifacts/17909428988) foram verificados, incluindo os oito CVE disponíveis. A leitura local integral do inventário desse artefacto com os dados obtidos novamente às 11h54 UTC coincidiu com a leitura local anterior em 55 CVE, nove altos e zero críticos. O CI desse SHA continua reprovado.

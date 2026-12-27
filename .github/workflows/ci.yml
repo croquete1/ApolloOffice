@@ -136,6 +136,24 @@ jobs:
         if: runner.os == 'Linux'
         timeout-minutes: 10
         run: python3 quality/browser_smoke.py --screenshot visual-reference/desktop-active.png --mobile-screenshot visual-reference/mobile-active.png
+      - name: Private dashboard TLS and tunnel loss in Firefox
+        if: runner.os == 'Linux'
+        timeout-minutes: 5
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! command -v certutil >/dev/null; then
+            sudo apt-get -o Acquire::Retries=2 update
+            sudo apt-get install -y --no-install-recommends libnss3-tools
+          fi
+          export APOLLO_TEST_FIREFOX
+          APOLLO_TEST_FIREFOX="$(command -v firefox)"
+          test -x "$APOLLO_TEST_FIREFOX"
+          log="$(mktemp)"
+          trap 'rm -f -- "$log"' EXIT
+          cargo test --locked --bin apollo-office -- vpn::tests::tunnel_loss_rejects_live_and_future_logins --exact --nocapture | tee "$log"
+          grep -Fxq 'APOLLO_VPN_BROWSER_COMPLETE' "$log"
+          grep -Eq '^test result: ok\. 1 passed; 0 failed; 0 ignored;' "$log"
       # F15.1: screenshots of the exact HEAD for the visual reference review.
       - name: Upload Control Room visual reference
         if: runner.os == 'Linux' && steps.browser_smoke.outcome == 'success'

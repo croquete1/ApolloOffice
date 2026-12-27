@@ -10,6 +10,8 @@ mod drop_recovery;
 mod gh;
 mod github_http;
 mod goog;
+#[cfg(any(windows, target_os = "linux"))]
+mod host;
 mod hunt_health;
 mod mcp;
 mod metrics;
@@ -122,6 +124,22 @@ enum C {
         about = "Inspect the pinned private worker and local Docker engine without starting a container"
     )]
     VerifyWorker,
+    #[cfg(any(windows, target_os = "linux"))]
+    #[command(
+        about = "Read local OS inventory without starting the service or authorizing production"
+    )]
+    InspectHost {
+        #[arg(
+            long,
+            help = "Check local Docker and the worker image ID if configured"
+        )]
+        docker: bool,
+        #[arg(
+            long,
+            help = "Check the configured WireGuard interface without opening a listener"
+        )]
+        vpn: bool,
+    },
     #[command(
         about = "Register this installed executable against a verified private package while stopped"
     )]
@@ -379,6 +397,12 @@ fn install_after_runtime_shutdown(
 
 async fn run() -> anyhow::Result<Exit> {
     let a = A::parse();
+    #[cfg(any(windows, target_os = "linux"))]
+    if let Some(C::InspectHost { docker, vpn }) = a.c {
+        let report = host::inspect(docker, vpn).await?;
+        println!("{report}");
+        return Ok(Exit::Done);
+    }
     if matches!(a.c, Some(C::VerifyWorker)) {
         let image = sh::private::Image::configured(true)
             .map_err(anyhow::Error::msg)?

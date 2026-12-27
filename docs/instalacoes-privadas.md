@@ -2,6 +2,24 @@
 
 O perfil privado exige autorização individual para cada repositório, consulta de Actions por saída e coordenação pelo GitHub. Este guia serve para ensaios isolados. A entrada em produção continua sujeita ao [plano aprovado](plano-producao-apollo.md).
 
+## Inventário antes de iniciar o serviço
+
+Execute o binário de confiança como a futura conta de serviço. Em Windows use `.\apollo-office.exe` e em Linux use `./apollo-office`. Pode pedir as duas verificações no mesmo comando.
+
+```text
+apollo-office inspect-host
+apollo-office inspect-host --docker
+apollo-office inspect-host --vpn
+```
+
+O comando escreve uma linha JSON `apollo-office.host-inventory/v1` sem abrir a base, iniciar o serviço ou consultar o GitHub. Por omissão recolhe apenas o sistema, a arquitetura nativa, a versão e se o processo está elevado em Windows ou tem UID efetivo zero em Linux. Um valor falso em `privileged` não avalia as capacidades Linux, grupos, ACL ou o poder conferido pelo motor. Em Linux regista a identificação da distribuição e o kernel em execução. Num contentor, a distribuição pode ser diferente da do anfitrião. Execute no próprio servidor.
+
+Em Windows, confirme a revisão registada e o estado de reinício com o Windows Update. O aviso `registered_build_predates_KB5143899` identifica revisões cliente das séries 26100, 26200 e 26300 anteriores à [atualização de 11 de dezembro](https://support.microsoft.com/en-gb/servicing/os/windows-11/2026/12/kb5143899-windows-11-24h2-25h2-26h2-update). A ausência do aviso não demonstra suporte nem atualização integral do sistema.
+
+- `--docker` consulta o [motor local](#worker-privado-por-autorização) com o cliente do serviço. Quando existe um ID configurado, verifica também a imagem contra o mesmo contrato de `verify-worker`. Sem ID, os campos `image_id` e `worker_tools` ficam nulos. Nenhum contentor é criado por esta consulta.
+- `--vpn` exige a configuração privada completa. Valida a interface e as rotas e ensaia as opções do socket sem escutar na porta. Não carrega a chave privada, não avalia o certificado e não testa a firewall. O resultado inclui a contagem de pares, sem endereços.
+- Uma verificação pedida e indisponível termina com erro, sem relatório parcial. As verificações não pedidas ficam nulas. O campo `production_authorized` é sempre falso. Guarde os resultados em local restrito e complete as verificações de instalação, coordenação e recuperação do plano.
+
 ## Assinatura antes do arranque
 
 Usar o [guia de distribuição privada](distribuicao-privada.md) nas duas instalações x64. O perfil privado exige o comprovativo da versão instalada e a chave pública Ed25519 independente. Com o serviço parado, verificar o pacote de quatro ficheiros com um programa de confiança e usar `register-release` antes de abrir o painel. A atualização exige versão superior e mantém o comprovativo da versão anterior com a cópia da base de dados. Uma reversão pausa o escritório. Verificar os recibos antes da retoma.
@@ -102,7 +120,9 @@ Para mudar de conta, desligar primeiro a existente. Desligar o Google termina to
 
 O primeiro perfil suportado é WireGuard com IPv4. Reservar uma interface dedicada por instalação. Usar IPs únicos e atribuir a cada dispositivo cliente o seu próprio endereço de origem /32 nas regras do WireGuard. Não usar NAT entre os clientes e o serviço. Restringir a firewall a TCP na interface, endereço, porta e origens individuais autorizadas. Bloquear a mesma porta em todas as outras interfaces. Não ativar encaminhamentos de portas, proxy ou acesso HTTP pela rede. As verificações do programa não configuram a firewall.
 
-Em Linux, instalar iproute2 do sistema. O serviço confirma o tipo e o endereço da interface, vincula o socket ao dispositivo com [SO_BINDTODEVICE](https://man7.org/linux/man-pages/man7/socket.7.html) e recusa o arranque se o sistema não o permitir. Em Windows, usar o adaptador [WireGuard Tunnel](https://git.zx2c4.com/wireguard-nt/tree/driver/wireguard.inf), com o modelo [strong host](https://learn.microsoft.com/en-us/windows/win32/api/netioapi/ns-netioapi-mib_ipinterface_row) e encaminhamento IPv4 desligado em todas as interfaces. O serviço valida o adaptador, o endereço e a rota para cada cliente. Se outra funcionalidade exigir encaminhamento, separar o serviço dessa configuração antes de habilitar o painel. Não conceder privilégios de administrador ao daemon.
+Em Linux, instalar o iproute2 do sistema, também necessário para a suite Rust em Linux. O serviço confirma o tipo e o endereço da interface, vincula o socket ao dispositivo com [SO_BINDTODEVICE](https://man7.org/linux/man-pages/man7/socket.7.html) e recusa o arranque se o sistema não o permitir. No arranque e em cada verificação periódica consulta as [rotas IPv4 do kernel](https://man7.org/linux/man-pages/man8/ip-route.8.html) para todos os pares autorizados, com IP de origem e porta TCP do painel. Exige uma resposta unicast por par através da interface configurada. As consultas não enviam tráfego aos pares. Antes de aceitar uma nova sessão exige ainda índice, endereço único e interface ponto a ponto ativa. O controlo periódico pode detetar mudanças entre ligações com atraso. Verifique à parte a atribuição de cada chave a um único /32, a firewall e o caminho de ida e volta com o cliente real.
+
+Em Windows, usar o adaptador [WireGuard Tunnel](https://git.zx2c4.com/wireguard-nt/tree/driver/wireguard.inf), com o modelo [strong host](https://learn.microsoft.com/en-us/windows/win32/api/netioapi/ns-netioapi-mib_ipinterface_row) e encaminhamento IPv4 desligado em todas as interfaces. O serviço valida o adaptador, o endereço e a rota para cada cliente. Se outra funcionalidade exigir encaminhamento, separar o serviço dessa configuração antes de habilitar o painel. Não conceder privilégios de administrador ao daemon.
 
 ### Configurar a identidade HTTPS
 
@@ -141,6 +161,8 @@ A atividade e os metadados devolvidos pelo GitHub não provam a autoria física 
 ## Worker privado por autorização
 
 Cada instalação usa o motor Docker local em modo Linux. A admissão exige a identificação explícita da imagem. O painel pode arrancar sem a imagem configurada. Nesse caso, mantenha a execução suspensa. Os modos nativo, partilhado e SSH ficam bloqueados para trabalhos privados, incluindo os de repositórios de confiança. Nenhuma credencial de GitHub, do fornecedor ou da VPN deve ser montada no worker.
+
+O cliente Docker do perfil privado tem de ser um ficheiro executável local. Ao migrar uma configuração que use `APOLLO_OFFICE_DOCKER`, substitua o nome relativo ou o atalho por um caminho absoluto até ao executável real e repita `inspect-host --docker` e `verify-worker`. Sem esta variável, use um `PATH` do serviço limitado a diretórios de confiança. Em Windows requer-se um ficheiro `.exe` sem pontos de reanálise no caminho. Em Linux exige-se um caminho canónico, ficheiro de root ou da conta de serviço, sem setuid, setgid ou escrita por grupo ou terceiros. Verifique as permissões dos diretórios, a proveniência do binário e a integridade após cada atualização.
 
 1. Suspenda admissões, conclua a fila e guarde o executável, a base, os recibos e uma cópia recuperável dos dados necessários. Um checkout privado anterior sem vínculo ao worker não é retomado automaticamente. Reconcilie os efeitos pendentes antes de substituir máquinas, mudar a autorização ou trocar a imagem.
 2. Verifique a origem, assinatura e integridade da imagem candidata. Repita a [análise integral e independente](worker-security.md) no motor que a vai executar. A identificação de conteúdo só garante a escolha do objeto local. A decisão de aprovação precisa das análises, dos ensaios e da assinatura do artefacto. Não use a imagem de outro ensaio como aprovação local.
