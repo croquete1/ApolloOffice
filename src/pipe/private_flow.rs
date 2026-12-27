@@ -11,6 +11,7 @@ const TITLE: &str = "Correct the fixture";
 const NUMBER: i64 = 17;
 
 mod actions;
+mod watcher;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Topic {
@@ -25,6 +26,7 @@ struct Fixture {
     parent: String,
     pushes: usize,
     creates: usize,
+    comments: Vec<String>,
     branch: String,
     body: String,
     stale: bool,
@@ -95,6 +97,7 @@ impl Fixture {
             parent,
             pushes: 0,
             creates: 0,
+            comments: Vec::new(),
             branch: String::new(),
             body: String::new(),
             stale: false,
@@ -132,6 +135,7 @@ impl Fixture {
         );
         let mut row = json!({"id":51,"number":NUMBER,"html_url":submitted_pr_url(REPO,NUMBER),
             "user":self.actor(),"state":"open","title":TITLE,"body":self.body,
+            "updated_at":"2026-12-27T00:00:00Z","merged":false,"commits":1,
             "head":{"ref":self.branch,"sha":remote_head,"repo":self.repository()},
             "base":{"ref":"main","sha":self.base,"repo":self.repository()}});
         if self.wrong_pr {
@@ -212,6 +216,14 @@ impl Fixture {
                 }
             }
             "repos/croquete1/r/pulls/17" => self.pull(),
+            "repos/croquete1/r/pulls/17/commits?per_page=100" => {
+                let sha = self.pull()["head"]["sha"].as_str().unwrap().to_owned();
+                json!([{"sha":sha,"author":self.actor(),"committer":self.actor(),
+                    "commit":{"message":"approved"},"url":format!("https://api.github.com/repos/{REPO}/commits/{sha}")}])
+            }
+            "repos/croquete1/r/issues/17/comments?per_page=100" => json!(self.comments.iter().enumerate()
+                .map(|(i,body)|json!({"id":i+1,"user":self.actor(),"body":body,
+                    "issue_url":"https://api.github.com/repos/croquete1/r/issues/17"})).collect::<Vec<_>>()),
             _ => panic!("unexpected fixture read {path}"),
         }
     }
@@ -234,6 +246,12 @@ pub(crate) fn cli(args: &[&str], input: Option<&str>) -> Option<Result<String, (
         match args {
             ["auth","token","--hostname","github.com"] => Ok(hex::encode(rand::random::<[u8;32]>())),
             ["api","rate_limit","--jq",".rate.remaining"] => Ok("4200".into()),
+            ["pr","view","17","-R",REPO,"--json","number,state,headRefOid"] =>
+                Ok(json!({"number":NUMBER,"state":"OPEN","headRefOid":f.pull()["head"]["sha"]}).to_string()),
+            ["pr","comment","17","-R",REPO,"--body-file","-"] => {
+                f.comments.push(input.unwrap_or_default().into());
+                Ok("comment".into())
+            }
             ["api",path] | ["api","--paginate","-H","Accept: application/vnd.github+json",path] => Ok(f.get(path).to_string()),
             ["pr","create","-R",REPO,"--head",head,"--base","main","--title",TITLE,"--body-file","-"] => {
                 assert_eq!(*head,f.branch);
@@ -613,6 +631,43 @@ fn effects(pushes: usize, creates: usize) {
 
 async fn recover(a: &Ax, job: Job) {
     let id = job.id;
+    crate::coordination::tests::conflict_after_intent(a);
+    let before = now();
+    Box::pin(go(a, id, "local")).await;
+    effects(0, 0);
+    crate::coordination::tests::assert_not_sent(a);
+    let unchanged = a.db.try_jg(id).unwrap().unwrap();
+    assert_eq!(unchanged.st, "submit");
+    assert_eq!(unchanged.d["private_approval"], job.d["private_approval"]);
+    assert!(unchanged.d.get("fix_push_intent").is_none());
+    assert!(load_submit_publication(&a.db, &unchanged)
+        .unwrap()
+        .is_none());
+    let delay =
+        a.db.one(
+            "select retry_after,retry_reason from job_schedule where job=?",
+            pa![id],
+        )
+        .unwrap();
+    assert!(
+        delay["retry_reason"]
+            .as_str()
+            .is_some_and(|s| s.contains("Shared operation intent unconfirmed")),
+        "{delay}"
+    );
+    let due = delay["retry_after"].as_i64().unwrap();
+    assert!(due >= before + 30_000);
+    assert_eq!(
+        a.db.0
+            .lock()
+            .unwrap()
+            .execute(
+                "update job_schedule set retry_after=0 where job=? and retry_after=?",
+                rusqlite::params![id, due],
+            )
+            .unwrap(),
+        1
+    );
     let started = now();
     Box::pin(go(a, id, "local")).await;
     let retry =
@@ -698,6 +753,19 @@ async fn recover(a: &Ax, job: Job) {
         );
         f.topic = Topic::Owned;
     });
+    crate::coordination::tests::conflict_after_intent(a);
+    let mut unconfirmed = a.db.jg(id).unwrap();
+    let denied = submit(a, &mut unconfirmed).await;
+    assert!(
+        matches!(&denied,Err(X::Defer(m)) if m.contains("Shared operation intent unconfirmed")),
+        "{denied:?}"
+    );
+    crate::coordination::tests::assert_not_sent(a);
+    effects(1, 0);
+    assert!(load_submit_publication(&a.db, &unconfirmed)
+        .unwrap()
+        .is_none());
+    assert_eq!(a.db.jg(id).unwrap().d["fix_push_intent"], intent);
     let mut resumed = a.db.jg(id).unwrap();
     let response = submit(a, &mut resumed).await;
     assert!(

@@ -673,6 +673,16 @@ impl Grant {
         Ok(source)
     }
 
+    pub(crate) fn check_source_in(&self, c: &Connection, job: &Job) -> Result<()> {
+        if self.full != job.repo || !self.current_in(c, Some(job.id))? || !self.source_current(job)
+        {
+            return Err(Error::InvalidQuery);
+        }
+        crate::db::followup::check_in(c, self, job)?;
+        crate::pipe::findings::check_in(c, self, job)?;
+        crate::actions::check_in(c, self, job)
+    }
+
     pub(crate) fn source_current(&self, job: &Job) -> bool {
         match (job.d.get("private_grant"), job.d.get("private_source")) {
             (None, None) => true,

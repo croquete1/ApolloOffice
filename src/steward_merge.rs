@@ -1,6 +1,7 @@
 //! Merge conservador e opt-in. Por omissão nunca integra nada.
 //! Cada operação é revalidada contra o GitHub no HEAD exato e sem bypass.
 use crate::app::Ax;
+use crate::coordination::{Dispatch, Operation};
 use crate::pa;
 use crate::sh::{apip_counted, apip_unique, ghj};
 use serde_json::{json, Value};
@@ -644,7 +645,7 @@ fn reserved_operation_allows(
 // Both update paths reserve the exact attempt before remote I/O. A storage
 // error, duplicate reservation or revoked policy never authorizes a PUT.
 fn reserve_branch_update(
-    db: &crate::db::Db,
+    dispatch: Dispatch<'_>,
     repo: &str,
     number: i64,
     activation: &str,
@@ -657,7 +658,7 @@ fn reserve_branch_update(
     if !valid_merge_activation(activation) || !valid_sha(head) || !valid_sha(base) {
         return Err(rusqlite::Error::InvalidQuery);
     }
-    let mut c = db.0.lock().unwrap();
+    let mut c = dispatch.db.0.lock().unwrap();
     let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let policy = "select exists(select 1 from rp where full=?1 and on_=1 and auto_merge=1 and merge_activation=?2
         and (?3=0 or local_merge=1)
@@ -674,7 +675,12 @@ fn reserve_branch_update(
         rusqlite::params![repo, activation, local as i64, number],
         |row| row.get(0),
     )?;
-    if !authorized {
+    let current = || {
+        dispatch.current_in(&tx, repo, |grant| {
+            Operation::pull(grant, number, &["update-branch", head, base])
+        })
+    };
+    if !authorized || !current() {
         return Ok(false);
     }
     let key = format!("steward:update:{repo}#{number}");
@@ -702,7 +708,7 @@ fn reserve_branch_update(
         rusqlite::params![repo, activation, local as i64, number],
         |row| row.get(0),
     )?;
-    if changed != 1 || !persisted || !authorized {
+    if changed != 1 || !persisted || !authorized || !current() {
         return Err(rusqlite::Error::InvalidQuery);
     }
     tx.commit()?;
@@ -848,43 +854,49 @@ async fn request_branch_update(
     let shared =
         crate::coordination::Operation::pull(grant, number, &["update-branch", head, target])?;
     let prepared = shared
-        .admit(a, async {
-            if a.coordinator.is_some() {
-                if grant.verify(&a.db, None).await?.default_branch != base {
-                    return Ok(None);
+        .admit(
+            a,
+            async {
+                if a.coordinator.is_some() {
+                    if grant.verify(&a.db, None).await?.default_branch != base {
+                        return Ok(false);
+                    }
+                    let current = grant.check_pr(&a.db, number).await?;
+                    let tip = ghj(&["api", &format!("repos/{repo}/branches/{base}")], 40).await?;
+                    if !same_update_target(latest, &current, repo, base, owner)
+                        || tip["commit"]["sha"] != target
+                        || tip["name"] != base
+                    {
+                        return Ok(false);
+                    }
                 }
-                let current = grant.check_pr(&a.db, number).await?;
-                let tip = ghj(&["api", &format!("repos/{repo}/branches/{base}")], 40).await?;
-                if !same_update_target(latest, &current, repo, base, owner)
-                    || tip["commit"]["sha"] != target
-                    || tip["name"] != base
+                Ok(true)
+            },
+            |dispatch| {
+                let at = crate::db::now();
+                if !grant.current(&a.db, None)
+                    || !update_policy_allows(a, repo, number, local, activation)?
+                    || !reserve_branch_update(
+                        dispatch,
+                        repo,
+                        number,
+                        activation,
+                        local,
+                        (head, target),
+                        at,
+                    )
+                    .map_err(|error| format!("branch update reservation unavailable: {error}"))?
+                    || !update_policy_allows(a, repo, number, local, activation)?
                 {
                     return Ok(None);
                 }
-            }
-            let at = crate::db::now();
-            if !grant.current(&a.db, None)
-                || !update_policy_allows(a, repo, number, local, activation)?
-                || !reserve_branch_update(
-                    &a.db,
-                    repo,
-                    number,
+                Ok(Some(branch_update_reservation(
                     activation,
-                    local,
                     (head, target),
                     at,
-                )
-                .map_err(|error| format!("branch update reservation unavailable: {error}"))?
-                || !update_policy_allows(a, repo, number, local, activation)?
-            {
-                return Ok(None);
-            }
-            Ok(Some(branch_update_reservation(
-                activation,
-                (head, target),
-                at,
-            )))
-        })
+                )))
+            },
+        )
         .await?;
     if let Some(reservation) = prepared {
         submit_reserved_branch_update(a, grant, number, local, &reservation).await?;
@@ -1625,7 +1637,7 @@ fn persist_merge_receipt(
 
 // A merge PUT has no safe automatic replay after an ambiguous response.
 fn reserve_merge_attempt(
-    db: &crate::db::Db,
+    dispatch: Dispatch<'_>,
     expected: &ExpectedMerge<'_>,
     activation: &str,
 ) -> rusqlite::Result<Option<String>> {
@@ -1650,7 +1662,7 @@ fn reserve_merge_attempt(
         "nonce":format!("{:032x}",rand::random::<u128>())
     })
     .to_string();
-    let mut conn = db.0.lock().unwrap();
+    let mut conn = dispatch.db.0.lock().unwrap();
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let policy = "select exists(select 1 from rp where full=?1 and on_=1
         and auto_merge=1 and merge_activation=?2 and (?3=0 or local_merge=1)
@@ -1671,7 +1683,18 @@ fn reserve_merge_attempt(
             |row| row.get::<_, bool>(0),
         )
     };
-    if !authorized()? {
+    let current = || {
+        dispatch.current_in(&tx, expected.repo, |grant| {
+            Operation::merge(
+                grant,
+                expected.number,
+                expected.base,
+                expected.base_sha,
+                expected.head,
+            )
+        })
+    };
+    if !authorized()? || !current() {
         return Ok(None);
     }
     let occupied: bool = tx.query_row(
@@ -1702,6 +1725,7 @@ fn reserve_merge_attempt(
     let expected_record =
         crate::codex_usage::unique_json(&record).map_err(|_| rusqlite::Error::InvalidQuery)?;
     if !exact
+        || !current()
         || !authorized()?
         || branch_pending
         || pending.len() != 1
@@ -2166,102 +2190,111 @@ async fn try_one(a: &Ax, repo: &str, listed: &Value, assessed: &Value) -> Result
     crate::coordination::ensure_pull(a, &grant, number, None).await?;
     let shared = crate::coordination::Operation::merge(&grant, number, base, base_sha, &head)?;
     let admitted = shared
-        .admit(a, async {
-            if a.coordinator.is_some() && grant.verify(&a.db, None).await?.default_branch != base {
-                return Ok(None);
-            }
-            // Reconfirmar a configuração e os SHAs imediatamente antes de um ato mutável.
-            if a.hold("watcher") || !merge_policy_enabled(&a.db, repo, mode)? {
-                return Ok(None);
-            }
-            // Reject changed or incomplete file evidence before the final remote gates.
-            let current_files = ghj(
-                &[
-                    "api",
-                    &format!("repos/{repo}/pulls/{number}/files?per_page=100"),
-                ],
-                45,
-            )
-            .await?;
-            if !safe_file_inventory(&current_files, changed) || current_files != files {
-                return Ok(None);
-            }
-            // Ler novamente revisões, threads, checks, base e PR antes do PUT.
-            // Uma resposta incompleta ou erro da API aborta o merge.
-            let read: Result<FinalReads, String> = async {
-                let reviews = json!(
-                    apip_unique(&format!("repos/{repo}/pulls/{number}/reviews?per_page=100"))
-                        .await?
+        .admit(
+            a,
+            async {
+                if a.coordinator.is_some()
+                    && grant.verify(&a.db, None).await?.default_branch != base
+                {
+                    return Ok(false);
+                }
+                // Reconfirmar a configuração e os SHAs imediatamente antes de um ato mutável.
+                if a.hold("watcher") || !merge_policy_enabled(&a.db, repo, mode)? {
+                    return Ok(false);
+                }
+                // Reject changed or incomplete file evidence before the final remote gates.
+                let current_files = ghj(
+                    &[
+                        "api",
+                        &format!("repos/{repo}/pulls/{number}/files?per_page=100"),
+                    ],
+                    45,
+                )
+                .await?;
+                if !safe_file_inventory(&current_files, changed) || current_files != files {
+                    return Ok(false);
+                }
+                // Ler novamente revisões, threads, checks, base e PR antes do PUT.
+                // Uma resposta incompleta ou erro da API aborta o merge.
+                let read: Result<FinalReads, String> = async {
+                    let reviews = json!(
+                        apip_unique(&format!("repos/{repo}/pulls/{number}/reviews?per_page=100"))
+                            .await?
+                    );
+                    let threads_resolved = review_threads_resolved(repo, number).await?;
+                    let (checks, statuses) = all_checks(repo, &head).await?;
+                    let branch =
+                        ghj(&["api", &format!("repos/{repo}/branches/{base}")], 40).await?;
+                    let (mode, protection) = merge_mode(repo, base, &branch, local_enabled).await?;
+                    let current_commit =
+                        ghj(&["api", &format!("repos/{repo}/git/commits/{head}")], 45).await?;
+                    if commit_tree_for_head(&current_commit, &head) != Some(tree) {
+                        return Err(
+                            "PR commit tree unavailable or inconsistent before merge".into()
+                        );
+                    }
+                    let pr = ghj(&["api", &format!("repos/{repo}/pulls/{number}")], 40).await?;
+                    if !grant.pull_request(&pr, number) {
+                        return Err("PR actor or repository changed before merge".into());
+                    }
+                    if !grant.current(&a.db, None) {
+                        return Err("Repository approval changed before merge".into());
+                    }
+                    if pr["changed_files"].as_u64() != Some(changed) {
+                        return Err("PR file count changed before merge".into());
+                    }
+                    Ok(FinalReads {
+                        pr,
+                        branch,
+                        mode,
+                        protection,
+                        reviews,
+                        threads_resolved,
+                        checks,
+                        statuses,
+                    })
+                }
+                .await;
+                final_gate(read, &expected)
+            },
+            |dispatch| {
+                // O modo local NÃO garante atomicidade face a outros processos:
+                // a API de merge só tem compare-and-swap para o HEAD da PR.
+                // A base é reconfirmada imediatamente antes da escrita.
+                if a.hold("watcher") || !merge_policy_enabled(&a.db, repo, mode)? {
+                    return Ok(None);
+                }
+                if mode == MergeMode::Local
+                    && !current_local_proof(&a.db, repo, number, activation, &head, base_sha, tree)
+                        .map_err(|error| format!("final local merge proof unavailable: {error}"))?
+                {
+                    return Ok(None);
+                }
+                if !update_policy_allows(a, repo, number, mode == MergeMode::Local, activation)? {
+                    return Ok(None);
+                }
+                let Some(reservation) = reserve_merge_attempt(dispatch, &expected, activation)
+                    .map_err(|error| format!("Merge attempt reservation failed: {error}"))?
+                else {
+                    return Ok(None);
+                };
+                let authorization = reserved_operation_allows(
+                    a,
+                    repo,
+                    number,
+                    mode == MergeMode::Local,
+                    activation,
+                    RemoteReservation::Merge(&reservation),
                 );
-                let threads_resolved = review_threads_resolved(repo, number).await?;
-                let (checks, statuses) = all_checks(repo, &head).await?;
-                let branch = ghj(&["api", &format!("repos/{repo}/branches/{base}")], 40).await?;
-                let (mode, protection) = merge_mode(repo, base, &branch, local_enabled).await?;
-                let current_commit =
-                    ghj(&["api", &format!("repos/{repo}/git/commits/{head}")], 45).await?;
-                if commit_tree_for_head(&current_commit, &head) != Some(tree) {
-                    return Err("PR commit tree unavailable or inconsistent before merge".into());
+                if !grant.current(&a.db, None) || !matches!(&authorization, Ok(true)) {
+                    release_unsent_merge_attempt(&a.db, &expected, &reservation).map_err(
+                        |error| format!("Unsent merge reservation release failed: {error}"),
+                    )?;
+                    return authorization.map(|_| None);
                 }
-                let pr = ghj(&["api", &format!("repos/{repo}/pulls/{number}")], 40).await?;
-                if !grant.pull_request(&pr, number) {
-                    return Err("PR actor or repository changed before merge".into());
-                }
-                if !grant.current(&a.db, None) {
-                    return Err("Repository approval changed before merge".into());
-                }
-                if pr["changed_files"].as_u64() != Some(changed) {
-                    return Err("PR file count changed before merge".into());
-                }
-                Ok(FinalReads {
-                    pr,
-                    branch,
-                    mode,
-                    protection,
-                    reviews,
-                    threads_resolved,
-                    checks,
-                    statuses,
-                })
-            }
-            .await;
-            if !final_gate(read, &expected)? {
-                return Ok(None);
-            }
-            // O modo local NÃO garante atomicidade face a outros processos:
-            // a API de merge só tem compare-and-swap para o HEAD da PR.
-            // A base é reconfirmada imediatamente antes da escrita.
-            if a.hold("watcher") || !merge_policy_enabled(&a.db, repo, mode)? {
-                return Ok(None);
-            }
-            if mode == MergeMode::Local
-                && !current_local_proof(&a.db, repo, number, activation, &head, base_sha, tree)
-                    .map_err(|error| format!("final local merge proof unavailable: {error}"))?
-            {
-                return Ok(None);
-            }
-            if !update_policy_allows(a, repo, number, mode == MergeMode::Local, activation)? {
-                return Ok(None);
-            }
-            let Some(reservation) = reserve_merge_attempt(&a.db, &expected, activation)
-                .map_err(|error| format!("Merge attempt reservation failed: {error}"))?
-            else {
-                return Ok(None);
-            };
-            let authorization = reserved_operation_allows(
-                a,
-                repo,
-                number,
-                mode == MergeMode::Local,
-                activation,
-                RemoteReservation::Merge(&reservation),
-            );
-            if !grant.current(&a.db, None) || !matches!(&authorization, Ok(true)) {
-                release_unsent_merge_attempt(&a.db, &expected, &reservation)
-                    .map_err(|error| format!("Unsent merge reservation release failed: {error}"))?;
-                return authorization.map(|_| None);
-            }
-            Ok(Some(()))
-        })
+                Ok(Some(()))
+            },
+        )
         .await?;
     if admitted.is_none() {
         return Ok(false);
@@ -2445,6 +2478,78 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn dispatch_guard_rolls_back_steward_tickets_on_intent_loss() {
+        for update in [false, true] {
+            let ((a, g), _) = crate::coordination::tests::two_installations();
+            a.db.run("update rp set auto_merge=1,local_merge=1", pa![]);
+            let g = crate::repository::Grant::read(&a.db, &g.full, None).unwrap();
+            let mut e = sample_expected();
+            e.repo = &g.full;
+            let activation = g.generation();
+            let operation = if update {
+                crate::coordination::Operation::pull(
+                    &g,
+                    e.number,
+                    &["update-branch", e.head, e.base_sha],
+                )
+            } else {
+                crate::coordination::Operation::merge(&g, e.number, e.base, e.base_sha, e.head)
+            }
+            .unwrap();
+            let reserve = |dispatch: Dispatch<'_>| {
+                let accepted = if update {
+                    reserve_branch_update(
+                        dispatch,
+                        e.repo,
+                        e.number,
+                        activation,
+                        true,
+                        (e.head, e.base_sha),
+                        100,
+                    )
+                } else {
+                    reserve_merge_attempt(dispatch, &e, activation).map(|ticket| ticket.is_some())
+                }
+                .map_err(|error| error.to_string())?;
+                Ok(accepted.then_some(()))
+            };
+            let pending = || {
+                a.db.try_n("select count(*) from kv where k glob 'steward:*'", pa![])
+                    .unwrap()
+            };
+            let other = if update {
+                Operation::pull(&g, e.number, &["update-branch", e.base_sha, e.head])
+            } else {
+                Operation::merge(&g, e.number + 1, e.base, e.base_sha, e.head)
+            }
+            .unwrap();
+            assert_eq!(other.admit(&a, async { Ok(true) }, reserve).await, Ok(None));
+            assert_eq!(pending(), 0);
+            a.db.0
+                .lock()
+                .unwrap()
+                .execute_batch(
+                    "create trigger lose_intent after insert on kv when new.k glob 'steward:*'
+                 begin delete from coordination_state; end;",
+                )
+                .unwrap();
+            let denied = operation.admit(&a, async { Ok(true) }, reserve).await;
+            assert!(denied.is_err(), "{denied:?}");
+            assert_eq!(pending(), 0, "branch update {update}");
+            a.db.0
+                .lock()
+                .unwrap()
+                .execute_batch("drop trigger lose_intent")
+                .unwrap();
+            assert_eq!(
+                operation.admit(&a, async { Ok(true) }, reserve).await,
+                Ok(Some(()))
+            );
+            assert_eq!(pending(), 1);
+        }
+    }
+
     fn sample_final_reads() -> FinalReads {
         let e = sample_expected();
         FinalReads {
@@ -2625,21 +2730,23 @@ mod tests {
         );
         let row = db.one("select merge_activation from rp", pa![]).unwrap();
         let activation = row["merge_activation"].as_str().unwrap();
-        assert!(reserve_merge_attempt(&db, &e, &"f".repeat(32))
-            .unwrap()
-            .is_none());
+        assert!(
+            reserve_merge_attempt(Dispatch::local(&db), &e, &"f".repeat(32))
+                .unwrap()
+                .is_none()
+        );
         db.run(
             "create trigger ignore_merge_attempt before insert on kv
              when new.k like 'steward:merge_attempt:%' begin select raise(ignore); end",
             pa![],
         );
-        assert!(reserve_merge_attempt(&db, &e, activation).is_err());
+        assert!(reserve_merge_attempt(Dispatch::local(&db), &e, activation).is_err());
         assert!(pending_merge_attempts(&db, e.repo).unwrap().is_empty());
         db.run("drop trigger ignore_merge_attempt", pa![]);
-        assert!(reserve_merge_attempt(&db, &e, activation)
+        assert!(reserve_merge_attempt(Dispatch::local(&db), &e, activation)
             .unwrap()
             .is_some());
-        assert!(reserve_merge_attempt(&db, &e, activation)
+        assert!(reserve_merge_attempt(Dispatch::local(&db), &e, activation)
             .unwrap()
             .is_none());
         let pending = pending_merge_attempts(&db, e.repo).unwrap();
@@ -2647,9 +2754,11 @@ mod tests {
         assert_eq!(pending[0]["head"], e.head);
         let mut other = sample_expected();
         other.number += 1;
-        assert!(reserve_merge_attempt(&db, &other, activation)
-            .unwrap()
-            .is_none());
+        assert!(
+            reserve_merge_attempt(Dispatch::local(&db), &other, activation)
+                .unwrap()
+                .is_none()
+        );
         let sha = "e".repeat(40);
         let mut pr = sample_final_reads().pr;
         pr["merged"] = json!(true);
@@ -2658,12 +2767,14 @@ mod tests {
         pr["merged_at"] = json!("2026-01-01T00:00:00Z");
         persist_merge_receipt(&db, &e, &sha, &pr).unwrap();
         assert!(pending_merge_attempts(&db, e.repo).unwrap().is_empty());
-        assert!(reserve_merge_attempt(&db, &e, activation)
+        assert!(reserve_merge_attempt(Dispatch::local(&db), &e, activation)
             .unwrap()
             .is_none());
-        assert!(reserve_merge_attempt(&db, &other, activation)
-            .unwrap()
-            .is_some());
+        assert!(
+            reserve_merge_attempt(Dispatch::local(&db), &other, activation)
+                .unwrap()
+                .is_some()
+        );
     }
 
     #[test]
@@ -2678,7 +2789,9 @@ mod tests {
         let activation = row["merge_activation"].as_str().unwrap();
         let mut other = sample_expected();
         other.number += 1;
-        let ticket = reserve_merge_attempt(&db, &e, activation).unwrap().unwrap();
+        let ticket = reserve_merge_attempt(Dispatch::local(&db), &e, activation)
+            .unwrap()
+            .unwrap();
         let receipt_key = format!("steward:merged:{}#{}", e.repo, e.number);
         let attempt_key = format!("steward:merge_attempt:{}#{}", e.repo, e.number);
         for invalid in [
@@ -2687,7 +2800,7 @@ mod tests {
         ] {
             db.ks(&receipt_key, &invalid);
             assert!(pending_merge_attempts(&db, e.repo).is_err());
-            assert!(reserve_merge_attempt(&db, &other, activation).is_err());
+            assert!(reserve_merge_attempt(Dispatch::local(&db), &other, activation).is_err());
             assert_eq!(db.kg(&receipt_key), invalid);
             db.kd(&receipt_key);
         }
@@ -2723,9 +2836,11 @@ mod tests {
         pr["merged_at"] = json!("2026-01-01T00:00:00Z");
         persist_merge_receipt(&db, &e, &sha, &pr).unwrap();
         assert!(pending_merge_attempts(&db, e.repo).unwrap().is_empty());
-        assert!(reserve_merge_attempt(&db, &other, activation)
-            .unwrap()
-            .is_some());
+        assert!(
+            reserve_merge_attempt(Dispatch::local(&db), &other, activation)
+                .unwrap()
+                .is_some()
+        );
         assert_eq!(
             db.kg(&attempt_key),
             serde_json::from_str::<Value>(&ticket).unwrap()
@@ -2745,8 +2860,18 @@ mod tests {
         let target = (e.head, e.base_sha);
         let repo = e.repo;
         let number = e.number;
-        let reserve = |at| reserve_branch_update(&db, repo, number, activation, true, target, at);
-        let merge = || reserve_merge_attempt(&db, &e, activation);
+        let reserve = |at| {
+            reserve_branch_update(
+                Dispatch::local(&db),
+                repo,
+                number,
+                activation,
+                true,
+                target,
+                at,
+            )
+        };
+        let merge = || reserve_merge_attempt(Dispatch::local(&db), &e, activation);
         let key = format!("steward:update:{}#{}", e.repo, e.number);
         assert!(reserve(100).unwrap());
         let previous = db.kg(&key);
@@ -2786,7 +2911,16 @@ mod tests {
         let branch_key = format!("steward:update:{repo}#{number}");
         let receipt_key = format!("steward:merged:{repo}#{number}");
         let branch = branch_update_reservation(activation, target, 100);
-        assert!(reserve_branch_update(&db, repo, number, activation, true, target, 100).unwrap());
+        assert!(reserve_branch_update(
+            Dispatch::local(&db),
+            repo,
+            number,
+            activation,
+            true,
+            target,
+            100
+        )
+        .unwrap());
         let branch_current = || {
             reservation_current(
                 &db,
@@ -2812,7 +2946,9 @@ mod tests {
         assert!(branch_current().unwrap());
         db.kd(&branch_key);
 
-        let ticket = reserve_merge_attempt(&db, &e, activation).unwrap().unwrap();
+        let ticket = reserve_merge_attempt(Dispatch::local(&db), &e, activation)
+            .unwrap()
+            .unwrap();
         let merge_current = || {
             reservation_current(
                 &db,
@@ -2869,8 +3005,18 @@ mod tests {
         let activation = row["merge_activation"].as_str().unwrap();
         let target = (e.head, e.base_sha);
         let claim = |at| db.claim_review_attempt_for_base(repo, number, "t", target, at);
-        let reserve = |at| reserve_branch_update(&db, repo, number, activation, true, target, at);
-        let merge = || reserve_merge_attempt(&db, &e, activation);
+        let reserve = |at| {
+            reserve_branch_update(
+                Dispatch::local(&db),
+                repo,
+                number,
+                activation,
+                true,
+                target,
+                at,
+            )
+        };
+        let merge = || reserve_merge_attempt(Dispatch::local(&db), &e, activation);
         let ticket = claim(100).unwrap().unwrap();
         assert!(!reserve(100).unwrap());
         assert!(merge().unwrap().is_none());
@@ -2894,7 +3040,9 @@ mod tests {
         );
         let row = db.one("select merge_activation from rp", pa![]).unwrap();
         let activation = row["merge_activation"].as_str().unwrap();
-        let first = reserve_merge_attempt(&db, &e, activation).unwrap().unwrap();
+        let first = reserve_merge_attempt(Dispatch::local(&db), &e, activation)
+            .unwrap()
+            .unwrap();
         db.run(
             "create trigger ignore_release before delete on kv
              when old.k like 'steward:merge_attempt:%' begin select raise(ignore); end",
@@ -2909,7 +3057,9 @@ mod tests {
         db.run("update rp set auto_merge=1", pa![]);
         let row = db.one("select merge_activation from rp", pa![]).unwrap();
         let activation = row["merge_activation"].as_str().unwrap();
-        let second = reserve_merge_attempt(&db, &e, activation).unwrap().unwrap();
+        let second = reserve_merge_attempt(Dispatch::local(&db), &e, activation)
+            .unwrap()
+            .unwrap();
         assert_ne!(first, second);
         assert!(release_unsent_merge_attempt(&db, &e, &first).is_err());
         assert_eq!(pending_merge_attempts(&db, e.repo).unwrap().len(), 1);
@@ -3280,8 +3430,17 @@ mod tests {
         let activation = policy["merge_activation"].as_str().unwrap();
         let head = "a".repeat(40);
         let base = "b".repeat(40);
-        let reserve =
-            |at| reserve_branch_update(&db, "o/r", 1, activation, true, (&head, &base), at);
+        let reserve = |at| {
+            reserve_branch_update(
+                Dispatch::local(&db),
+                "o/r",
+                1,
+                activation,
+                true,
+                (&head, &base),
+                at,
+            )
+        };
         for fault in [
             "create trigger fail_reserve before insert on kv when new.k glob 'steward:update:*' begin select raise(ignore); end;",
             "create trigger fail_reserve after insert on kv when new.k glob 'steward:update:*' begin update kv set v='{}' where k=new.k; end;",
@@ -3314,7 +3473,16 @@ mod tests {
         let base = "b".repeat(40);
         let target = (head.as_str(), base.as_str());
         let key = "steward:update:o/r#1";
-        assert!(reserve_branch_update(&db, "o/r", 1, activation, true, target, 100).unwrap());
+        assert!(reserve_branch_update(
+            Dispatch::local(&db),
+            "o/r",
+            1,
+            activation,
+            true,
+            target,
+            100
+        )
+        .unwrap());
         let first = branch_update_reservation(activation, target, 100);
         db.run("create trigger ignore_outcome before update on kv when new.k glob 'steward:update:*' begin select raise(ignore); end;", pa![]);
         assert!(record_branch_update_outcome(&db, "o/r", 1, &first, None).is_err());
@@ -3324,20 +3492,56 @@ mod tests {
         let uncertain = db.kg(key);
         assert_eq!(uncertain["status"], "uncertain");
         assert_eq!(uncertain["at"], 100);
-        assert!(!reserve_branch_update(&db, "o/r", 1, activation, true, target, 101).unwrap());
-        assert!(!reserve_branch_update(&db, "o/r", 1, activation, true, target, 300_100).unwrap());
+        assert!(!reserve_branch_update(
+            Dispatch::local(&db),
+            "o/r",
+            1,
+            activation,
+            true,
+            target,
+            101
+        )
+        .unwrap());
+        assert!(!reserve_branch_update(
+            Dispatch::local(&db),
+            "o/r",
+            1,
+            activation,
+            true,
+            target,
+            300_100
+        )
+        .unwrap());
         assert_eq!(db.kg(key), uncertain);
         let next_head = "c".repeat(40);
         let next_base = "d".repeat(40);
         let next = (next_head.as_str(), next_base.as_str());
-        assert!(!reserve_branch_update(&db, "o/r", 1, activation, true, next, 300_100).unwrap());
+        assert!(!reserve_branch_update(
+            Dispatch::local(&db),
+            "o/r",
+            1,
+            activation,
+            true,
+            next,
+            300_100
+        )
+        .unwrap());
         assert_eq!(db.kg(key), uncertain);
         let mut observed = uncertain.clone();
         observed["status"] = json!("observed");
         observed["observed_head"] = json!(next_head);
         observed["observed_at"] = json!(300_100);
         assert!(replace_branch_update_record(&db, "o/r", 1, &uncertain, &observed).unwrap());
-        assert!(reserve_branch_update(&db, "o/r", 1, activation, true, next, 300_100).unwrap());
+        assert!(reserve_branch_update(
+            Dispatch::local(&db),
+            "o/r",
+            1,
+            activation,
+            true,
+            next,
+            300_100
+        )
+        .unwrap());
         let second = branch_update_reservation(activation, next, 300_100);
         assert!(!record_branch_update_outcome(&db, "o/r", 1, &first, None).unwrap());
         assert_eq!(db.kg(key), second);
@@ -3598,7 +3802,16 @@ mod tests {
         let head = "a".repeat(40);
         let base = "b".repeat(40);
         let target = (head.as_str(), base.as_str());
-        assert!(reserve_branch_update(&db, "o/r", 1, activation, true, target, 100).unwrap());
+        assert!(reserve_branch_update(
+            Dispatch::local(&db),
+            "o/r",
+            1,
+            activation,
+            true,
+            target,
+            100
+        )
+        .unwrap());
         let reservation = branch_update_reservation(activation, target, 100);
         match phase.as_str() {
             "attempted" => {}
@@ -3660,7 +3873,16 @@ mod tests {
             assert_eq!(previous["status"], phase);
             assert_eq!(previous["at"], 100);
             let activation = previous["merge_activation"].as_str().unwrap();
-            assert!(!reserve_branch_update(&db, "o/r", 1, activation, true, target, 101).unwrap());
+            assert!(!reserve_branch_update(
+                Dispatch::local(&db),
+                "o/r",
+                1,
+                activation,
+                true,
+                target,
+                101
+            )
+            .unwrap());
             // A failed read after restart must not consume the durable attempt.
             let mut failed = std::collections::VecDeque::from([
                 Ok(pr.clone()),
@@ -3756,9 +3978,16 @@ mod tests {
         ] {
             db.ks(key, &invalid);
             assert!(load_branch_update(&db, "o/r", 1).is_err());
-            assert!(
-                reserve_branch_update(&db, "o/r", 1, activation, true, target, 400_000).is_err()
-            );
+            assert!(reserve_branch_update(
+                Dispatch::local(&db),
+                "o/r",
+                1,
+                activation,
+                true,
+                target,
+                400_000
+            )
+            .is_err());
             let raw =
                 db.0.lock()
                     .unwrap()
@@ -3772,9 +4001,27 @@ mod tests {
             let legacy = json!({"head":head,"base":base,"at":100,"status":status});
             db.ks(key, &legacy);
             assert_eq!(load_branch_update(&db, "o/r", 1).unwrap(), Some(legacy));
-            assert!(!reserve_branch_update(&db, "o/r", 1, activation, true, target, 101).unwrap());
+            assert!(!reserve_branch_update(
+                Dispatch::local(&db),
+                "o/r",
+                1,
+                activation,
+                true,
+                target,
+                101
+            )
+            .unwrap());
             assert_eq!(
-                reserve_branch_update(&db, "o/r", 1, activation, true, target, 400_000).unwrap(),
+                reserve_branch_update(
+                    Dispatch::local(&db),
+                    "o/r",
+                    1,
+                    activation,
+                    true,
+                    target,
+                    400_000
+                )
+                .unwrap(),
                 status != "attempted"
             );
         }

@@ -5,7 +5,12 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use tokio::sync::Barrier;
 
+mod dispatch;
 mod pair;
+
+pub(crate) use dispatch::{
+    assert_moved_without_writes, assert_not_sent, conflict_after_intent, move_after_intent,
+};
 
 const A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
@@ -24,6 +29,7 @@ struct Git {
     fail_lookup: bool,
     corrupt_parent: bool,
     fail_read_after_write: bool,
+    interruption: dispatch::Interruption,
     quota: Option<i64>,
     requests: usize,
 }
@@ -58,11 +64,11 @@ impl Api for Fixture {
                 return Ok(reference("main", ROOT));
             }
             let current = {
-                let state = self.state.lock().unwrap();
+                let mut state = self.state.lock().unwrap();
                 if state.fail_lookup {
                     return Err(Error::Unavailable);
                 }
-                state.branches.get(name).cloned()
+                state.read_tip(name)
             };
             if let Some(barrier) = self.barrier.take() {
                 barrier.wait().await;
@@ -396,11 +402,15 @@ pub(crate) fn file_endpoint(path: &std::path::Path, reopen: bool) -> crate::app:
     application(db, &Fixture::default(), A)
 }
 
-pub(crate) fn assert_offline(a: &crate::app::Ax) {
+fn fixture(a: &crate::app::Ax) -> &Fixture {
     let Backend::Fixture(api) = &a.coordinator.as_ref().unwrap().api else {
         panic!("expected a local coordination fixture")
     };
-    assert_eq!(api.state.lock().unwrap().requests, 0);
+    api
+}
+
+pub(crate) fn assert_offline(a: &crate::app::Ax) {
+    assert_eq!(fixture(a).state.lock().unwrap().requests, 0);
 }
 
 fn application(db: Db, api: &Fixture, id: &str) -> crate::app::Ax {
@@ -521,25 +531,41 @@ async fn shared_dispatch_gate_checks_owner_before_work_and_fences_one_base_revis
     let one = Operation::merge(&g, 7, "main", &base, &head).unwrap();
     let two = Operation::merge(&h, 8, "main", &base, &other).unwrap();
     let mut dispatched = 0;
-    assert_eq!(one.admit(&left, async { Ok(None::<u32>) }).await, Ok(None));
-    let accepted = one.admit(&left, async { Ok(Some(7)) }).await.unwrap();
+    assert_eq!(
+        one.admit(&left, async { Ok(true) }, |_| Ok(None::<u32>))
+            .await,
+        Ok(None)
+    );
+    let accepted = one
+        .admit(&left, async { Ok(true) }, |_| Ok(Some(7)))
+        .await
+        .unwrap();
     if accepted == Some(7) {
         dispatched += 1;
     }
     let mut checks = 0;
     let denied = two
-        .admit(&right, async {
-            checks += 1;
-            Ok(Some(8))
-        })
+        .admit(
+            &right,
+            async {
+                checks += 1;
+                Ok(true)
+            },
+            |_| Ok(Some(8)),
+        )
         .await;
     assert!(denied.is_err());
     assert_eq!((dispatched, checks), (1, 0));
     one.observed(&left).await.unwrap();
-    assert!(one.admit(&left, async { Ok(Some(7)) }).await.is_err());
+    assert!(one
+        .admit(&left, async { Ok(true) }, |_| Ok(Some(7)))
+        .await
+        .is_err());
     let after = Operation::merge(&h, 8, "main", &"e".repeat(40), &other).unwrap();
     assert_eq!(
-        after.admit(&right, async { Ok(Some(8)) }).await,
+        after
+            .admit(&right, async { Ok(true) }, |_| Ok(Some(8)))
+            .await,
         Ok(Some(8))
     );
     after.observed(&right).await.unwrap();
@@ -566,10 +592,14 @@ async fn release_unsent_work_and_stop_on_revocation_during_shared_preparation() 
     let (a, g) = endpoint(&api, A);
     let op = Operation::pull(&g, 4, &["watcher", "one"]).unwrap();
     let result = op
-        .admit(&a, async {
-            a.db.run("update rp set on_=0", vec![]);
-            Ok(Some(1))
-        })
+        .admit(
+            &a,
+            async {
+                a.db.run("update rp set on_=0", vec![]);
+                Ok(true)
+            },
+            |_| Ok(Some(1)),
+        )
         .await;
     assert!(result.is_err());
     let row = ledger::load(&a.db.0.lock().unwrap(), &Task::pull(&g, 4).unwrap().0)

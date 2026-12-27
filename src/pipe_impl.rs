@@ -6768,6 +6768,7 @@ async fn finish_fix_publication(a: &Ax, j: &mut Job, title: &str, body: &str, pu
             if effect.is_some() && stable_publication_number(&a.db,&j.repo,&creation).await?.is_some() {
                 return Err(X::Defer("PR already exists after coordination".into()));
             }
+            crate::coordination::recheck_dispatch(a,effect.as_ref()).await.map_err(X::Defer)?;
             // The tested base must still be current after all remote reservations.
             publication::verify_branches(a,j,&creation).await?;
             approval::dispatch(a,j,&creation,title,body)?;
@@ -7254,7 +7255,9 @@ async fn submit(a: &Ax, j: &mut Job) -> R<(String, i64)> {
             }
         }
         if lease.is_some() {
-            publication::current(a,effect.as_ref())?;
+            crate::coordination::recheck_dispatch(a,effect.as_ref()).await.map_err(X::Defer)?;
+            submission_intent_current(a,j)?;
+            approval::dispatch(a,j,&publication,&ti,&pb)?;
         }
         if update.is_some() {
             Ok(Some(begin_submit_publication(&a.db,j,&ti,&publication,j.pr)

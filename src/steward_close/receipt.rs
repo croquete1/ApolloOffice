@@ -1,5 +1,6 @@
 //! Write-ahead proof for a PR closure. Once an attempt exists neither a
 //! timeout nor a restart can authorize a second PATCH or comment.
+use crate::coordination::Dispatch;
 use crate::db::Db;
 use crate::repository::{recorded_pull, Grant};
 use rusqlite::{params, Connection, Error, OptionalExtension, Result, TransactionBehavior};
@@ -104,10 +105,12 @@ impl Closure {
         )
     }
 
-    pub(super) fn reserve(&self, db: &Db, grant: &Grant) -> Result<bool> {
-        let mut c = db.0.lock().unwrap();
+    pub(super) fn reserve(&self, dispatch: Dispatch<'_>, grant: &Grant) -> Result<bool> {
+        let mut c = dispatch.db.0.lock().unwrap();
         let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        if !self.allowed(&tx, grant)?
+        let current = || dispatch.current_in(&tx, &self.repo, |g| self.operation(g, false));
+        if !current()
+            || !self.allowed(&tx, grant)?
             || !self.tracked(&tx, "open", &self.updated)?
             || Db::pr_operation_blocks_job(&tx, &self.repo, self.number)?
             || tx.query_row(
@@ -123,6 +126,7 @@ impl Closure {
            values(?,?,?,'uncertain','')",
             params![self.repo, self.number, self.payload()?],
         )? != 1
+            || !current()
             || !self.exact(&tx, "uncertain", "")?
             || !self.allowed(&tx, grant)?
             || !self.tracked(&tx, "open", &self.updated)?
@@ -194,10 +198,31 @@ impl Closure {
         Ok(send)
     }
 
-    pub(super) fn comment_authorized(&self, db: &Db, grant: &Grant, at: &str) -> Result<bool> {
+    pub(super) fn comment_pending(&self, db: &Db, grant: &Grant, at: &str) -> Result<bool> {
+        self.check_comment(db, grant, at, None)
+    }
+
+    pub(super) fn comment_authorized(
+        &self,
+        dispatch: Dispatch<'_>,
+        grant: &Grant,
+        at: &str,
+    ) -> Result<bool> {
+        self.check_comment(dispatch.db, grant, at, Some(&dispatch))
+    }
+
+    fn check_comment(
+        &self,
+        db: &Db,
+        grant: &Grant,
+        at: &str,
+        dispatch: Option<&Dispatch<'_>>,
+    ) -> Result<bool> {
         let mut c = db.0.lock().unwrap();
         let tx = c.transaction()?;
-        let authorized = self.exact(&tx, "comment_uncertain", at)?
+        let authorized = dispatch
+            .is_none_or(|d| d.current_in(&tx, &self.repo, |g| self.operation(g, true)))
+            && self.exact(&tx, "comment_uncertain", at)?
             && self.tracked(&tx, "closed", at)?
             && self.allowed(&tx, grant)?
             && !Db::merge_or_update_pending(&tx, &self.repo, self.number)?;
@@ -336,11 +361,70 @@ mod tests {
         (db, grant, intent, closed)
     }
 
+    #[tokio::test]
+    async fn dispatch_guard_rolls_back_closure_on_intent_loss() {
+        let ((a, g), _) = crate::coordination::tests::two_installations();
+        a.db.run("update rp set steward_close=1", vec![]);
+        let g = Grant::read(&a.db, &g.full, None).unwrap();
+        let intent = Closure {
+            repo: g.full.clone(),
+            number: 8,
+            issue: 1,
+            replacement: 9,
+            owner_id: g.owner_id,
+            repository_id: g.repository_id,
+            head: "a".repeat(40),
+            base: "main".into(),
+            epoch: epoch(&a.db, &g.full).unwrap(),
+            comment: "verified".into(),
+            updated: "2026-02-01T00:00:00Z".into(),
+        };
+        a.db.run(
+            "insert into prs(repo,num,st,upd,d) values(?,8,'open',?,?)",
+            crate::pa![
+                g.full.clone(),
+                intent.updated.clone(),
+                json!({"watcher_head":intent.head}).to_string()
+            ],
+        );
+        let operation = intent.operation(&g, false).unwrap();
+        let reserve = |dispatch: Dispatch<'_>| {
+            intent
+                .reserve(dispatch, &g)
+                .map(|ok| ok.then_some(()))
+                .map_err(|e| e.to_string())
+        };
+        let other = intent.operation(&g, true).unwrap();
+        assert_eq!(other.admit(&a, async { Ok(true) }, reserve).await, Ok(None));
+        assert!(pending(&a.db, &g.full).unwrap().is_none());
+        a.db.0
+            .lock()
+            .unwrap()
+            .execute_batch(
+                "create trigger lose_intent after insert on steward_closures
+             begin delete from coordination_state; end;",
+            )
+            .unwrap();
+        let denied = operation.admit(&a, async { Ok(true) }, reserve).await;
+        assert!(denied.is_err(), "{denied:?}");
+        assert!(pending(&a.db, &g.full).unwrap().is_none());
+        a.db.0
+            .lock()
+            .unwrap()
+            .execute_batch("drop trigger lose_intent")
+            .unwrap();
+        assert_eq!(
+            operation.admit(&a, async { Ok(true) }, reserve).await,
+            Ok(Some(()))
+        );
+        assert_eq!(pending(&a.db, &g.full).unwrap().unwrap().0, intent);
+    }
+
     #[test]
     fn no_replay_after_lost_response_or_revocation() {
         let (db, grant, intent, closed) = setup();
-        assert!(intent.reserve(&db, &grant).unwrap());
-        assert!(!intent.reserve(&db, &grant).unwrap());
+        assert!(intent.reserve(Dispatch::local(&db), &grant).unwrap());
+        assert!(!intent.reserve(Dispatch::local(&db), &grant).unwrap());
         let (saved, state, _) = pending(&db, "o/r").unwrap().unwrap();
         assert_eq!(saved, intent);
         assert_eq!(state, "uncertain");
@@ -382,11 +466,11 @@ mod tests {
             "create trigger corrupt after insert on steward_closures begin update prs set upd='changed'; end"
         ] {
             db.0.lock().unwrap().execute_batch(fault).unwrap();
-            assert!(intent.reserve(&db,&grant).is_err());
+            assert!(intent.reserve(Dispatch::local(&db),&grant).is_err());
             assert!(pending(&db,"o/r").unwrap().is_none());
             db.run("drop trigger corrupt",vec![]);
         }
-        assert!(intent.reserve(&db, &grant).unwrap());
+        assert!(intent.reserve(Dispatch::local(&db), &grant).unwrap());
         for fault in [
             "create trigger corrupt before update on prs begin select raise(ignore); end",
             "create trigger corrupt after update on prs begin update prs set st='open'; end",
@@ -400,13 +484,17 @@ mod tests {
             db.run("drop trigger corrupt",vec![]);
         }
         assert!(intent.finish(&db, &closed, Some(&grant)).unwrap());
-        assert!(intent.comment_authorized(&db, &grant, CLOSED).unwrap());
+        assert!(intent
+            .comment_authorized(Dispatch::local(&db), &grant, CLOSED)
+            .unwrap());
         assert!(!intent
-            .comment_authorized(&db, &grant, &intent.updated)
+            .comment_authorized(Dispatch::local(&db), &grant, &intent.updated)
             .unwrap());
         db.run("update rp set steward_close=0", vec![]);
         db.run("update rp set steward_close=1", vec![]);
-        assert!(!intent.comment_authorized(&db, &grant, CLOSED).unwrap());
+        assert!(!intent
+            .comment_authorized(Dispatch::local(&db), &grant, CLOSED)
+            .unwrap());
         assert!(!intent.finish(&db, &closed, Some(&grant)).unwrap());
         db.run("create trigger corrupt before update on steward_closures begin select raise(ignore); end",vec![]);
         assert!(intent.comment_recorded(&db, CLOSED).is_err());
@@ -425,18 +513,18 @@ mod tests {
         let (db, grant, mut intent, _) = setup();
         db.run("update rp set steward_close=0", vec![]);
         db.run("update rp set steward_close=1", vec![]);
-        assert!(!intent.reserve(&db, &grant).unwrap());
+        assert!(!intent.reserve(Dispatch::local(&db), &grant).unwrap());
         intent.epoch = epoch(&db, "o/r").unwrap();
         db.run(
             "insert into kv(k,v) values('steward:merge_attempt:o/r#8','{}')",
             vec![],
         );
-        assert!(!intent.reserve(&db, &grant).unwrap());
+        assert!(!intent.reserve(Dispatch::local(&db), &grant).unwrap());
         db.run(
             "delete from kv where k='steward:merge_attempt:o/r#8'",
             vec![],
         );
-        assert!(intent.reserve(&db, &grant).unwrap());
+        assert!(intent.reserve(Dispatch::local(&db), &grant).unwrap());
         let mut c = db.0.lock().unwrap();
         let tx = c.transaction().unwrap();
         assert!(Db::remote_pr_operation_pending(&tx, "o/r", 8).unwrap());

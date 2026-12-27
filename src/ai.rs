@@ -408,14 +408,17 @@ fn observed_usage(tokens: Option<[i64; 4]>) -> UsageSnapshot {
     }
 }
 
+#[cfg(test)]
 fn reserve_cost(a: &Ax, request: &Ask) -> R<crate::db::ProviderUsageReceipt> {
-    reserve_cost_with_class(a, request, None)
+    let authorization = dispatch::Authorization::observe(a, request)?;
+    reserve_cost_with_class(a, request, None, |c| authorization.check_in(c, None))
 }
 
 fn reserve_cost_with_class(
     a: &Ax,
     request: &Ask,
     codex_class: Option<bool>,
+    check: impl Fn(&rusqlite::Connection) -> rusqlite::Result<()>,
 ) -> R<crate::db::ProviderUsageReceipt> {
     let repo = match (&request.repo, request.job) {
         (Some(repo), Some(job)) => {
@@ -427,24 +430,17 @@ fn reserve_cost_with_class(
         (None, None) => String::new(),
     };
     let subscription = matches!(crate::prov::parse(&request.md).0, "cc" | "codex");
-    let result = if let Some(class) = codex_class {
-        a.db.reserve_provider_usage_checked(
-            request.job,
+    let result = a.db.reserve_provider_usage_guarded(
+        crate::db::ProviderUsageRequest {
+            job: request.job,
             repo,
-            request.w.to_string(),
-            request.md.clone(),
+            worker: request.w.to_string(),
+            model: request.md.clone(),
             subscription,
-            Some(class),
-        )
-    } else {
-        a.db.reserve_provider_usage(
-            request.job,
-            repo,
-            request.w.to_string(),
-            request.md.clone(),
-            subscription,
-        )
-    };
+            codex_class,
+        },
+        check,
+    );
     result.map_err(|error| {
         eprintln!("provider usage reservation failed: {error}");
         X::Defer("provider usage ledger unavailable; waiting for database recovery".into())
@@ -631,22 +627,7 @@ pub(crate) async fn probe_model(a: &Ax, md: &str) -> R<String> {
     Ok(ask1(a, probe).await?.0)
 }
 
-async fn verify_dispatch(a: &Ax, request: &Ask) -> R<()> {
-    if let Some(grant) = &request.grant {
-        if let Some(id) = request.job {
-            let job =
-                a.db.observe_retry(id)
-                    .map_err(|_| X::Defer("Provider job unavailable".into()))?
-                    .job;
-            crate::sh::private::verify_job(a, &job).map_err(X::Defer)?;
-            grant.verify_job(&a.db, &job).await.map_err(X::Defer)?;
-        } else {
-            grant.verify(&a.db, None).await.map_err(X::Defer)?;
-        }
-        owner_admission(a, request.job, request.repo.as_deref())?;
-    }
-    Ok(())
-}
+mod dispatch;
 
 async fn start_dispatch(
     a: &Ax,
@@ -662,43 +643,38 @@ async fn start_dispatch(
         fresh()
     };
     authorize()?;
-    verify_dispatch(a, request).await?;
-    let reserve = || {
+    let authorization = dispatch::Authorization::observe(a, request)?;
+    authorization.verify().await?;
+    let reserve = |effect: Option<&crate::coordination::Effect>| {
         // Coordination and GitHub authorization can perform network I/O.
         // Do not admit a stale endpoint, account or local policy afterwards.
         authorize()?;
-        match class {
-            Some(_) => reserve_cost_with_class(a, request, class),
-            None => reserve_cost(a, request),
-        }
+        reserve_cost_with_class(a, request, class, |c| authorization.check_in(c, effect))
     };
     if a.coordinator.is_none() {
-        return Ok((reserve()?, None));
+        return Ok((reserve(None)?, None));
     }
     let grant = request
         .grant
         .as_ref()
         .ok_or_else(|| X::Defer("Private provider calls need a repository".into()))?;
-    let task = if let Some(id) = request.job {
-        let job =
-            a.db.observe_retry(id)
-                .map_err(|_| X::Defer("Provider job unavailable".into()))?
-                .job;
-        crate::coordination::Task::job(grant, &job)
-            .map_err(|_| X::Defer("Unknown provider job origin".into()))?
-    } else {
-        crate::coordination::Task::new(grant, request.w, &request.p)
-    };
+    let task = authorization.task(grant)?;
     let nonce = format!("{:032x}", rand::random::<u128>());
     let effect = crate::coordination::begin(a, grant, &task, &["provider", request.w, &nonce])
         .await
         .map_err(X::Defer)?;
-    let admitted = verify_dispatch(a, request).await.and_then(|_| {
+    let admitted = async {
+        authorization.verify().await?;
+        crate::coordination::recheck_dispatch(a, effect.as_ref())
+            .await
+            .map_err(X::Defer)?;
+        owner_admission(a, request.job, request.repo.as_deref())?;
         if a.hold(request.w) || !crate::coordination::dispatch_current(a, effect.as_ref()) {
             return Err(X::Defer("Provider suspended while coordinating".into()));
         }
-        reserve()
-    });
+        reserve(effect.as_ref())
+    }
+    .await;
     match admitted {
         Ok(receipt) => Ok((receipt, effect)),
         Err(error) => {

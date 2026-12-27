@@ -16,7 +16,40 @@ pub(crate) struct Operation {
     fingerprint: String,
 }
 
+// The synchronous reservation receives exactly the intent verified by
+// admit. Rebuild the expected operation from the local transaction inputs.
+pub(crate) struct Dispatch<'a> {
+    pub(crate) db: &'a Db,
+    effect: Option<&'a Effect>,
+}
+
+impl<'a> Dispatch<'a> {
+    #[cfg(test)]
+    pub(crate) fn local(db: &'a Db) -> Self {
+        Self { db, effect: None }
+    }
+
+    pub(crate) fn current_in(
+        &self,
+        c: &rusqlite::Connection,
+        repo: &str,
+        expected: impl FnOnce(&Grant) -> Outcome<Operation>,
+    ) -> bool {
+        dispatch_current_in(c, self.effect)
+            && self.effect.is_none_or(|effect| {
+                effect.grant.full == repo
+                    && expected(&effect.grant).is_ok_and(|op| op.matches(effect))
+            })
+    }
+}
+
 impl Operation {
+    pub(crate) fn matches(&self, effect: &Effect) -> bool {
+        self.grant == effect.grant
+            && self.task.0 == effect.entry.record.task
+            && effect.entry.record.operation.as_ref() == Some(&self.fingerprint)
+    }
+
     pub(super) fn new(grant: &Grant, task: Task, parts: &[&str]) -> Result<Self> {
         if parts.is_empty() || parts.iter().any(|part| part.is_empty()) {
             return Err(Error::Invalid);
@@ -49,6 +82,25 @@ impl Operation {
             &["squash", &number.to_string(), base, sha, head],
         )
         .map_err(|_| "Invalid merge identity".into())
+    }
+
+    pub(crate) fn reply(grant: &Grant, row: &serde_json::Value) -> Outcome<Self> {
+        let number = row["num"].as_i64().ok_or("Missing reply target")?;
+        let part = |key: &str| row[key].as_str().ok_or("Incomplete reply identity");
+        if part("repo")? != grant.full {
+            return Err("Reply repository changed".into());
+        }
+        Self::pull(
+            grant,
+            number,
+            &[
+                "watcher-comment",
+                part("id")?,
+                part("author")?,
+                part("source_head")?,
+                part("body")?,
+            ],
+        )
     }
 
     pub(crate) fn pull(grant: &Grant, number: i64, parts: &[&str]) -> Outcome<Self> {
@@ -93,15 +145,26 @@ impl Operation {
             .map_err(|_| "Shared operation reservation unavailable".into())
     }
 
-    // The future must only validate and reserve locally. Run final reads
-    // after the shared intent and never retry a dispatched target command.
+    // A target read can outlive our observation of the shared ref. Validate
+    // the intent again before making any local reservation for the command.
     pub(crate) async fn admit<T>(
         &self,
         a: &Ax,
-        prepare: impl std::future::Future<Output = Outcome<Option<T>>>,
+        verify: impl std::future::Future<Output = Outcome<bool>>,
+        reserve: impl FnOnce(Dispatch<'_>) -> Outcome<Option<T>>,
     ) -> Outcome<Option<T>> {
         let effect = self.begin(a).await?;
-        let prepared = prepare.await;
+        let prepared = async {
+            if !verify.await? {
+                return Ok(None);
+            }
+            recheck_dispatch(a, effect.as_ref()).await?;
+            reserve(Dispatch {
+                db: &a.db,
+                effect: effect.as_ref(),
+            })
+        }
+        .await;
         if matches!(&prepared, Ok(Some(_))) && dispatch_current(a, effect.as_ref()) {
             return prepared;
         }
@@ -200,17 +263,36 @@ impl Operation {
 }
 
 pub(crate) fn dispatch_current(a: &Ax, effect: Option<&Effect>) -> bool {
-    match (a.coordinator.as_ref(), effect) {
+    let active = match (a.coordinator.as_ref(), effect) {
         (None, None) => true,
-        (Some(c), Some(effect)) => {
-            let Entry { record, stage, .. } = &effect.entry;
-            !a.drain.load(Ordering::SeqCst)
-                && *stage == Stage::Confirmed
-                && record.phase == Phase::Intent
-                && record.instance == c.instance
-                && ledger::check(&a.db.0.lock().unwrap(), &effect.grant, &effect.entry, true)
-                    .is_ok()
+        (Some(c), Some(e)) => {
+            !a.drain.load(Ordering::SeqCst) && e.entry.record.instance == c.instance
         }
         _ => false,
+    };
+    active && dispatch_current_in(&a.db.0.lock().unwrap(), effect)
+}
+
+pub(crate) fn dispatch_current_in(db: &rusqlite::Connection, effect: Option<&Effect>) -> bool {
+    let Some(effect) = effect else {
+        return matches!(ledger::observed_identity(db), Ok(None));
+    };
+    effect.entry.stage == Stage::Confirmed
+        && effect.entry.record.phase == Phase::Intent
+        && ledger::check(db, &effect.grant, &effect.entry, true).is_ok()
+}
+
+pub(crate) async fn recheck_dispatch(a: &Ax, effect: Option<&Effect>) -> Outcome<()> {
+    if !dispatch_current(a, effect) {
+        return Err("Shared operation authorization changed".into());
     }
+    if let (Some(c), Some(effect)) = (a.coordinator.as_ref(), effect) {
+        c.recheck_entry(&a.db, &effect.grant, &effect.entry)
+            .await
+            .map_err(|_| "Shared operation intent unconfirmed")?;
+        if a.drain.load(Ordering::SeqCst) {
+            return Err("Work suspended during coordination".into());
+        }
+    }
+    Ok(())
 }

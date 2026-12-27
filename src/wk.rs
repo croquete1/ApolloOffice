@@ -4174,25 +4174,6 @@ fn watcher_outbox_step(a: &Ax, tag: &str, operation: &str, result: rusqlite::Res
     }
 }
 
-fn watcher_operation(grant: &Grant, row: &Value) -> Result<crate::coordination::Operation, String> {
-    let number = row["num"].as_i64().ok_or("Missing reply target")?;
-    let part = |key: &str| row[key].as_str().ok_or("Incomplete reply identity");
-    if part("repo")? != grant.full {
-        return Err("Reply repository changed".into());
-    }
-    crate::coordination::Operation::pull(
-        grant,
-        number,
-        &[
-            "watcher-comment",
-            part("id")?,
-            part("author")?,
-            part("source_head")?,
-            part("body")?,
-        ],
-    )
-}
-
 pub(crate) async fn confirm_watcher_delivery(
     a: &Ax,
     row: &Value,
@@ -4206,9 +4187,16 @@ pub(crate) async fn confirm_watcher_delivery(
         if origin != ReplyOrigin::from(&grant) {
             return Err("Reply binding changed".into());
         }
-        watcher_operation(&grant, row)?.observed(a).await?;
+        crate::coordination::Operation::reply(&grant, row)?
+            .observed(a)
+            .await?;
     }
     Ok(Some(origin))
+}
+
+#[cfg(test)]
+pub(crate) async fn exercise_watcher_delivery(a: &Ax, me: &str) -> R<()> {
+    deliver_watcher_outbox(a, me, &mut WatcherDeliveryCursor::default()).await
 }
 
 async fn deliver_watcher_outbox(a: &Ax, me: &str, cursor: &mut WatcherDeliveryCursor) -> R<()> {
@@ -4356,7 +4344,7 @@ async fn deliver_watcher_outbox(a: &Ax, me: &str, cursor: &mut WatcherDeliveryCu
         if a.hold("watcher") {
             break;
         }
-        let operation = watcher_operation(&grant, &row).map_err(X::Defer)?;
+        let operation = crate::coordination::Operation::reply(&grant, &row).map_err(X::Defer)?;
         let effect = match operation.begin(a).await {
             Ok(effect) => effect,
             Err(error) => {
@@ -4377,13 +4365,18 @@ async fn deliver_watcher_outbox(a: &Ax, me: &str, cursor: &mut WatcherDeliveryCu
                 continue;
             }
         }
-        if a.hold("watcher")
+        let confirmed = crate::coordination::recheck_dispatch(a, effect.as_ref()).await;
+        if let Err(error) = &confirmed {
+            a.say("watcher", &format!("{tag}: {error}"), None);
+        }
+        if confirmed.is_err()
+            || a.hold("watcher")
             || !crate::coordination::dispatch_current(a, effect.as_ref())
             || !watcher_outbox_step(
                 a,
                 &tag,
                 "claim",
-                a.db.claim_watcher_reply_for_snapshot(&row, me, &grant),
+                a.db.claim_watcher_reply_for_snapshot(&row, me, &grant, effect.as_ref()),
             )
         {
             crate::coordination::finish(a, effect, false)

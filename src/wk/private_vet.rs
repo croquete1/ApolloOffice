@@ -63,12 +63,7 @@ impl VetJobObservation {
         };
         let g = &approval.grant;
         let j = &self.job;
-        if !g.current_in(c, Some(j.id))? || !g.source_current(j) {
-            return Err(Error::InvalidQuery);
-        }
-        crate::db::followup::check_in(c, g, j)?;
-        crate::pipe::findings::check_in(c, g, j)?;
-        crate::actions::check_in(c, g, j)?;
+        g.check_source_in(c, j)?;
         if let Some(expected) = &approval.claim {
             if &claim_in(c, g, j)? != expected {
                 return Err(Error::InvalidQuery);

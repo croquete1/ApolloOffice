@@ -2,6 +2,7 @@
 //! GitHub transport and the standalone provider process.
 use super::*;
 
+mod dispatch;
 mod restart;
 
 impl Fixture {

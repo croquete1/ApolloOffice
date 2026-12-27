@@ -60,14 +60,22 @@ def fault_dockerfile(image, fragment, statuses, valid_archive=False):
     # the production pins. The positive control uses a fixture-only checksum
     # for a tarball made from the installed fnm. The full build separately
     # verifies the source, compiler, unit tests and executable inventory.
-    program = """import hashlib, http.server, io, os, re, subprocess, sys, tarfile, threading, urllib.parse
+    program = """import hashlib, http.server, io, os, re, shutil, subprocess, sys, tarfile, threading, urllib.parse
 requests = []
 paths = []
 body = b'not the pinned fnm archive'
 shell, install = FRAGMENT.split('\\n# INSTALL\\n')
+path = '/usr/local/bin/fnm'
+reference = '/tmp/fnm-reference'
+destination = os.stat('/usr/local/bin', follow_symlinks=False)
+if ((os.geteuid(), os.getegid()) != (65532, 65532)
+        or destination.st_uid != os.geteuid() or destination.st_mode & 0o7777 != 0o700
+        or os.path.lexists(path) or shutil.which('fnm') is not None
+        or os.access(reference, os.W_OK) or not os.access(reference, os.X_OK)):
+    sys.exit(90)
+print('APOLLO_FNM_ISOLATED_DESTINATION', flush=True)
 if __FIXTURE_VALID_ARCHIVE__:
-    path = '/usr/local/bin/fnm'
-    with open(path, 'rb') as binary:
+    with open(reference, 'rb') as binary:
         verified_binary = binary.read()
     buffer = io.BytesIO()
     with tarfile.open(fileobj=buffer, mode='w:gz') as archive:
@@ -79,7 +87,6 @@ if __FIXTURE_VALID_ARCHIVE__:
     shell, count = re.subn(r'checksum=[0-9a-f]{64}', 'checksum=' + digest, shell)
     if count != 1:
         sys.exit(96)
-    os.unlink(path)
 class Handler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         requests.append(self.headers.get('Cache-Control'))
@@ -122,8 +129,11 @@ if __FIXTURE_VALID_ARCHIVE__ and result.returncode == 0:
     with open(path, 'rb') as binary:
         if binary.read() != verified_binary:
             sys.exit(98)
-    if not os.access(path, os.X_OK) or os.path.exists('/tmp/fnm.part'):
+    if (shutil.which('fnm') != path or not os.access(path, os.X_OK)
+            or os.stat(path).st_mode & 0o7777 != 0o755 or os.path.exists('/tmp/fnm.part')):
         sys.exit(99)
+    os.unlink('/tmp/cli/fnm-built')
+    os.rmdir('/tmp/cli')
     print('APOLLO_FNM_VALID_ARCHIVE_INSTALLED', flush=True)
 if result.returncode and os.path.exists('/tmp/fnm-source.tgz'):
     sys.exit(92)
@@ -139,7 +149,15 @@ sys.exit(result.returncode)
         program,
     ))
     compile(program, '<fnm Docker fixture>', 'exec')
-    return f'FROM {image}\nRUN ' + json.dumps(['python3', '-c', program]) + '\n'
+    # Keep the final image's service identity and the exact installation
+    # fragment. Only this RUN sees an empty, writable installation directory.
+    # BuildKit discards writes to the bind mount when the instruction ends.
+    return (f'FROM {image} AS fnm-fixture\n'
+            'RUN ["mkdir", "-m", "700", "/tmp/empty-fnm"]\n'
+            f'FROM {image}\n'
+            'RUN --mount=type=bind,from=fnm-fixture,source=/usr/local/bin/fnm,target=/tmp/fnm-reference,ro '
+            '--mount=type=bind,from=fnm-fixture,source=/tmp/empty-fnm,target=/usr/local/bin,rw '
+            + json.dumps(['python3', '-c', program]) + '\n')
 
 
 def run_acceptance():
@@ -184,13 +202,15 @@ def run_acceptance():
                                    npm=fixture+'-npm-downloads')
             command = 'BUILDKIT_PROGRESS=plain docker build -t '
             assert shell.count(command) == 1
-            shell = shell.replace(command, 'BUILDKIT_PROGRESS=plain docker build --network=none -t ', 1)
+            shell = shell.replace(command, 'BUILDKIT_PROGRESS=plain docker build --network=none --no-cache -t ', 1)
             started = time.monotonic()
             result = build_script(shell)
             assert result.returncode == 4, (result.returncode, result.stdout, result.stderr)
             # A real output line must end with the diagnostic; the echoed RUN
             # instruction itself is not evidence that the branch was executed.
             assert any(line.rstrip().endswith(marker)
+                       for line in result.stdout.splitlines()), result.stdout
+            assert any(line.rstrip().endswith('APOLLO_FNM_ISOLATED_DESTINATION')
                        for line in result.stdout.splitlines()), result.stdout
             expected = [None, 'no-cache'] if len(statuses) == 2 else [None]
             assert any(line.rstrip().endswith('APOLLO_FNM_FIXTURE_REQUESTS ' + repr(expected))
@@ -211,11 +231,12 @@ def run_acceptance():
         df = fault_dockerfile(image, fragment, [618, 200], valid_archive=True)
         started = time.monotonic()
         result = subprocess.run(['docker', 'build', '--progress=plain',
-                                 '--network=none', '-t', tag, '-'],
+                                 '--network=none', '--no-cache', '-t', tag, '-'],
                                 input=df, text=True, capture_output=True, timeout=90)
         output = result.stdout + '\n' + result.stderr
         assert result.returncode == 0, output
-        for marker in ('APOLLO_FNM_REFRESH_618',
+        for marker in ('APOLLO_FNM_ISOLATED_DESTINATION',
+                       'APOLLO_FNM_REFRESH_618',
                        'APOLLO_FNM_FIXTURE_FRESH_URL',
                        "APOLLO_FNM_FIXTURE_REQUESTS [None, 'no-cache']",
                        'APOLLO_FNM_VALID_ARCHIVE_INSTALLED'):

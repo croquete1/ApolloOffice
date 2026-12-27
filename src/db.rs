@@ -14,6 +14,15 @@ const ISSUE_FULL_RECONCILIATION_MS: i64 = 15 * 60 * 1000;
 #[derive(Clone)]
 pub struct Db(pub Arc<Mutex<Connection>>);
 
+pub(crate) struct ProviderUsageRequest {
+    pub(crate) job: Option<i64>,
+    pub(crate) repo: String,
+    pub(crate) worker: String,
+    pub(crate) model: String,
+    pub(crate) subscription: bool,
+    pub(crate) codex_class: Option<bool>,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct ProviderUsageReceipt {
     pub(crate) attempt: String,
@@ -33,6 +42,7 @@ pub(crate) struct DailyBudgetLimits {
     pub(crate) usd_limit: f64,
 }
 
+#[derive(PartialEq)]
 pub struct RetryObservation {
     pub job: Job,
     raw_data: String,
@@ -1324,6 +1334,7 @@ impl Db {
         })
     }
 
+    #[cfg(test)]
     pub(crate) fn reserve_provider_usage(
         &self,
         job: Option<i64>,
@@ -1339,6 +1350,7 @@ impl Db {
         codex_background_pending(&self.0.lock().unwrap(), None)
     }
 
+    #[cfg(test)]
     pub(crate) fn reserve_provider_usage_checked(
         &self,
         job: Option<i64>,
@@ -1348,6 +1360,36 @@ impl Db {
         subscription: bool,
         codex_class: Option<bool>,
     ) -> rusqlite::Result<ProviderUsageReceipt> {
+        self.reserve_provider_usage_guarded(
+            ProviderUsageRequest {
+                job,
+                repo,
+                worker,
+                model,
+                subscription,
+                codex_class,
+            },
+            |c| {
+                crate::coordination::dispatch_current_in(c, None)
+                    .then_some(())
+                    .ok_or(rusqlite::Error::InvalidQuery)
+            },
+        )
+    }
+
+    pub(crate) fn reserve_provider_usage_guarded(
+        &self,
+        request: ProviderUsageRequest,
+        check: impl Fn(&Connection) -> rusqlite::Result<()>,
+    ) -> rusqlite::Result<ProviderUsageReceipt> {
+        let ProviderUsageRequest {
+            job,
+            repo,
+            worker,
+            model,
+            subscription,
+            codex_class,
+        } = request;
         if worker.trim().is_empty()
             || model.trim().is_empty()
             || job.is_some_and(|id| id <= 0)
@@ -1381,6 +1423,7 @@ impl Db {
         let mut c = self.0.lock().unwrap();
         let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         provider_admission_unpaused(&tx)?;
+        check(&tx)?;
         if let Some(job) = receipt.job {
             let actual_repo: Option<String> = tx
                 .query_row("select repo from jobs where id=?", [job], |row| row.get(0))
@@ -1497,10 +1540,12 @@ impl Db {
         check_class(&tx)?;
         check_background(&tx)?;
         provider_admission_unpaused(&tx)?;
+        check(&tx)?;
         tx.commit()?;
         if !provider_usage_row_matches(&c, &receipt, "reserved", false, [0; 4], None)? {
             return Err(rusqlite::Error::InvalidQuery);
         }
+        check(&c)?;
         crate::app::chg();
         Ok(receipt)
     }
@@ -3933,7 +3978,7 @@ impl Db {
                 else {
                     return Ok(false);
                 };
-                self.claim_watcher_reply_for_snapshot(row, author, &grant)
+                self.claim_watcher_reply_for_snapshot(row, author, &grant, None)
             }
             _ => Err(rusqlite::Error::InvalidQuery),
         }
@@ -3947,6 +3992,7 @@ impl Db {
         expected: &Value,
         author: &str,
         grant: &crate::repository::Grant,
+        effect: Option<&crate::coordination::Effect>,
     ) -> rusqlite::Result<bool> {
         let (Some(id), Some(repo), Some(number), Some(body), Some(head), Some(created)) = (
             expected["id"].as_str(),
@@ -3971,7 +4017,12 @@ impl Db {
         let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         // Rotation intentionally changes updated; it is not payload identity.
         let matches = |state: &str| -> rusqlite::Result<bool> {
-            if !grant.current_in(&tx, None)?
+            if !crate::coordination::dispatch_current_in(&tx, effect)
+                || effect.is_some_and(|reserved| {
+                    !crate::coordination::Operation::reply(grant, expected)
+                        .is_ok_and(|op| op.matches(reserved))
+                })
+                || !grant.current_in(&tx, None)?
                 || crate::repository::ReplyOrigin::load(&tx, expected)? != Some(grant.into())
             {
                 return Ok(false);
@@ -4830,7 +4881,7 @@ pub(crate) fn parse_breaker(raw: &str) -> rusqlite::Result<Value> {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Job {
     pub id: i64,
     pub repo: String,
@@ -8857,7 +8908,7 @@ mod watcher_outbox_tests {
         let snapshot = db.one("select * from watcher_outbox", vec![]).unwrap();
         db.run("update watcher_outbox set body='replacement'", vec![]);
         assert!(!db
-            .claim_watcher_reply_for_snapshot(&snapshot, "o", &grant)
+            .claim_watcher_reply_for_snapshot(&snapshot, "o", &grant, None)
             .unwrap());
         assert_eq!(
             db.one("select * from watcher_outbox", vec![]).unwrap()["state"],
@@ -8865,7 +8916,7 @@ mod watcher_outbox_tests {
         );
         db.run("update watcher_outbox set body='reply',updated=2", vec![]);
         assert!(db
-            .claim_watcher_reply_for_snapshot(&snapshot, "o", &grant)
+            .claim_watcher_reply_for_snapshot(&snapshot, "o", &grant, None)
             .unwrap());
         assert_eq!(db.watcher_outbox_counts().unwrap()["uncertain"], 1);
         assert!(!db.claim_watcher_reply("a", "o").unwrap());

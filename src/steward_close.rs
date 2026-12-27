@@ -130,21 +130,27 @@ async fn post_comment(
     let path = format!("repos/{}/issues/{}", grant.full, intent.number);
     let shared = intent.operation(grant, true)?;
     let ready = shared
-        .admit(a, async {
-            if a.coordinator.is_some() {
-                grant.verify(&a.db, None).await?;
-                let current = grant.check_pr(&a.db, intent.number).await?;
-                if !intent.confirmed(&current) || current["updated_at"] != at {
-                    return Err("Closure changed before comment".into());
+        .admit(
+            a,
+            async {
+                if a.coordinator.is_some() {
+                    grant.verify(&a.db, None).await?;
+                    let current = grant.check_pr(&a.db, intent.number).await?;
+                    if !intent.confirmed(&current) || current["updated_at"] != at {
+                        return Err("Closure changed before comment".into());
+                    }
                 }
-            }
-            let authorized = !a.hold("watcher")
-                && !a.drain.load(std::sync::atomic::Ordering::SeqCst)
-                && intent
-                    .comment_authorized(&a.db, grant, at)
-                    .map_err(|_| "Comment receipt unavailable")?;
-            Ok(authorized.then_some(()))
-        })
+                Ok(true)
+            },
+            |dispatch| {
+                let authorized = !a.hold("watcher")
+                    && !a.drain.load(std::sync::atomic::Ordering::SeqCst)
+                    && intent
+                        .comment_authorized(dispatch, grant, at)
+                        .map_err(|_| "Comment receipt unavailable")?;
+                Ok(authorized.then_some(()))
+            },
+        )
         .await?;
     if ready.is_none() {
         return Err("Closure comment authorization changed".into());
@@ -383,29 +389,35 @@ pub async fn run(a: &Ax, repo: &str, open: &[Value]) -> Result<(), String> {
             };
             let shared = intent.operation(&grant, false)?;
             let ready = shared
-                .admit(a, async {
-                    if a.coordinator.is_some() {
-                        if grant.verify(&a.db, None).await?.default_branch != base {
-                            return Err("Default branch changed during coordination".into());
+                .admit(
+                    a,
+                    async {
+                        if a.coordinator.is_some() {
+                            if grant.verify(&a.db, None).await?.default_branch != base {
+                                return Err("Default branch changed during coordination".into());
+                            }
+                            let current = grant.check_pr(&a.db, number).await?;
+                            if !valid_open_target(&current, number, repo, &login, base, &issue_set)
+                                || current["head"]["sha"] != intent.head
+                                || current["updated_at"] != intent.updated
+                            {
+                                return Ok(false);
+                            }
                         }
-                        let current = grant.check_pr(&a.db, number).await?;
-                        if !valid_open_target(&current, number, repo, &login, base, &issue_set)
-                            || current["head"]["sha"] != intent.head
-                            || current["updated_at"] != intent.updated
+                        Ok(true)
+                    },
+                    |dispatch| {
+                        if a.hold("watcher")
+                            || a.drain.load(std::sync::atomic::Ordering::SeqCst)
+                            || !intent
+                                .reserve(dispatch, &grant)
+                                .map_err(|_| "Closure reservation failed")?
                         {
                             return Ok(None);
                         }
-                    }
-                    if a.hold("watcher")
-                        || a.drain.load(std::sync::atomic::Ordering::SeqCst)
-                        || !intent
-                            .reserve(&a.db, &grant)
-                            .map_err(|_| "Closure reservation failed")?
-                    {
-                        return Ok(None);
-                    }
-                    Ok(Some(()))
-                })
+                        Ok(Some(()))
+                    },
+                )
                 .await?;
             if ready.is_none() {
                 continue;
@@ -441,9 +453,7 @@ pub async fn run(a: &Ax, repo: &str, open: &[Value]) -> Result<(), String> {
             }
             if a.hold("watcher")
                 || a.drain.load(std::sync::atomic::Ordering::SeqCst)
-                || !intent
-                    .comment_authorized(&a.db, &grant, at)
-                    .unwrap_or(false)
+                || !intent.comment_pending(&a.db, &grant, at).unwrap_or(false)
             {
                 return Err("Closure confirmed but comment authorization changed".into());
             }

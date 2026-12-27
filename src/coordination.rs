@@ -13,7 +13,9 @@ mod remote;
 #[cfg(test)]
 pub(crate) mod tests;
 pub(crate) use ledger::schema;
-pub(crate) use operation::{dispatch_current, Operation};
+pub(crate) use operation::{
+    dispatch_current, dispatch_current_in, recheck_dispatch, Dispatch, Operation,
+};
 
 pub(crate) const OWNER: i64 = 16_768_315;
 const ROOT: &str = "9ddeedddcaf585d2f83cc4e3c3f034d2b2ab27a3";
@@ -322,14 +324,18 @@ impl Coordinator {
     }
 
     pub(crate) async fn recheck(&self, db: &Db, grant: &Grant, claim: &Claim) -> Result<()> {
-        if claim.0.record.instance != self.instance {
+        self.recheck_entry(db, grant, &claim.0).await
+    }
+
+    async fn recheck_entry(&self, db: &Db, grant: &Grant, entry: &Entry) -> Result<()> {
+        if entry.record.instance != self.instance || entry.stage != Stage::Confirmed {
             return Err(Error::Revoked);
         }
-        ledger::check(&db.0.lock().unwrap(), grant, &claim.0, true)?;
+        ledger::check(&db.0.lock().unwrap(), grant, entry, true)?;
         let mut api = self.transport(db);
         remote::repository(&mut api).await?;
-        remote::verify(&mut api, &claim.0).await?;
-        ledger::check(&db.0.lock().unwrap(), grant, &claim.0, true)
+        remote::verify(&mut api, entry).await?;
+        ledger::check(&db.0.lock().unwrap(), grant, entry, true)
     }
 }
 
