@@ -36,6 +36,8 @@ Acompanhar a [PR #689](https://github.com/croquete1/ApolloOffice/pull/689) e a p
 
 Reconciliar a PR com a main e confirmar o resultado do CI. Reproduzir a análise por imagem, versão e arquitetura. Priorizar pacotes corrigidos com suporte. Comparar alternativas com as mesmas ferramentas e base Trivy. Só separar perfis se os comandos reais continuarem a funcionar, com isolamento de volumes e cache vinculada à imagem.
 
+A [recolha dos CVE](worker-security.md#disponibilidade-do-inventário) exige acesso HTTPS de saída à API e ao arquivo oficial do GitHub para vários registos. Confirmar a publicação, os tempos e a identidade do arquivo no relatório independente. A recolha local das 12h05 UTC de 27/12 manteve as nove altas e a recusa de assinatura em ambos os sistemas.
+
 **Aprovação.** Exigir zero alertas críticos e altos em cada imagem sem filtros, exclusões ou VEX. Guardar o digest, o inventário, a versão e data da base Trivy e o hash do relatório. Exigir `cargo audit --deny warnings`, regressões CPython e Expat por consumidor, compatibilidade binária e compilação de projetos representativos. Confirmar o controlo independente de avisos sem correção e a [aprovação assinada da imagem](worker-security.md#aprovação-do-worker-antes-de-qualquer-trabalho-privado) em cada instalação. Testar a revogação antes de uma nova operação. Se um alerta persistir, manter a produção bloqueada e prosseguir com as etapas independentes.
 
 ### 2. Aplicar a autorização em todo o percurso

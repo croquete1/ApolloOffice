@@ -36,9 +36,15 @@ A validade termina no primeiro dos seguintes prazos, em UTC. A data da próxima 
 
 O [CI de 78abed2](https://github.com/croquete1/ApolloOffice/actions/runs/52036171172) passou em Windows e Ubuntu. O [artefacto](https://github.com/croquete1/ApolloOffice/actions/runs/52036171172/artifacts/17954390291) contém 62 ficheiros e tem SHA-256 `b11ed9a8ca3ec97fc7d7c864df6bb3f7e8e74d412cf61d6596a673650efb7932`. Imagem `sha256:f0d556d79a68e52f395c01f42037d27b5d136aaffe79525799b4d4ad31e6d78b`, configuração `sha256:3c2f37d897ebe99139031068a7208adff9518c24db17fec09d0583763e1e4317`, arquivo Docker `sha256:e763f655c5eb7f8d2d4f3f6dbee32ee792313b75560f1ee4757336821e317bd5`. Base Trivy de 27/12/2026 às 01h17m07 UTC, descarregada às 04h06m33 UTC. O SHA-256 de `result.json` é `df70a3c8d0ba80e687df076027a22bb49a913d49006f3e5a7a73b036fe9b3ea6`. Os grafos de fnm e pnpm, os 55 registos CVE e os inventários foram verificados de novo. O Trivy registou zero alertas e a consulta independente nove altas. Esta imagem ainda usava o Cargo da distribuição Rust.
 
+O [CI de d77e12a](https://github.com/croquete1/ApolloOffice/actions/runs/52088196327) parou após HTTP 503 repetido no terceiro registo CVE. A recolha atual com vários identificadores resolve a [referência oficial](https://docs.github.com/en/rest/git/refs#get-a-reference) de `CVEProject/cvelistV5` por HTTPS em `api.github.com` e pede a `codeload.github.com` um [ZIP do commit exato](https://docs.github.com/en/repositories/working-with-files/using-files/downloading-source-code-archives). Não requer credencial. Reservar até 2 GiB para o ZIP temporário e memória para processar o diretório. A descarga é limitada a 420 segundos, com verificações durante a leitura. Uma falha interrompe a recolha. O modo com um único identificador continua a pedir esse registo diretamente a `raw.githubusercontent.com`.
+
+O verificador exige o mesmo SHA no objeto da API, na resposta de descarga, no [comentário do ZIP](https://git-scm.com/docs/git-archive) e no prefixo das entradas. Limita o diretório a 160 MiB, o inventário a um milhão de entradas e o tamanho descomprimido declarado a 8 GiB. Recusa duplicados e caminhos ambíguos. Lê apenas `cves/delta.json` e os registos necessários, até 8 MiB por registo e 128 MiB por seleção. Exige publicação sem erros, contagem coerente e idade até uma hora. Volta a verificar o SHA-256 do arquivo e guarda commit, tamanho, hash e hora em `independent.json`. A releitura de distribuição exige a mesma prova. O ZIP é temporário e a reprodução histórica usa os registos guardados. O hash identifica os bytes recolhidos e a confiança na publicação depende da origem HTTPS.
+
+A recolha das 12h05 UTC de 27/12 usou o [commit 9027f50](https://github.com/CVEProject/cvelistV5/commit/9027f50826fdaf06f0182c4aa47dd6600f3f52b8), publicado em `delta.json` às 12h00m31 UTC. Os 55 CVE foram lidos a partir de um ZIP de 818 690 319 bytes com SHA-256 `4429f02f4f041bf0fa8bebcad2ed3428324f95f7e5a10223632756f2a012cc2a`. A releitura offline confirmou o resultado. A receita e a cobertura mantêm-se.
+
 ### Receita 2026.12.27.2 com Cargo reconstruído
 
-O Trivy 0.77.0 usou a base de 27/12 às 07h16m26 UTC, descarregada às 09h21m50 UTC. A imagem contém 361 pacotes Wolfi, 169 componentes Node e dez binários Go. A análise separada do XDo identificou dois pacotes Debian. Zero alertas de qualquer gravidade nas duas leituras. Os grafos Rust contêm 315 entradas do Cargo, 259 do fnm e 651 do pnpm. O Trivy confirmou gix 0.91.0 e gix-transport 0.63.0. Não surgiu `chrono`. A leitura das camadas percorreu 1 476 ficheiros ELF, 224 arquivos e o cabeçalho verificado de libstdc++. Confirmaram-se os 15 ficheiros ativos no contentor parado.
+O Trivy 0.77.0 usou a base de 27/12 às 07h16m26 UTC, descarregada às 12h01m34 UTC. A imagem contém 361 pacotes Wolfi, 169 componentes Node e dez binários Go. A análise separada do XDo identificou dois pacotes Debian. Zero alertas de qualquer gravidade nas duas leituras. Os grafos Rust contêm 315 entradas do Cargo, 259 do fnm e 651 do pnpm. O Trivy confirmou gix 0.91.0 e gix-transport 0.63.0. Não surgiu `chrono`. A leitura das camadas percorreu 1 476 ficheiros ELF, 224 arquivos e o cabeçalho verificado de libstdc++. Confirmaram-se os 15 ficheiros ativos no contentor parado.
 
 O auditor de Windows e uma compilação separada para Linux verificaram os mesmos três executáveis sem os iniciar. Coincidiram os hashes e os grafos de dependências incorporados. Ambos consultaram a revisão RustSec `3efcfee55d810116c8a14adfd04077b56cf006b0`, com 1 691 avisos. As duas verificações usaram `--deny warnings` e confirmaram a correspondência dos grafos de execução com o Trivy. Os quatro ficheiros de dependências também passaram nos dois sistemas. O ensaio Linux correu num contentor local sem privilégios.
 
@@ -52,7 +58,7 @@ O [CI de 414e7b2](https://github.com/croquete1/ApolloOffice/actions/runs/5207117
 
 O controlo de distribuição terminou com código 1. O arquivo OSV de 27/12 às 07h49m05 UTC contém 402 733 entradas. Foram registadas 86 correspondências, 55 CVE, nove altas, zero críticas e zero por classificar. Os nove identificadores mantêm-se na tabela de intervenções abaixo. O relatório indica `worker_security_passed=false`. Em ambos os sistemas, `worker-manifest` recusou o relatório real sem emitir texto para assinatura. O mesmo comando aceitou o controlo positivo sintético. Não assinar esta imagem.
 
-A nova recolha local usou as mesmas bases do CI de `414e7b2`. A comparação com a recolha local das 07h46 UTC, de SHA-256 `93b9966c9f7fe97b5cc56ffd8198e7beb54eb3c9a798b5bcf8c6b5774d4fc07c`, confirmou a mesma configuração de imagem e nenhuma alteração nas correspondências relevantes ou nos 55 registos CVE. A releitura offline reproduziu a decisão com o arquivo OSV e os registos guardados.
+A nova recolha local usou as mesmas bases do CI de `414e7b2`. A comparação com a recolha local das 09h25 UTC, de SHA-256 `d9e5c9447e89c4c87b6fe13eec9cda322ca1c27d74f616ea3f7f7a467e5a9a95`, confirmou a mesma configuração de imagem e nenhuma alteração nas correspondências relevantes ou nos 55 registos CVE. A releitura offline reproduziu a decisão com o arquivo OSV e os registos guardados.
 
 Na consulta de 27/12 ao índice x86_64 do fornecedor, só estavam disponíveis Expat 2.11.0-r0, SQLite 3.55.0-r0 e Xvfb 26.1.0-r0 nas linhas usadas. O pacote de desenvolvimento de ICU continuava em 79.1-r3. A declaração [CVE-2026-137326](https://www.cve.org/CVERecord?id=CVE-2026-137326) abrange até 79.1 inclusive. As bibliotecas 77 e 78 também não fornecem a ABI 79 exigida pelos consumidores.
 
@@ -67,14 +73,14 @@ Para [CVE-2026-102010](https://security-tracker.debian.org/tracker/CVE-2026-1020
 | Imagem local | `cdd8da2212880708df97cef9f8cca71e0613564441612b3c798b3e9f7635a9c6` |
 | Configuração linux/amd64 | `76fadedfb4c38bdb037d225d3e0206657a3f692aa82f7004c2326dcc6fb4eba2` |
 | Arquivo Docker | `9945033b62d12c8b0e45fe383f8b7826648aeef23c48517b3589a0a808d47e53` |
-| Análise da imagem | `4221a1d10ead1175b4da75eb0d8a38584541d48997e7de641bd8c9bb7524c2e1` |
-| Análise do XDo | `18bf3be3d28d148296d47aee79cd138aa00fee50d0b16d78052f30452d0b6e14` |
-| Resultado Trivy verificado | `108e08c7fd282a55346241e3e4b2829b9f2e02cc6496a0d82b3ee6c070001da3` |
+| Análise da imagem | `305e4198992cafffc6db51fe87aba6855e9b68112de513b974314a63631c0c3a` |
+| Análise do XDo | `8d29e5383cc884de8cd67eec2db25918285c63cd841e4e6298380a99dba817df` |
+| Resultado Trivy verificado | `80947a99b97a634bca17115c490bd43363bb4876533559a376e8e7c218c6d290` |
 | Inventário das camadas | `aa7268e914a746611b0dad00c9b9eb1910a4cbe498dcce959d3568cb778d297e` |
-| Grafos Rust | `7fc4ec5e69085bfc4a568644323f3f6a3cec1fd9a442811d43fe2b0b2e53543f` |
+| Grafos Rust | `41a9e8b8d8ef6fcb06ea01a05a613f228643797f6c1096ca65a5da06460b495d` |
 | OSV Wolfi | `90f082536f3cd8da08013c1b55075818082f11302772f4fe286d15f2bc435bce` |
-| Relatório independente | `61a6ab2946bbb4866196bfed6b16b3becd452671490c9e55c2532ffb0cc33cd0` |
-| Decisão local de recusa | `d9e5c9447e89c4c87b6fe13eec9cda322ca1c27d74f616ea3f7f7a467e5a9a95` |
+| Relatório independente | `f6e6a220a909ea13b2707648e7b3a891782f9ff0ca0c0214c7991249ee4fa0ff` |
+| Decisão local de recusa | `322b70cd8877a589072a608f8cab246b616b6c0df02870fbc16106554a18fdec` |
 
 ### Verificação de bases alternativas em 27/12/2026
 
@@ -123,7 +129,7 @@ O [CI de 7e32f0d](https://github.com/croquete1/ApolloOffice/actions/runs/5194168
 
 O SHA-256 do arquivo parcial é `3590417a169e46184a4323540a877f5cf62083c6969b0443f4e767346f42e577`. A leitura independente foi repetida localmente com o inventário de `sha256:2d1b9da81a618bea75099f2185a3e476d3939dacaf8a3591af17ba16c7932b58` e um novo download de Wolfi. O arquivo OSV de 07h49 UTC tem SHA-256 `22e4ed3f45404cfe289106986b8e62225120eed9b1844d2f3b4c1f73d727ba09`. Conferidos os hashes dos registos, os 86 avisos abertos e a lista dos que exigem revisão.
 
-A consulta em série espera um segundo entre registos CVE distintos. A releitura local não contacta a fonte. As leituras HTTPS de OSV e CVE admitem até duas repetições para 429, 502, 503 e 504 no mesmo destino, antes de consumir o corpo. Uma resposta 429 sem `Retry-After` interrompe a recolha. As esperas mínimas são de um e dois segundos. Uma indicação [Retry-After](https://www.rfc-editor.org/rfc/rfc9110.html#section-10.2.3) acima de 30 segundos, ambígua ou inválida encerra a tentativa. Sem redirecionamentos ou proxy herdado. Falhas de certificado, identidade, integridade ou formato impedem o relatório. Os registos são validados antes de serem guardados e confirmados por leitura posterior.
+No modo de arquivo local, a consulta em série espera um segundo entre registos CVE distintos. A releitura local não contacta a fonte. As leituras HTTPS de OSV e CVE admitem até duas repetições para 429, 502, 503 e 504 no mesmo destino, antes de consumir o corpo. Uma resposta 429 sem `Retry-After` interrompe a recolha. As esperas mínimas são de um e dois segundos. Uma indicação [Retry-After](https://www.rfc-editor.org/rfc/rfc9110.html#section-10.2.3) acima de 30 segundos, ambígua ou inválida encerra a tentativa. Sem redirecionamentos ou proxy herdado. Falhas de certificado, identidade, integridade ou formato impedem o relatório. Os registos são validados antes de serem guardados e confirmados por leitura posterior.
 
 ## Dependências incorporadas
 

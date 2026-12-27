@@ -1,7 +1,7 @@
 """Cross-check open Wolfi advisories. This inventory never certifies a release.
 
 Read the full OSV archive without extracting files. Only offline review can
-reuse existing CVE v5 records. Network requests contain only public CVE IDs.
+reuse existing CVE v5 records. Fresh multi-record reviews pin one public revision.
 """
 import argparse
 from collections import defaultdict
@@ -19,13 +19,13 @@ from urllib.parse import parse_qs, urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, build_opener
 from zipfile import ZipFile
 
+import worker_cve_snapshot as snapshot
+from worker_cve_snapshot import CVE_ID, RECORD_LIMIT
 from worker_evidence import decode, read_evidence, require
 from worker_security_gate import REPORT_LIMIT, ci_target, replay, sha256, write_json
 from worker_rust_binaries import verified_counts, verify_trivy
 
-CVE_ID = re.compile(r"CVE-[0-9]{4}-[0-9]{4,12}")
 WOLFI = "https://osv-vulnerabilities.storage.googleapis.com/Wolfi/all.zip"
-RECORD_LIMIT = 8 * 1024**2
 ARCHIVE_LIMIT = 1024**3
 CVE_INTERVAL_SECONDS = 1
 ARCH = {"amd64": "x86_64", "arm64": "aarch64"}
@@ -109,28 +109,66 @@ def download_archive(path):
     return modified.isoformat()
 
 
+def read_response(url, limit):
+    with open_advisory(url, 30) as resp:
+        require(resp.status == 200 and resp.geturl() == url, "unexpected CVE response")
+        expected = response_size(resp, limit)
+        data = resp.read((expected or limit) + 1)
+    require(0 < len(data) <= limit and (expected is None or len(data) == expected),
+            "CVE response size")
+    return data
+
+
+def download_snapshot(stream, commit):
+    url = snapshot.url(commit)
+    digest = hashlib.sha256()
+    size = 0
+    with open_advisory(url, 90) as response:
+        require(response.status == 200 and response.geturl() == url
+                and one_header(response.headers, "Content-Type") == "application/zip"
+                and one_header(response.headers, "Content-Disposition")
+                == f"attachment; filename=cvelistV5-{commit}.zip", "unexpected CVE archive")
+        expected = response_size(response, snapshot.BULK_LIMIT)
+        limit = expected or snapshot.BULK_LIMIT
+        deadline = time.monotonic() + 420
+        while chunk := response.read(min(1024**2, limit + 1 - size)):
+            size += len(chunk)
+            require(size <= limit and time.monotonic() <= deadline, "CVE transfer limit")
+            require(stream.write(chunk) == len(chunk), "incomplete CVE archive write")
+            digest.update(chunk)
+    require(size > 0 and expected in (None, size), "truncated CVE archive")
+    return size, digest.hexdigest()
+
+
+def store_cve(file, cve, data):
+    expected = cve_metadata(data, cve)
+    with file.open("xb") as target:
+        require(target.write(data) == len(data), "incomplete CVE write")
+    require(read_evidence(file, RECORD_LIMIT) == data, "CVE contents changed")
+    return expected
+
+
+def capture_snapshot(records, index):
+    commit = snapshot.reference(read_response(snapshot.REF, 64 * 1024))
+    with tempfile.TemporaryFile() as stream:
+        size, digest = download_snapshot(stream, commit)
+        proof, payloads = snapshot.select(stream, commit, size, digest, index)
+    cves = {}
+    for cve, data in payloads.items():
+        fields = store_cve(records / (cve + ".json"), cve, data)
+        cves[cve] = {**fields, "packages": sorted(index[cve])}
+    require(set(cves) == set(index), "incomplete CVE snapshot")
+    return proof, cves
+
+
 def read_cve(root, cve, offline):
-    require(bool(CVE_ID.fullmatch(cve)), "invalid CVE ID")
+    path = snapshot.record_path(cve)
     file = root / (cve + ".json")
-    if not offline:
-        require(not file.exists() and not file.is_symlink(), "existing CVE in online capture")
-        _, year, number = cve.split("-")
-        url = (f"https://raw.githubusercontent.com/CVEProject/cvelistV5/main/cves/{year}/"
-               f"{number[:-3]}xxx/{cve}.json")
-        with open_advisory(url, 30) as resp:
-            require(resp.status == 200 and resp.geturl() == url, "unexpected CVE response")
-            expected = response_size(resp, RECORD_LIMIT)
-            data = resp.read((expected or RECORD_LIMIT) + 1)
-        require(0 < len(data) <= RECORD_LIMIT and (expected is None or len(data) == expected),
-                "CVE response size")
-        cve_metadata(data, cve)
-        with file.open("xb") as target:
-            require(target.write(data) == len(data), "incomplete CVE write")
-    else:
-        data = None
-    payload = read_evidence(file, RECORD_LIMIT)
-    require(data is None or data == payload, "CVE contents changed")
-    return cve_metadata(payload, cve)
+    if offline:
+        return cve_metadata(read_evidence(file, RECORD_LIMIT), cve)
+    require(not file.exists() and not file.is_symlink(), "existing CVE in online capture")
+    url = "https://raw.githubusercontent.com/CVEProject/cvelistV5/main/" + path
+    return store_cve(file, cve, read_response(url, RECORD_LIMIT))
 
 
 def cve_metadata(payload, cve):
@@ -262,11 +300,15 @@ def review(evidence, archive, records, output, offline, modified=None, expected_
             index[cve].add(row["package"])
     records.mkdir(mode=0o700, parents=True, exist_ok=modified is None)
     require(not records.is_symlink(), "unsafe CVE directory")
-    cves = {}
-    for cve in sorted(index):
-        if cves and not offline:
-            time.sleep(CVE_INTERVAL_SECONDS)
-        cves[cve] = {**read_cve(records, cve, offline), "packages": sorted(index[cve])}
+    proof = None
+    if modified is not None and not offline and len(index) > 1:
+        proof, cves = capture_snapshot(records, index)
+    else:
+        cves = {}
+        for cve in sorted(index):
+            if cves and not offline:
+                time.sleep(CVE_INTERVAL_SECONDS)
+            cves[cve] = {**read_cve(records, cve, offline), "packages": sorted(index[cve])}
     unknown, attention = cvss_review(rows, cves)
     if modified is not None:
         require(not offline and expected_id is not None, "fresh capture requires an expected image")
@@ -285,6 +327,9 @@ def review(evidence, archive, records, output, offline, modified=None, expected_
         "unclassified": unknown, "review_required": attention, "entries": rows,
         "cves": cves,
     }
+    if proof is not None:
+        snapshot.validate(proof, datetime.now(timezone.utc))
+        capture["cve_snapshot"] = proof
     write_json(output, capture)
     print(f"{total} records, {len(rows)} open matches, {len(cves)} CVEs, "
           f"{len(attention)} high/critical or unscored, {len(unknown)} without CVE IDs")

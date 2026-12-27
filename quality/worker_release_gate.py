@@ -10,6 +10,7 @@ if __name__ == "__main__" and sys.flags.isolated:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from worker_advisories import cvss_review, read_cve, review_live
+from worker_cve_snapshot import validate as validate_cve_snapshot
 from worker_evidence import WORKER_TOOLS, decode, read_evidence, require
 from worker_rust_binaries import validate_report
 from worker_security_gate import REPORT_LIMIT, replay_snapshot, run, sha256, snapshot, write_json
@@ -51,6 +52,12 @@ def readback(folder, image_id, started, scan, review):
     rust = decode(files["rust.json"])
     now = datetime.now(timezone.utc)
     finished = utc(review["generated_at"])
+    if len(review["cves"]) > 1:
+        proof = review.get("cve_snapshot")
+        validate_cve_snapshot(proof, now)
+        require(utc(proof["fetch_time"]) <= finished, "CVE snapshot postdates review")
+    else:
+        require("cve_snapshot" not in review, "unexpected CVE archive evidence")
     require(now - timedelta(hours=24) <= utc(review["osv_last_modified"]) <= finished <= now
             and started <= utc(source["database"]["DownloadedAt"]) <= utc(rust["checked_at"]) <= finished,
             "stale or reordered security checks")
