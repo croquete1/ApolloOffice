@@ -124,22 +124,42 @@ for (const [name, range] of checks) {
 """
 
 
+REFUSAL = "Private worker requires compatible Node and pnpm versions and verified project metadata"
+
+
+class ToolTimeout(SystemExit):
+    """Only a supervisor deadline may signal a temporary failure to the daemon."""
+
+
 def main():
+    stage = "project metadata"
     try:
         checks = requirements()
         # A project may shadow modules and tools. Load only image-owned code.
         env = {"PATH": "/usr/local/bin:/usr/bin:/bin", "HOME": "/nonexistent",
                "pnpm_config_pm_on_fail": "error", "pnpm_config_offline": "true"}
+        stage = "node"
         subprocess.run(["/usr/local/bin/node", "-e", CHECK], cwd="/", env=env,
-                       input=json.dumps([VERSIONS, checks]).encode("ascii"), check=True, timeout=15)
-        for name in sorted(MANAGERS):
-            tool = subprocess.run([f"/usr/local/bin/{name}", "--version"], env=env, cwd="/",
-                                  stdout=subprocess.PIPE, check=True, timeout=15)
-            if tool.stdout != (VERSIONS[name] + "\n").encode("ascii"):
-                raise ValueError
-    except (OSError, ValueError, RecursionError, subprocess.SubprocessError):
-        sys.exit("Private worker requires compatible Node and pnpm versions and verified project metadata")
+                       input=json.dumps([VERSIONS, checks]).encode("ascii"),
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True, timeout=15)
+        for stage in sorted(MANAGERS):
+            tool = subprocess.run([f"/usr/local/bin/{stage}", "--version"], env=env, cwd="/",
+                                  stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=True, timeout=15)
+            if tool.stdout != (VERSIONS[stage] + "\n").encode("ascii"):
+                sys.exit(f"{REFUSAL} ({stage} version mismatch)")
+    except subprocess.TimeoutExpired:
+        raise ToolTimeout(f"{REFUSAL} ({stage} timed out)") from None
+    except subprocess.SubprocessError:
+        sys.exit(f"{REFUSAL} ({stage} check failed)")
+    except OSError:
+        sys.exit(f"{REFUSAL} ({stage} unavailable)")
+    except (ValueError, RecursionError):
+        sys.exit(f"{REFUSAL} ({stage} invalid)")
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except ToolTimeout as failure:
+        print(failure, file=sys.stderr)
+        sys.exit(75)

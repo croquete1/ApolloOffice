@@ -202,7 +202,7 @@ mod t {
         // matches the failed SHA; invalidate it explicitly for this control.
         crate::gh::begin_head_observation(&a, "o/r");
         assert!(!red_with(&a, "o/r", "local", || std::future::ready(json!({"s":"b".repeat(40)}))).await);
-        assert!(record_ci_admission(&a, "o/r", "", 1, &[], || {}).unwrap());
+        assert!(record_ci_admission(&a, "o/r", "local", "", 1, &[], || {}).unwrap());
         assert!(!ci_storage_pending(&a, "o/r"));
         std::fs::remove_dir_all(path).unwrap();
     }
@@ -250,7 +250,7 @@ mod t {
             std::fs::remove_file(journal).unwrap();
             crate::gh::begin_head_observation(&a, "o/r");
             assert!(!red_with(&a, "o/r", "local", || std::future::ready(json!({"s":"c".repeat(40)}))).await);
-            assert!(record_ci_admission(&a, "o/r", "", 1, &[], || {}).unwrap());
+            assert!(record_ci_admission(&a, "o/r", "local", "", 1, &[], || {}).unwrap());
         }
         std::fs::remove_dir_all(path).unwrap();
     }
@@ -431,7 +431,7 @@ mod t {
         );
         let reserved = std::cell::Cell::new(0);
         let admit = || {
-            record_ci_admission(&a, "o/r", "@host", 1, &[], || {
+            record_ci_admission(&a, "o/r", "host", "@host", 1, &[], || {
                 reserved.set(reserved.get() + 1);
             })
         };
@@ -496,7 +496,7 @@ mod t {
         );
         let reserved = std::cell::Cell::new(0);
         let admit = |id| {
-            record_ci_admission(&a, "o/r", "", id, &[], || {
+            record_ci_admission(&a, "o/r", "local", "", id, &[], || {
                 reserved.set(reserved.get() + 1);
             })
         };
@@ -539,7 +539,7 @@ mod t {
             db, std::env::temp_dir(), 1, "x".into(),
         ));
         let reserved = std::cell::Cell::new(0);
-        let admit = || record_ci_admission(&a, "o/r", "", 1, &[], || {
+        let admit = || record_ci_admission(&a, "o/r", "local", "", 1, &[], || {
             reserved.set(reserved.get() + 1);
         });
         let key = "steward:update:o/r#1";
@@ -1733,7 +1733,7 @@ open(os.path.join(d, "finished"), "w").write("0")
         a.db.run("insert into rp(on_,full,ci) values(1,'o/r','true')",pa![]);
         a.db.run("insert into jobs(id,repo,kind,st) values(1,'o/r','fix','ready')",pa![]);
         let reserved = std::cell::Cell::new(0);
-        let admit = || record_ci_admission(&a,"o/r","",1, &[], || reserved.set(reserved.get()+1));
+        let admit = || record_ci_admission(&a,"o/r","local", "",1, &[], || reserved.set(reserved.get()+1));
         a.db.ks("kill:1",&json!(true));
         assert!(!admit().unwrap());
         a.db.ks("kill:1",&json!("invalid"));
@@ -1822,7 +1822,7 @@ open(os.path.join(d, "finished"), "w").write("0")
             assert_eq!(db.n("select count(*) from job_schedule",pa![]),1);
             let a = std::sync::Arc::new(crate::app::App::new(db,std::env::temp_dir(),1,"x".into()));
             let reserved = std::cell::Cell::new(0);
-            let attempt = || record_ci_admission(&a,"o/r","",target, &[], ||reserved.set(reserved.get()+1));
+            let attempt = || record_ci_admission(&a,"o/r","local", "",target, &[], ||reserved.set(reserved.get()+1));
             assert!(!a.db.schedule_eligible(target,"o/r",now()).unwrap());
             assert!(!matches!(attempt(),Ok(true)));
             a.db.jset(prerequisite,&[("st",json!("done")),("pr",json!(7))]);
@@ -1869,7 +1869,7 @@ open(os.path.join(d, "finished"), "w").write("0")
             let pages: i64 = c.pragma_query_value(None, "page_count", |row| row.get(0)).unwrap();
             c.pragma_update(None, "max_page_count", pages).unwrap();
         }
-        let error = record_ci_admission(&a, "o/r", "", id, &[], || panic!("reserved on failed write"))
+        let error = record_ci_admission(&a, "o/r", "local", "", id, &[], || panic!("reserved on failed write"))
             .unwrap_err();
         assert_eq!(error.sqlite_error_code(), Some(rusqlite::ErrorCode::DiskFull));
         assert!(!admit(&a, "o/r", "local", id));
@@ -1906,7 +1906,7 @@ open(os.path.join(d, "finished"), "w").write("0")
             tx.execute("insert into kv(k,v) values(?1,?2)", rusqlite::params![
                 "cired:o/r", json!({"sha":"a".repeat(40),"t":1}).to_string()
             ]).unwrap();
-            let error = record_ci_admission(&a, "o/r", "", id, &[], || panic!("reserved while busy"))
+            let error = record_ci_admission(&a, "o/r", "local", "", id, &[], || panic!("reserved while busy"))
                 .unwrap_err();
             assert_eq!(error.sqlite_error_code(), Some(rusqlite::ErrorCode::DatabaseBusy));
             assert!(!admit(&a, "o/r", "local", id));

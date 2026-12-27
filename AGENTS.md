@@ -179,6 +179,7 @@ As falhas repetidas de Rustfmt são um problema de processo: aplicar formataçã
 - Ao cruzar resultados da pesquisa de issues com PRs, validar o ID numérico de cada objeto no seu próprio endpoint. Ligar a issue e a PR pelo identificador global, número, endereços e datas. Usar testes com IDs numéricos distintos e alterar cada identidade em separado. Em decisões de substituição, repetir a seleção após adquirir a reserva partilhada e rejeitar mudança do evento de fecho mesmo com HEAD idêntico.
 - Ao confirmar bibliotecas incorporadas, distinguir versão, origem declarada, opções e comportamento da compilação efetiva. Uma comparação entre instalações exige a política revista mesmo perante dois relatórios concordantes. Verificar a assinatura do executável e o restauro dos dados em separado.
 - Na aceitação de cópias SQLite, verificar a integridade dos índices e as chaves estrangeiras na mesma transação de leitura. Verificar a origem antes de uma cópia que reconstrua índices. Ensaiar a recusa com recibos e hashes coerentes e exigir um controlo positivo depois de corrigir a cópia descartável.
+- Distinguir a falha de uma ferramenta do prazo excedido pelo supervisor. Exigir origem, estado, fase e canais de saída exatos antes de agendar nova tentativa. Preservar a associação à máquina sem conceder exceções de retoma. Testar falha de persistência e concorrência antes de iniciar a configuração.
 
 ## Gestão de armazenamento local e manutenção do ambiente
 

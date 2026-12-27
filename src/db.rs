@@ -3097,8 +3097,22 @@ impl Db {
         retry_after: i64,
         reason: &str,
     ) -> rusqlite::Result<()> {
+        self.defer_host_retry_if(observed, job, retry_after, reason, |_, _| Ok(true))
+    }
+
+    pub(crate) fn defer_host_retry_if(
+        &self,
+        observed: &RetryObservation,
+        job: &Job,
+        retry_after: i64,
+        reason: &str,
+        current: impl Fn(&Connection, bool) -> rusqlite::Result<bool>,
+    ) -> rusqlite::Result<()> {
         let mut c = self.0.lock().unwrap();
         let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        if !current(&tx, false)? {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
         let old = &observed.job;
         let st = if job.st == "submit" {
             "submit"
@@ -3136,7 +3150,7 @@ impl Db {
             rusqlite::params![old.id,old.repo,old.kind,old.num,old.pr,old.t0,st,at,data,retry_after,reason],
             |row| row.get(0),
         )?;
-        if !persisted {
+        if !persisted || !current(&tx, true)? {
             return Err(rusqlite::Error::InvalidQuery);
         }
         tx.commit()?;

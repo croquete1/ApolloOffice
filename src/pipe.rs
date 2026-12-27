@@ -8,5 +8,6 @@ mod publication;
 mod review_input;
 pub(crate) mod source;
 mod templates;
+mod toolchain;
 include!("pipe_impl.rs");
 include!("pipe_tests.rs");

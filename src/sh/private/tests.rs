@@ -473,6 +473,24 @@ chmod 700 executable
     );
 }
 
+tokio::task_local! { pub(crate) static STALL_PNPM: (); }
+
+pub(super) fn stalled_toolchain(source: &str) -> Option<String> {
+    STALL_PNPM
+        .try_with(|_| {
+            let delay = r#"import subprocess
+actual_run = subprocess.run
+def delayed(args, **options):
+    if args[0] == "/usr/local/bin/pnpm":
+        args = ["/usr/bin/python3", "-I", "-S", "-c", "import time; time.sleep(60)"]
+    return actual_run(args, **options)
+subprocess.run = delayed
+"#;
+            format!("{delay}{source}")
+        })
+        .ok()
+}
+
 async fn project_versions(a: &Ax, j: &Job) {
     let script = r#"set -eu
 cd "$HOME/work"
@@ -483,7 +501,7 @@ _PREFLIGHT_
 }
 accept() { check_versions && touch setup; }
 reject() {
-    if accept >log 2>&1; then exit 1; fi
+    if accept >log 2>&1; then exit 1; else test "$?" -eq 1; fi
     test ! -e setup
     grep -q '^Private worker requires compatible' log
 }

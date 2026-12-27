@@ -22,9 +22,14 @@ const MEMORY: i64 = 4096 * 1024 * 1024;
 const MAX_PIDS: i64 = 512;
 
 pub(crate) fn toolchain_preflight() -> String {
+    let source = include_str!("private/toolchain.py");
+    #[cfg(test)]
+    let delayed = tests::stalled_toolchain(source);
+    #[cfg(test)]
+    let source = delayed.as_deref().unwrap_or(source);
     format!(
         "command -v git >/dev/null 2>&1 || exit 1\n/usr/bin/python3 -I -S -c {}",
-        super::q(include_str!("private/toolchain.py"))
+        super::q(source)
     )
 }
 

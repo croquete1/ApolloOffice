@@ -1001,6 +1001,56 @@ fn no_finding(a: &Ax, id: i64, provider: &Provider, calls: u64) {
     effects(0, 0);
 }
 
+async fn delayed_preflight(a: &Ax, job: &mut Job, provider: &Provider) {
+    // Capture setup at its first command, before any reads can fail. The
+    // supervisor uses its normal 15 s deadline against a real child process.
+    a.db.run(
+        "update rp set setup=? where full=?",
+        pa![
+            r#"printf x >> "$HOME/setup-calls""#.to_string(),
+            REPO.to_string()
+        ],
+    );
+    let id = job.id;
+    assert!(record_ci_admission(a, REPO, "local", "", id, &[], || {}).unwrap());
+    let start = now();
+    crate::sh::private::tests::STALL_PNPM
+        .scope((), Box::pin(go(a, id, "local")))
+        .await;
+    *job = a.db.try_jg(id).unwrap().unwrap();
+    assert_eq!(job.st, "ready", "{}", job.why);
+    assert_eq!(job.d["ir"], 1);
+    assert_eq!(job.d["deferred_checkpoint"], "restart");
+    assert_eq!(job.h(), "local");
+    crate::sh::private::verify_job(a, job).unwrap();
+    let scope = job.d["private_worker"].clone();
+    assert!(scope.is_string());
+    for name in ["private_source", "private_grant", "base", "br", "rp", "rs"] {
+        assert!(job.d.get(name).is_none(), "{name}");
+    }
+    let retry = a.db.try_n("select retry_after from job_schedule where job=? and retry_reason='Private preflight timed out checking pnpm'", pa![id]).unwrap();
+    assert!((start + 30_000..=now() + 30_000).contains(&retry));
+    assert_eq!(provider.calls(), 0);
+    effects(0, 0);
+    ok(a, job, r#"test ! -e "$HOME/setup-calls""#, 30)
+        .await
+        .unwrap();
+    // Advance only this fixture's persisted deadline. Re-enter real admission
+    // and preparation, with the original worker and a new source observation.
+    a.db.run("update job_schedule set retry_after=1 where job=?", pa![id]);
+    assert!(record_ci_admission(a, REPO, "local", "", id, &[], || {}).unwrap());
+    Box::pin(prep(a, job)).await.unwrap();
+    assert_eq!(job.d["private_worker"], scope);
+    assert_eq!(
+        ok(a, job, r#"cat "$HOME/setup-calls""#, 30).await.unwrap(),
+        "x"
+    );
+    a.db.run("update rp set setup='' where full=?", pa![REPO.to_string()]);
+    assert_eq!(provider.calls(), 0);
+    effects(0, 0);
+    eprintln!("Private preflight confirmed real pnpm deadline, pinned admission and one setup after recovery");
+}
+
 async fn discoveries(a: &Ax, provider: &Provider) {
     let row = json!({"title":"File mismatch","desc":"Unexpected value","where":"value","proof":"Comparison failed"});
     provider
@@ -1018,7 +1068,7 @@ async fn discoveries(a: &Ax, provider: &Provider) {
     crate::coordination::ensure_job(a, &grant, &job)
         .await
         .unwrap();
-    Box::pin(prep(a, &mut job)).await.unwrap();
+    Box::pin(delayed_preflight(a, &mut job, provider)).await;
     assert_eq!(provider.calls(), 0);
 
     // Keep the commit unchanged. Only the authenticated activity actor changes

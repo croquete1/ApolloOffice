@@ -85,3 +85,40 @@ class WorkerToolchain(unittest.TestCase):
                     patch.object(subprocess, "run", side_effect=responses), \
                     self.assertRaisesRegex(SystemExit, "Private worker requires"):
                 policy.main()
+
+
+    def test_only_the_expected_tool_and_fixed_reason_reach_the_diagnostic(self):
+        prefix = "Private worker requires compatible Node and pnpm versions and verified project metadata"
+        tools = ("node", "npm", "pnpm", "yarn")
+        for index, tool in enumerate(tools):
+            for fault, reason in (
+                (subprocess.TimeoutExpired("untrusted", 15, stderr=b"private"), "timed out"),
+                (subprocess.CalledProcessError(75, "untrusted", stderr=b"private"), "check failed"),
+                (OSError("private"), "unavailable"),
+            ):
+                responses = [None] + [subprocess.CompletedProcess([], 0, version(name))
+                                      for name in tools[1:]]
+                responses[index] = fault
+                with self.subTest(tool=tool, reason=reason), \
+                        patch.object(policy, "read_regular", return_value=None), \
+                        patch.object(subprocess, "run", side_effect=responses) as process, \
+                        self.assertRaises(SystemExit) as failure:
+                    policy.main()
+                self.assertEqual(str(failure.exception), f"{prefix} ({tool} {reason})")
+                self.assertEqual(process.call_count, index + 1)
+                for call in process.call_args_list:
+                    self.assertEqual(call.kwargs["stderr"], subprocess.DEVNULL)
+                    self.assertEqual(call.kwargs["timeout"], 15)
+                self.assertEqual(process.call_args_list[0].kwargs["stdout"], subprocess.DEVNULL)
+
+    def test_distinguishes_project_metadata_and_manager_version_violations(self):
+        with patch.object(policy, "read_regular", return_value="[]"), \
+                patch.object(subprocess, "run") as process, \
+                self.assertRaisesRegex(SystemExit, r"\(project metadata invalid\)$"):
+            policy.main()
+        process.assert_not_called()
+        with patch.object(policy, "read_regular", return_value=None), \
+                patch.object(subprocess, "run", side_effect=[
+                    None, subprocess.CompletedProcess([], 0, b"private\n")]), \
+                self.assertRaisesRegex(SystemExit, r"\(npm version mismatch\)$"):
+            policy.main()

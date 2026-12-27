@@ -1586,10 +1586,18 @@ async fn prep(a: &Ax, j: &mut Job) -> R<()> {
     // With no setup command there is no intervening write. Read HEAD in
     // the same worker session, only after preflight has succeeded.
     if su.is_empty() {
-        preflight.push_str(" >&2 && git rev-parse --verify HEAD");
+        preflight.push_str(if pin.is_some() {
+            " >&2 && { git rev-parse --verify HEAD || exit 1; }"
+        } else {
+            " >&2 && git rev-parse --verify HEAD"
+        });
     }
+    let admission = toolchain::Admission::observe(a, j)?;
     let pf = x(a, j, &preflight, 120).await;
     if pf.c != 0 {
+        if let Some(interruption) = admission.and_then(|retry| retry.interrupted(a, &pf)) {
+            return Err(interruption);
+        }
         a.say(
             "repro",
             &format!("[{}] preflight do ambiente falhou", j.h()),
@@ -7341,6 +7349,17 @@ fn persist_worker_outcome(
     state: &str,
     why: &str,
 ) -> rusqlite::Result<()> {
+    persist_worker_outcome_if(a, observed, next, state, why, |_| Ok(true))
+}
+
+fn persist_worker_outcome_if(
+    a: &Ax,
+    observed: &crate::db::RetryObservation,
+    next: &Job,
+    state: &str,
+    why: &str,
+    current: impl Fn(&rusqlite::Connection) -> rusqlite::Result<bool>,
+) -> rusqlite::Result<()> {
     let old = &observed.job;
     let (raw, updated_at) = observed.version();
     let metadata = crate::codex_usage::unique_json(raw).map_err(|_| rusqlite::Error::InvalidQuery)?;
@@ -7362,7 +7381,7 @@ fn persist_worker_outcome(
         tx.query_row("select not exists(select 1 from kv where k=?)",
             [submit_publication_key(old)], |row| row.get(0))
     };
-    if !publication_absent()? {
+    if !publication_absent()? || !current(&tx)? {
         return Err(rusqlite::Error::InvalidQuery);
     }
     let at = now();
@@ -7381,7 +7400,7 @@ fn persist_worker_outcome(
         rusqlite::params![old.id,old.repo,old.kind,old.num,old.pr,old.t0,state,data,at,why,old.title,old.url],
         |row| row.get(0),
     )?;
-    if !exact || !publication_absent()? {
+    if !exact || !publication_absent()? || !current(&tx)? {
         return Err(rusqlite::Error::InvalidQuery);
     }
     tx.commit()?;
@@ -8542,27 +8561,8 @@ async fn go(a: &Ax, id: i64, h: &str) {
                 }
             };
             let mut jj = observed.job.clone();
-            let n = jj.d["ir"].as_i64().unwrap_or(0) + 1;
             idle_all(a, id);
-            if n > 5 {
-                let detail = crate::hunt_health::safe_tail(&m);
-                crate::hunt_health::host_diagnostic(&mut jj, &hh, &detail);
-                let why = format!("machine kept failing: {}", crate::sh::head(&detail, 260));
-                if let Err(error) = persist_worker_outcome(a, &observed, &jj, "drop", &why) {
-                    a.say("ci",&format!("{}: host failure not confirmed: {error}",jj.tag()),Some(id));
-                    return;
-                }
-                a.say(
-                    "submit",
-                    &format!(
-                        "{} dropped after {} machine failures: {}",
-                        jj.tag(),
-                        n - 1,
-                        crate::sh::head(&crate::hunt_health::safe_tail(&m), 180)
-                    ),
-                    Some(id),
-                );
-            } else {
+            if let Some(n) = next_host_attempt(&jj) {
                 prepare_host_retry(&mut jj, n, initial_submit, rs, rpp);
                 let delay = host_retry_delay(n);
                 let reason = crate::hunt_health::safe_tail(&m);
@@ -8576,6 +8576,23 @@ async fn go(a: &Ax, id: i64, h: &str) {
                         "[{hh}] machine unavailable, {} goes back to the queue: {}",
                         jj.tag(),
                         crate::sh::head(&m, 160)
+                    ),
+                    Some(id),
+                );
+            } else {
+                let detail = crate::hunt_health::safe_tail(&m);
+                crate::hunt_health::host_diagnostic(&mut jj, &hh, &detail);
+                let why = format!("machine kept failing: {}", crate::sh::head(&detail, 260));
+                if let Err(error) = persist_worker_outcome(a, &observed, &jj, "drop", &why) {
+                    a.say("ci",&format!("{}: host failure not confirmed: {error}",jj.tag()),Some(id));
+                    return;
+                }
+                a.say(
+                    "submit",
+                    &format!(
+                        "{} dropped after machine failures or invalid retry history: {}",
+                        jj.tag(),
+                        crate::sh::head(&crate::hunt_health::safe_tail(&m), 180)
                     ),
                     Some(id),
                 );
@@ -9253,7 +9270,8 @@ fn prepare_host_retry(
     mark_deferred_checkpoint(j, initial_submit, was_resume, was_prep);
     let pin = j.st == "submit"
         || j.d["rs"].as_bool().unwrap_or(false)
-        || j.d["rp"].as_bool().unwrap_or(false);
+        || j.d["rp"].as_bool().unwrap_or(false)
+        || j.d.get("private_worker").is_some();
     if !pin {
         j.d.as_object_mut().map(|o| o.remove("h"));
     }
@@ -9281,8 +9299,17 @@ fn deferred_checkout_available(a:&Ax,repo:&str,host:&str,id:i64)->bool {
 }
 
 // Existing maximum of five attempts; persist a bounded cooldown between them.
+const MAX_HOST_RETRIES: i64 = 5;
+
+fn next_host_attempt(j: &Job) -> Option<i64> {
+    match j.d.get("ir") {
+        None => Some(1),
+        Some(value) => value.as_i64().filter(|n| (0..MAX_HOST_RETRIES).contains(n)).map(|n| n + 1),
+    }
+}
+
 fn host_retry_delay(attempt: i64) -> i64 {
-    30_000 * (1_i64 << (attempt.clamp(1,5)-1))
+    30_000 * (1_i64 << (attempt.clamp(1,MAX_HOST_RETRIES)-1))
 }
 
 // The final SQLite admission boundary rechecks the actual job state, retry
@@ -9352,6 +9379,7 @@ fn review_lane_snapshot(
 fn record_ci_admission(
     a: &Ax,
     repo: &str,
+    host: &str,
     suffix: &str,
     id: i64,
     reserved: &[i64],
@@ -9395,6 +9423,9 @@ fn record_ci_admission(
         || ["rs","rp"].iter().any(|key| data.get(*key).is_some_and(|v| !v.is_boolean()))
     {
         return Err(rusqlite::Error::InvalidQuery);
+    }
+    if !toolchain::matches_host(&data, host) {
+        return Ok(false);
     }
     let pinned = state == "submit" || data["rs"] == true || data["rp"] == true;
     let configured = ci.as_deref().is_some_and(|command| !command.trim().is_empty());
@@ -9928,7 +9959,7 @@ pub(crate) fn admit(a: &Ax, repo: &str, host: &str, id: i64) -> bool {
     // reserve the in-memory lane while the final CI snapshot is stable.
     let suffix = hk(a, host);
     let reserved = locked.iter().copied().collect::<Vec<_>>();
-    match record_ci_admission(a, repo, &suffix, id, &reserved, || {
+    match record_ci_admission(a, repo, host, &suffix, id, &reserved, || {
         active.insert(claim);
         locked.insert(id);
     }) {
@@ -10410,7 +10441,7 @@ where
         }
         // Review/rebase lane limits are enforced at final transactional
         // admission, including ready reservations from competing lanes.
-        if pin && d["h"].as_str().map(|x| x != h).unwrap_or(false) {
+        if !toolchain::matches_host(d, h) || (pin && d["h"].as_str().map(|x| x != h).unwrap_or(false)) {
             continue;
         }
         if !pin && crate::sh::ho(a, h).map(|x| x.skips(&r)).unwrap_or(false) {

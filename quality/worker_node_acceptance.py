@@ -384,7 +384,7 @@ check_versions() {
     /usr/bin/python3 -I -S -c SCRIPT
 }
 reject() {
-    if check_versions >out 2>&1; then exit 1; fi
+  if check_versions >out 2>&1; then exit 1; else test "$?" -eq 1; fi
     grep -q '^Private worker requires compatible' out
 }
 mkdir private-project
