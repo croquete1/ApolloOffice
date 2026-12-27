@@ -4,6 +4,8 @@ use reqwest::Method;
 use serde_json::json;
 use std::collections::VecDeque;
 
+use crate::github_http::fixture::Script;
+
 struct Fixture {
     steps: VecDeque<(String, Value)>,
     calls: Vec<String>,
@@ -78,7 +80,13 @@ impl Fixture {
 }
 
 impl Api for Fixture {
-    async fn call(&mut self, method: Method, path: &str, data: Option<Value>) -> Result<Value> {
+    async fn request(
+        &mut self,
+        method: Method,
+        path: &str,
+        data: Option<Value>,
+        _page: Page,
+    ) -> Result<Value> {
         self.calls.push(path.into());
         assert_eq!(method, Method::GET);
         assert!(data.is_none());
@@ -90,6 +98,84 @@ impl Api for Fixture {
             }
         }
         Ok(value)
+    }
+}
+
+#[tokio::test]
+async fn https_inventory_requires_complete_associations_and_members_but_allows_history() {
+    let ((app, grant), _) = two_installations();
+    for incomplete in [None, Some(3), Some(6)] {
+        let script = Script::start(Fixture::review().steps.into(), move |index, path| {
+            if path.contains("/activity?") {
+                Some(format!(
+                    r#"<https://api.github.com/{path}&after=opaque>; rel="next""#
+                ))
+            } else {
+                (Some(index) == incomplete)
+                    .then(|| format!(r#"<https://api.github.com/{path}&page=2>; rel="next""#))
+            }
+        })
+        .await;
+        let mut api = Bound {
+            db: &app.db,
+            grant: &grant,
+            job: None,
+            api: script.api.clone(),
+        };
+        let result = inspect(&mut api, &grant, Some(7)).await;
+        if let Some(at) = incomplete {
+            assert!(
+                matches!(result, Err(Error::Invalid)),
+                "partial response {at}"
+            );
+            script.assert_reads(at + 1);
+        } else {
+            assert_eq!(result.unwrap().pull.unwrap(), detail());
+            script.assert_reads(9);
+        }
+    }
+}
+
+#[tokio::test]
+async fn https_inventory_history_must_start_at_the_authorized_tip() {
+    let ((_, grant), _) = two_installations();
+    for (activity_link, commit_link, expected) in [
+        ("after=opaque", "page=2", None),
+        ("before=opaque", "page=2", Some(5)),
+        ("after=", "page=2", Some(5)),
+        ("after=opaque&ref=other", "page=2", Some(5)),
+        ("after=opaque", "page=1", Some(6)),
+        ("after=opaque", "page=3", Some(6)),
+    ] {
+        let mut f = Fixture::default_branch();
+        f.steps[4].1 = activity("main", OTHER, BASE);
+        f.push(
+            &format!("commits?sha={BASE}&per_page=100"),
+            json!([commit(BASE, PREV), commit(PREV, OTHER)]),
+        );
+        let mut script = Script::start(f.steps.into(), move |index, path| {
+            let route = path.replace("repos/croquete1/r/", "repositories/42/");
+            let prefix = format!("https://api.github.com/{route}");
+            match index {
+                4 => Some(format!(r#"<{prefix}&{activity_link}>; rel="next""#)),
+                5 => Some(format!(
+                    r#"<{prefix}&{commit_link}>; rel="next", <{prefix}&page=22>; rel="last""#
+                )),
+                _ => None,
+            }
+        })
+        .await;
+        let result = head(&mut script.api, &grant).await;
+        if let Some(reads) = expected {
+            assert!(
+                matches!(result, Err(Error::Invalid)),
+                "{activity_link} {commit_link}"
+            );
+            script.assert_reads(reads);
+        } else {
+            assert_eq!(result.unwrap().sha, BASE);
+            script.assert_reads(6);
+        }
     }
 }
 
@@ -278,6 +364,25 @@ async fn file_inventory_has_both_immutable_endpoints_and_the_full_change_set() {
     api.steps.clear();
     api.push(&endpoint, response.clone());
     assert_eq!(compare(&mut api, &grant, &pr).await.unwrap().len(), 2);
+    for extra in [false, true] {
+        let path = format!("repos/{REPO}/{endpoint}");
+        let mut script = Script::start(vec![(path, response.clone())], move |_, path| {
+            extra.then(|| {
+                format!(
+                    r#"<https://api.github.com/{}>; rel="next""#,
+                    path.replace("&page=1", "&page=2")
+                )
+            })
+        })
+        .await;
+        let result = compare(&mut script.api, &grant, &pr).await;
+        if extra {
+            assert_eq!(result, Err(Error::Invalid));
+        } else {
+            assert_eq!(result.unwrap().len(), 2);
+        }
+        script.assert_reads(1);
+    }
     for (field, invalid) in [
         (
             "/url",

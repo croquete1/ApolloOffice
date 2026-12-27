@@ -1,5 +1,5 @@
 //! Shared owner and object verification before reading or executing repository content.
-use crate::github_http::{Api, Error, GitHub, Result};
+use crate::github_http::{Api, Error, GitHub, Page, Result};
 use crate::repository::Grant;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -270,11 +270,12 @@ struct Bound<'a, T> {
 }
 
 impl<T: Api + Send> Api for Bound<'_, T> {
-    async fn call(
+    async fn request(
         &mut self,
         method: reqwest::Method,
         path: &str,
         data: Option<Value>,
+        page: Page,
     ) -> Result<Value> {
         if method != reqwest::Method::GET
             || data.is_some()
@@ -283,7 +284,7 @@ impl<T: Api + Send> Api for Bound<'_, T> {
             return Err(Error::Revoked);
         }
         crate::actions::quota_ready(self.db)?;
-        let result = self.api.get(path).await;
+        let result = self.api.get_page(path, page).await;
         if let Err(Error::Quota(until)) = result {
             crate::actions::pause(self.db, until)?;
         }

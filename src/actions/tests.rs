@@ -9,6 +9,7 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 
 mod admission;
+mod pagination;
 
 #[derive(Default)]
 struct Fixture {
@@ -62,7 +63,13 @@ impl Fixture {
 }
 
 impl Api for Fixture {
-    async fn call(&mut self, method: Method, path: &str, data: Option<Value>) -> Result<Value> {
+    async fn request(
+        &mut self,
+        method: Method,
+        path: &str,
+        data: Option<Value>,
+        _page: Page,
+    ) -> Result<Value> {
         self.calls.push(path.into());
         assert_eq!(method, Method::GET);
         assert!(data.is_none());

@@ -1,7 +1,7 @@
 //! GitHub repository activity ties the ref update to the authenticated actor.
 //! Commit author and committer fields alone can be supplied by a Git client.
 use super::{branch_segment, positive, trusted_commit, Head};
-use crate::github_http::{Api, Error, Result};
+use crate::github_http::{Api, Error, Page, Result};
 use crate::repository::Grant;
 use serde_json::Value;
 
@@ -30,10 +30,13 @@ struct Activity {
 async fn latest(api: &mut impl Api, grant: &Grant, target: &Head) -> Result<Activity> {
     let branch = branch_segment(&target.branch)?;
     let records = api
-        .get(&format!(
-            "repos/{}/activity?ref=refs%2Fheads%2F{branch}&direction=desc&per_page=1",
-            grant.full
-        ))
+        .get_page(
+            &format!(
+                "repos/{}/activity?ref=refs%2Fheads%2F{branch}&direction=desc&per_page=1",
+                grant.full
+            ),
+            Page::Activity(grant.repository_id),
+        )
         .await?;
     let [row] = records.as_array().ok_or(Error::Invalid)?.as_slice() else {
         return Err(Error::Invalid);
@@ -69,10 +72,13 @@ pub(super) async fn topic(
 ) -> Result<()> {
     let branch = branch_segment(&target.branch)?;
     let records = api
-        .get(&format!(
-            "repos/{}/activity?ref=refs%2Fheads%2F{branch}&direction=desc&per_page=100",
-            grant.full
-        ))
+        .get_page(
+            &format!(
+                "repos/{}/activity?ref=refs%2Fheads%2F{branch}&direction=desc&per_page=100",
+                grant.full
+            ),
+            Page::Activity(grant.repository_id),
+        )
         .await?;
     let entries = records
         .as_array()
@@ -151,10 +157,13 @@ pub(super) async fn default_update(
     // The list endpoint gives commit metadata only. Never fetch the file
     // patches returned by the compare endpoint before validating provenance.
     let rows = api
-        .get(&format!(
-            "repos/{}/commits?sha={}&per_page=100",
-            grant.full, target.sha
-        ))
+        .get_page(
+            &format!(
+                "repos/{}/commits?sha={}&per_page=100",
+                grant.full, target.sha
+            ),
+            Page::Commits(grant.repository_id),
+        )
         .await?;
     let rows = rows.as_array().ok_or(Error::Invalid)?;
     if rows.len() > 100 {

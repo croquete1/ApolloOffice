@@ -2,7 +2,7 @@
 //! or workflow-supplied string is needed to reproduce a failed CI command.
 use crate::app::Ax;
 use crate::db::{now, Db};
-use crate::github_http::{Api, Error, GitHub, Result};
+use crate::github_http::{Api, Error, GitHub, Page, Result};
 #[cfg(test)]
 use crate::origin::trusted_commit;
 use crate::origin::{branch_segment, head, positive, Head};
@@ -124,7 +124,16 @@ async fn list(
     let size = if grant.private() { PAGE * 2 } else { PAGE };
     for page in 1..=(PAGE_LIMIT * PAGE / size) {
         let path=format!("repos/{}/actions/runs?event=push&status=failure&head_sha={}&branch={branch}&per_page={size}&page={page}",grant.full,head.sha);
-        let row = api.get(&path).await?;
+        let row = api
+            .get_page(
+                &path,
+                Page::Runs {
+                    repository: grant.repository_id,
+                    number: page,
+                    size,
+                },
+            )
+            .await?;
         let n = row["total_count"]
             .as_u64()
             .filter(|n| *n <= (PAGE * PAGE_LIMIT) as u64)
@@ -171,11 +180,12 @@ struct Scoped<'a, T> {
 }
 
 impl<T: Api + Send> Api for Scoped<'_, T> {
-    async fn call(
+    async fn request(
         &mut self,
         method: reqwest::Method,
         path: &str,
         data: Option<Value>,
+        page: Page,
     ) -> Result<Value> {
         if method != reqwest::Method::GET
             || data.is_some()
@@ -184,7 +194,7 @@ impl<T: Api + Send> Api for Scoped<'_, T> {
         {
             return Err(Error::Revoked);
         }
-        self.api.get(path).await
+        self.api.get_page(path, page).await
     }
 }
 

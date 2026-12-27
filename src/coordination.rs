@@ -1,7 +1,7 @@
 //! Distributed claims live in the private control repository. Only the exact
 //! confirmed writer can advance a task. There is no expiry or force-push.
 use crate::db::{Db, Job};
-use crate::github_http::{Api, Error, GitHub, Result};
+use crate::github_http::{Api, Error, GitHub, Page, Result};
 use crate::repository::Grant;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -353,15 +353,19 @@ struct Transport<'a> {
 }
 
 impl Api for Transport<'_> {
-    async fn call(
+    async fn request(
         &mut self,
         method: reqwest::Method,
         path: &str,
         data: Option<serde_json::Value>,
+        page: Page,
     ) -> Result<serde_json::Value> {
+        if page != Page::Complete {
+            return Err(Error::Invalid);
+        }
         crate::actions::quota_ready(self.db)?;
         let result = match &mut self.api {
-            Backend::GitHub(client) => client.unpaged(method, path, data).await,
+            Backend::GitHub(client) => client.call(method, path, data).await,
             #[cfg(test)]
             Backend::Fixture(client) => client.call(method, path, data).await,
         };

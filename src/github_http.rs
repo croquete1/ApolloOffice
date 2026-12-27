@@ -8,6 +8,9 @@ const MAX_BODY: usize = 8 * 1024 * 1024;
 const QUOTA_RESERVE: u64 = 20;
 const DEFAULT_PAUSE_MS: i64 = 3_600_000;
 
+#[cfg(test)]
+pub(crate) mod fixture;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Error {
     Invalid,
@@ -27,13 +30,34 @@ impl From<rusqlite::Error> for Error {
 
 pub(crate) type Result<T> = std::result::Result<T, Error>;
 
+mod pagination;
+pub(crate) use pagination::Page;
+
 pub(crate) trait Api {
+    fn request(
+        &mut self,
+        method: Method,
+        path: &str,
+        data: Option<Value>,
+        page: Page,
+    ) -> impl std::future::Future<Output = Result<Value>> + Send;
+
     fn call(
         &mut self,
         method: Method,
         path: &str,
         data: Option<Value>,
-    ) -> impl std::future::Future<Output = Result<Value>> + Send;
+    ) -> impl std::future::Future<Output = Result<Value>> + Send {
+        self.request(method, path, data, Page::Complete)
+    }
+
+    fn get_page(
+        &mut self,
+        path: &str,
+        page: Page,
+    ) -> impl std::future::Future<Output = Result<Value>> + Send {
+        self.request(Method::GET, path, None, page)
+    }
 
     fn get(&mut self, path: &str) -> impl std::future::Future<Output = Result<Value>> + Send {
         self.call(Method::GET, path, None)
@@ -195,28 +219,16 @@ fn parse_body(bytes: &[u8]) -> Result<Value> {
 }
 
 impl Api for GitHub {
-    async fn call(&mut self, method: Method, path: &str, data: Option<Value>) -> Result<Value> {
-        self.send_request(method, path, data, false).await
-    }
-}
-
-impl GitHub {
-    pub(crate) async fn unpaged(
+    async fn request(
         &mut self,
         method: Method,
         path: &str,
         data: Option<Value>,
+        page: Page,
     ) -> Result<Value> {
-        self.send_request(method, path, data, true).await
-    }
-
-    async fn send_request(
-        &mut self,
-        method: Method,
-        path: &str,
-        data: Option<Value>,
-        require_single_page: bool,
-    ) -> Result<Value> {
+        if page != Page::Complete && (method != Method::GET || data.is_some()) {
+            return Err(Error::Invalid);
+        }
         self.remaining = self.remaining.checked_sub(1).ok_or(Error::Unavailable)?;
         let target = url(path)?;
         #[cfg(test)]
@@ -227,6 +239,7 @@ impl GitHub {
         };
         #[cfg(test)]
         if let Some(value) = crate::pipe::private_flow::api(&method, path, data.as_ref()) {
+            page.validate(path, None, &value)?;
             return Ok(value);
         }
         let mut req = self.client.request(method.clone(), target.clone());
@@ -243,8 +256,8 @@ impl GitHub {
         } else {
             StatusCode::OK
         };
-        if (require_single_page && response.headers().contains_key(header::LINK))
-            || response.status() != expected
+        let link = page.link(response.headers())?;
+        if response.status() != expected
             || response
                 .content_length()
                 .is_some_and(|n| n > MAX_BODY as u64)
@@ -258,7 +271,9 @@ impl GitHub {
             }
             bytes.extend_from_slice(&part);
         }
-        parse_body(&bytes)
+        let value = parse_body(&bytes)?;
+        page.validate(path, link.as_ref(), &value)?;
+        Ok(value)
     }
 }
 

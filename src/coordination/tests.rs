@@ -50,7 +50,14 @@ fn reference(branch: &str, sha: &str) -> Value {
 }
 
 impl Api for Fixture {
-    async fn call(&mut self, method: Method, path: &str, data: Option<Value>) -> Result<Value> {
+    async fn request(
+        &mut self,
+        method: Method,
+        path: &str,
+        data: Option<Value>,
+        page: Page,
+    ) -> Result<Value> {
+        assert_eq!(page, Page::Complete);
         {
             let mut state = self.state.lock().unwrap();
             state.requests += 1;
