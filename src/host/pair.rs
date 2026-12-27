@@ -9,7 +9,7 @@ use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-const FORMAT: &str = "apollo-office.host-inventory/v3";
+const FORMAT: &str = "apollo-office.host-inventory/v4";
 const MAX_REPORT: u64 = 16 * 1024;
 
 #[derive(Clone)]
@@ -89,6 +89,7 @@ struct Report {
     wireguard: Value,
     docker: Value,
     installed_release: Value,
+    sqlite_runtime: crate::db::security::runtime::Observation,
     worker_approval: Value,
     vpn_identity: Value,
     observation: Observation,
@@ -179,6 +180,12 @@ fn read(path: &Path) -> Result<String> {
 fn parse_pair(windows: &str, linux: &str, challenge: &Challenge) -> Result<(Report, Report)> {
     let win = Report::parse(windows, "windows", challenge).context("Windows inventory refused")?;
     let lin = Report::parse(linux, "linux", challenge).context("Linux inventory refused")?;
+    let local = crate::db::security::runtime::inspect()
+        .map_err(|_| anyhow::anyhow!("comparison runtime unavailable"))?;
+    ensure!(
+        win.sqlite_runtime == local && lin.sqlite_runtime == local,
+        "inconsistent SQLite inventory"
+    );
     ensure!(
         win.observation.installation_sha256 != lin.observation.installation_sha256,
         "identical private installation identifiers"

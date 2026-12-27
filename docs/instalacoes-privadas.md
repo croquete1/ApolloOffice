@@ -8,6 +8,7 @@ Execute o binário de confiança como a futura conta de serviço. Em Windows use
 
 ```text
 apollo-office inspect-host
+apollo-office inspect-host --sqlite-runtime
 apollo-office inspect-host --docker
 apollo-office inspect-host --vpn
 ```
@@ -25,7 +26,7 @@ Em Windows, confirme a revisão registada e o estado de reinício com o Windows 
 Execute cada consulta na conta de serviço com o executável instalado, o serviço parado e o ambiente protegido. Depois do registo da versão pode verificar primeiro a instalação e, quando as restantes configurações estiverem disponíveis, verificar o conjunto. Substitua o caminho de dados pela raiz da instalação. Em Windows use `apollo-office.exe` com o caminho completo.
 
 ```text
-apollo-office --data "./dados" inspect-host --installed-release
+apollo-office --data "./dados" inspect-host --installed-release --sqlite-runtime
 apollo-office --data "./dados" inspect-host --installed-release --approved-worker --vpn-identity --vpn
 ```
 
@@ -42,7 +43,7 @@ O relatório não contém credenciais nem endereços. Guarde-o sob controlo da c
 Faça esta verificação com os dois serviços parados, nas respetivas contas finais. Use um verificador de confiança, o pacote emparelhado original e a chave pública `APOLLO_OFFICE_UPDATE_PUBKEY` confirmada por um canal independente. Mantenha a chave privada de assinatura fora das máquinas. Não defina `APOLLO_SIGNING_KEY_FILE`.
 
 1. Gere um valor novo com `python -c "import secrets; print(secrets.token_hex(32))"`. Use os mesmos 64 caracteres minúsculos nas duas recolhas e na comparação. Descarte o valor depois do ensaio.
-2. Em cada máquina, execute o binário instalado com `--data DADOS inspect-host --pair-challenge VALOR`. Este pedido inclui todas as verificações de instalação, worker aprovado, identidade HTTPS e WireGuard. Exige acesso à chave HTTPS local após validar o executável. Repete a leitura do sistema e do túnel depois da consulta Docker. Não abre o painel.
+2. Em cada máquina, execute o binário instalado com `--data DADOS inspect-host --pair-challenge VALOR`. Este pedido inclui todas as verificações de instalação, SQLite, worker aprovado, identidade HTTPS e WireGuard. Exige acesso à chave HTTPS local após validar o executável. Repete a leitura do sistema e do túnel depois da consulta Docker. Não abre o painel.
 3. Se o comando terminar com código zero, guarde a linha JSON em UTF-8 sem BOM. Use ficheiros novos num diretório privado, separado do pacote e dos dados. Em Linux use `umask 077` e modo 0600 ou 0400. Em Windows use um diretório privado criado com `init-storage` e conserve as ACL herdadas. Evite redirecionamentos que convertam a saída para UTF-16. Confira os hashes dos ficheiros nas máquinas de origem e no verificador após a transferência por canal autenticado. Repita este cuidado para as aprovações assinadas de cada worker.
 4. Num dos sistemas de confiança, substitua os parâmetros abaixo pelos caminhos absolutos locais. Confirme a versão e os 40 caracteres do commit por um canal independente. Em Windows use o executável correspondente.
 
@@ -50,7 +51,9 @@ Faça esta verificação com os dois serviços parados, nas respetivas contas fi
 apollo-office compare-installations --pair-challenge VALOR --directory PACOTE --version VERSAO --source-commit COMMIT --windows-inventory RELATORIO_WINDOWS --linux-inventory RELATORIO_LINUX --windows-approval APROVACAO_WINDOWS --linux-approval APROVACAO_LINUX
 ```
 
-O comando exige dois relatórios `apollo-office.host-inventory/v3`, contas sem elevação, sistemas x64 e identificadores de instalação distintos. Recusa a indicação de revisão Windows desatualizada e verifica a coerência da compilação declarada. Confere a assinatura dos bytes originais do manifesto, os dois executáveis, os IDs das imagens, as aprovações assinadas e os períodos de validade na recolha e na comparação. Se uma prova expirar ou mudar, obtenha a prova atual e repita o ensaio completo.
+O comando exige dois relatórios `apollo-office.host-inventory/v4`, contas sem elevação, sistemas x64 e identificadores de instalação distintos. Recusa a indicação de revisão Windows desatualizada e verifica a coerência da compilação declarada. Confere a assinatura dos bytes originais do manifesto, os dois executáveis, os IDs das imagens, as aprovações assinadas e os períodos de validade na recolha e na comparação. Se uma prova expirar ou mudar, obtenha a prova atual e repita o ensaio completo. A prova SQLite de cada máquina tem de corresponder à verificação repetida pelo comparador.
+
+Para migrar de v3, atualize também o verificador e volte a recolher ambos os inventários com um novo valor comum. Não edite os relatórios antigos. Os pedidos de diagnóstico v1 e v2 mantêm o formato anterior quando omite `--sqlite-runtime`.
 
 O resultado `offline_comparison_only` identifica os hashes dos ficheiros comparados. O valor comum serve para evitar trocas de relatórios entre ensaios. Não autentica a origem nem impede alterações por quem controla os relatórios. O identificador comparado vem da configuração da VPN. Confirme no arranque o vínculo à base local, a conta, as permissões e os controlos de rede. Continuam obrigatórios os testes remotos de isolamento, coordenação e recuperação.
 
@@ -65,6 +68,8 @@ Usar o [guia de distribuição privada](distribuicao-privada.md) nas duas instal
 Compilar a partir da raiz do checkout com `cargo build --release --locked` e manter [.cargo/config.toml](../.cargo/config.toml). Utilizar a mesma configuração para os testes e o executável de recuperação. Uma compilação diferente pode concluir a ligação do executável e ser recusada ao abrir a base. Confirmar com `cargo test --locked db::security`, `cargo test --locked upd::` e o teste de arranque em dados descartáveis.
 
 O daemon passou a rusqlite 0.44 com [SQLite 3.55.0](https://sqlite.org/releaselog/3_55_0.html). O esquema do Apollo Office usa tabelas, JSON, triggers e WAL. Não requer índices FTS ou extensões carregáveis. A compilação omite estas capacidades, incluindo o módulo abrangido pelas duas correções posteriores de [FTS5](https://github.com/sqlite/sqlite/commit/2f98790dd224128726c92a5771334d50fbab5f3a) e [leitura de índices](https://github.com/sqlite/sqlite/commit/2e21a28e8d6f579abceae3e995797a866e83356e). A [configuração defensiva](https://sqlite.org/security.html) também se aplica à verificação das cópias e à reserva de escrita durante atualizações. O [worker](worker-security.md) conserva FTS com as correções próprias para os projetos que o utilizam.
+
+A opção `--sqlite-runtime` abre uma ligação em memória com a mesma política das ligações de serviço. Confirma a [versão e origem](https://sqlite.org/c3ref/libversion.html) revistas, as opções efetivas e os módulos disponíveis. Exercita JSON e um trigger, verifica a integridade da tabela de ensaio e fecha a ligação. Não lê `office.db`. A versão 3.55.0 e o identificador de origem constam do registo KB-SQLITE-DAEMON. Uma atualização da biblioteca exige revisão do novo identificador, do código integrado, do bloqueio Cargo, das opções e da prova independente. A origem declarada pela biblioteca não autentica o executável. Verifique a assinatura, a cópia e o restauro em separado.
 
 Antes da atualização, suspender admissões, drenar e verificar uma cópia consistente do par executável/base. O diretório de dados em Linux pode apontar para um volume dedicado da conta do serviço. O daemon resolve a raiz antes de adquirir os bloqueios, exige modo 0700 e rejeita ficheiros de bloqueio e bases com ligações simbólicas ou físicas adicionais. Uma instalação antiga que usa um diretório partilhado deve ser migrada para um diretório privado em isolamento. Não reutilizar uma base personalizada com tabelas virtuais, extensões ou identificadores tratados como literais. Ensaiar a abertura e a reversão numa cópia isolada e manter o original até confirmar o sucesso. A remoção segura de registos SQLite não elimina cópias, snapshots ou ficheiros WAL antigos. Proteger o volume e as cópias separadamente.
 

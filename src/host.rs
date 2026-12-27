@@ -62,6 +62,9 @@ pub(crate) struct Checks {
     /// Verify the signed receipt and executable of a stopped installation.
     #[arg(long)]
     installed_release: bool,
+    /// Check the embedded SQLite using an isolated in-memory database.
+    #[arg(long)]
+    sqlite_runtime: bool,
     /// Require a signed approval and compare it with the local Docker image.
     #[arg(long)]
     approved_worker: bool,
@@ -100,6 +103,10 @@ pub(crate) async fn inspect(
             .map_err(|_| anyhow::anyhow!("installed release verification failed"))
     };
     let release = installed()?;
+    let sqlite = (paired || checks.sqlite_runtime)
+        .then(crate::db::security::runtime::inspect)
+        .transpose()
+        .map_err(|_| anyhow::anyhow!("embedded SQLite verification failed"))?;
     let inspect_vpn = || async {
         let credential_check = release.as_ref().filter(|_| vpn_identity);
         crate::vpn::inspect(checks.vpn || paired, credential_check)
@@ -127,7 +134,12 @@ pub(crate) async fn inspect(
         );
         ensure!(read_system()? == system, "local OS inventory changed");
     }
-    if approved_worker || checks.docker || checks.vpn || vpn_identity {
+    if approved_worker
+        || checks.docker
+        || checks.vpn
+        || vpn_identity
+        || (signed && sqlite.is_some())
+    {
         ensure!(installed()? == release, "installed release changed");
     }
     let mut report = serde_json::json!({
@@ -140,6 +152,9 @@ pub(crate) async fn inspect(
         "production_authorized":false,
         "review_required":REVIEW,
     });
+    if let Some(runtime) = sqlite {
+        report["sqlite_runtime"] = serde_json::to_value(runtime)?;
+    }
     if extended {
         report["format"] = "apollo-office.host-inventory/v2".into();
         report["installed_release"] = serde_json::to_value(release)?;

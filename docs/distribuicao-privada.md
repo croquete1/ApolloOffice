@@ -49,7 +49,7 @@ app="$BINARIO_DIR/apollo-office"
 install -m 0700 -- "$PACOTE/apollo-office-linux-x64" "$app"
 test "$(sha256sum "$app" | cut -d' ' -f1)" = "$esperado"
 "$app" --data "$DADOS" register-release --directory "$PACOTE" --version "$VERSAO" --source-commit "$COMMIT_APROVADO"
-"$app" --data "$DADOS" inspect-host --installed-release
+"$app" --data "$DADOS" inspect-host --installed-release --sqlite-runtime
 "$app" --data "$DADOS" status
 ```
 
@@ -69,7 +69,7 @@ Copy-Item -LiteralPath (Join-Path $Pacote 'apollo-office-windows-x64.exe') -Dest
 if ((Get-FileHash -LiteralPath $app -Algorithm SHA256).Hash -ne $esperado) { throw 'Executável divergente' }
 & $app --data $Dados register-release @opcoes
 if ($LASTEXITCODE) { throw 'Registo recusado' }
-& $app --data $Dados inspect-host --installed-release
+& $app --data $Dados inspect-host --installed-release --sqlite-runtime
 if ($LASTEXITCODE) { throw 'Comprovativo da instalação recusado' }
 & $app --data $Dados status
 if ($LASTEXITCODE) { throw 'Verificação recusada' }
@@ -107,7 +107,7 @@ O ensaio usa uma pasta descartável, um serviço local sem credenciais, uma fila
 
 Nos dois percursos, `quality/private_release_acceptance.py` exige que o daemon confirme o recibo em SQLite antes de abrir o executável preparado. O recibo tem de coincidir com a versão, o canal, o manifesto completo, a assinatura e os resumos esperados antes e depois do cálculo de SHA-256. No ensaio automático, a visibilidade do ficheiro por si só é insuficiente. A espera pelo commit conserva o limite de 100 segundos. Uma recusa de leitura, uma divergência ou a perda do recibo interrompem o ensaio.
 
-A versão candidata deve suportar `inspect-host --installed-release`. O percurso manual testa também o carregamento de uma chave efémera de VPN com OpenSSL. Em Linux usa `/usr/bin/openssl`. Em Windows usa o OpenSSL do Git instalado em `C:\Program Files\Git\usr\bin`. Em Windows, o ensaio cria entradas temporárias para o cofre e a VPN com identificadores aleatórios. Confirma o destino, o conteúdo e a persistência local antes da remoção. Nunca use as credenciais do serviço para este ensaio.
+A versão candidata deve suportar `inspect-host --installed-release --sqlite-runtime`. Confirme a origem do SQLite incluído nos dois executáveis antes de testar os dados restaurados. O percurso manual testa também o carregamento de uma chave efémera de VPN com OpenSSL. Em Linux usa `/usr/bin/openssl`. Em Windows usa o OpenSSL do Git instalado em `C:\Program Files\Git\usr\bin`. Em Windows, o ensaio cria entradas temporárias para o cofre e a VPN com identificadores aleatórios. Confirma o destino, o conteúdo e a persistência local antes da remoção. Nunca use as credenciais do serviço para este ensaio.
 
 ## Evidência local de 26/12/2026
 

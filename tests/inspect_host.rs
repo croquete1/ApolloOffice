@@ -209,3 +209,27 @@ echo '["linux","x86_64",2,8589934592,"2",["name=seccomp,profile=builtin"],"6.18.
     assert!(!data.exists());
     std::fs::remove_dir_all(&root).unwrap();
 }
+
+#[test]
+fn sqlite_runtime_is_observed_in_memory_before_initializing_storage() {
+    let dir = new_dir();
+    let prior = result(&mut inspect(&dir), true);
+    assert!(prior.get("sqlite_runtime").is_none());
+    let report = result(inspect(&dir).arg("--sqlite-runtime"), true);
+    assert_eq!(
+        report["sqlite_runtime"],
+        serde_json::json!({
+            "scope":"memory_only",
+            "source_id":"2026-12-07 14:18:39 c63252be05c68d554991a6c822b67595ea358916c16f2c27d1c611000e56a985",
+            "version":"3.55.0",
+            "version_number":3055000,
+            "defensive":true,"trusted_schema":false,"writable_schema":false,
+            "double_quoted_dml":false,"double_quoted_ddl":false,
+            "attach_create":false,"attach_write":false,
+            "secure_delete":true,"omit_load_extension":true,
+            "fts_modules":0,"load_extension_functions":0,
+            "json_triggers_ok":true,"quick_check_ok":true
+        })
+    );
+    assert!(!dir.exists());
+}

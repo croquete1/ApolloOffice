@@ -1,6 +1,15 @@
 use rusqlite::{config::DbConfig::*, Connection, OpenFlags};
 use std::path::Path;
 
+pub(crate) mod runtime;
+
+// Keep the runtime requirement aligned with the reviewed bundled source,
+// including rebuilds that report the same public version.
+const SOURCE_ID: &str =
+    "2026-12-07 14:18:39 c63252be05c68d554991a6c822b67595ea358916c16f2c27d1c611000e56a985";
+const VERSION: &str = "3.55.0";
+const VERSION_NUMBER: i32 = 3_055_000;
+
 // Apply before reading the schema, including the read-only backup and the
 // connection held across executable replacement. Cargo invoked from elsewhere
 // can miss the workspace config and silently build different SQLite features.
@@ -20,17 +29,18 @@ pub(crate) fn configure(c: &Connection) -> anyhow::Result<()> {
         );
     }
     let compiled: bool = c.query_row(
-        "select sqlite_compileoption_used('OMIT_LOAD_EXTENSION')
+        "select sqlite_version()=?1 and sqlite_source_id()=?2
+            and sqlite_compileoption_used('OMIT_LOAD_EXTENSION')
             and sqlite_compileoption_used('DQS=0')
             and sqlite_compileoption_used('SECURE_DELETE')
             and not sqlite_compileoption_used('ENABLE_FTS3')
             and not sqlite_compileoption_used('ENABLE_FTS4')
             and not sqlite_compileoption_used('ENABLE_FTS5')",
-        [],
+        [VERSION, SOURCE_ID],
         |row| row.get(0),
     )?;
     anyhow::ensure!(
-        rusqlite::version_number() >= 3_055_000 && compiled,
+        rusqlite::version_number() == VERSION_NUMBER && compiled,
         "unsupported SQLite build, rebuild from the repository root with .cargo/config.toml"
     );
     Ok(())

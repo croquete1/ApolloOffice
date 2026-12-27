@@ -43,6 +43,26 @@ def inspect(binary, root, env, *options, success=True, reason=None):
     return row
 
 
+def inspect_sqlite(binary, root, env):
+    """Check release identity and an independent policy for the linked database."""
+    row = inspect(binary, root, env, "--installed-release", "--sqlite-runtime")
+    expected = {
+        "scope": "memory_only",
+        "source_id": "2026-12-07 14:18:39 c63252be05c68d554991a6c822b67595ea358916c16f2c27d1c611000e56a985",
+        "version": "3.55.0", "version_number": 3055000,
+        "defensive": True, "trusted_schema": False, "writable_schema": False,
+        "double_quoted_dml": False, "double_quoted_ddl": False,
+        "attach_create": False, "attach_write": False,
+        "secure_delete": True, "omit_load_extension": True,
+        "fts_modules": 0, "load_extension_functions": 0,
+        "json_triggers_ok": True, "quick_check_ok": True,
+    }
+    # Keep booleans and numeric counts distinct.
+    require(json.dumps(row["sqlite_runtime"], sort_keys=True) == json.dumps(expected, sort_keys=True),
+            "unexpected embedded SQLite")
+    return row
+
+
 def installation(binary, root, env, expected, asset):
     data = root / "data"
 
@@ -58,6 +78,10 @@ def installation(binary, root, env, expected, asset):
     inspect(binary, root, {**env, "APOLLO_OFFICE_UPDATE_PUBKEY": "0" * 64}, option, success=False)
     inspect(binary, root, {**env, "APOLLO_SIGNING_KEY_FILE": "forbidden"}, option, success=False)
     row = inspect(binary, root, env, option)
+    require("sqlite_runtime" not in row, "legacy inspection changed")
+    verified = inspect_sqlite(binary, root, env)
+    require({k: v for k, v in verified.items() if k != "sqlite_runtime"} == row,
+            "SQLite inventory changed installation evidence")
     require(row["installed_release"] == {
         "version": expected["v"], "source_commit": expected["source_commit"],
         "asset": asset, "asset_sha256": expected["files"][asset],
@@ -71,14 +95,18 @@ def installation(binary, root, env, expected, asset):
         file.write(b"{}")
     try:
         inspect(binary, root, env, option, success=False)
+        inspect(binary, root, env, option, "--sqlite-runtime", success=False)
     finally:
         pending.unlink()
     try:
         receipt.write_bytes(b"{}")
         inspect(binary, root, env, option, success=False)
+        inspect(binary, root, env, option, "--sqlite-runtime", success=False)
     finally:
         receipt.write_bytes(old)
     require(inspect(binary, root, env, option) == row, "installed proof failed to recover")
+    require(inspect_sqlite(binary, root, env) == verified, "SQLite proof failed to recover")
+    print("Embedded SQLite verified with signed installation", flush=True)
     print("Signed installation verified in place", digest(body), flush=True)
 
 

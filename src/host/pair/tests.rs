@@ -15,6 +15,7 @@ fn sample(challenge: &Challenge, id: &str, windows: bool) -> Value {
         "scope":"inventory_only","system":system,"native_x64":true,
         "vpn_identity":crate::vpn::identity_report(),"wireguard":crate::vpn::tunnel_report(16).unwrap(),
         "installed_release":{},"worker_approval":{},"docker":{},
+        "sqlite_runtime":crate::db::security::runtime::inspect().unwrap(),
         "review_required":REVIEW,"production_authorized":false,
     });
     attach(&mut report, challenge, id).unwrap();
@@ -89,4 +90,64 @@ fn incomplete_partial_inventories_or_reported_hazards_are_refused() {
         );
     }
     assert!(parse_pair(&win.to_string(), &linux, &challenge).is_ok());
+}
+
+#[test]
+fn paired_reports_require_each_sqlite_observation() {
+    let c = "a".repeat(64).parse::<Challenge>().unwrap();
+    let mut win = sample(&c, &"1".repeat(32), true);
+    let mut linux = sample(&c, &"2".repeat(32), false);
+    assert!(parse_pair(&win.to_string(), &linux.to_string(), &c).is_ok());
+    for (field, wrong) in [
+        ("source_id", json!("other")),
+        ("version", json!("3.55.1")),
+        ("version_number", json!("3055000")),
+        ("attach_write", json!(true)),
+        ("trusted_schema", json!(0)),
+        ("defensive", json!(1)),
+        ("load_extension_functions", json!(1)),
+        ("double_quoted_dml", json!(true)),
+        ("fts_modules", json!(1)),
+        ("quick_check_ok", json!(false)),
+        ("json_triggers_ok", json!(false)),
+        ("unknown", json!(false)),
+    ] {
+        let mut first = win.clone();
+        let mut second = linux.clone();
+        assert_ne!(first["sqlite_runtime"][field], wrong);
+        first["sqlite_runtime"][field] = wrong.clone();
+        second["sqlite_runtime"][field] = wrong;
+        assert!(
+            parse_pair(&first.to_string(), &linux.to_string(), &c).is_err(),
+            "{field}"
+        );
+        assert!(
+            parse_pair(&win.to_string(), &second.to_string(), &c).is_err(),
+            "{field}"
+        );
+        assert!(
+            parse_pair(&first.to_string(), &second.to_string(), &c).is_err(),
+            "{field}"
+        );
+    }
+    for report in [&mut win, &mut linux] {
+        report["format"] = json!("apollo-office.host-inventory/v3");
+    }
+    assert!(parse_pair(&win.to_string(), &linux.to_string(), &c).is_err());
+    win = sample(&c, &"1".repeat(32), true);
+    linux = sample(&c, &"2".repeat(32), false);
+    win.as_object_mut().unwrap().remove("sqlite_runtime");
+    assert!(
+        parse_pair(&win.to_string(), &linux.to_string(), &c).is_err(),
+        "missing Windows database runtime accepted"
+    );
+    linux.as_object_mut().unwrap().remove("sqlite_runtime");
+    assert!(
+        parse_pair(&win.to_string(), &linux.to_string(), &c).is_err(),
+        "two missing database runtimes accepted"
+    );
+    for report in [&mut win, &mut linux] {
+        report["format"] = json!("apollo-office.host-inventory/v3");
+    }
+    assert!(parse_pair(&win.to_string(), &linux.to_string(), &c).is_err());
 }
