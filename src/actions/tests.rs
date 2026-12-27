@@ -8,11 +8,14 @@ use serde_json::json;
 use std::collections::VecDeque;
 use std::sync::Arc;
 
+mod admission;
+
 #[derive(Default)]
 struct Fixture {
     calls: Vec<String>,
     replies: VecDeque<(String, Result<Value>)>,
     revoke: Option<Db>,
+    after_last_get: Option<fn()>,
 }
 
 impl Fixture {
@@ -66,6 +69,10 @@ impl Api for Fixture {
         let (expected, response) = self.replies.pop_front().expect("unexpected API call");
         assert_eq!(path, expected);
         if self.replies.is_empty() {
+            if let Some(after) = self.after_last_get.take() {
+                assert!(response.is_ok());
+                after();
+            }
             if let Some(db) = self.revoke.take() {
                 db.run("update rp set on_=0", vec![]);
             }
@@ -369,9 +376,9 @@ async fn only_the_current_failure_can_be_enqueued_and_the_receipt_is_atomic() {
     sync(&a, &g, &scan, &mut Fixture::full(&[run(1)]))
         .await
         .unwrap();
-    let items = ledger::candidates(&a.db, &g, now()).unwrap();
-    assert_eq!(items.len(), 1);
-    let item = &items[0];
+    let pending = ledger::candidate(&a.db, &g, now()).unwrap().unwrap();
+    let item = &pending.failure;
+    assert!(ledger::candidate(&a.db, &g, now()).unwrap().is_none());
     for key in [
         "run_attempt",
         "actor",
@@ -393,6 +400,26 @@ async fn only_the_current_failure_can_be_enqueued_and_the_receipt_is_atomic() {
     transport.identity(&oid());
     transport.push("repos/o/r/actions/runs/1", run(1));
     verify_failure(&mut transport, &g, item).await.unwrap();
+    transport.complete();
+    assert_eq!(a.db.try_n("select count(*) from jobs", vec![]).unwrap(), 0);
+
+    let ((a, g), _) = crate::coordination::tests::two_installations();
+    let scan = ledger::reserve(&a.db, &g, now()).unwrap().unwrap();
+    let mut operator = approved_api(&g, &[1], None);
+    sync(&a, &g, &scan, &mut operator).await.unwrap();
+    operator.complete();
+    let pending = ledger::candidate(&a.db, &g, now()).unwrap().unwrap();
+    assert_eq!(&pending.failure, item);
+    let claim = a
+        .coordinator
+        .as_ref()
+        .unwrap()
+        .claim_action(&a.db, &g, 1, 1)
+        .await
+        .unwrap();
+    let mut current = approved_api(&g, &[], Some(1));
+    verify_failure(&mut current, &g, item).await.unwrap();
+    current.complete();
     for fault in [
         "create trigger corrupt before insert on jobs begin select raise(ignore); end",
         "create trigger corrupt after insert on jobs begin update jobs set st='ready'; end",
@@ -402,12 +429,12 @@ async fn only_the_current_failure_can_be_enqueued_and_the_receipt_is_atomic() {
         "create trigger corrupt after update of job on actions_failures begin update rp set on_=0; end",
     ]{
         a.db.0.lock().unwrap().execute_batch(fault).unwrap();
-        assert!(ledger::enqueue(&a.db,&g,item,now()).is_err());
+        assert!(ledger::enqueue(&a.db,&g,&pending,&claim,now()).is_err());
         assert_eq!(a.db.try_n("select count(*) from jobs",vec![]).unwrap(),0);
         assert_eq!(a.db.try_n("select count(*) from actions_failures where job is null",vec![]).unwrap(),1);
         a.db.run("drop trigger corrupt",vec![]);
     }
-    let id = ledger::enqueue(&a.db, &g, item, now()).unwrap();
+    let id = ledger::enqueue(&a.db, &g, &pending, &claim, now()).unwrap();
     let mut job = a.db.observe_retry(id).unwrap().job;
     assert!(job.ext() && job.valid_external_report());
     assert_eq!(job.st, "vet");
@@ -415,14 +442,68 @@ async fn only_the_current_failure_can_be_enqueued_and_the_receipt_is_atomic() {
         ledger::job_source(&a.db, &g, &job).unwrap().as_ref(),
         Some(item)
     );
-    assert!(ledger::enqueue(&a.db, &g, item, now()).is_err());
-    assert!(ledger::candidates(&a.db, &g, now()).unwrap().is_empty());
+    assert!(ledger::enqueue(&a.db, &g, &pending, &claim, now()).is_err());
+    assert!(ledger::candidate(&a.db, &g, now()).unwrap().is_none());
     assert_eq!(a.db.try_n("select count(*) from jobs", vec![]).unwrap(), 1);
     job.d["body"] = json!("altered");
     assert_eq!(ledger::job_source(&a.db, &g, &job), Err(Error::Invalid));
     job.d = item.details();
     a.db.run("delete from actions_failures", vec![]);
     assert_eq!(ledger::job_source(&a.db, &g, &job), Err(Error::Revoked));
+}
+
+// The process fixture substitutes only the operator's GitHub replies. Its
+// coordinator uses the private HTTPS client and an independent SQLite file.
+pub(crate) async fn poll_in_process(a: &Ax, g: &Grant, run: i64, move_claim: Option<fn()>) -> bool {
+    let before = a.db.try_n("select count(*) from jobs", vec![]).unwrap();
+    a.db.run("update actions_cursor set not_before=0", vec![]);
+    let scan = ledger::reserve(&a.db, g, now()).unwrap().unwrap();
+    let mut operator = approved_api(g, &[run], None);
+    sync(a, g, &scan, &mut operator).await.unwrap();
+    operator.complete();
+    let mut calls = 0;
+    let result = promote(a, g, || {
+        calls += 1;
+        let mut current = approved_api(g, &[], Some(run));
+        current.after_last_get = move_claim;
+        std::future::ready(Ok(current))
+    })
+    .await;
+    let after = a.db.try_n("select count(*) from jobs", vec![]).unwrap();
+    if move_claim.is_some() {
+        assert_eq!(calls, 1);
+        assert_eq!(result, Err(Error::Conflict));
+        assert_eq!(before, after);
+        assert_eq!(
+            a.db.try_n(
+                "select count(*) from actions_failures where run=? and job is null",
+                vec![Box::new(run)]
+            )
+            .unwrap(),
+            1
+        );
+        return false;
+    }
+    result.unwrap();
+    assert_eq!(after - before, calls);
+    assert!(matches!(calls, 0 | 1));
+    if calls == 1 {
+        let job =
+            a.db.try_n(
+                "select job from actions_failures where run=? and attempt=1",
+                vec![Box::new(run)],
+            )
+            .unwrap();
+        let work = a.db.observe_retry(job).unwrap().job;
+        assert_eq!(work.st, "vet");
+        assert!(work.valid_external_report());
+        assert_eq!(
+            ledger::job_source(&a.db, g, &work).unwrap().unwrap().run,
+            run
+        );
+        crate::coordination::ensure_job(a, g, &work).await.unwrap();
+    }
+    calls == 1
 }
 
 fn approved_api(g: &Grant, observed: &[i64], confirmed: Option<i64>) -> Fixture {

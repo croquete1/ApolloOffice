@@ -46,7 +46,7 @@ O [controlo da origem](instalacoes-privadas.md#origem-do-código) vincula o chec
 
 ### 3. Consultar o GitHub apenas por saída
 
-A [consulta de Actions](../src/actions.rs) inclui paginação, limites de pedidos e retoma persistente. O [perfil privado](instalacoes-privadas.md) impede a receção de relatórios e vincula a base à instalação. Só avançar o cursor após guardar os resultados válidos. Confirmar a operação nos dois equipamentos com as credenciais de serviço.
+A [consulta de Actions](../src/actions.rs) inclui paginação, limites de pedidos e retoma persistente. O [perfil privado](instalacoes-privadas.md#deteção-e-execução) impede a receção de relatórios e vincula a base à instalação. Só avança o cursor após guardar os resultados válidos. A admissão exige a falha e a reserva atuais, a mesma ativação e a confirmação local do recibo. O ensaio com Docker percorre consulta, Guard, Vet, comparação de duplicados e execução no commit observado, com respostas GitHub e de fornecedores simuladas. Confirmar a operação nos dois equipamentos com as credenciais de serviço.
 
 **Aprovação.** Uma falha autorizada gera um único registo por tentativa. Simular páginas incompletas, limite de quota, indisponibilidade, reinício e eventos repetidos. Confirmar recuperação sem perdas nem duplicações e recusa de relatórios recebidos.
 
@@ -72,7 +72,7 @@ Na etapa 5, desligar a outra máquina e demonstrar em cada sistema instalação,
 
 **Decisão.** Usar um repositório privado dedicado no GitHub, excluído da automação. Guardar apenas identificadores, estados e referências de confirmação, sem credenciais, código dos projetos ou logs. Validar identidade, proprietário e visibilidade privada antes de confiar no registo. Usar permissões mínimas distintas por instalação.
 
-**Implementação em validação.** Os bloqueios de [processo](../src/main.rs) e [SQLite](../src/db.rs) são locais. A [coordenação](../src/coordination.rs) usa criação exclusiva por tarefa e commits de pai único sobre o SHA observado, sem forçar atualizações. O [ensaio de concorrência](instalacoes-privadas.md) na API de referências do GitHub confirmou uma única criação e um único avanço entre pedidos concorrentes. Concluir o ensaio com as duas instalações antes de aceitar o mecanismo.
+**Implementação em validação.** Os bloqueios de [processo](../src/main.rs) e [SQLite](../src/db.rs) são locais. A [coordenação](../src/coordination.rs) usa criação exclusiva por tarefa e commits de pai único sobre o SHA observado, sem forçar atualizações. O [ensaio em processos separados](instalacoes-privadas.md#provas-e-limites) confirma recuperação de resposta perdida, continuidade da outra instalação e recusa de uma cópia antiga. Usa HTTPS local e respostas Git simuladas. Uma verificação separada na API de referências do GitHub confirmou uma única criação e um único avanço entre pedidos concorrentes. Concluir o ensaio com as duas instalações antes de aceitar o mecanismo.
 
 Registar e confirmar a intenção antes de chamar um fornecedor ou publicar. Guardar o resultado por operação. A reserva e a publicação de uma PR são pedidos distintos. Se o resultado for incerto, bloquear a repetição até reconciliar o efeito. Não reatribuir por silêncio da máquina.
 

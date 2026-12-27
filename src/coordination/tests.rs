@@ -5,6 +5,8 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use tokio::sync::Barrier;
 
+mod pair;
+
 const A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 
@@ -373,6 +375,35 @@ pub(crate) fn two_installations() -> ((crate::app::Ax, Grant), (crate::app::Ax, 
 
 fn endpoint(api: &Fixture, id: &str) -> (crate::app::Ax, Grant) {
     let (db, g) = install(Db::mem(), id);
+    (application(db, api, id), g)
+}
+
+pub(crate) fn file_endpoint(path: &std::path::Path, reopen: bool) -> crate::app::Ax {
+    assert_eq!(path.try_exists().unwrap(), reopen);
+    let db = Db::open(path).unwrap();
+    let db = if reopen {
+        assert_eq!(
+            ledger::observed_identity(&db.0.lock().unwrap())
+                .unwrap()
+                .as_deref(),
+            Some(A)
+        );
+        ledger::bind(&db, Some(A)).unwrap();
+        db
+    } else {
+        install(db, A).0
+    };
+    application(db, &Fixture::default(), A)
+}
+
+pub(crate) fn assert_offline(a: &crate::app::Ax) {
+    let Backend::Fixture(api) = &a.coordinator.as_ref().unwrap().api else {
+        panic!("expected a local coordination fixture")
+    };
+    assert_eq!(api.state.lock().unwrap().requests, 0);
+}
+
+fn application(db: Db, api: &Fixture, id: &str) -> crate::app::Ax {
     let mut a = crate::app::App::new(db, std::path::PathBuf::new(), 1, "fixture".into());
     a.coordinator = Some(Coordinator {
         instance: id.into(),
@@ -381,7 +412,7 @@ fn endpoint(api: &Fixture, id: &str) -> (crate::app::Ax, Grant) {
     a.actions_poll = true;
     let a = Arc::new(a);
     a.lv.lock().unwrap().o.man = false;
-    (a, g)
+    a
 }
 
 #[tokio::test]

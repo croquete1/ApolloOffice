@@ -32,7 +32,9 @@ O daemon passou a rusqlite 0.44 com [SQLite 3.55.0](https://sqlite.org/releaselo
 
 Antes da atualização, suspender admissões, drenar e verificar uma cópia consistente do par executável/base. O diretório de dados em Linux pode apontar para um volume dedicado da conta do serviço. O daemon resolve a raiz antes de adquirir os bloqueios, exige modo 0700 e rejeita ficheiros de bloqueio e bases com ligações simbólicas ou físicas adicionais. Uma instalação antiga que usa um diretório partilhado deve ser migrada para um diretório privado em isolamento. Não reutilizar uma base personalizada com tabelas virtuais, extensões ou identificadores tratados como literais. Ensaiar a abertura e a reversão numa cópia isolada e manter o original até confirmar o sucesso. A remoção segura de registos SQLite não elimina cópias, snapshots ou ficheiros WAL antigos. Proteger o volume e as cópias separadamente.
 
-A migração de 22/23 para 24/25 cria recibos para novos pedidos privados após o merge. A versão superior mantém a proteção dos níveis de confiança. Nenhum trabalho antigo recebe autorização por inferência. Se surgir um pedido sem prova, suspenda a fila afetada, reconcilie o pedido e quaisquer efeitos remotos anteriores e reveja-o manualmente. Os comentários já confirmados conservam-se. Não edite a fila nem o número de versão. Para voltar a uma versão incompatível, restaure o par executável/base anterior à migração, com o serviço parado e as admissões suspensas.
+A versão 24/25 introduziu recibos para novos pedidos privados após o merge. A migração para 26/27 guarda a ativação do repositório em cada nova admissão de Actions e exige que a aprovação privada pendente do Vet corresponda ao recibo da instalação. A versão superior mantém a proteção dos níveis de confiança. A migração conserva os recibos anteriores sem lhes atribuir a ativação atual.
+
+Se surgir um pedido sem prova, suspenda a fila afetada. Reconcilie o pedido e quaisquer efeitos remotos anteriores, incluindo referências Git e comentários já confirmados. Reveja o caso antes de admitir trabalho novo. Não edite a fila, os recibos ou a versão da base. Para voltar a uma versão incompatível, restaure o par executável/base anterior à migração, com o serviço parado e as admissões suspensas.
 
 ## Armazenamento e migração
 
@@ -218,7 +220,11 @@ O Scout considera um repositório elegível por ciclo. O intervalo entre ciclos 
 
 Apenas falhas concluídas de `push` no SHA atual da branch predefinida são elegíveis. O serviço verifica o commit, eventuais PRs associadas, atores e origem antes da admissão. Valida duas leituras do inventário, com um máximo de 400 execuções por leitura. O perfil privado usa até quatro páginas de 100. A observação avulsa usa até oito de 50. Recusa inventários truncados, contagens incoerentes ou mudança de alvo. O registo histórico de cada execução e tentativa é independente da observação atual. A falha produz uma descrição numérica para reprodução através do comando autorizado do projeto. Não são descarregados logs, artefactos ou instruções de um workflow. O estado do último inventário está disponível na sessão autenticada em `GET /api/actions?repo=proprietario/nome`.
 
-Depois de obter a reserva, a instalação volta a confirmar a falha antes de criar o trabalho para Vet. Uma tentativa superada não autoriza novo trabalho. Uma publicação já tentada pode ser verificada pelo recibo anterior. Um envio novo continua dependente de autorização atual.
+Cada ciclo tenta admitir no máximo três falhas. Só regista a tentativa de validação da falha que vai consultar. A instalação confirma novamente a execução e a reserva partilhada antes de criar o trabalho para Vet. Confirma o mesmo inventário, a ativação e os recibos na transação local. Uma mudança do comando de CI ou a desativação e reativação do projeto invalida a autorização anterior. O recibo histórico continua disponível para reconciliar uma publicação já tentada.
+
+O Vet volta a observar a origem e a reserva antes de decidir. Para uma issue aberta, compara também o texto, os comentários admitidos, os responsáveis, os rótulos e as referências relevantes. Uma mudança observada durante a análise suspende a decisão. O serviço guarda uma pausa de 15 minutos para um pedido privado adiado sem decisão pendente, preservando um prazo superior já registado. A pausa limita novas tentativas. Não restitui uma autorização revogada.
+
+Uma aprovação já gravada pode ser concluída localmente após reinício, se o pedido, a ativação e os recibos ainda coincidirem. Uma decisão privada ilegível ou alterada fica suspensa para reconciliação. O serviço não a substitui com uma nova chamada ao fornecedor. O estado `ready` continua sujeito a validação antes de usar um worker ou publicar. A releitura de uma referência só comprova o seu valor no momento da resposta.
 
 ## Reservas, suspensão e recuperação
 
@@ -230,7 +236,20 @@ Depois de obter a reserva, a instalação volta a confirmar a falha antes de cri
 
 ## Provas e limites
 
-Os testes Rust exercitam duas bases e transporte Git simulado, com perda de confirmação, recusa por concorrência e disparos de triggers SQLite. O ensaio separado em [quality/coordination_acceptance.py](../quality/coordination_acceptance.py) exige uma opção explícita e cria referências temporárias num espaço distinto. Verifica a configuração de Actions e limpa apenas referências do ensaio que ainda apontem para os objetos observados. Não executar como tarefa periódica ou com a credencial mínima do daemon.
+O teste [de concorrência](../src/coordination/tests/pair.rs) usa processos separados, bases SQLite em disco e HTTPS local com certificados de ensaio. Um simulador partilhado responde às operações de Git. Os dois processos disputam a mesma falha e recebem trabalho distinto. Um termina sem receber a resposta a uma criação já aceite. O outro continua a receber tarefas livres. O ensaio verifica a recusa de uma cópia antiga e de uma referência alterada, a recuperação e a repetição sem nova escrita. As cinco tarefas têm cinco reservas e cinco trabalhos no total.
+
+O [ensaio de retoma do Vet](../src/pipe/private_flow/actions/restart.rs) interrompe o processo com o WAL aberto depois de guardar a aprovação e de falhar a confirmação. O segundo processo bloqueia o transporte GitHub, reabre a base e verifica os custos, a reserva, o estado final e a ausência de novos despachos. Estes testes correm em cada plataforma com `cargo test --locked`. Os participantes assinalados como ignorados são executados pelos testes principais. Para repetir os ensaios dirigidos, use os comandos seguintes na raiz da mesma revisão.
+
+```text
+cargo test --locked --bin apollo-office -- coordination::tests::pair::simultaneous_action_claims_and_lost_response --exact --nocapture
+cargo test --locked --bin apollo-office -- pipe::private_flow::actions::restart::pending_private_approval_recovers_offline_after_process_exit --exact --nocapture
+```
+
+Para o ensaio misto, compile o executável dos testes em Linux x64 com a versão de Rust em [quality/rust-version.txt](../quality/rust-version.txt). Use `cargo test --locked --bin apollo-office --no-run --message-format=json` e selecione o único `compiler-artifact` de `apollo-office` com `profile.test=true` e `executable` definido. Registe o SHA-256 e confirme os bytes copiados para um contexto vazio com o nome `apollo-pair-test`. Use uma imagem de testes de confiança com glibc compatível e OpenSSL, sem credenciais, com uma instrução `COPY --chmod=0555 apollo-pair-test /opt/apollo-pair-test`. O executável Windows e o Linux têm de corresponder à mesma revisão. Esta imagem destina-se exclusivamente ao ensaio.
+
+Em PowerShell, defina `APOLLO_PAIR_LINUX_IMAGE` apenas para o processo de teste com o ID local completo `sha256` dessa imagem. Execute `cargo test --locked --bin apollo-office -- coordination::tests::pair::simultaneous_windows_linux_installations --ignored --exact --nocapture`. Remova a variável no fim. O participante Windows usa a sua própria base. O participante Linux corre em Docker Desktop sem rede externa, como utilizador 1000, com raiz só de leitura e um único diretório temporário montado. Ambos comunicam com o simulador pelo processo supervisor.
+
+O ensaio separado em [quality/coordination_acceptance.py](../quality/coordination_acceptance.py) exige uma opção explícita e cria referências temporárias num espaço distinto. Verifica a configuração de Actions e limpa apenas referências do ensaio que ainda apontem para os objetos observados. Não executar como tarefa periódica ou com a credencial mínima do daemon.
 
 Em 26/12/2026 às 05h19 UTC, com uma única conta e pedidos concorrentes ao GitHub, uma criação foi aceite e a outra recusada. As duas criações independentes passaram. Só um dos dois avanços concorrentes a partir do mesmo pai foi aceite. As três referências do ensaio foram removidas e a ausência foi verificada. Os objetos Git podem permanecer até à recolha pelo serviço.
 

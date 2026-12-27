@@ -271,6 +271,68 @@ impl Entry {
     }
 }
 
+/// Only a confirmed snapshot can be used after checking a remote source.
+/// A fresh acquire could accidentally replace the proof being checked.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct Claim(Entry);
+
+impl Claim {
+    pub(crate) fn for_job(c: &rusqlite::Connection, g: &Grant, job: &Job) -> Result<Self> {
+        let task = Task::job(g, job)?;
+        let claim = Self(ledger::load(c, &task.0)?.ok_or(Error::Revoked)?);
+        claim.check_in(c, g, &task)?;
+        Ok(claim)
+    }
+
+    pub(crate) fn fingerprint(&self) -> Result<String> {
+        Ok(digest(&["apollo-claim-v1", &self.0.raw()?]))
+    }
+
+    pub(crate) fn check_action(
+        &self,
+        db: &rusqlite::Connection,
+        grant: &Grant,
+        run: i64,
+        attempt: i64,
+    ) -> Result<()> {
+        self.check_in(db, grant, &Task::actions(grant, run, attempt)?)
+    }
+
+    fn check_in(&self, db: &rusqlite::Connection, grant: &Grant, task: &Task) -> Result<()> {
+        if self.0.stage != Stage::Confirmed
+            || self.0.record.phase == Phase::Intent
+            || self.0.record.task != task.0
+        {
+            return Err(Error::Conflict);
+        }
+        ledger::check(db, grant, &self.0, true)
+    }
+}
+
+impl Coordinator {
+    pub(crate) async fn claim_action(
+        &self,
+        db: &Db,
+        grant: &Grant,
+        run: i64,
+        attempt: i64,
+    ) -> Result<Claim> {
+        let task = Task::actions(grant, run, attempt)?;
+        self.acquire(db, grant, &task).await.map(Claim)
+    }
+
+    pub(crate) async fn recheck(&self, db: &Db, grant: &Grant, claim: &Claim) -> Result<()> {
+        if claim.0.record.instance != self.instance {
+            return Err(Error::Revoked);
+        }
+        ledger::check(&db.0.lock().unwrap(), grant, &claim.0, true)?;
+        let mut api = self.transport(db);
+        remote::repository(&mut api).await?;
+        remote::verify(&mut api, &claim.0).await?;
+        ledger::check(&db.0.lock().unwrap(), grant, &claim.0, true)
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct Effect {
     entry: Entry,

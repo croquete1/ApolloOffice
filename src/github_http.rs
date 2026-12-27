@@ -44,6 +44,8 @@ pub(crate) trait Api {
 pub(crate) struct GitHub {
     client: Client,
     remaining: u32,
+    #[cfg(test)]
+    fixture_port: Option<std::num::NonZeroU16>,
 }
 
 fn url(path: &str) -> Result<Url> {
@@ -79,7 +81,7 @@ impl GitHub {
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
     }
 
-    pub(crate) fn new(token: &str, limit: u32) -> Result<Self> {
+    fn builder(token: &str) -> Result<reqwest::ClientBuilder> {
         if !Self::valid_token(token) {
             return Err(Error::Invalid);
         }
@@ -92,7 +94,7 @@ impl GitHub {
             header::ACCEPT,
             header::HeaderValue::from_static("application/vnd.github+json"),
         );
-        let client = Client::builder()
+        Ok(Client::builder()
             .https_only(true)
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
@@ -100,13 +102,40 @@ impl GitHub {
             .connect_timeout(Duration::from_secs(10))
             .timeout(Duration::from_secs(30))
             .user_agent(concat!("ApolloOffice/", env!("CARGO_PKG_VERSION")))
-            .default_headers(headers)
+            .default_headers(headers))
+    }
+
+    pub(crate) fn new(token: &str, limit: u32) -> Result<Self> {
+        let client = Self::builder(token)?
             .build()
             .map_err(|_| Error::Unavailable)?;
         Ok(Self {
             client,
             remaining: limit,
+            #[cfg(test)]
+            fixture_port: None,
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn paired_fixture(
+        instance: &str,
+        limit: u32,
+        port: std::num::NonZeroU16,
+        root: &[u8],
+    ) -> Self {
+        let token = format!("apollo-paired-test-{instance}");
+        let client = Self::builder(&token)
+            .unwrap()
+            .tls_built_in_root_certs(false)
+            .add_root_certificate(reqwest::Certificate::from_pem(root).unwrap())
+            .build()
+            .unwrap();
+        Self {
+            client,
+            remaining: limit,
+            fixture_port: Some(port),
+        }
     }
 }
 
@@ -169,6 +198,12 @@ impl Api for GitHub {
     async fn call(&mut self, method: Method, path: &str, data: Option<Value>) -> Result<Value> {
         self.remaining = self.remaining.checked_sub(1).ok_or(Error::Unavailable)?;
         let target = url(path)?;
+        #[cfg(test)]
+        let target = if let Some(port) = self.fixture_port {
+            Url::parse(&format!("https://127.0.0.1:{port}/{path}")).map_err(|_| Error::Invalid)?
+        } else {
+            target
+        };
         #[cfg(test)]
         if let Some(value) = crate::pipe::private_flow::api(&method, path, data.as_ref()) {
             return Ok(value);

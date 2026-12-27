@@ -11,7 +11,9 @@ use serde_json::{json, Value};
 use std::future::Future;
 use std::pin::Pin;
 
+mod private_vet;
 mod verdict;
+use private_vet::Context as VetContext;
 
 struct TwinCandidate {
     context: String,
@@ -1386,7 +1388,9 @@ fn vet_classification(d: &mut Value, opt: bool) {
     }
 }
 
+#[derive(Clone)]
 struct VetJobObservation {
+    private: Option<Box<private_vet::Authorization>>,
     job: Job,
     raw_data: String,
     priority: f64,
@@ -1648,7 +1652,7 @@ fn vet_job_matches_observation(
     observed: &VetJobObservation,
 ) -> rusqlite::Result<bool> {
     let job = &observed.job;
-    crate::db::followup::check_vet(transaction, job)?;
+    observed.check_in(transaction)?;
     transaction.query_row(
         "select exists(
            select 1 from jobs where id=?1 and repo=?2 and kind='fix' and num=?3 and pr is ?4
@@ -1836,7 +1840,7 @@ fn parse_vet_ready_intent(
     let Some(data_raw) = row["data"].as_str() else {
         return Err(VetReadyIntentReject::Malformed("missing approved data"));
     };
-    let data: Value = serde_json::from_str(data_raw)
+    let data = crate::codex_usage::unique_json(data_raw)
         .map_err(|_| VetReadyIntentReject::Malformed("invalid approved JSON"))?;
     if !data.is_object() {
         return Err(VetReadyIntentReject::Malformed("invalid approved object"));
@@ -1929,6 +1933,7 @@ fn observe_vet_job(a: &Ax, id: i64) -> R<Option<VetJobObservation>> {
     };
     if job.id != id
         || job.id <= 0
+        || crate::codex_usage::unique_json(&raw_data).as_ref().ok() != Some(&job.d)
         || job.repo.trim().is_empty()
         || row["repo"].as_str() != Some(job.repo.as_str())
         || row["kind"].as_str() != Some(job.kind.as_str())
@@ -1952,6 +1957,7 @@ fn observe_vet_job(a: &Ax, id: i64) -> R<Option<VetJobObservation>> {
         ));
     }
     Ok(Some(VetJobObservation {
+        private: private_vet::observe(a, &job)?,
         job,
         raw_data,
         priority,
@@ -1965,7 +1971,7 @@ fn vet_intent_exists(
     intent: &VetReadyIntent,
 ) -> rusqlite::Result<bool> {
     let job = &observed.job;
-    crate::db::followup::check_vet(transaction, job)?;
+    observed.check_in(transaction)?;
     let data = intent.data.to_string();
     transaction.query_row(
         "select exists(
@@ -2014,6 +2020,10 @@ fn load_vet_ready_intent(a: &Ax, observed: &VetJobObservation) -> R<Option<VetRe
     };
     match parse_vet_ready_intent(&row, observed) {
         Ok(intent) => Ok(Some(intent)),
+        Err(_) if observed.private.is_some() => Err(vet_store_deferred(
+            "Private Vet decision cannot be confirmed",
+            "preserving the original receipt for reconciliation",
+        )),
         Err(rejection) => {
             let reason = match rejection {
                 VetReadyIntentReject::Malformed(reason) => format!("malformed intent: {reason}"),
@@ -2063,7 +2073,10 @@ fn stage_vet_ready(a: &Ax, observed: &VetJobObservation, intent: &VetReadyIntent
                 intent.created_at,
             ],
         )?;
-        if changed != 1 || !vet_intent_exists(&transaction, observed, intent)? {
+        if changed != 1
+            || !vet_intent_exists(&transaction, observed, intent)?
+            || !vet_job_matches_observation(&transaction, observed)?
+        {
             return Err(rusqlite::Error::InvalidQuery);
         }
         transaction.commit()?;
@@ -2074,7 +2087,6 @@ fn stage_vet_ready(a: &Ax, observed: &VetJobObservation, intent: &VetReadyIntent
 
 fn complete_vet_ready(a: &Ax, observed: &VetJobObservation, intent: &VetReadyIntent) -> R<()> {
     let job = &observed.job;
-    let data = intent.data.to_string();
     let updated_at = now();
     let persisted = (|| -> rusqlite::Result<()> {
         let mut connection = a.db.0.lock().unwrap();
@@ -2083,6 +2095,7 @@ fn complete_vet_ready(a: &Ax, observed: &VetJobObservation, intent: &VetReadyInt
         if !vet_intent_exists(&transaction, observed, intent)? {
             return Err(rusqlite::Error::QueryReturnedNoRows);
         }
+        let data = observed.approved_data(&transaction, intent)?;
         let changed = transaction.execute(
             "update jobs set st='ready',title=?1,why=?2,d=?3,prio=?4,t1=?5
              where id=?6 and repo=?7 and kind='fix' and num=?8 and pr is ?9
@@ -2142,7 +2155,9 @@ fn complete_vet_ready(a: &Ax, observed: &VetJobObservation, intent: &VetReadyInt
         if intent_retained {
             return Err(rusqlite::Error::InvalidQuery);
         }
-        crate::db::followup::check_vet(&transaction, job)?;
+        if observed.approved_data(&transaction, intent)? != data {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
         transaction.commit()?;
         Ok(())
     })();
@@ -2162,7 +2177,7 @@ fn resume_vet_ready(a: &Ax, observed: &VetJobObservation) -> R<bool> {
     Ok(true)
 }
 
-fn persist_vet_ready(a: &Ax, observed: &VetJobObservation, intent: VetReadyIntent) -> R<()> {
+fn persist_vet_ready(a: &Ax, observed: &VetJobObservation, mut intent: VetReadyIntent) -> R<()> {
     let job = &observed.job;
     if job.st != "vet"
         || job.kind != "fix"
@@ -2180,6 +2195,7 @@ fn persist_vet_ready(a: &Ax, observed: &VetJobObservation, intent: VetReadyInten
     if resume_vet_ready(a, observed)? {
         return Ok(());
     }
+    observed.bind(&mut intent)?;
     stage_vet_ready(a, observed, &intent)?;
     let staged = observe_vet_job(a, job.id)?.ok_or_else(|| {
         vet_store_deferred("Vet decision staged", "job disappeared before confirmation")
@@ -2255,7 +2271,7 @@ fn persist_vet_outcome(
         if !exact || !no_intent()? {
             return Err(rusqlite::Error::InvalidQuery);
         }
-        crate::db::followup::check_vet(&transaction, job)?;
+        observed.check_in(&transaction)?;
         transaction.commit()?;
         Ok(())
     })();
@@ -2273,6 +2289,7 @@ fn persist_vet_outcome(
 async fn vet_remote_issue<M, I, F, MF, IF, FF>(
     a: &Ax,
     observed: &VetJobObservation,
+    source: Option<&crate::origin::Snapshot>,
     identity: M,
     issue: I,
     related: F,
@@ -2292,7 +2309,8 @@ where
     let i = issue().await.map_err(|error| X::Defer(error.to_string()))?;
     match i["state"].as_str() {
         Some("CLOSED") => {
-            persist_vet_outcome(a, observed, Some("issue closed"), None)?;
+            let checked = observed.recheck(a, source, VetContext::Issue(&i)).await?;
+            persist_vet_outcome(a, &checked, Some("issue closed"), None)?;
             return Ok(None);
         }
         Some("OPEN") => {}
@@ -2313,7 +2331,8 @@ where
     }
     if !others.is_empty() {
         let reason = format!("assigned to {}", others.join(", "));
-        persist_vet_outcome(a, observed, Some(&reason), None)?;
+        let checked = observed.recheck(a, source, VetContext::Issue(&i)).await?;
+        persist_vet_outcome(a, &checked, Some(&reason), None)?;
         return Ok(None);
     }
     validate_vet_context(&i)?;
@@ -2326,7 +2345,10 @@ where
                 .collect::<Vec<_>>()
                 .join(", ")
         );
-        persist_vet_outcome(a, observed, Some(&reason), None)?;
+        let checked = observed
+            .recheck(a, source, VetContext::IssueWithLinks(&i, &lv))
+            .await?;
+        persist_vet_outcome(a, &checked, Some(&reason), None)?;
         return Ok(None);
     }
     Ok(Some(i))
@@ -2467,28 +2489,33 @@ fn vet_verdict(js: &Value, prior_optimization: bool) -> R<VetVerdict<'_>> {
 }
 
 #[cfg(test)]
-pub(crate) async fn verify_private_retry(a: &Ax, id: i64) {
+pub(crate) async fn exercise_private_vet(a: &Ax, id: i64) -> R<()> {
     assert!(admit_vet(a, id));
     let observed = observe_vet_job(a, id).unwrap().unwrap();
     let result = Box::pin(vet1(a, &observed)).await;
     assert!(a.vtk.lock().unwrap().remove(&id));
-    result.unwrap();
+    result
 }
 
 async fn vet1(a: &Ax, observed: &VetJobObservation) -> R<()> {
-    let id = observed.job.id;
-    let grant =
-        crate::repository::Grant::read(&a.db, &observed.job.repo, Some(id)).map_err(X::Defer)?;
+    observed
+        .check_in(&a.db.0.lock().unwrap())
+        .map_err(|error| vet_store_deferred("Vet admission expired", error))?;
     if resume_vet_ready(a, observed)? {
         return Ok(());
     }
+    let result = Box::pin(vet_source(a, observed)).await;
+    if observed.private.is_some() && matches!(result, Err(X::Defer(_))) {
+        verdict::deferred(a, observed)?;
+    }
+    result
+}
+
+async fn vet_source(a: &Ax, observed: &VetJobObservation) -> R<()> {
+    let id = observed.job.id;
+    let grant = observed.grant(a)?;
     need(a, "vet", &["gh"]).await?;
-    // Finalizing a previously reserved local decision and quarantining a
-    // malformed intent must both work before consulting GitHub.
-    grant
-        .verify_job(&a.db, &observed.job)
-        .await
-        .map_err(X::Defer)?;
+    let initial_source = grant.source(&a.db, &observed.job).await.map_err(X::Defer)?;
     crate::coordination::ensure_job(a, &grant, &observed.job)
         .await
         .map_err(X::Defer)?;
@@ -2511,9 +2538,12 @@ async fn vet1(a: &Ax, observed: &VetJobObservation) -> R<()> {
             let g = guard(a, vec![("r".into(), report.clone())], "vet", Some(id))
                 .await
                 .map_err(|error| verdict::guard_error(a, observed, error))?;
+            let checked = observed
+                .recheck(a, initial_source.as_ref(), VetContext::Report)
+                .await?;
             if g["r"]["inj"] != false {
                 let reason = format!("Guard: {}", g["r"]["why"].as_str().unwrap_or(""));
-                persist_vet_outcome(a, observed, Some(&reason), None)?;
+                persist_vet_outcome(a, &checked, Some(&reason), None)?;
                 a.say(
                     "guard",
                     &format!(
@@ -2547,7 +2577,10 @@ async fn vet1(a: &Ax, observed: &VetJobObservation) -> R<()> {
         let verdict = vet_verdict(&js, false).map_err(|_| verdict::invalid(a, observed))?;
         if !verdict.ok {
             let reason = format!("Vet: {}", verdict.why);
-            persist_vet_outcome(a, observed, Some(&reason), None)?;
+            let checked = observed
+                .recheck(a, initial_source.as_ref(), VetContext::Report)
+                .await?;
+            persist_vet_outcome(a, &checked, Some(&reason), None)?;
             return Ok(());
         }
         let (h, ot) = crate::gh::twins(a, &j.repo, &j.wh()).await.map_err(X::E)?;
@@ -2674,7 +2707,10 @@ async fn vet1(a: &Ax, observed: &VetJobObservation) -> R<()> {
                             dj["why"].as_str().unwrap_or("")
                         )
                     };
-                    persist_vet_outcome(a, observed, Some(&w), None)?;
+                    let checked = observed
+                        .recheck(a, initial_source.as_ref(), VetContext::Report)
+                        .await?;
+                    persist_vet_outcome(a, &checked, Some(&w), None)?;
                     return Ok(());
                 }
             }
@@ -2685,9 +2721,12 @@ async fn vet1(a: &Ax, observed: &VetJobObservation) -> R<()> {
         let k = if j.ext() { "report" } else { "Hunter find" };
         let why = format!("{k}: {}", verdict.why);
         let message = format!("{} {} approved: {}", j.repo, k.to_lowercase(), j.s("title"));
+        let checked = observed
+            .recheck(a, initial_source.as_ref(), VetContext::Report)
+            .await?;
         persist_vet_ready(
             a,
-            observed,
+            &checked,
             VetReadyIntent {
                 title: j.title.clone(),
                 why,
@@ -2704,6 +2743,7 @@ async fn vet1(a: &Ax, observed: &VetJobObservation) -> R<()> {
     let Some(i) = vet_remote_issue(
         a,
         observed,
+        initial_source.as_ref(),
         || crate::gh::login(a),
         || async { grant.thread(&a.db, &j).await.map_err(X::Defer) },
         || crate::gh::refs(&grant, j.num),
@@ -2721,6 +2761,13 @@ async fn vet1(a: &Ax, observed: &VetJobObservation) -> R<()> {
     let g = guard(a, inputs, "vet", Some(id))
         .await
         .map_err(|error| verdict::guard_error(a, observed, error))?;
+    let checked = observed
+        .recheck(
+            a,
+            initial_source.as_ref(),
+            VetContext::IssueWithLinks(&i, &[]),
+        )
+        .await?;
     if let Some((k, v)) = g
         .as_object()
         .and_then(|o| o.iter().find(|(_, v)| v["inj"] != false))
@@ -2730,7 +2777,7 @@ async fn vet1(a: &Ax, observed: &VetJobObservation) -> R<()> {
             if k == "issue" { "issue" } else { "comment" },
             v["why"].as_str().unwrap_or("")
         );
-        persist_vet_outcome(a, observed, Some(&reason), None)?;
+        persist_vet_outcome(a, &checked, Some(&reason), None)?;
         return Ok(());
     }
     let mut o = Ask::new(
@@ -2743,9 +2790,16 @@ async fn vet1(a: &Ax, observed: &VetJobObservation) -> R<()> {
     o.ef = Some("low");
     let (_, js) = ask(a, o).await?;
     let verdict = vet_verdict(&js, j.opt()).map_err(|_| verdict::invalid(a, observed))?;
+    let checked = observed
+        .recheck(
+            a,
+            initial_source.as_ref(),
+            VetContext::IssueWithLinks(&i, &[]),
+        )
+        .await?;
     if !verdict.ok {
         let reason = format!("Vet: {}", verdict.why);
-        persist_vet_outcome(a, observed, Some(&reason), None)?;
+        persist_vet_outcome(a, &checked, Some(&reason), None)?;
         return Ok(());
     }
     let mut d = j.d.clone();
@@ -2770,7 +2824,7 @@ async fn vet1(a: &Ax, observed: &VetJobObservation) -> R<()> {
     let message = format!("{} approved: {why}", j.tag());
     persist_vet_ready(
         a,
-        observed,
+        &checked,
         VetReadyIntent {
             title,
             why,
@@ -2801,6 +2855,14 @@ pub(crate) fn admit_vet_locked(a: &Ax, id: i64) -> bool {
     {
         return false;
     }
+    if a.coordinator.is_some() {
+        let Ok(Some(observed)) = observe_vet_job(a, id) else {
+            return false;
+        };
+        if observed.check_in(&a.db.0.lock().unwrap()).is_err() {
+            return false;
+        }
+    }
     a.vtk.lock().unwrap().insert(id)
 }
 
@@ -2808,6 +2870,22 @@ pub(crate) fn admit_vet_locked(a: &Ax, id: i64) -> bool {
 pub(crate) fn admit_vet(a: &Ax, id: i64) -> bool {
     let _transition = a.update_transition.lock().unwrap();
     admit_vet_locked(a, id)
+}
+
+/// A suspended private decision must not occupy a lane on every cycle.
+/// The transaction that publishes the result still repeats these checks.
+pub(crate) fn vet_schedulable(a: &Ax, id: i64) -> R<bool> {
+    let Some(observed) = observe_vet_job(a, id)? else {
+        return Ok(false);
+    };
+    if observed.private.is_some() {
+        if let Some(intent) = load_vet_ready_intent(a, &observed)? {
+            observed
+                .approved_data(&a.db.0.lock().unwrap(), &intent)
+                .map_err(|error| vet_store_deferred("Private Vet decision suspended", error))?;
+        }
+    }
+    Ok(true)
 }
 
 async fn vetl(a: Ax) {
@@ -2861,9 +2939,9 @@ async fn vetl(a: Ax) {
             if capacity_reached {
                 continue;
             }
-            match observe_vet_job(&a, id) {
-                Ok(Some(_)) => {}
-                Ok(None) => continue,
+            match vet_schedulable(&a, id) {
+                Ok(true) => {}
+                Ok(false) => continue,
                 Err(_) => {
                     candidate_read_error = true;
                     continue;
@@ -5621,6 +5699,7 @@ mod t {
             let result = vet_remote_issue(
                 &a,
                 &observed,
+                None,
                 || ready("tester".to_string()),
                 || ready(Ok(issue)),
                 || -> std::future::Ready<Result<Vec<crate::gh::Rf>, String>> {
@@ -5638,6 +5717,7 @@ mod t {
         let missing_identity = vet_remote_issue(
             &a,
             &observed,
+            None,
             || ready(String::new()),
             || -> std::future::Ready<R<Value>> { panic!("identity required") },
             || ready(Ok(vec![])),
@@ -5647,6 +5727,7 @@ mod t {
         let failed_thread = vet_remote_issue(
             &a,
             &observed,
+            None,
             || ready("tester".to_string()),
             || ready(Err(X::E("fixture transport failure".into()))),
             || ready(Ok(vec![])),
@@ -5656,6 +5737,7 @@ mod t {
         let failed_refs = vet_remote_issue(
             &a,
             &observed,
+            None,
             || ready("tester".to_string()),
             || ready(Ok(valid.clone())),
             || ready(Err("fixture refs failure".into())),
@@ -5671,6 +5753,7 @@ mod t {
         let accepted = vet_remote_issue(
             &a,
             &observed,
+            None,
             || ready("tester".to_string()),
             || ready(Ok(valid.clone())),
             || ready(Ok(vec![])),
@@ -5692,6 +5775,7 @@ mod t {
             let result = vet_remote_issue(
                 &a,
                 &observed,
+                None,
                 || ready("tester".to_string()),
                 || ready(Ok(issue)),
                 || -> std::future::Ready<Result<Vec<crate::gh::Rf>, String>> {

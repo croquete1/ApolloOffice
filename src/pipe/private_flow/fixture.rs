@@ -21,16 +21,40 @@ fn main() {
     assert!(std::env::var_os("CLAUDE_CODE_OAUTH_TOKEN").is_none());
     let file = if args.iter().any(|a| a == "--mcp-config") {
         assert!(prompt.starts_with("Repository: croquete1/r."));
-        "hunter.json"
+        if prompt.starts_with(
+            "Repository: croquete1/r. Bug report sent to us directly from GitHub Actions ",
+        ) {
+            let expected = std::fs::read_to_string(root.join("expected")).unwrap();
+            let report = expected.strip_prefix("from: GitHub Actions\n").unwrap();
+            assert!(prompt.contains("Vet note: fresh\n"));
+            assert!(prompt.contains(&format!("id=\"issue\">\n{report}\n</untrusted-")));
+            "repro.json"
+        } else {
+            "hunter.json"
+        }
+    } else if prompt.contains("id=\"bug\">") {
+        let expected = std::fs::read_to_string(root.join("expected")).unwrap();
+        let finding = std::fs::read_to_string(root.join("finding")).unwrap();
+        assert!(prompt.contains(&format!("id=\"bug\">\n{expected}\n</untrusted-")));
+        assert!(prompt.contains(&format!("{finding}\n</untrusted-")));
+        "twin.json"
     } else {
         let expected = std::fs::read_to_string(root.join("expected")).unwrap();
-        let id = if expected.starts_with("#3 Fixture issue\n") {
+        let report = expected.starts_with("from: GitHub Actions\n");
+        let vet = if report {
+            prompt.starts_with("Repository croquete1/r. The wrapped report was submitted directly.")
+        } else {
+            prompt.starts_with("Repository croquete1/r.\n\n")
+        };
+        let id = if expected.starts_with("#3 Fixture issue\n") || (report && vet) {
             "issue"
+        } else if report {
+            "r"
         } else {
             "h0"
         };
         assert!(prompt.contains(&format!("id=\"{id}\">\n{expected}\n</untrusted-")));
-        if prompt.starts_with("Repository croquete1/r.\n\n") {
+        if vet {
             assert_eq!(id, "issue");
             "vet.json"
         } else {

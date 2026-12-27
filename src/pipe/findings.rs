@@ -2,7 +2,7 @@
 //! for the approved repository. Older free-form reports stay in the database.
 use crate::db::{Db, Job};
 use crate::repository::Grant;
-use rusqlite::{Error, Result};
+use rusqlite::{Connection, Error, Result};
 use serde_json::{json, Value};
 
 // An empty result also describes a particular checkout. Preserve any
@@ -105,7 +105,11 @@ pub(super) fn receipt(id: i64, child: &Value) -> Value {
 }
 
 fn read(db: &Db, id: i64) -> Result<Job> {
-    let observed = db.observe_retry(id)?;
+    read_in(&db.0.lock().unwrap(), id)
+}
+
+fn read_in(c: &Connection, id: i64) -> Result<Job> {
+    let observed = Db::observe_retry_on(c, id)?;
     if crate::codex_usage::unique_json(observed.version().0)
         .ok()
         .as_ref()
@@ -117,14 +121,18 @@ fn read(db: &Db, id: i64) -> Result<Job> {
 }
 
 fn recorded(db: &Db, g: &Grant, j: &Job) -> Result<()> {
+    recorded_in(&db.0.lock().unwrap(), g, j)
+}
+
+fn recorded_in(c: &Connection, g: &Grant, j: &Job) -> Result<()> {
     let source = &j.d["hunt_origin"];
     let id = source["parent"]
         .as_i64()
         .filter(|n| *n > 0 && *n != j.id)
         .ok_or(Error::InvalidQuery)?;
-    let parent = read(db, id)?;
-    if !g.current(db, Some(id))
-        || !g.current(db, Some(j.id))
+    let parent = read_in(c, id)?;
+    if !g.current_in(c, Some(id))?
+        || !g.current_in(c, Some(j.id))?
         || j.repo != g.full
         || j.kind != "fix"
         || j.num != 0
@@ -145,9 +153,13 @@ fn recorded(db: &Db, g: &Grant, j: &Job) -> Result<()> {
 }
 
 pub(crate) fn verify(db: &Db, g: &Grant, j: &Job) -> std::result::Result<(), String> {
+    check_in(&db.0.lock().unwrap(), g, j)
+        .map_err(|_| "Private Hunter receipt unavailable or changed".to_owned())
+}
+
+pub(crate) fn check_in(c: &Connection, g: &Grant, j: &Job) -> Result<()> {
     if g.private() && (j.hunt() || j.d.get("hunt_origin").is_some()) {
-        recorded(db, g, j)
-            .map_err(|_| "Private Hunter receipt unavailable or changed".to_owned())?;
+        recorded_in(c, g, j)?;
     }
     Ok(())
 }
@@ -181,7 +193,7 @@ pub(crate) fn vet_candidates(db: &Db, g: &Grant, id: i64) -> Result<Vec<Value>> 
         if item.d.get("hunt_origin").is_some() {
             recorded(db, g, &item)?;
         } else if item.d["actions"].is_object() {
-            crate::actions::recorded_job(db, g, &item).map_err(|_| Error::InvalidQuery)?;
+            crate::actions::check_in(&db.0.lock().unwrap(), g, &item)?;
         } else {
             crate::db::followup::recorded(db, g, &item)?;
         }

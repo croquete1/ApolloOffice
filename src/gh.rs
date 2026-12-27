@@ -1465,6 +1465,7 @@ mod issue_listing_tests {
     }
 }
 
+#[derive(PartialEq, Eq)]
 pub struct Rf {
     pub n: i64,
     pub rp: String,

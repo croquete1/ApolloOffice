@@ -181,13 +181,13 @@ create index if not exists coderabbit_findings_pr on coderabbit_findings(repo,nu
 create table if not exists coderabbit_cycles(repo text not null, number integer not null, cycles integer not null check(cycles>=0), primary key(repo,number));
 ";
 
-// Older binaries cannot enforce private follow-up receipts during recovery.
-pub(crate) const SCHEMA_VERSION: i64 = 24;
+// Older binaries cannot enforce Actions activation or private Vet receipts.
+pub(crate) const SCHEMA_VERSION: i64 = 26;
 /// F12.1 rollback guard: while any trust policy exists that binaries without
 /// trust tiers would ignore (an untrusted repository, or a machine restricted
 /// to one tier) the database is marked with this version, which those
 /// binaries refuse to open.
-pub(crate) const UNTRUSTED_SCHEMA_VERSION: i64 = 25;
+pub(crate) const UNTRUSTED_SCHEMA_VERSION: i64 = 27;
 const MAX_SCHEMA_VERSION: i64 = UNTRUSTED_SCHEMA_VERSION;
 
 /// Marks the schema version from the current trust tiers, inside the caller's
@@ -3007,14 +3007,18 @@ impl Db {
 
     /// Capture the exact stored metadata and state before preparing a retry.
     pub fn observe_retry(&self, id: i64) -> rusqlite::Result<RetryObservation> {
-        let row = self
-            .try_all(
-                "select *,d as retry_raw_data from jobs where id=?",
-                crate::pa![id],
-            )?
-            .into_iter()
-            .next()
-            .ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+        Self::observe_retry_on(&self.0.lock().unwrap(), id)
+    }
+
+    pub(crate) fn observe_retry_on(c: &Connection, id: i64) -> rusqlite::Result<RetryObservation> {
+        let row = Self::strict_rows(
+            c,
+            "select *,d as retry_raw_data from jobs where id=?",
+            crate::pa![id],
+        )?
+        .into_iter()
+        .next()
+        .ok_or(rusqlite::Error::QueryReturnedNoRows)?;
         if !row["d"].is_object() {
             return Err(rusqlite::Error::InvalidQuery);
         }
@@ -6210,6 +6214,57 @@ mod strict_db_tests {
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
         assert_eq!(version, SCHEMA_VERSION);
+    }
+
+    #[tokio::test]
+    async fn actions_activation_migration_preserves_history_without_granting_new_work() {
+        for (old, trust, expected) in [
+            (24, "trusted", SCHEMA_VERSION),
+            (25, "untrusted", UNTRUSTED_SCHEMA_VERSION),
+        ] {
+            let ((a, g), _) = crate::coordination::tests::two_installations();
+            a.db.0
+                .lock()
+                .unwrap()
+                .execute("update rp set trust=?", [trust])
+                .unwrap();
+            assert!(crate::actions::tests::poll_in_process(&a, &g, 41, None).await);
+            let id =
+                a.db.try_n("select job from actions_failures where run=41", vec![])
+                    .unwrap();
+            let before = a.db.observe_retry(id).unwrap();
+            {
+                let mut c = a.db.0.lock().unwrap();
+                crate::actions::check_in(&c, &g, &before.job).unwrap();
+                c.execute_batch("alter table actions_failures drop column activation")
+                    .unwrap();
+                c.pragma_update(None, "user_version", old).unwrap();
+                for _ in 0..2 {
+                    init(&mut c).unwrap();
+                    let version: i64 = c
+                        .pragma_query_value(None, "user_version", |r| r.get(0))
+                        .unwrap();
+                    assert_eq!(version, expected);
+                    let stamp: String = c
+                        .query_row(
+                            "select activation from actions_failures where job=?",
+                            [id],
+                            |r| r.get(0),
+                        )
+                        .unwrap();
+                    assert!(stamp.is_empty());
+                    assert!(g.current_in(&c, Some(id)).unwrap());
+                    assert!(crate::actions::check_in(&c, &g, &before.job).is_err());
+                }
+            }
+            let after = a.db.observe_retry(id).unwrap();
+            assert_eq!(after.version(), before.version());
+            assert_eq!(after.job.st, "vet");
+            crate::actions::recorded_job(&a.db, &g, &after.job).unwrap();
+            assert!(!crate::wk::admit_vet(&a, id));
+            assert!(!crate::actions::tests::poll_in_process(&a, &g, 41, None).await);
+            assert!(crate::actions::tests::poll_in_process(&a, &g, 42, None).await);
+        }
     }
 
     #[test]

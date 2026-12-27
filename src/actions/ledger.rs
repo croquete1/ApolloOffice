@@ -25,7 +25,17 @@ pub(crate) fn schema(tx: &Transaction<'_>) -> rusqlite::Result<()> {
          create table if not exists actions_quota(
             slot integer primary key check(slot=1), resume integer not null check(resume>0)
          ) strict;"
-    )
+    )?;
+    // Historical receipts can still reconcile an earlier publication.
+    // Never infer their authorization from the current repository settings.
+    if !tx.query_row(
+        "select exists(select 1 from pragma_table_info('actions_failures') where name='activation')",
+        [], |r| r.get::<_,bool>(0),
+    )? {
+        tx.execute_batch("alter table actions_failures add column activation text not null default ''
+             check(activation='' or (length(activation)=32 and activation not glob '*[^0-9a-f]*'))")?;
+    }
+    Ok(())
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -250,37 +260,128 @@ pub(super) fn status(db: &Db, g: &Grant) -> Result<Value> {
     )
 }
 
-pub(super) fn candidates(db: &Db, g: &Grant, at: i64) -> Result<Vec<Failure>> {
+pub(super) struct Candidate {
+    pub(super) failure: Failure,
+    scan: Scan,
+    checked: i64,
+}
+
+impl Scan {
+    fn eligible(&self, g: &Grant, at: i64) -> bool {
+        self.ticket.is_empty()
+            && self.activation == g.generation()
+            && self.observed > 0
+            && self.observed <= at
+            && at < self.not_before
+            && self.observed.checked_add(POLL_GAP_MS) == Some(self.not_before)
+            && crate::coordination::identifier(&self.batch, 32)
+    }
+}
+
+impl Candidate {
+    fn check(&self, c: &Connection, g: &Grant, at: i64, job: Option<i64>) -> Result<()> {
+        if !self.scan.eligible(g, at)
+            || at < self.checked
+            || read(c, g)?.as_ref() != Some(&self.scan)
+            || !g.current_in(c, job)?
+        {
+            return Err(Error::Revoked);
+        }
+        let f = &self.failure;
+        if !c.query_row(
+            "select exists(select 1 from actions_failures
+             where repo_id=? and owner_id=? and full=? and run=? and attempt=?
+             and payload=? and batch=? and checked=? and job is ? and activation=?)",
+            params![
+                g.repository_id,
+                g.owner_id,
+                g.full,
+                f.run,
+                f.attempt,
+                f.raw()?,
+                self.scan.batch,
+                self.checked,
+                job,
+                if job.is_some() { g.generation() } else { "" }
+            ],
+            |r| r.get::<_, bool>(0),
+        )? {
+            return Err(Error::Storage);
+        }
+        Ok(())
+    }
+
+    pub(super) fn pending(&self, db: &Db, g: &Grant, at: i64) -> Result<()> {
+        self.check(&db.0.lock().unwrap(), g, at, None)
+    }
+}
+
+// Rotate only the item about to be attempted. A pause on the first failure
+// must leave the other failures ahead of it on the next completed scan.
+pub(super) fn candidate(db: &Db, g: &Grant, at: i64) -> Result<Option<Candidate>> {
     let mut c = db.0.lock().unwrap();
     let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let scan = read(&tx, g)?.ok_or(Error::Storage)?;
-    if !scan.ticket.is_empty()
-        || scan.activation != g.generation()
-        || !g.current_in(&tx, None)?
-        || at < scan.observed
-        || at >= scan.not_before
-    {
+    if !scan.eligible(g, at) || !g.current_in(&tx, None)? {
         return Err(Error::Revoked);
     }
-    let rows=tx.prepare(
-        "select run,attempt,payload from actions_failures where repo_id=? and owner_id=? and full=? and batch=?
-        and job is null order by checked,run limit 3"
-    )?.query_map(params![g.repository_id,g.owner_id,g.full,scan.batch],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,i64>(1)?,r.get::<_,String>(2)?)))?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    let mut items = Vec::new();
-    for (run, attempt, raw) in rows {
-        let f: Failure = serde_json::from_str(&raw).map_err(|_| Error::Storage)?;
-        if !f.valid() || f.run!=run || f.attempt!=attempt || f.sha!=scan.sha || f.raw()?!=raw
-            || tx.execute("update actions_failures set checked=? where repo_id=? and run=? and attempt=? and batch=? and job is null and payload=?",
-                params![at,g.repository_id,run,attempt,scan.batch,raw])?!=1
-            || !tx.query_row("select exists(select 1 from actions_failures where repo_id=? and run=? and attempt=?
-                    and batch=? and job is null and payload=? and checked=?)",params![g.repository_id,run,attempt,scan.batch,raw,at],|r|r.get::<_,bool>(0))? {
-            return Err(Error::Storage);
-        }
-        items.push(f);
+    let row = tx
+        .query_row(
+            "select run,attempt,payload,checked from actions_failures
+         where repo_id=? and owner_id=? and full=? and batch=? and checked<?
+         and job is null order by checked,run,attempt limit 1",
+            params![
+                g.repository_id,
+                g.owner_id,
+                g.full,
+                scan.batch,
+                scan.observed
+            ],
+            |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, i64>(3)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((run, attempt, raw, before)) = row else {
+        return Ok(None);
+    };
+    let f: Failure = serde_json::from_str(&raw).map_err(|_| Error::Storage)?;
+    if !f.valid()
+        || f.run != run
+        || f.attempt != attempt
+        || f.sha != scan.sha
+        || f.raw()? != raw
+        || tx.execute(
+            "update actions_failures set checked=? where repo_id=? and owner_id=? and full=?
+             and run=? and attempt=? and batch=? and job is null and payload=? and checked=?",
+            params![
+                at,
+                g.repository_id,
+                g.owner_id,
+                g.full,
+                run,
+                attempt,
+                scan.batch,
+                raw,
+                before
+            ],
+        )? != 1
+    {
+        return Err(Error::Storage);
     }
+    let item = Candidate {
+        failure: f,
+        scan,
+        checked: at,
+    };
+    item.check(&tx, g, at, None)?;
     tx.commit()?;
-    Ok(items)
+    Ok(Some(item))
 }
 
 pub(super) fn source(c: &Connection, g: &Grant, job: i64) -> Result<Option<Failure>> {
@@ -318,8 +419,30 @@ pub(super) fn source(c: &Connection, g: &Grant, job: i64) -> Result<Option<Failu
 }
 
 pub(super) fn job_source(db: &Db, g: &Grant, j: &crate::db::Job) -> Result<Option<Failure>> {
-    let c = db.0.lock().unwrap();
-    let source = source(&c, g, j.id)?;
+    active_source(&db.0.lock().unwrap(), g, j)
+}
+
+pub(super) fn active_source(
+    c: &Connection,
+    g: &Grant,
+    j: &crate::db::Job,
+) -> Result<Option<Failure>> {
+    let source = recorded_source(c, g, j)?;
+    if source.is_some() && g.private() && (!g.current_in(c,Some(j.id))? || !c.query_row(
+        "select exists(select 1 from actions_failures where job=? and activation=? and activation<>'')",
+        params![j.id,g.generation()],|r|r.get::<_,bool>(0),
+    )?) {
+        return Err(Error::Revoked);
+    }
+    Ok(source)
+}
+
+pub(super) fn recorded_source(
+    c: &Connection,
+    g: &Grant,
+    j: &crate::db::Job,
+) -> Result<Option<Failure>> {
+    let source = source(c, g, j.id)?;
     if let Some(item) = &source {
         let expected = item.details();
         if j.kind != "fix"
@@ -358,20 +481,18 @@ pub(super) fn job_source(db: &Db, g: &Grant, j: &crate::db::Job) -> Result<Optio
     Ok(source)
 }
 
-pub(super) fn enqueue(db: &Db, g: &Grant, f: &Failure, at: i64) -> Result<i64> {
+pub(super) fn enqueue(
+    db: &Db,
+    g: &Grant,
+    item: &Candidate,
+    claim: &crate::coordination::Claim,
+    at: i64,
+) -> Result<i64> {
     let mut c = db.0.lock().unwrap();
     let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let scan = read(&tx, g)?.ok_or(Error::Storage)?;
-    if !scan.ticket.is_empty()
-        || scan.activation != g.generation()
-        || !g.current_in(&tx, None)?
-        || scan.sha != f.sha
-        || at < scan.observed
-        || at >= scan.not_before
-        || !f.valid()
-    {
-        return Err(Error::Revoked);
-    }
+    let f = &item.failure;
+    item.check(&tx, g, at, None)?;
+    claim.check_action(&tx, g, f.run, f.attempt)?;
     let active: i64 = tx.query_row(
         "select count(*) from jobs where st not in ('done','drop')
         and (json_extract(d,'$.api')=1 or json_type(d,'$.actions') is not null)",
@@ -397,15 +518,24 @@ pub(super) fn enqueue(db: &Db, g: &Grant, f: &Failure, at: i64) -> Result<i64> {
         return Err(Error::Storage);
     }
     let job = tx.last_insert_rowid();
-    if job<=0 || tx.execute("update actions_failures set job=?
-        where repo_id=? and owner_id=? and full=? and run=? and attempt=? and payload=? and batch=? and job is null",
-        params![job,g.repository_id,g.owner_id,g.full,f.run,f.attempt,f.raw()?,scan.batch])?!=1
-        || source(&tx,g,job)?.as_ref()!=Some(f) || !g.current_in(&tx,Some(job))? || read(&tx,g)?.as_ref()!=Some(&scan)
-        || !tx.query_row("select exists(select 1 from jobs where id=? and repo=? and title=? and url=? and d=? and num=0
-            and kind='fix' and st='vet' and why='GitHub Actions' and prio=-0.7 and t0=? and t1=? and pr is null)",
-            params![job,g.full,title,url,raw,at,at],|r|r.get::<_,bool>(0))? {
+    if job <= 0 || tx.execute(
+        "update actions_failures set job=?,activation=?
+         where repo_id=? and owner_id=? and full=? and run=? and attempt=?
+         and payload=? and batch=? and checked=? and job is null and activation=''",
+        params![job,g.generation(),g.repository_id,g.owner_id,g.full,f.run,f.attempt,f.raw()?,item.scan.batch,item.checked],
+    )? != 1
+        || source(&tx,g,job)?.as_ref() != Some(f)
+        || !tx.query_row(
+            "select exists(select 1 from jobs where id=? and repo=? and title=? and url=? and d=? and num=0
+             and kind='fix' and st='vet' and why='GitHub Actions' and prio=-0.7 and t0=? and t1=? and pr is null)",
+            params![job,g.full,title,url,raw,at,at],
+            |r| r.get::<_,bool>(0),
+        )?
+    {
         return Err(Error::Storage);
     }
+    item.check(&tx, g, at, Some(job))?;
+    claim.check_action(&tx, g, f.run, f.attempt)?;
     tx.commit()?;
     Ok(job)
 }

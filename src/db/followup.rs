@@ -130,27 +130,17 @@ fn verified(c: &Connection, g: &Grant, j: &Job) -> Result<Option<String>> {
 }
 
 pub(crate) fn check(db: &Db, g: &Grant, j: &Job) -> Result<()> {
+    check_in(&db.0.lock().unwrap(), g, j)
+}
+
+pub(crate) fn check_in(c: &Connection, g: &Grant, j: &Job) -> Result<()> {
     if g.private() {
-        verified(&db.0.lock().unwrap(), g, j)?;
+        verified(c, g, j)?;
     }
     Ok(())
 }
 
 pub(crate) fn recorded(db: &Db, g: &Grant, j: &Job) -> Result<()> {
     verified(&db.0.lock().unwrap(), g, j)?.ok_or(Error::InvalidQuery)?;
-    Ok(())
-}
-
-pub(crate) fn check_vet(tx: &Transaction<'_>, j: &Job) -> Result<()> {
-    if j.num == 0
-        && tx.query_row(
-            "select exists(select 1 from private_installation)",
-            [],
-            |r| r.get::<_, bool>(0),
-        )?
-    {
-        let grant = snapshot(tx, &j.repo, Some(j.id))?.ok_or(Error::InvalidQuery)?;
-        verified(tx, &grant, j)?;
-    }
     Ok(())
 }

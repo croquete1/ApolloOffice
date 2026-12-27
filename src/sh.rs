@@ -10,6 +10,11 @@ pub(crate) mod bundle;
 pub(crate) mod private;
 mod provider_stream;
 
+#[cfg(all(test, windows))]
+pub(crate) fn paired_docker_client() -> (String, Vec<String>) {
+    private::command(&[]).expect("trusted local Docker client for paired testing")
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct Out {
     pub c: i32,

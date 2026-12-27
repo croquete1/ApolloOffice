@@ -10,6 +10,8 @@ const REMOTE: &str = "https://github.com/croquete1/r.git";
 const TITLE: &str = "Correct the fixture";
 const NUMBER: i64 = 17;
 
+mod actions;
+
 #[derive(Clone, Copy, PartialEq)]
 enum Topic {
     Owned,
@@ -26,7 +28,12 @@ struct Fixture {
     branch: String,
     body: String,
     stale: bool,
-    revoke_after: Option<(PathBuf, u64)>,
+    revoke_after: Option<AfterCall>,
+    newer_attempt_after: Option<AfterCall>,
+    issue_edit_after: Option<AfterCall>,
+    issue_closed: std::cell::Cell<bool>,
+    reopen_after_thread: bool,
+    offline: bool,
     revoked: std::cell::Cell<bool>,
     lose_read: bool,
     wrong_pr: bool,
@@ -92,6 +99,11 @@ impl Fixture {
             body: String::new(),
             stale: false,
             revoke_after: None,
+            newer_attempt_after: None,
+            issue_edit_after: None,
+            issue_closed: std::cell::Cell::new(false),
+            reopen_after_thread: false,
+            offline: false,
             revoked: std::cell::Cell::new(false),
             lose_read: true,
             wrong_pr: false,
@@ -129,15 +141,29 @@ impl Fixture {
     }
 
     fn get(&self, path: &str) -> Value {
+        assert!(
+            !self.offline,
+            "unexpected GitHub read during local recovery"
+        );
         match path {
             "user" => self.actor(),
             "repos/croquete1/r" => self.repository(),
+            "repos/croquete1/r/actions/runs/41" => self.failed_action(),
+            p if p == format!("repos/{REPO}/actions/runs?event=push&status=failure&head_sha={}&branch=main&per_page=100&page=1",self.base) => {
+                json!({"total_count":1,"workflow_runs":[self.failed_action()]})
+            }
             "repos/croquete1/r/issues/3" => json!({"id":83,"user":self.actor(),"number":3,
-                "state":"open","assignees":[],"comments":0,"title":"Fixture issue","body":"Expected result","labels":[],
+                "state":if self.issue_closed.get(){"closed"}else{"open"},"assignees":[],"comments":0,"title":"Fixture issue",
+                "body":if self.issue_edit_after.as_ref().is_some_and(AfterCall::reached) {"Revised result"} else {"Expected result"},"labels":[],
                 "repository_url":"https://api.github.com/repos/croquete1/r",
                 "html_url":"https://github.com/croquete1/r/issues/3"}),
+            "repos/croquete1/r/issues/3/comments?per_page=100" => {
+                if self.reopen_after_thread {
+                    self.issue_closed.set(false);
+                }
+                json!([])
+            }
             "repos/croquete1/r/issues?state=open&sort=created&direction=asc&per_page=100"
-            | "repos/croquete1/r/issues/3/comments?per_page=100"
             | "repos/croquete1/r/issues/3/timeline?per_page=100"
             | "repos/croquete1/r/pulls?state=all&sort=created&direction=asc&per_page=100" => {
                 json!([])
@@ -148,9 +174,7 @@ impl Fixture {
                 "url":format!("https://api.github.com/repos/{REPO}/commits/{}",self.base)}}),
             "repos/croquete1/r/activity?ref=refs%2Fheads%2Fmain&direction=desc&per_page=1" => {
                 let mut actor = self.actor();
-                let changed = self.revoke_after.as_ref().is_some_and(|(path, calls)| {
-                    std::fs::metadata(path).is_ok_and(|m| m.len() == *calls)
-                });
+                let changed = self.revoke_after.as_ref().is_some_and(AfterCall::reached);
                 if changed {
                     self.revoked.set(true);
                 }
@@ -206,6 +230,7 @@ pub(crate) fn api(method: &reqwest::Method, path: &str, data: Option<&Value>) ->
 pub(crate) fn cli(args: &[&str], input: Option<&str>) -> Option<Result<String, (String, bool)>> {
     REMOTE_IO.try_with(|cell| {
         let mut f=cell.borrow_mut();
+        assert!(!f.offline,"unexpected CLI during local recovery");
         match args {
             ["auth","token","--hostname","github.com"] => Ok(hex::encode(rand::random::<[u8;32]>())),
             ["api","rate_limit","--jq",".rate.remaining"] => Ok("4200".into()),
@@ -314,7 +339,7 @@ async fn retry_checked(a: &Ax, mut job: Job, provider: &Provider) -> Job {
         "vet.json",
         &json!({"ok":true,"why":"verified","cx":"simple","hint":"fresh"}),
     );
-    crate::wk::verify_private_retry(a, id).await;
+    crate::wk::exercise_private_vet(a, id).await.unwrap();
     let current = a.db.jg(id).unwrap();
     assert_eq!(current.st, "ready", "{}", current.why);
     assert_eq!(current.d["hint"], "fresh");
@@ -342,17 +367,26 @@ fn fixture_issue(a: &Ax) -> Job {
     a.db.try_jg(id).unwrap().unwrap()
 }
 
-#[tokio::test]
-async fn private_manual_retry_checks_current_source_and_runs_guard_and_vet() {
-    let _lock = crate::test_support::lock_provider_command_env().await;
-    let ((mut a, _), _) = crate::coordination::tests::two_installations();
+fn configured_app() -> (Ax, crate::routing::policy::tests::Fixture, Provider) {
+    let ((a, _), _) = crate::coordination::tests::two_installations();
+    with_provider(a)
+}
+
+fn with_provider(mut a: Ax) -> (Ax, crate::routing::policy::tests::Fixture, Provider) {
     crate::sh::private::tests::configure(&mut a, "local", None);
-    let _approval = approvals(&mut a);
+    let approval = approvals(&mut a);
     a.db.run(
         "update rp set trust='trusted',mode='ask',ci='bash test.sh'",
         pa![],
     );
     let provider = Provider::new(&a);
+    (a, approval, provider)
+}
+
+#[tokio::test]
+async fn private_manual_retry_checks_current_source_and_runs_guard_and_vet() {
+    let _lock = crate::test_support::lock_provider_command_env().await;
+    let (a, _approval, provider) = configured_app();
     REMOTE_IO
         .scope(RefCell::new(Fixture::new(&a)), async {
             assert_eq!(
@@ -373,6 +407,123 @@ async fn private_manual_retry_checks_current_source_and_runs_guard_and_vet() {
             let done = Box::pin(retry_checked(&a, job, &provider)).await;
             let fresh = grant.source(&a.db, &done).await.unwrap().unwrap();
             REMOTE_IO.with(|io| assert_eq!(fresh.base.sha, io.borrow().base));
+        })
+        .await;
+}
+
+fn confirm_private_pause(a: &Ax, id: i64, started: i64) {
+    let deadline =
+        a.db.try_n("select retry_after from job_schedule where job=?", pa![id])
+            .unwrap();
+    assert!((started + 900_000..=now() + 900_000).contains(&deadline));
+    assert!(!crate::wk::admit_vet(a, id));
+    // Advance only this deadline in the test store before the next cycle.
+    assert_eq!(
+        a.db.0
+            .lock()
+            .unwrap()
+            .execute(
+                "update job_schedule set retry_after=0 where job=? and retry_after=?",
+                rusqlite::params![id, deadline]
+            )
+            .unwrap(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn issue_edits_suspend_guard_and_vet_decisions_before_more_work() {
+    let _lock = crate::test_support::lock_provider_command_env().await;
+    let (a, _approval, provider) = configured_app();
+    REMOTE_IO
+        .scope(RefCell::new(Fixture::new(&a)), async {
+            assert_eq!(
+                crate::coordination::claim_issue(&a, REPO, 3).await,
+                Ok(true)
+            );
+            let mut job = fixture_issue(&a);
+            state(&a, &mut job, "vet");
+            provider.expected("#3 Fixture issue\nby croquete1\nlabels: \n\nExpected result");
+            for (delta, reject) in [(1, false), (1, true), (2, false), (2, true)] {
+                provider.answer(
+                    "guard.json",
+                    &json!({"issue":{"inj":reject && delta==1,"why":"fixture"}}),
+                );
+                provider.answer(
+                    "vet.json",
+                    &json!({"ok":!reject,"why":"fixture","cx":"simple","hint":"fresh"}),
+                );
+                let at = provider.calls() + delta;
+                REMOTE_IO.with(|io| io.borrow_mut().issue_edit_after = Some(provider.after(at)));
+                let started = now();
+                let result = Box::pin(crate::wk::exercise_private_vet(&a, job.id)).await;
+                assert_eq!(provider.calls(), at, "{result:?}");
+                assert!(matches!(result, Err(X::Defer(_))), "{result:?}");
+                let pending = a.db.try_jg(job.id).unwrap().unwrap();
+                assert_eq!(pending.st, "vet");
+                assert_eq!(pending.d, job.d);
+                effects(0, 0);
+                confirm_private_pause(&a, job.id, started);
+            }
+            REMOTE_IO.with(|io| io.borrow_mut().issue_edit_after = None);
+            let before = provider.calls();
+            Box::pin(crate::wk::exercise_private_vet(&a, job.id))
+                .await
+                .unwrap();
+            let dropped = a.db.try_jg(job.id).unwrap().unwrap();
+            assert_eq!(
+                (dropped.st.as_str(), dropped.why.as_str()),
+                ("drop", "Vet: fixture")
+            );
+            assert_eq!(provider.calls(), before + 2);
+            effects(0, 0);
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn reopened_issue_cannot_be_dropped_using_an_earlier_observation() {
+    let _lock = crate::test_support::lock_provider_command_env().await;
+    let (a, _approval, provider) = configured_app();
+    REMOTE_IO
+        .scope(RefCell::new(Fixture::new(&a)), async {
+            assert_eq!(
+                crate::coordination::claim_issue(&a, REPO, 3).await,
+                Ok(true)
+            );
+            let mut job = fixture_issue(&a);
+            state(&a, &mut job, "vet");
+            REMOTE_IO.with(|io| {
+                let mut f = io.borrow_mut();
+                f.issue_closed.set(true);
+                f.reopen_after_thread = true;
+            });
+            let started = now();
+            let result = Box::pin(crate::wk::exercise_private_vet(&a, job.id)).await;
+            REMOTE_IO.with(|io| assert!(!io.borrow().issue_closed.get()));
+            assert_eq!(
+                a.db.try_jg(job.id).unwrap().unwrap().st,
+                "vet",
+                "{result:?}"
+            );
+            assert!(matches!(result, Err(X::Defer(_))));
+            assert_eq!(provider.calls(), 0);
+            confirm_private_pause(&a, job.id, started);
+            REMOTE_IO.with(|io| {
+                let mut f = io.borrow_mut();
+                f.issue_closed.set(true);
+                f.reopen_after_thread = false;
+            });
+            Box::pin(crate::wk::exercise_private_vet(&a, job.id))
+                .await
+                .unwrap();
+            let closed = a.db.try_jg(job.id).unwrap().unwrap();
+            assert_eq!(
+                (closed.st.as_str(), closed.why.as_str()),
+                ("drop", "issue closed")
+            );
+            assert_eq!(provider.calls(), 0);
+            effects(0, 0);
         })
         .await;
 }
@@ -569,6 +720,25 @@ async fn recover(a: &Ax, job: Job) {
     eprintln!("Private publication fixture confirmed one Git push and one simulated PR creation");
 }
 
+struct AfterCall {
+    marker: PathBuf,
+    count: u64,
+}
+
+impl AfterCall {
+    fn reached(&self) -> bool {
+        call_count(&self.marker) >= self.count
+    }
+}
+
+fn call_count(path: &Path) -> u64 {
+    match std::fs::metadata(path) {
+        Ok(meta) => meta.len(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
+        Err(e) => panic!("provider marker failed: {e}"),
+    }
+}
+
 struct Provider {
     root: PathBuf,
     _program: crate::test_support::EnvVarGuard,
@@ -600,7 +770,8 @@ impl Provider {
             crate::test_support::EnvVarGuard::set("APOLLO_OFFICE_CLAUDE", executable.as_os_str());
         a.db.try_ks(
             "set",
-            &json!({"md":{"guard":"cc:sonnet","hunter":"cc:sonnet","vet":"cc:sonnet"}}),
+            &json!({"md":{"guard":"cc:sonnet","hunter":"cc:sonnet","vet":"cc:sonnet",
+                "repro":"cc:sonnet","repro2":"cc:sonnet"}}),
         )
         .unwrap();
         assert_eq!(a.md("guard"), "cc:sonnet");
@@ -622,10 +793,13 @@ impl Provider {
     }
 
     fn calls(&self) -> u64 {
-        match std::fs::metadata(self.root.join("calls")) {
-            Ok(meta) => meta.len(),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
-            Err(e) => panic!("provider marker failed: {e}"),
+        call_count(&self.root.join("calls"))
+    }
+
+    fn after(&self, count: u64) -> AfterCall {
+        AfterCall {
+            marker: self.root.join("calls"),
+            count,
         }
     }
 }
@@ -711,7 +885,7 @@ async fn discoveries(a: &Ax, provider: &Provider) {
     for calls in [1, 3] {
         REMOTE_IO.with(|io| {
             let mut f = io.borrow_mut();
-            f.revoke_after = Some((provider.root.join("calls"), calls));
+            f.revoke_after = Some(provider.after(calls));
             f.revoked.set(false);
         });
         let result = Box::pin(hunt(a, &mut job)).await;
@@ -788,6 +962,7 @@ pub(crate) async fn publication(a: &Ax, peer: &Ax) {
             let _lock = crate::test_support::lock_provider_command_env().await;
             let provider = Provider::new(a);
             Box::pin(discoveries(a, &provider)).await;
+            Box::pin(actions::checkout(a, &provider)).await;
             let checked = Box::pin(checked_checkout(a, &provider)).await;
             let approved = Box::pin(decide(a, checked)).await;
             effects(0, 0);

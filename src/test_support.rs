@@ -2,6 +2,8 @@ use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
 use tokio::sync::{Mutex, MutexGuard};
 
+pub(crate) mod tls;
+
 pub(crate) fn protected_directory() -> (PathBuf, TempDirGuard) {
     let root = std::env::temp_dir()
         .canonicalize()

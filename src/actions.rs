@@ -15,13 +15,14 @@ use std::time::Duration;
 
 mod ledger;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 const PAGE: usize = 50;
 const PAGE_LIMIT: usize = 8;
 const POLL_GAP_MS: i64 = 300_000;
 const FAILURE_PAUSE_MS: i64 = 600_000;
 const MAX_CALLS: u32 = 2 * PAGE_LIMIT as u32 + 14;
+const MAX_PROMOTIONS_PER_SCAN: usize = 3;
 const SOURCE: &str = "GitHub Actions";
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -209,7 +210,7 @@ async fn sync(a: &Ax, g: &Grant, scan: &ledger::Scan, api: &mut (impl Api + Send
     Ok(())
 }
 
-async fn once(a: &Ax) -> Result<()> {
+pub(crate) async fn once(a: &Ax) -> Result<()> {
     if !active(a) {
         return Ok(());
     }
@@ -293,9 +294,19 @@ pub(crate) fn recorded_job(
     g: &Grant,
     j: &crate::db::Job,
 ) -> std::result::Result<(), String> {
-    ledger::job_source(db, g, j)
+    ledger::recorded_source(&db.0.lock().unwrap(), g, j)
         .map(|_| ())
         .map_err(|_| "Invalid recorded job origin".to_string())
+}
+
+pub(crate) fn check_in(
+    c: &rusqlite::Connection,
+    g: &Grant,
+    job: &crate::db::Job,
+) -> rusqlite::Result<()> {
+    ledger::active_source(c, g, job)
+        .map(|_| ())
+        .map_err(|_| rusqlite::Error::InvalidQuery)
 }
 
 pub(crate) async fn verify_job(
@@ -333,16 +344,21 @@ async fn promote<T: Api + Send, F: std::future::Future<Output = Result<T>>>(
     let Some(c) = a.coordinator.as_ref() else {
         return Ok(());
     };
-    for f in ledger::candidates(&a.db, g, now())? {
+    for _ in 0..MAX_PROMOTIONS_PER_SCAN {
         if !active(a) {
             return Err(Error::Revoked);
         }
-        let task = crate::coordination::Task::actions(g, f.run, f.attempt)?;
-        match c.ensure(&a.db, g, &task).await {
-            Ok(()) => {}
+        quota_ready(&a.db)?;
+        let Some(item) = ledger::candidate(&a.db, g, now())? else {
+            break;
+        };
+        let f = &item.failure;
+        let claim = match c.claim_action(&a.db, g, f.run, f.attempt).await {
+            Ok(claim) => claim,
             Err(Error::Conflict) => continue,
             Err(error) => return Err(error),
-        }
+        };
+        item.pending(&a.db, g, now())?;
         quota_ready(&a.db)?;
         let mut api = operator().await?;
         verify_failure(
@@ -352,15 +368,20 @@ async fn promote<T: Api + Send, F: std::future::Future<Output = Result<T>>>(
                 api: &mut api,
             },
             g,
-            &f,
+            f,
         )
         .await?;
+        if !active(a) {
+            return Err(Error::Revoked);
+        }
+        item.pending(&a.db, g, now())?;
+        c.recheck(&a.db, g, &claim).await?;
         let id = {
             let _guard = a.update_transition.lock().unwrap();
             if !active(a) {
                 return Err(Error::Revoked);
             }
-            ledger::enqueue(&a.db, g, &f, now())?
+            ledger::enqueue(&a.db, g, &item, &claim, now())?
         };
         a.say(
             "scout",

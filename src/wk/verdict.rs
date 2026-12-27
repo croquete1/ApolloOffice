@@ -8,22 +8,37 @@ use rusqlite::{Error, OptionalExtension, Result, TransactionBehavior};
 
 const INVALID_VERDICT_PAUSE_MS: i64 = 15 * 60 * 1000;
 const REASON: &str = "Vet: incomplete or invalid verdict";
+const SUSPENDED: &str = "Vet: private decision deferred";
 
 fn postpone(a: &Ax, observed: &VetJobObservation, at: i64) -> Result<()> {
+    postpone_for(a, observed, at, REASON)
+}
+
+pub(super) fn deferred(a: &Ax, observed: &VetJobObservation) -> super::R<()> {
+    postpone_for(a, observed, now(), SUSPENDED)
+        .map_err(|error| vet_store_deferred("Private Vet pause could not be confirmed", error))
+}
+
+fn postpone_for(a: &Ax, observed: &VetJobObservation, at: i64, reason: &str) -> Result<()> {
     let id = observed.job.id;
     let until = at
         .checked_add(INVALID_VERDICT_PAUSE_MS)
         .ok_or(Error::InvalidQuery)?;
     let mut c = a.db.0.lock().unwrap();
     let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let current = || -> Result<bool> {
-        Ok(vet_job_matches_observation(&tx, observed)?
-            && !tx.query_row(
-                "select exists(select 1 from vet_ready_intents where job=?)",
-                [id],
-                |r| r.get::<_, bool>(0),
-            )?)
+    let has_intent = || {
+        tx.query_row(
+            "select exists(select 1 from vet_ready_intents where job=?)",
+            [id],
+            |r| r.get::<_, bool>(0),
+        )
     };
+    // A confirmed local decision can be resumed immediately without I/O.
+    if reason == SUSPENDED && has_intent()? {
+        return Ok(());
+    }
+    let current =
+        || -> Result<bool> { Ok(vet_job_matches_observation(&tx, observed)? && !has_intent()?) };
     if !current()? {
         return Err(Error::InvalidQuery);
     }
@@ -34,15 +49,15 @@ fn postpone(a: &Ax, observed: &VetJobObservation, at: i64) -> Result<()> {
                 row.get::<_,i64>(2)?,row.get::<_,String>(3)?)),
         ).optional()
     };
-    let (priority, admitted, deadline, _) = schedule()?.unwrap_or_default();
-    if deadline >= until {
+    let (priority, admitted, deadline, previous) = schedule()?.unwrap_or_default();
+    if deadline >= until || (reason == SUSPENDED && deadline > at && previous == REASON) {
         return Ok(());
     }
     if tx.execute(
         "insert into job_schedule(job,retry_after,retry_reason) values(?,?,?)
          on conflict(job) do update set retry_after=excluded.retry_after,retry_reason=excluded.retry_reason",
-        rusqlite::params![id,until,REASON],
-    )? != 1 || schedule()? != Some((priority,admitted,until,REASON.into())) || !current()? {
+        rusqlite::params![id,until,reason],
+    )? != 1 || schedule()? != Some((priority,admitted,until,reason.into())) || !current()? {
         return Err(Error::InvalidQuery);
     }
     tx.commit()
