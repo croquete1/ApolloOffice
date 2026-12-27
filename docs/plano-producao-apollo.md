@@ -52,6 +52,8 @@ Na [transferência de definições](instalacoes-privadas.md#transferir-definiç�
 
 A [leitura privada das issues](instalacoes-privadas.md#consultar-uma-issue-privada) exige a mesma autorização durante a consulta, a conta aprovada em todos os comentários, o conjunto completo por ordem e a confirmação final da issue. Verificar a suspensão de quota e a substituição da reserva de Actions entre pedidos, antes de consultar outra página ou admitir um trabalho.
 
+Na [leitura de revisões](instalacoes-privadas.md#consultar-revisões-privadas), bloquear toda a discussão perante conteúdo externo, autorização substituída, quota suspensa ou divergência entre REST e GraphQL. Verificar os três inventários e a PR final, incluindo pedidos de alteração, comentários sem revisão conhecida, rascunhos e respostas automáticas. Repetir com as contas de serviço e conferir os recibos antes de ativar efeitos reais.
+
 Ao [confirmar uma entrega incerta](instalacoes-privadas.md#confirmar-uma-entrega-incerta), vincular cada pedido ao conteúdo reservado, à instalação e à intenção original. O Watcher deve confirmar uma entrega anterior após retirada do projeto sem ganhar permissão de escrita no projeto. A perda do recibo interrompe a consulta e uma falha ao guardar a confirmação exige nova prova antes da conclusão.
 
 Antes de receber credenciais, cada [executável da conta de serviço](instalacoes-privadas.md#executáveis-da-conta-de-serviço) tem de passar a verificação do ficheiro e do caminho. Testar a recusa antes do arranque e a retoma depois de corrigir as permissões em Windows e Linux. Verificar a proveniência e as dependências no equipamento de destino.

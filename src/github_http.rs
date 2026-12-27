@@ -31,7 +31,7 @@ impl From<rusqlite::Error> for Error {
 pub(crate) type Result<T> = std::result::Result<T, Error>;
 
 mod pagination;
-pub(crate) use pagination::{Page, COMMENTS_PER_PAGE};
+pub(crate) use pagination::{Discussion, Page, COMMENTS_PER_PAGE};
 
 pub(crate) trait Api {
     fn request(
@@ -236,11 +236,77 @@ impl Api for GitHub {
         if page != Page::Complete && (method != Method::GET || data.is_some()) {
             return Err(Error::Invalid);
         }
+        let target = url(path)?;
+        let expected = if method == Method::POST {
+            StatusCode::CREATED
+        } else {
+            StatusCode::OK
+        };
+        self.exchange(method, path, data, page, target, expected)
+            .await
+    }
+}
+
+impl GitHub {
+    // This is the only non-REST request admitted here. Callers supply typed
+    // variables, never a document, operation name or destination.
+    pub(crate) async fn review_permissions(
+        &mut self,
+        repo: &str,
+        number: i64,
+        cursor: Option<&str>,
+    ) -> Result<Value> {
+        const QUERY: &str = r#"query ReviewPermissions($owner:String!,$name:String!,$number:Int!,$cursor:String) {
+          viewer { login id:databaseId }
+          repository(owner:$owner,name:$name) {
+            nameWithOwner fullDatabaseId owner { login ... on User { id:databaseId } }
+            pullRequest(number:$number) {
+              number fullDatabaseId state headRefOid baseRefOid updatedAt reviewDecision
+              author { login ... on User { id:databaseId } }
+              reviews(first:100,after:$cursor,states:[CHANGES_REQUESTED]) {
+                totalCount pageInfo { hasNextPage endCursor }
+                nodes { id fullDatabaseId state authorCanPushToRepository
+                  author { login ... on User { id:databaseId } }
+                }
+              }
+            }
+          }
+        }"#;
+        if !crate::repository::valid_name(repo)
+            || !(1..=i32::MAX as i64).contains(&number)
+            || cursor.is_some_and(|s| {
+                s.is_empty() || s.len() > 1024 || !s.bytes().all(|b| b.is_ascii_graphic())
+            })
+        {
+            return Err(Error::Invalid);
+        }
+        let (owner, name) = repo.split_once('/').ok_or(Error::Invalid)?;
+        let payload = serde_json::json!({"query":QUERY,"variables":{"owner":owner,"name":name,"number":number,"cursor":cursor}});
+        let url = Url::parse("https://api.github.com/graphql").map_err(|_| Error::Invalid)?;
+        self.exchange(
+            Method::POST,
+            "graphql",
+            Some(payload),
+            Page::Complete,
+            url,
+            StatusCode::OK,
+        )
+        .await
+    }
+
+    async fn exchange(
+        &mut self,
+        method: Method,
+        path: &str,
+        data: Option<Value>,
+        page: Page,
+        target: Url,
+        expected: StatusCode,
+    ) -> Result<Value> {
         if self.remaining_bytes == 0 {
             return Err(Error::Unavailable);
         }
         self.remaining = self.remaining.checked_sub(1).ok_or(Error::Unavailable)?;
-        let target = url(path)?;
         #[cfg(test)]
         let target = if let Some(port) = self.fixture_port {
             Url::parse(&format!("https://127.0.0.1:{port}/{path}")).map_err(|_| Error::Invalid)?
@@ -249,8 +315,7 @@ impl Api for GitHub {
         };
         #[cfg(test)]
         if let Some(value) = crate::pipe::private_flow::api(&method, path, data.as_ref()) {
-            page.validate(path, None, &value)?;
-            return Ok(value);
+            return page.validate(path, None, value);
         }
         let mut req = self.client.request(method.clone(), target.clone());
         if let Some(value) = data {
@@ -261,11 +326,6 @@ impl Api for GitHub {
             return Err(Error::Invalid);
         }
         response_status(response.status(), response.headers(), crate::db::now())?;
-        let expected = if method == Method::POST {
-            StatusCode::CREATED
-        } else {
-            StatusCode::OK
-        };
         let link = page.link(response.headers())?;
         let body_limit = MAX_BODY.min(self.remaining_bytes);
         if response.status() != expected
@@ -284,8 +344,7 @@ impl Api for GitHub {
         }
         self.remaining_bytes -= bytes.len();
         let value = parse_body(&bytes)?;
-        page.validate(path, link.as_ref(), &value)?;
-        Ok(value)
+        page.validate(path, link.as_ref(), value)
     }
 }
 

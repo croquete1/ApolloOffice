@@ -2,6 +2,7 @@ use crate::ai::{ask, by_id, p as P, wrap, Ask};
 use crate::app::{sl, Ax, R, X};
 use crate::db::{now, Job};
 use crate::net::need;
+use crate::origin::reviews::PusherScan;
 use crate::pa;
 use crate::pipe::{fix_queue_capacity, fix_queue_room, rp, FixQueueScope};
 use crate::repository::{Grant, ReplyOrigin};
@@ -3048,28 +3049,63 @@ pub fn pending(cs: Vec<Value>, last: &str) -> Vec<Value> {
         .collect()
 }
 
-pub(crate) async fn comments(db: &crate::db::Db, r: &str, n: i64, me: &str) -> R<Vec<Value>> {
-    let (grant, _) = Grant::tracked_pr(db, r, n).await.map_err(X::Defer)?;
+fn current_review_grant(db: &crate::db::Db, grant: &Grant) -> R<()> {
+    if !grant.current(db, None) || (grant.private() && crate::actions::quota_ready(db).is_err()) {
+        return Err(X::Defer(
+            "Comment approval or GitHub quota unavailable".into(),
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) struct ReviewInput {
+    pub comments: Vec<Value>,
+    pub authorized: Vec<String>,
+}
+
+pub(crate) async fn comments(
+    db: &crate::db::Db,
+    grant: &Grant,
+    n: i64,
+    me: &str,
+    view: &Value,
+) -> R<ReviewInput> {
+    let r = grant.full.as_str();
     if !r
         .split_once('/')
         .is_some_and(|(owner, _)| owner.eq_ignore_ascii_case(me))
     {
         return Err(X::Defer("Comment account changed".into()));
     }
-    let (u1, u2, u3) = (
-        format!("repos/{r}/issues/{n}/comments?per_page=100"),
-        format!("repos/{r}/pulls/{n}/reviews?per_page=100"),
-        format!("repos/{r}/pulls/{n}/comments?per_page=100"),
-    );
-    let (a, b, c) = tokio::join!(apip_unique(&u1), apip_unique(&u2), apip_unique(&u3));
+    current_review_grant(db, grant)?;
+    let (a, b, c, permissions) = if grant.private() {
+        let inventory = crate::origin::reviews::read(db, grant, n, view)
+            .await
+            .map_err(X::Defer)?;
+        (
+            inventory.issues,
+            inventory.reviews,
+            inventory.inline,
+            Some(inventory.authorized),
+        )
+    } else {
+        grant.verify_tracked_pr(db, n).await.map_err(X::Defer)?;
+        let (u1, u2, u3) = (
+            format!("repos/{r}/issues/{n}/comments?per_page=100"),
+            format!("repos/{r}/pulls/{n}/reviews?per_page=100"),
+            format!("repos/{r}/pulls/{n}/comments?per_page=100"),
+        );
+        let (a, b, c) = tokio::join!(apip_unique(&u1), apip_unique(&u2), apip_unique(&u3));
+        (a.map_err(X::E)?, b.map_err(X::E)?, c.map_err(X::E)?, None)
+    };
     let mut o = vec![];
-    for x in a.map_err(X::E)? {
+    for x in a {
         if !grant.comment(&x, n, true).map_err(X::E)? {
             continue;
         }
         o.push(json!({"id": format!("i{}", x["id"]), "by": x["user"]["login"], "as": x["author_association"], "t": x["body"].as_str().unwrap_or(""), "k": "comment", "at": x["created_at"], "edited_at": x["updated_at"], "actor_id": x["user"]["id"]}));
     }
-    for x in b.map_err(X::E)? {
+    for x in b {
         if !grant.comment(&x, n, false).map_err(X::E)? {
             continue;
         }
@@ -3079,7 +3115,7 @@ pub(crate) async fn comments(db: &crate::db::Db, r: &str, n: i64, me: &str) -> R
             o.push(json!({"id": format!("r{}", x["id"]), "rid": x["node_id"], "by": x["user"]["login"], "as": x["author_association"], "t": format!("[review: {}] {}", x["state"].as_str().unwrap_or(""), x["body"].as_str().unwrap_or("")), "k": "review", "at": x["submitted_at"], "commit": x["commit_id"], "actor_id": x["user"]["id"]}));
         }
     }
-    for x in c.map_err(X::E)? {
+    for x in c {
         if !grant.comment(&x, n, false).map_err(X::E)? {
             continue;
         }
@@ -3089,64 +3125,23 @@ pub(crate) async fn comments(db: &crate::db::Db, r: &str, n: i64, me: &str) -> R
             .unwrap_or_default();
         o.push(json!({"id": format!("c{}", x["id"]), "by": x["user"]["login"], "as": x["author_association"], "t": format!("[on {}:{}]\n{dh}{}", x["path"].as_str().unwrap_or(""), x["line"].as_i64().or(x["original_line"].as_i64()).map(|l| l.to_string()).unwrap_or("?".into()), x["body"].as_str().unwrap_or("")), "k": "line", "at": x["created_at"], "edited_at": x["updated_at"], "commit": x["commit_id"], "actor_id": x["user"]["id"]}));
     }
-    if !grant.current(db, None) {
-        return Err(X::Defer("Comment approval revoked".into()));
-    }
-    Ok(o)
+    current_review_grant(db, grant)?;
+    let authorized = match permissions {
+        Some(checked) => checked,
+        None if view["reviewDecision"] == "CHANGES_REQUESTED" => {
+            let ids = pushers(r, n).await.map_err(X::E)?;
+            current_review_grant(db, grant)?;
+            ids
+        }
+        None => Vec::new(),
+    };
+    Ok(ReviewInput {
+        comments: o,
+        authorized,
+    })
 }
 
-#[derive(Default)]
-struct PusherScan {
-    ids: std::collections::BTreeSet<String>,
-    pushers: Vec<String>,
-    cursors: std::collections::BTreeSet<String>,
-    total: Option<u64>,
-}
-impl PusherScan {
-    fn accept(&mut self, connection: &Value) -> Result<Option<String>, String> {
-        let total = connection["totalCount"]
-            .as_u64()
-            .ok_or("missing review count")?;
-        if total > 10_000 || self.total.is_some_and(|old| old != total) {
-            return Err("review count changed or exceeded safe bounds".into());
-        }
-        self.total = Some(total);
-        let nodes = connection["nodes"]
-            .as_array()
-            .ok_or("missing review nodes")?;
-        for node in nodes {
-            let id = node["id"]
-                .as_str()
-                .filter(|s| !s.is_empty())
-                .ok_or("missing review ID")?;
-            if !self.ids.insert(id.to_string()) {
-                return Err("repeated review ID".into());
-            }
-            if node["authorCanPushToRepository"]
-                .as_bool()
-                .ok_or("missing reviewer permission")?
-            {
-                self.pushers.push(id.to_string());
-            }
-        }
-        match connection["pageInfo"]["hasNextPage"].as_bool() {
-            Some(false) if self.ids.len() as u64 == total => Ok(None),
-            Some(true) if !nodes.is_empty() && (self.ids.len() as u64) < total => {
-                let cursor = connection["pageInfo"]["endCursor"]
-                    .as_str()
-                    .filter(|s| !s.is_empty())
-                    .ok_or("missing review cursor")?;
-                if !self.cursors.insert(cursor.to_string()) {
-                    return Err("repeated review cursor".into());
-                }
-                Ok(Some(cursor.to_string()))
-            }
-            _ => Err("incomplete reviewer permission inventory".into()),
-        }
-    }
-}
-
-pub(crate) async fn pushers(r: &str, n: i64) -> Result<Vec<String>, String> {
+async fn pushers(r: &str, n: i64) -> Result<Vec<String>, String> {
     let (owner, name) = r.split_once('/').ok_or("invalid repository")?;
     let query = r#"query($owner:String!,$name:String!,$number:Int!,$cursor:String){repository(owner:$owner,name:$name){pullRequest(number:$number){reviews(first:100,after:$cursor,states:CHANGES_REQUESTED){totalCount nodes{id authorCanPushToRepository} pageInfo{hasNextPage endCursor}}}}}"#;
     let query_arg = format!("query={query}");
@@ -3186,7 +3181,7 @@ pub(crate) async fn pushers(r: &str, n: i64) -> Result<Vec<String>, String> {
 const MERGED_FIELDS: &str =
     "number,state,mergedAt,updatedAt,title,url,baseRefName,headRefOid,baseRefOid";
 
-fn merged_identity(grant: &Grant, number: i64, origin: &Value, v: &Value) -> bool {
+pub(crate) fn merged_identity(grant: &Grant, number: i64, origin: &Value, v: &Value) -> bool {
     v["number"] == number
         && v["state"] == "MERGED"
         && v["mergedAt"].as_str().and_then(issue_updated_at).is_some()
@@ -3218,13 +3213,14 @@ async fn recheck_merged_evidence(
     observed: &[Value],
 ) -> R<()> {
     let repo = grant.full.as_str();
-    let current = comments(db, repo, number, me).await?;
+    let current = comments(db, grant, number, me, original).await?.comments;
     if !same_comment_inventory(observed, &current) {
         return Err(X::E(
             "Merged PR comments changed during analysis; comments remain pending".into(),
         ));
     }
     let origin = grant.check_pr(db, number).await.map_err(X::Defer)?;
+    current_review_grant(db, grant)?;
     let fresh = ghj(
         &[
             "pr",
@@ -3239,10 +3235,8 @@ async fn recheck_merged_evidence(
     )
     .await
     .map_err(X::E)?;
-    if !grant.current(db, None)
-        || !merged_identity(grant, number, &origin, &fresh)
-        || !same_merged_snapshot(original, &fresh)
-    {
+    current_review_grant(db, grant)?;
+    if !merged_identity(grant, number, &origin, &fresh) || !same_merged_snapshot(original, &fresh) {
         return Err(X::E(
             "Merged PR snapshot changed during analysis; comments remain pending".into(),
         ));
@@ -3281,7 +3275,7 @@ async fn late(a: &Ax, grant: &Grant, n: i64, me: &str, v: &Value) -> R<()> {
         .ok_or_else(|| X::E("missing merged PR update timestamp".into()))?;
     let mut ids = Vec::new();
     let mut nw: Vec<Value> = vec![];
-    let observed = comments(&a.db, r, n, me).await?;
+    let observed = comments(&a.db, grant, n, me, v).await?.comments;
     for c in observed.iter().cloned() {
         let id = c["id"]
             .as_str()
@@ -3669,30 +3663,30 @@ fn same_comment_inventory(before: &[Value], after: &[Value]) -> bool {
 
 pub(crate) async fn recheck_review_evidence(
     db: &crate::db::Db,
-    repo: &str,
+    grant: &Grant,
     number: i64,
     me: &str,
     original: &Value,
     observed: &[Value],
     authorized_review_ids: &[String],
 ) -> R<()> {
-    let current = comments(db, repo, number, me).await?;
-    if !same_comment_inventory(observed, &current) {
+    let repo = grant.full.as_str();
+    let current = comments(db, grant, number, me, original).await?;
+    if !same_comment_inventory(observed, &current.comments) {
         return Err(X::E(
             "PR comment inventory changed during analysis; receipts remain pending".into(),
         ));
     }
-    if original["reviewDecision"] == "CHANGES_REQUESTED" {
-        let current = pushers(repo, number).await.map_err(X::E)?;
-        let before: std::collections::BTreeSet<_> = authorized_review_ids.iter().collect();
-        let after: std::collections::BTreeSet<_> = current.iter().collect();
-        if before != after {
-            return Err(X::E(
-                "Reviewer permissions changed during analysis; receipts remain pending".into(),
-            ));
-        }
+    let before: std::collections::BTreeSet<_> = authorized_review_ids.iter().collect();
+    let after: std::collections::BTreeSet<_> = current.authorized.iter().collect();
+    if before != after {
+        return Err(X::E(
+            "Reviewer permissions changed during analysis; receipts remain pending".into(),
+        ));
     }
-    recheck_review_snapshot(repo, number, original).await
+    current_review_grant(db, grant)?;
+    recheck_review_snapshot(repo, number, original).await?;
+    current_review_grant(db, grant)
 }
 
 fn comment_text(row: &Value) -> String {

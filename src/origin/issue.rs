@@ -2,7 +2,7 @@
 //! quota between pages, then confirm the same issue before admitting its text.
 use super::{identity, operator, positive, Api, Bound, Error, GitHub, Grant, Page, Result, Value};
 use crate::db::Db;
-use crate::github_http::COMMENTS_PER_PAGE;
+use crate::github_http::{Discussion, COMMENTS_PER_PAGE};
 use std::time::Duration;
 
 pub(super) const MAX_PAGES: u32 = 100;
@@ -82,19 +82,39 @@ pub(super) async fn pages(
     issue: i64,
     initial: &Value,
 ) -> Result<Vec<Value>> {
-    let grant = api.grant;
-    let count = initial["comments"]
+    let count = size(&initial["comments"])?;
+    visit(api, Discussion::Issues(issue), count, |_| Ok(true)).await
+}
+
+pub(super) fn size(value: &Value) -> Result<usize> {
+    value
         .as_u64()
         .and_then(|n| usize::try_from(n).ok())
-        .ok_or(Error::Invalid)?;
+        .filter(|&n| n <= MAX_PAGES as usize * COMMENTS_PER_PAGE)
+        .ok_or(Error::Invalid)
+}
+
+// The receipt observer needs generated replies as evidence. Active reads may
+// validate these rows, but must never forward them as review instructions.
+pub(super) async fn visit(
+    api: &mut Bound<'_, GitHub>,
+    feed: Discussion,
+    count: usize,
+    mut include: impl FnMut(&Value) -> Result<bool>,
+) -> Result<Vec<Value>> {
+    let grant = api.grant;
+    let item = match feed {
+        Discussion::Issues(n) | Discussion::Reviews(n) | Discussion::Inline(n) => n,
+    };
     let last = count.div_ceil(COMMENTS_PER_PAGE).max(1);
     if last > MAX_PAGES as usize {
         return Err(Error::Invalid);
     }
     api.api.limit_bytes(crate::sh::MAX_GH_STDOUT);
     let route = format!(
-        "repos/{}/issues/{issue}/comments?per_page={COMMENTS_PER_PAGE}",
-        grant.full
+        "repos/{}/{}?per_page={COMMENTS_PER_PAGE}",
+        grant.full,
+        feed.route()?
     );
     let mut comments = Vec::new();
     let mut previous = 0;
@@ -104,9 +124,9 @@ pub(super) async fn pages(
         } else {
             api.get_page(
                 &format!("{route}&page={number}"),
-                Page::IssueComments {
+                Page::Discussion {
                     repository: grant.repository_id,
-                    issue,
+                    feed,
                     number,
                     last,
                 },
@@ -120,19 +140,21 @@ pub(super) async fn pages(
         if rows.len() != expected.min(COMMENTS_PER_PAGE) {
             return Err(Error::Invalid);
         }
-        // GitHub returns issue comments in ascending ID order. A duplicate
-        // or a backwards step is an inconsistent inventory, even across pages.
         for row in rows {
             let id = positive(&row["id"])?;
-            if id <= previous || !grant.owner(&row["user"]) {
+            if !grant.owner(&row["user"]) {
                 return Err(Error::Revoked);
+            }
+            // Issue and inline comments are ordered by ID. Reviews are
+            // chronological and have their own duplicate and ordering check.
+            if !matches!(feed, Discussion::Reviews(_)) && id <= previous {
+                return Err(Error::Invalid);
             }
             previous = id;
             let human = grant
-                .comment(&row, issue, true)
+                .comment(&row, item, matches!(feed, Discussion::Issues(_)))
                 .map_err(|_| Error::Invalid)?;
-            // Generated replies are evidence of delivery only, never review input.
-            if human || matches!(api.access, super::Access::Receipt(_)) {
+            if include(&row)? && (human || matches!(api.access, super::Access::Receipt(_))) {
                 comments.push(row);
             }
         }

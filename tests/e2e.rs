@@ -199,6 +199,9 @@ fn assert_daemon_running(server: &mut FixtureDaemon, root: &Path) {
     }
 }
 
+#[cfg(target_os = "linux")]
+#[path = "e2e/linux_job.rs"]
+mod linux_job;
 #[cfg(windows)]
 #[path = "e2e/windows_job.rs"]
 mod windows_job;
@@ -207,35 +210,65 @@ struct FixtureDaemon {
     child: Child,
     #[cfg(windows)]
     job: windows_job::Job,
+    #[cfg(target_os = "linux")]
+    job: linux_job::Job,
 }
 
 impl FixtureDaemon {
-    fn spawn(command: &mut Command) -> std::io::Result<Self> {
+    fn spawn(
+        root: &Path,
+        program: &str,
+        setup: impl FnOnce(&mut Command),
+    ) -> std::io::Result<Self> {
+        #[cfg(target_os = "linux")]
+        let mut command = linux_job::command(root, program);
+        #[cfg(not(target_os = "linux"))]
+        let mut command = fixture_command(root, program);
+        setup(&mut command);
         #[cfg(windows)]
-        let (job, child) = windows_job::Job::spawn(command)?;
-        #[cfg(not(windows))]
+        let (job, child) = windows_job::Job::spawn(&mut command)?;
+        #[cfg(target_os = "linux")]
+        let (job, child) = linux_job::Job::spawn(&mut command)?;
+        #[cfg(not(any(windows, target_os = "linux")))]
         let child = command.spawn()?;
         Ok(Self {
             child,
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "linux"))]
             job,
         })
     }
 
+    fn kill_daemon(&mut self) -> std::io::Result<()> {
+        #[cfg(target_os = "linux")]
+        return self.job.kill_daemon();
+        #[cfg(not(target_os = "linux"))]
+        {
+            self.child.kill()?;
+            if self.child.wait()?.success() {
+                return Err(std::io::Error::other("expected an abrupt daemon stop"));
+            }
+            Ok(())
+        }
+    }
+
     fn stop(&mut self, _drain_limit: Duration) -> std::io::Result<()> {
-        self.child.kill()?;
-        self.child.wait()?;
+        self.kill_daemon()?;
         #[cfg(windows)]
         self.job.drain(_drain_limit)?;
+        #[cfg(target_os = "linux")]
+        self.job.drain(&mut self.child, _drain_limit)?;
         Ok(())
     }
 }
 
 // The detached escalation still runs for a full interval after EOF. Keep
 // its deadline separate from the five-second fixture shutdown budget.
-#[cfg(windows)]
-const HELPER_DRAIN: Duration = Duration::from_secs(watchdog::ESCALATION_SECS + 5);
-#[cfg(not(windows))]
+#[cfg(any(windows, target_os = "linux"))]
+const STOP_BUDGET: Duration = Duration::from_secs(5);
+#[cfg(any(windows, target_os = "linux"))]
+const HELPER_DRAIN: Duration =
+    Duration::from_secs(watchdog::ESCALATION_SECS).saturating_add(STOP_BUDGET);
+#[cfg(not(any(windows, target_os = "linux")))]
 const HELPER_DRAIN: Duration = Duration::ZERO;
 
 impl Drop for FixtureDaemon {
@@ -250,11 +283,16 @@ impl Drop for FixtureDaemon {
     }
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 #[path = "../src/sh/watchdog.rs"]
 mod watchdog;
 
 #[cfg(windows)]
+const FIXTURE_PYTHON: &str = "python";
+#[cfg(target_os = "linux")]
+const FIXTURE_PYTHON: &str = "python3";
+
+#[cfg(any(windows, target_os = "linux"))]
 #[test]
 fn fixture_waits_for_the_transport_watchdog_after_an_abrupt_stop() {
     // Drop the transport owner only after its real supervised shell starts.
@@ -277,13 +315,17 @@ p.stdin.write(Path("job.sh").read_bytes())
 p.stdin.flush()
 sys.exit(p.wait())
 "#;
-    let mut daemon = FixtureDaemon::spawn(
-        fixture_command(&root, "python")
-            .args(["-I", "-c", transport, r"C:\Program Files\Git\bin\bash.exe"])
+    #[cfg(windows)]
+    let bash = r"C:\Program Files\Git\bin\bash.exe";
+    #[cfg(target_os = "linux")]
+    let bash = "/bin/bash";
+    let mut daemon = FixtureDaemon::spawn(&root, FIXTURE_PYTHON, |command| {
+        command
+            .args(["-I", "-c", transport, bash])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null()),
-    )
+            .stderr(Stdio::null());
+    })
     .unwrap();
     let started = Instant::now();
     while !root.join("active").try_exists().unwrap() {
@@ -299,7 +341,7 @@ sys.exit(p.wait())
     assert!(disconnected.elapsed() >= Duration::from_secs(watchdog::ESCALATION_SECS));
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 fn verify_finished_calls(root: &Path) {
     use std::collections::BTreeSet;
     use std::ffi::OsStr;
@@ -318,7 +360,7 @@ fn verify_finished_calls(root: &Path) {
     assert_eq!(records("calls", Some("json")), records("finished", None));
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 #[test]
 fn fixture_waits_for_descendants_before_removing_their_files() {
     // The test service launches a helper which retains an open record until
@@ -338,13 +380,13 @@ with Path('record').open('x') as record:
     record.write('complete')
 Path('finished').touch()
 "#;
-    let mut daemon = FixtureDaemon::spawn(
-        fixture_command(&root, "python").args([
+    let mut daemon = FixtureDaemon::spawn(&root, FIXTURE_PYTHON, |command| {
+        command.args([
             "-I", "-c",
-            "import subprocess, sys; subprocess.run([sys.executable, '-I', '-c', sys.argv[1]], check=True)",
+            "import subprocess, sys; subprocess.run([sys.executable, '-I', '-c', sys.argv[1]], check=True, start_new_session=sys.platform=='linux')",
             helper,
-        ]),
-    ).unwrap();
+        ]);
+    }).unwrap();
     let wait = |name| {
         let start = Instant::now();
         while !root.join(name).try_exists().unwrap() {
@@ -743,8 +785,8 @@ async fn full_run(pv: bool) {
     ];
     let spawn_server = |log_name: &str| {
         let log = std::fs::File::create(t.join(log_name)).unwrap();
-        FixtureDaemon::spawn(
-            fixture_command(&t, exe)
+        FixtureDaemon::spawn(&t, exe, |command| {
+            command
                 .args([
                     "--data",
                     &data.display().to_string(),
@@ -754,8 +796,8 @@ async fn full_run(pv: bool) {
                 ])
                 .envs(envs.iter().cloned())
                 .stdout(Stdio::null())
-                .stderr(Stdio::from(log)),
-        )
+                .stderr(Stdio::from(log));
+        })
         .unwrap()
     };
     let mut server = spawn_server("daemon.stderr");
@@ -1040,8 +1082,7 @@ async fn full_run(pv: bool) {
         // Child::kill is SIGKILL on Unix and TerminateProcess on Windows.
         // No graceful shutdown or persisted result may precede the restart.
         let restart_guard = E2E_STARTUP.lock().await;
-        server.child.kill().unwrap();
-        assert!(!server.child.wait().unwrap().success());
+        server.kill_daemon().unwrap();
         let (state, after) = read_job();
         assert_eq!(state, "submit");
         assert_eq!(after["fix_push_intent"], intent);
@@ -1267,7 +1308,7 @@ async fn full_run(pv: bool) {
     let s = get("/api/state").await;
     assert_eq!(s["pr"][0]["num"], 100);
     drop(server);
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     verify_finished_calls(&fk);
     e2e_timing(case, "verification", phase);
     e2e_timing(case, "total", total);

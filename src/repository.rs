@@ -563,12 +563,22 @@ impl Grant {
         repo: &str,
         number: i64,
     ) -> std::result::Result<(Self, Value), String> {
-        let grant = Self::authorized(db, repo, None).await?;
-        let row = grant.check_pr(db, number).await?;
-        if !grant.current(db, None) {
+        let grant = Self::read(db, repo, None)?;
+        let row = grant.verify_tracked_pr(db, number).await?;
+        Ok((grant, row))
+    }
+
+    pub(crate) async fn verify_tracked_pr(
+        &self,
+        db: &Db,
+        number: i64,
+    ) -> std::result::Result<Value, String> {
+        self.verify(db, None).await?;
+        let row = self.check_pr(db, number).await?;
+        if !self.current(db, None) {
             return Err("Repository approval changed during PR validation".into());
         }
-        Ok((grant, row))
+        Ok(row)
     }
 
     pub(crate) fn same_pr(&self, rest: &Value, view: &Value) -> bool {

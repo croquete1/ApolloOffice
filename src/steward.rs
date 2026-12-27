@@ -1298,7 +1298,7 @@ async fn decide_comment_review(
 // Keep the remote evidence refresh and the transactional admission together.
 // Watcher supplies observations; Steward owns the final review admission.
 struct CommentReviewEvidence<'a> {
-    pub(crate) repo: &'a str,
+    pub(crate) grant: &'a Grant,
     pub(crate) number: i64,
     pub(crate) updated: &'a str,
     pub(crate) login: &'a str,
@@ -1311,7 +1311,7 @@ impl CommentReviewEvidence<'_> {
     async fn recheck(&self, db: &crate::db::Db) -> crate::app::R<()> {
         crate::wk::recheck_review_evidence(
             db,
-            self.repo,
+            self.grant,
             self.number,
             self.login,
             self.original,
@@ -1338,7 +1338,7 @@ async fn prepare_comment_review(
     received_ids: &[String],
 ) -> crate::app::R<ReviewPreparation> {
     use crate::app::X;
-    let repo = evidence.repo;
+    let repo = evidence.grant.full.as_str();
     let number = evidence.number;
     let updated = evidence.updated;
     if has_pending {
@@ -1374,14 +1374,14 @@ async fn prepare_comment_review(
 
 async fn acknowledge_comment_review(
     a: &Ax,
-    evidence: CommentReviewEvidence<'_>,
+    evidence: &CommentReviewEvidence<'_>,
     target: (&str, &str),
     batch: (&[String], Option<&crate::db::ReviewAttempt>),
     reply: &Value,
 ) -> crate::app::R<()> {
     evidence.recheck(&a.db).await?;
     a.db.ack_review_for_base(
-        evidence.repo,
+        &evidence.grant.full,
         evidence.number,
         evidence.updated,
         target,
@@ -1393,14 +1393,14 @@ async fn acknowledge_comment_review(
 
 async fn admit_comment_review(
     a: &Ax,
-    evidence: CommentReviewEvidence<'_>,
+    evidence: &CommentReviewEvidence<'_>,
     ids: &[String],
     request: &Value,
     attempt: &crate::db::ReviewAttempt,
 ) -> crate::app::R<bool> {
     evidence.recheck(&a.db).await?;
     a.db.queue_review_with_attempt(
-        evidence.repo,
+        &evidence.grant.full,
         evidence.number,
         evidence.updated,
         ids,
@@ -1419,14 +1419,13 @@ async fn process_open_review(
     v: Value,
     me: &str,
     has_pending: bool,
-    up: String,
-    source_head: String,
+    grant: &Grant,
 ) -> crate::app::R<()> {
     use crate::ai::wrap;
     use crate::app::X;
     use crate::wk::{
         comment_request, comments, defer_oversized_comments, errm, guard_comments, pending_checked,
-        pushers, wrapped_comments,
+        wrapped_comments,
     };
 
     let r = p["repo"]
@@ -1446,7 +1445,16 @@ async fn process_open_review(
     );
     let hrn = v["headRefName"].as_str().unwrap_or("").to_string();
     let first = !p["d"]["seen"].as_bool().unwrap_or(false);
-    let cs = match comments(&a.db, &r, n, me).await {
+    if r != grant.full {
+        return Err(X::Defer("Review approval changed".into()));
+    }
+    let source_head = v["headRefOid"]
+        .as_str()
+        .ok_or_else(|| X::E("missing review HEAD".into()))?;
+    let up = v["updatedAt"]
+        .as_str()
+        .ok_or_else(|| X::E("missing review timestamp".into()))?;
+    let input = match comments(&a.db, grant, n, me, &v).await {
         Ok(x) => x,
         Err(e) => {
             a.say(
@@ -1457,24 +1465,8 @@ async fn process_open_review(
             return Ok(());
         }
     };
-    let cr: Vec<String> = if v["reviewDecision"] == "CHANGES_REQUESTED" {
-        match pushers(&r, n).await {
-            Ok(ids) => ids,
-            Err(error) => {
-                a.say(
-                    "watcher",
-                    &format!(
-                        "{tag}: reviewer permissions unavailable: {}",
-                        crate::sh::head(&error, 160)
-                    ),
-                    None,
-                );
-                return Ok(());
-            }
-        }
-    } else {
-        vec![]
-    };
+    let cs = input.comments;
+    let cr = input.authorized;
     let observed_comments = cs.clone();
     let mut nw = Vec::new();
     for c in cs {
@@ -1495,8 +1487,10 @@ async fn process_open_review(
         .filter_map(|c| c["id"].as_str().map(String::from))
         .collect();
     if a.coordinator.is_some() && (!received_ids.is_empty() || has_pending) {
-        let grant = Grant::read(&a.db, &r, None).map_err(X::Defer)?;
-        crate::coordination::ensure_pull(a, &grant, n, None)
+        if !grant.current(&a.db, None) {
+            return Err(X::Defer("Review approval changed".into()));
+        }
+        crate::coordination::ensure_pull(a, grant, n, None)
             .await
             .map_err(X::Defer)?;
         let current = grant.check_pr(&a.db, n).await.map_err(X::Defer)?;
@@ -1507,11 +1501,11 @@ async fn process_open_review(
     let source_base = v["baseRefOid"]
         .as_str()
         .ok_or_else(|| X::E("open PR base SHA unavailable".into()))?;
-    let target = (source_head.as_str(), source_base);
+    let target = (source_head, source_base);
     let evidence = CommentReviewEvidence {
-        repo: &r,
+        grant,
         number: n,
-        updated: &up,
+        updated: up,
         login: me,
         original: &v,
         comments: &observed_comments,
@@ -1674,15 +1668,7 @@ async fn process_open_review(
                 let request = json!({"title":v["title"],"url":v["url"],"change":ch,"data":data,"reply":outbound});
                 if !admit_comment_review(
                     a,
-                    CommentReviewEvidence {
-                        repo: &r,
-                        number: n,
-                        updated: &up,
-                        login: me,
-                        original: &v,
-                        comments: &observed_comments,
-                        authorized_review_ids: &cr,
-                    },
+                    &evidence,
                     &ack_ids,
                     &request,
                     attempt
@@ -1750,15 +1736,7 @@ async fn process_open_review(
     if !batch_acked {
         acknowledge_comment_review(
             a,
-            CommentReviewEvidence {
-                repo: &r,
-                number: n,
-                updated: &up,
-                login: me,
-                original: &v,
-                comments: &observed_comments,
-                authorized_review_ids: &cr,
-            },
+            &evidence,
             target,
             (&ack_ids, attempt.as_ref()),
             &outbound,
@@ -2212,8 +2190,7 @@ async fn review_observed_pr(a: &Ax, p: Value, me: &str) -> crate::app::R<()> {
     if a.hold("watcher") || a.drain.load(std::sync::atomic::Ordering::SeqCst) {
         return Ok(());
     }
-    let (updated, head) = (updated.to_string(), head.to_string());
-    process_open_review(a, p, fresh, me, has_pending, updated, head).await
+    process_open_review(a, p, fresh, me, has_pending, &grant).await
 }
 
 async fn review_observations(a: &Ax) -> crate::app::R<()> {

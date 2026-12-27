@@ -227,6 +227,22 @@ Limites por consulta da conversa privada, incluindo respostas automáticas do Ap
 - Até 8 MiB por resposta. Os corpos dos comentários e a última confirmação partilham o limite de 32 MiB. A operação tem 180 segundos após obter a credencial.
 - Ao exceder um limite, rever o caso manualmente. Não usar uma lista parcial nem retomar a partir de uma página isolada.
 
+### Consultar revisões privadas
+
+O Watcher observa as PRs integradas. O Steward analisa as abertas e volta a conferir os dados antes de reconhecer comentários ou criar trabalho. Cada [leitura da discussão](../src/origin/reviews.rs) conserva a autorização e a instalação de origem. Antes de obter a credencial, o serviço confirma essas duas identidades e a quota. Volta a verificá-las antes e depois de cada pedido. Uma nova aprovação exige uma nova leitura desde o início.
+
+O serviço confere a conta, o repositório, os commits e a atividade das branches. A PR tem de coincidir com a observação do serviço. Antes de devolver a discussão confere de novo o destino, incluindo o identificador numérico, o HEAD, a base, a data e as contagens. A confirmação de uma entrega anterior após retirada da ficha segue um [percurso separado](#confirmar-uma-entrega-incerta).
+
+| Lista | Prova exigida |
+| --- | --- |
+| [Comentários gerais](https://docs.github.com/en/rest/issues/comments#list-issue-comments) | Contagem da PR e identificadores crescentes. |
+| [Revisões](https://docs.github.com/en/rest/pulls/reviews#list-reviews-for-a-pull-request) | A API REST não indica o total na ficha da PR. Pedir primeiro uma entrada por página e conferir a [última página indicada](https://docs.github.com/en/rest/using-the-rest-api/using-pagination-in-the-rest-api). Comparar o primeiro registo com a leitura completa. Exigir identificadores e nós únicos e datas de submissão por ordem. |
+| [Comentários de linha](https://docs.github.com/en/rest/pulls/comments#list-review-comments-on-a-pull-request) | Contagem da PR, identificadores crescentes e associação à revisão. Uma referência desconhecida suspende a leitura. Aceitar um comentário antigo com referência nula apenas na ausência de rascunhos. |
+
+A conta titular tem de coincidir pelo nome e pelo ID. Um autor externo suspende toda a leitura. As respostas automáticas do Apollo e as revisões pendentes, incluindo os comentários de linha associados, contam para a completude e ficam fora das instruções. Para PRs abertas com pedidos de alteração, o serviço faz uma [consulta GraphQL](https://docs.github.com/en/graphql/reference/pulls#pullrequestreview) fixa por HTTPS de saída com a mesma credencial. Os parâmetros são enviados à parte. A consulta confirma as permissões de escrita, as identidades da conta, da PR e dos autores e os identificadores REST e GraphQL de cada pedido de alteração.
+
+Cada lista admite até 100 páginas de 100 entradas. Os pedidos de confirmação, a origem e as listas partilham um limite de 32 MiB de respostas, com até 8 MiB por resposta e 180 segundos para o inventário. Perante uma página ausente, uma ligação de paginação ambígua, uma resposta parcial ou um limite atingido sem prova completa, conservar os pedidos pendentes. Não reutilizar uma página isolada. O GitHub pode mudar entre leituras. A confirmação local não reserva o estado remoto.
+
 ### Sugerir comandos para um repositório privado
 
 Ao adicionar um repositório, o serviço consulta apenas a conta e os metadados desse repositório. Guarda os identificadores numéricos e deixa a execução em pausa, com os comandos em branco. Se o nome for reutilizado por outro repositório, a identidade original continua a impedir a substituição.

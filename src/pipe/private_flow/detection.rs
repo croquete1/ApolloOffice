@@ -5,6 +5,7 @@ use axum::http::StatusCode;
 
 mod authorization;
 mod receipts;
+mod reviews;
 mod settings;
 
 fn change(a: &Ax, after: &'static str, sql: &'static str) {

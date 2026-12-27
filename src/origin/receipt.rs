@@ -1,7 +1,7 @@
 //! Read an uncertain private effect with a single operator credential. A
 //! match is evidence for its existing intent, never permission to send again.
 use super::{
-    identity, issue, positive, same_target, Access, Api, Bound, Error, GitHub, Grant, Result, Value,
+    identity, issue, positive, same_pull, Access, Api, Bound, Error, GitHub, Grant, Result, Value,
 };
 use crate::coordination::Receipt;
 use crate::gh::OwnedRepository;
@@ -51,11 +51,18 @@ pub(crate) async fn observe(
     .map_err(|_| "Private receipt or target could not be verified".into())
 }
 
-async fn pull(api: &mut impl Api, grant: &Grant, number: i64) -> Result<Value> {
+pub(super) async fn pull(api: &mut impl Api, grant: &Grant, number: i64) -> Result<Value> {
+    let row = api
+        .get(&format!("repos/{}/pulls/{number}", grant.full))
+        .await?;
+    validate_pull(grant, number, &row)?;
+    Ok(row)
+}
+
+pub(super) fn validate_pull(grant: &Grant, number: i64, row: &Value) -> Result<()> {
     let repo = &grant.full;
     let path = format!("repos/{repo}/pulls/{number}");
-    let row = api.get(&path).await?;
-    if !grant.pull_request(&row, number)
+    if !grant.pull_request(row, number)
         || row["url"] != format!("https://api.github.com/{path}")
         || row["issue_url"] != format!("https://api.github.com/repos/{repo}/issues/{number}")
         || !matches!(row["state"].as_str(), Some("open" | "closed"))
@@ -73,7 +80,7 @@ async fn pull(api: &mut impl Api, grant: &Grant, number: i64) -> Result<Value> {
         super::branch_segment(row[side]["ref"].as_str().ok_or(Error::Invalid)?)?;
         super::oid(&row[side]["sha"])?;
     }
-    Ok(row)
+    Ok(())
 }
 
 pub(super) async fn inventory(
@@ -90,11 +97,7 @@ pub(super) async fn inventory(
     let comments = if !matches!(target, Target::Pull) {
         let rows = issue::pages(api, number, &initial).await?;
         let current = pull(api, grant, number).await?;
-        if !same_target(&initial, &current)
-            || ["id", "comments", "merged", "merged_at"]
-                .iter()
-                .any(|key| current[*key] != initial[*key])
-        {
+        if !same_pull(&initial, &current) {
             return Err(Error::Revoked);
         }
         rows

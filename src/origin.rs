@@ -7,6 +7,7 @@ use serde_json::Value;
 mod activity;
 mod issue;
 mod receipt;
+pub(crate) mod reviews;
 pub(crate) use activity::oid;
 pub(crate) use issue::{issue, thread};
 pub(crate) use receipt::{observe, Target};
@@ -214,6 +215,26 @@ pub(crate) fn same_target(before: &Value, after: &Value) -> bool {
         })
 }
 
+// The list API may only supply a subset of the detail object. When
+// comparing two detail reads, preserve both field presence and value.
+fn same_pull(before: &Value, after: &Value) -> bool {
+    same_target(before, after)
+        && [
+            "id",
+            "url",
+            "html_url",
+            "issue_url",
+            "comments",
+            "review_comments",
+            "merged",
+            "merged_at",
+            "merged_by",
+            "commits",
+        ]
+        .iter()
+        .all(|key| before.get(*key) == after.get(*key))
+}
+
 async fn inspect(api: &mut impl Api, grant: &Grant, number: Option<i64>) -> Result<Verified> {
     let base = head(api, grant).await?;
     let Some(n) = number else {
@@ -255,12 +276,7 @@ async fn inspect(api: &mut impl Api, grant: &Grant, number: Option<i64>) -> Resu
     members(api, grant, n, &initial).await?;
     activity::topic(api, grant, &source, !open).await?;
     let current = api.get(&path).await?;
-    if topic(grant, n, &current)? != source
-        || !same_target(&initial, &current)
-        || ["commits", "merged", "merged_by"]
-            .iter()
-            .any(|k| current[*k] != initial[*k])
-    {
+    if topic(grant, n, &current)? != source || !same_pull(&initial, &current) {
         return Err(Error::Revoked);
     }
     Ok(Verified {
@@ -311,9 +327,19 @@ pub(crate) async fn guarded_read(
     page: Page,
     current: impl Fn() -> bool + Send,
 ) -> Result<Value> {
-    let result = checked_read(api, db, path, page, move || {
-        current().then_some(()).ok_or(Error::Revoked)
-    })
+    guarded_request(db, current, || api.get_page(path, page)).await
+}
+
+async fn guarded_request<F: std::future::Future<Output = Result<Value>> + Send>(
+    db: &crate::db::Db,
+    current: impl Fn() -> bool + Send,
+    send: impl FnOnce() -> F + Send,
+) -> Result<Value> {
+    let result = checked_request(
+        db,
+        move || current().then_some(()).ok_or(Error::Revoked),
+        send,
+    )
     .await;
     if let Err(Error::Quota(until)) = result {
         crate::actions::pause(db, until)?;
@@ -330,9 +356,17 @@ pub(crate) async fn checked_read(
     page: Page,
     current: impl Fn() -> Result<()> + Send,
 ) -> Result<Value> {
+    checked_request(db, current, || api.get_page(path, page)).await
+}
+
+async fn checked_request<F: std::future::Future<Output = Result<Value>> + Send>(
+    db: &crate::db::Db,
+    current: impl Fn() -> Result<()> + Send,
+    send: impl FnOnce() -> F + Send,
+) -> Result<Value> {
     current()?;
     crate::actions::quota_ready(db)?;
-    let value = api.get_page(path, page).await?;
+    let value = send().await?;
     current()?;
     crate::actions::quota_ready(db)?;
     Ok(value)
@@ -394,13 +428,15 @@ pub(crate) async fn recovery_pr(
     Ok(())
 }
 
+const SOURCE_REQUESTS: u32 = 12;
+
 pub(crate) async fn verified(
     db: &crate::db::Db,
     grant: &Grant,
     job: Option<i64>,
     number: Option<i64>,
 ) -> std::result::Result<Verified, String> {
-    let mut bound = operator(db, grant, job, 12).await?;
+    let mut bound = operator(db, grant, job, SOURCE_REQUESTS).await?;
     inspect(&mut bound, grant, number)
         .await
         .map_err(|_| "Repository activity, commits or approval not verified".into())

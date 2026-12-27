@@ -6,14 +6,36 @@ use std::collections::BTreeMap;
 const MAX_LINK_BYTES: usize = 16 * 1024;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Discussion {
+    Issues(i64),
+    Reviews(i64),
+    Inline(i64),
+}
+
+impl Discussion {
+    pub(crate) fn route(self) -> Result<String> {
+        match self {
+            Self::Issues(n) if n > 0 => Ok(format!("issues/{n}/comments")),
+            Self::Reviews(n) if n > 0 => Ok(format!("pulls/{n}/reviews")),
+            Self::Inline(n) if n > 0 => Ok(format!("pulls/{n}/comments")),
+            _ => Err(Error::Invalid),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Page {
     Complete,
     // These consume only the history up to a checked SHA or branch creation.
     Activity(i64),
     Commits(i64),
-    IssueComments {
+    ReviewCount {
         repository: i64,
-        issue: i64,
+        pull: i64,
+    },
+    Discussion {
+        repository: i64,
+        feed: Discussion,
         number: usize,
         last: usize,
     },
@@ -43,8 +65,8 @@ impl Page {
         self,
         path: &str,
         link: Option<&header::HeaderValue>,
-        body: &Value,
-    ) -> Result<()> {
+        body: Value,
+    ) -> Result<Value> {
         match self {
             Self::Complete if link.is_none() => Ok(()),
             Self::Complete => Err(Error::Invalid),
@@ -58,7 +80,7 @@ impl Page {
             Self::Commits(repo) => {
                 let mut links = relations(path, link, repo, "commits", "page")?;
                 if links.is_empty() {
-                    return Ok(());
+                    return Ok(body);
                 }
                 let next = links.remove("next");
                 let last = links.remove("last");
@@ -72,20 +94,45 @@ impl Page {
                 }
                 Ok(())
             }
-            Self::IssueComments {
+            // GitHub has no review count on the pull resource. The page number
+            // of the last one-item page supplies an independent cardinality.
+            Self::ReviewCount { repository, pull } => {
+                if !path.ends_with("?per_page=1") {
+                    return Err(Error::Invalid);
+                }
+                let route = Discussion::Reviews(pull).route()?;
+                let links = relations(path, link, repository, &route, "page")?;
+                let rows = body.as_array().ok_or(Error::Invalid)?;
+                if rows.len() > 1 {
+                    return Err(Error::Invalid);
+                }
+                let count = if links.is_empty() {
+                    rows.len()
+                } else {
+                    let last = links
+                        .get("last")
+                        .and_then(|v| v.parse::<usize>().ok())
+                        .filter(|&n| n >= 2 && rows.len() == 1)
+                        .ok_or(Error::Invalid)?;
+                    check_numbered(links, 1, last)?;
+                    last
+                };
+                // Build the internal envelope only after checking the wire array.
+                return Ok(Value::Array(vec![Value::from(count), body]));
+            }
+            Self::Discussion {
                 repository,
-                issue,
+                feed,
                 number,
                 last,
             } => {
-                if issue <= 0
-                    || number == 0
+                if number == 0
                     || last < 2
                     || !path.ends_with(&format!("?per_page={COMMENTS_PER_PAGE}&page={number}"))
                 {
                     return Err(Error::Invalid);
                 }
-                let route = format!("issues/{issue}/comments");
+                let route = feed.route()?;
                 let links = relations(path, link, repository, &route, "page")?;
                 check_numbered(links, number, last)
             }
@@ -107,7 +154,8 @@ impl Page {
                 let links = relations(path, link, repository, "actions/runs", "page")?;
                 check_numbered(links, number, total.div_ceil(size).max(1))
             }
-        }
+        }?;
+        Ok(body)
     }
 }
 
@@ -216,7 +264,8 @@ mod tests {
             format!(r#"<{target}?event=push&branch=team%2Fmain&per_page=100&page=3>; rel="next""#);
         let check = |links: &str| {
             let value = header::HeaderValue::from_str(links).unwrap();
-            page.validate(request, Some(&value), &json!({"total_count":201}))
+            page.validate(request, Some(&value), json!({"total_count":201}))
+                .map(drop)
         };
         assert_eq!(check(&format!("{next}, {first}")), Ok(()));
         for bad in [

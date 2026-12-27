@@ -247,8 +247,21 @@ impl Fixture {
 pub(crate) fn api(method: &reqwest::Method, path: &str, data: Option<&Value>) -> Option<Value> {
     REMOTE_IO
         .try_with(|cell| {
-            assert_eq!(method, &reqwest::Method::GET);
-            assert!(data.is_none());
+            if path == "graphql" {
+                assert_eq!(method, &reqwest::Method::POST);
+                let body = data.expect("review permissions payload");
+                assert!(body["query"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("query ReviewPermissions("));
+                assert_eq!(
+                    body["variables"],
+                    json!({"owner":"croquete1","name":"r","number":17,"cursor":null})
+                );
+            } else {
+                assert_eq!(method, &reqwest::Method::GET);
+                assert!(data.is_none());
+            }
             cell.borrow().get(path)
         })
         .ok()
@@ -268,6 +281,8 @@ pub(crate) fn cli(args: &[&str], input: Option<&str>) -> Option<Result<String, (
             ["api","rate_limit","--jq",".rate.remaining"] => Ok("4200".into()),
             ["pr","view","17","-R",REPO,"--json","number,state,headRefOid"] =>
                 Ok(json!({"number":NUMBER,"state":"OPEN","headRefOid":f.pull()["head"]["sha"]}).to_string()),
+            ["pr","view","17","-R",REPO,"--json","number,state,headRefOid,updatedAt,headRefName,headRepositoryOwner,headRepository,baseRefName,baseRefOid,reviewDecision"] =>
+                Ok(f.get("pr-view/17/recheck").to_string()),
             ["pr","comment","17","-R",REPO,"--body-file","-"] => {
                 f.comments.push(input.unwrap_or_default().into());
                 Ok("comment".into())
