@@ -110,6 +110,10 @@ pub(crate) fn directory(path: &Path, exclusive: bool) -> Result<()> {
         Err(e) if !exclusive && e.kind() == std::io::ErrorKind::AlreadyExists => {}
         other => other?,
     }
+    check_directory(path)
+}
+
+pub(crate) fn check_directory(path: &Path) -> Result<()> {
     #[cfg(unix)]
     {
         let meta = path.symlink_metadata()?;

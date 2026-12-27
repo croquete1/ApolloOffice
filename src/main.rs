@@ -140,18 +140,7 @@ enum C {
     #[command(
         about = "Read local OS inventory without starting the service or authorizing production"
     )]
-    InspectHost {
-        #[arg(
-            long,
-            help = "Check local Docker and the worker image ID if configured"
-        )]
-        docker: bool,
-        #[arg(
-            long,
-            help = "Check the configured WireGuard interface without opening a listener"
-        )]
-        vpn: bool,
-    },
+    InspectHost(host::Checks),
     #[command(
         about = "Register this installed executable against a verified private package while stopped"
     )]
@@ -404,8 +393,8 @@ fn install_after_runtime_shutdown(
 async fn run() -> anyhow::Result<Exit> {
     let a = A::parse();
     #[cfg(any(windows, target_os = "linux"))]
-    if let Some(C::InspectHost { docker, vpn }) = a.c {
-        let report = host::inspect(docker, vpn).await?;
+    if let Some(C::InspectHost(checks)) = a.c {
+        let report = host::inspect(checks, a.data).await?;
         println!("{report}");
         return Ok(Exit::Done);
     }

@@ -39,6 +39,7 @@ app="$BINARIO_DIR/apollo-office"
 install -m 0700 -- "$PACOTE/apollo-office-linux-x64" "$app"
 test "$(sha256sum "$app" | cut -d' ' -f1)" = "$esperado"
 "$app" --data "$DADOS" register-release --directory "$PACOTE" --version "$VERSAO" --source-commit "$COMMIT_APROVADO"
+"$app" --data "$DADOS" inspect-host --installed-release
 "$app" --data "$DADOS" status
 ```
 
@@ -58,11 +59,15 @@ Copy-Item -LiteralPath (Join-Path $Pacote 'apollo-office-windows-x64.exe') -Dest
 if ((Get-FileHash -LiteralPath $app -Algorithm SHA256).Hash -ne $esperado) { throw 'Executável divergente' }
 & $app --data $Dados register-release @opcoes
 if ($LASTEXITCODE) { throw 'Registo recusado' }
+& $app --data $Dados inspect-host --installed-release
+if ($LASTEXITCODE) { throw 'Comprovativo da instalação recusado' }
 & $app --data $Dados status
 if ($LASTEXITCODE) { throw 'Verificação recusada' }
 ```
 
 A instalação guarda `installed-release.json` com os bytes assinados e a assinatura. O serviço confirma a assinatura e a identidade do executável antes de abrir o SQLite. Um registo ausente no perfil privado, um ficheiro adulterado ou uma chave pública divergente bloqueia o arranque. Um serviço assinado recusa a variável reservada à chave privada. A remoção de um comprovativo válido não é um método de atualização. Uma mudança de chave ou de máquina exige uma migração aprovada e ensaiada com cópias independentes.
+
+Com o serviço parado, compare `installed_release.manifest_sha256` nos dois equipamentos com o SHA-256 dos bytes assinados do manifesto do pacote. A versão e o commit têm de ser os aprovados. Confirme o nome e o SHA-256 de cada executável na respetiva entrada. O comando recusa um comprovativo ausente ou alterado, uma atualização pendente e uma identidade diferente da compilada. Não cria a pasta de dados, não altera permissões e não abre o SQLite. A [verificação conjunta](instalacoes-privadas.md#verificar-os-comprovativos-locais) inclui as opções de worker e VPN. As observações são pontuais. Prevalecem o manifesto assinado e as verificações de arranque.
 
 ## Atualizar e recuperar
 
@@ -85,6 +90,8 @@ python3 quality/private_release_acceptance.py \
 ```
 
 O ensaio usa uma pasta descartável, um serviço local sem credenciais, uma fila suspensa e um recibo de Actions sintético. Confirma a assinatura das duas versões, testa adulteração de ficheiros, arquiteturas, chaves e links, instala pelo processo real e volta a autenticar-se. Após o arranque confirmado, introduz um marcador de arranque interrompido para testar a recuperação da cópia acabada de criar. Confirma a recusa de comprovativo alterado, o executável restaurado, o estado anterior e o estado falhado retido. Esta prova é local. Repetir com os binários finais e os mecanismos de serviço, conta, sistema de ficheiros, rede e proteção do equipamento de destino antes de aprovar a produção.
+
+A versão candidata deve suportar `inspect-host --installed-release`. O percurso manual testa também o carregamento de uma chave efémera de VPN com OpenSSL. Em Linux usa `/usr/bin/openssl`. Em Windows usa o OpenSSL do Git instalado em `C:\Program Files\Git\usr\bin`. Em Windows, o ensaio cria entradas temporárias para o cofre e a VPN com identificadores aleatórios. Confirma o destino, o conteúdo e a persistência local antes da remoção. Nunca use as credenciais do serviço para este ensaio.
 
 ## Evidência local de 26/12/2026
 

@@ -2,7 +2,7 @@
 
 Supply two previously verified, operator-approved test packages. The release
 key is independent. No remote account, provider, or real office is used.
-The manual Windows drill creates and deletes a unique synthetic WinCred entry.
+The manual Windows drill creates and deletes unique synthetic WinCred entries.
 """
 import argparse
 import base64
@@ -502,6 +502,10 @@ def main():
                 exercise(binary, root, env)
             vault_drill(binary, root, env, port)
         record = apply(binary, root, env, port, candidate, args.automatic)
+        from private_inventory_acceptance import installation, vpn_identity
+        installation(binary, root, env, candidate, ASSET)
+        if not args.automatic:
+            vpn_identity(binary, root, env)
         mode = "automatic watcher" if args.automatic else "manual pause and tampered stage denial"
         print(ASSET, mode, "backup, queue, receipt, relaunch and confirmation passed", flush=True)
         if not args.automatic:

@@ -8,7 +8,7 @@ use sha2::{Digest, Sha256};
 const PREFIX: &[u8; 32] = b"\0ApolloOffice.Private.Release.1\0";
 const SUFFIX: &[u8; 16] = b"AO.Release.End.1";
 const LENGTH: usize = 144;
-const COMMIT: &str = match option_env!("APOLLO_OFFICE_BUILD_COMMIT") {
+pub(super) const COMMIT: &str = match option_env!("APOLLO_OFFICE_BUILD_COMMIT") {
     Some(value) => value,
     None => "",
 };

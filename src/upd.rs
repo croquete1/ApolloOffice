@@ -14,6 +14,8 @@ mod distribution;
 mod native;
 mod proof;
 pub(crate) use proof::{boot, register};
+#[cfg(any(windows, target_os = "linux"))]
+pub(crate) use proof::{inspect_installed, InstalledRelease};
 mod storage;
 use channel::channel;
 #[cfg(test)]

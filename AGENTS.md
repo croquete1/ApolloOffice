@@ -157,6 +157,7 @@ As falhas repetidas de Rustfmt são um problema de processo: aplicar formataçã
 - Em diagnósticos de produção, separar verificações pedidas de verificações omitidas e autorização de operação. Reutilizar os mesmos controlos do serviço, testar os efeitos reais com marcador antes de ler argumentos e impedir que um identificador de interface ou um certificado aceite pelo teste substitua a validação do túnel e da firewall nos equipamentos finais.
 - Em filas com limite por ciclo, só atualizar a ordem dos elementos realmente tentados. Testar uma falha no primeiro pedido com trabalho seguinte ainda elegível. Depois de consultar a origem, confirmar a reserva já observada sem tentar recriá-la. Verificar os dois recibos na transação que admite o trabalho.
 - Ao testar uma decisão privada em duas transações, interromper um processo com WAL aberto entre a gravação e a confirmação. Na retoma, impedir I/O remoto e contar invocações e custos. Conservar uma decisão ambígua para reconciliação e confirmar que continua a ser possível selecionar outro trabalho.
+- Uma verificação de inventário só pode carregar uma chave local mediante pedido explícito e depois de verificar a instalação assinada. Testar a opção isolada, a opção combinada e o comportamento anterior sem chaves. Verificar os comprovativos após consultas ao motor e recusar resultados parciais perante retirada ou alteração incompatível.
 
 ## Gestão de armazenamento local e manutenção do ambiente
 

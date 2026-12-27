@@ -110,6 +110,18 @@ pub(crate) async fn verify_image(image: &Image) -> Result<Value, String> {
 }
 
 #[cfg(any(windows, target_os = "linux"))]
+pub(crate) async fn inspect_approved_engine() -> Result<(Value, approval::Permit), String> {
+    if std::env::var_os("APOLLO_SIGNING_KEY_FILE").is_some() {
+        return Err(REFUSED.into());
+    }
+    // Load the service policy first. The ordinary compatibility command
+    // deliberately accepts a bare image ID, without signed layer evidence.
+    let permit = startup(true, false).await?.ok_or(REFUSED)?;
+    let engine = verify_image(permit.current()?).await?;
+    Ok((engine, permit))
+}
+
+#[cfg(any(windows, target_os = "linux"))]
 pub(crate) async fn inspect_engine() -> Result<Value, String> {
     if let Some(image) = Image::configured(true)? {
         return verify_image(&image).await;

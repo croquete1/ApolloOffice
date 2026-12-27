@@ -1,6 +1,7 @@
-"""Verify one synthetic local WinCred entry during the isolated signed drill."""
+"""Verify isolated, synthetic local WinCred entries during the signed drill."""
 
 import base64
+from contextlib import contextmanager
 import ctypes
 from ctypes import wintypes
 import os
@@ -28,11 +29,13 @@ class Credential(ctypes.Structure):
     ]
 
 
-def exercise(binary, root, env):
-    # No enumeration. Only a fresh random target and a non-functional test key.
+@contextmanager
+def temporary_entry(binary, root, env, purpose, sample):
+    # No enumeration. Only a fresh random target and a disposable test key.
+    if purpose not in {"vault", "vpn-key"}:
+        raise ValueError("unexpected test credential type")
     instance = os.urandom(16).hex()
-    target = f"ApolloOffice/vault/{instance}"
-    sample = base64.b64encode(os.urandom(32))
+    target = f"ApolloOffice/{purpose}/{instance}"
     expected = sample.decode("ascii").encode("utf-16-le")
     api = ctypes.WinDLL("advapi32", use_last_error=True)
     pointer = ctypes.POINTER(Credential)
@@ -61,7 +64,7 @@ def exercise(binary, root, env):
 
     def provision(value, success):
         proc = subprocess.run(
-            [binary, "--data", root / "data", "provision-secret", "vault", "--stdin"],
+            [binary, "--data", root / "data", "provision-secret", purpose, "--stdin"],
             env={**env, "APOLLO_OFFICE_PRIVATE_INSTALLATION": instance},
             cwd=root, input=value + b"\r\n", capture_output=True, timeout=30,
         )
@@ -86,7 +89,13 @@ def exercise(binary, root, env):
                 raise RuntimeError("credential may roam")
         finally:
             api.CredFree(row)
+        yield instance
     finally:
         if present() and (not api.CredDeleteW(target, GENERIC, 0) or present()):
             raise RuntimeError("temporary credential cleanup failed")
+
+
+def exercise(binary, root, env):
+    with temporary_entry(binary, root, env, "vault", base64.b64encode(os.urandom(32))):
+        pass
     print("WinCred local persistence, wrong format, replacement denial and cleanup passed", flush=True)

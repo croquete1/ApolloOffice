@@ -979,6 +979,8 @@ def private_profile_scenario(source_binary):
         binary.chmod(0o755)
         reject(private)
         binary.chmod(0o700)
+        from private_inventory_acceptance import worker as inspect_worker
+        inspect_worker(binary, root, private)
         subprocess.run([*command, "status"], env=private, cwd=root, check=True,
                        capture_output=True, timeout=20)
         assert not bound(), "invalid release enrolled the service"

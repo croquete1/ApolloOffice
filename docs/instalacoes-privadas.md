@@ -12,13 +12,30 @@ apollo-office inspect-host --docker
 apollo-office inspect-host --vpn
 ```
 
-O comando escreve uma linha JSON `apollo-office.host-inventory/v1` sem abrir a base, iniciar o serviço ou consultar o GitHub. Por omissão recolhe apenas o sistema, a arquitetura nativa, a versão e se o processo está elevado em Windows ou tem UID efetivo zero em Linux. Um valor falso em `privileged` não avalia as capacidades Linux, grupos, ACL ou o poder conferido pelo motor. Em Linux regista a identificação da distribuição e o kernel em execução. Num contentor, a distribuição pode ser diferente da do anfitrião. Execute no próprio servidor.
+Com as opções acima, o comando escreve uma linha JSON `apollo-office.host-inventory/v1` sem abrir a base, iniciar o serviço ou consultar o GitHub. Por omissão recolhe apenas o sistema, a arquitetura nativa, a versão e se o processo está elevado em Windows ou tem UID efetivo zero em Linux. Um valor falso em `privileged` não avalia as capacidades Linux, grupos, ACL ou o poder conferido pelo motor. Em Linux regista a identificação da distribuição e o kernel em execução. Num contentor, a distribuição pode ser diferente da do anfitrião. Execute no próprio servidor.
 
 Em Windows, confirme a revisão registada e o estado de reinício com o Windows Update. O aviso `registered_build_predates_KB5143899` identifica revisões cliente das séries 26100, 26200 e 26300 anteriores à [atualização de 11 de dezembro](https://support.microsoft.com/en-gb/servicing/os/windows-11/2026/12/kb5143899-windows-11-24h2-25h2-26h2-update). A ausência do aviso não demonstra suporte nem atualização integral do sistema.
 
 - `--docker` consulta o [motor local](#worker-privado-por-autorização) com o cliente do serviço. Quando existe um ID configurado, verifica também a imagem contra o mesmo contrato de `verify-worker`. Sem ID, os campos `image_id` e `worker_tools` ficam nulos. Nenhum contentor é criado por esta consulta.
 - `--vpn` exige a configuração privada completa. Valida a interface e as rotas e ensaia as opções do socket sem escutar na porta. Não carrega a chave privada, não avalia o certificado e não testa a firewall. O resultado inclui a contagem de pares, sem endereços.
 - Uma verificação pedida e indisponível termina com erro, sem relatório parcial. As verificações não pedidas ficam nulas. O campo `production_authorized` é sempre falso. Guarde os resultados em local restrito e complete as verificações de instalação, coordenação e recuperação do plano.
+
+### Verificar os comprovativos locais
+
+Execute cada consulta na conta de serviço com o executável instalado, o serviço parado e o ambiente protegido. Depois do registo da versão pode verificar primeiro a instalação e, quando as restantes configurações estiverem disponíveis, verificar o conjunto. Substitua o caminho de dados pela raiz da instalação. Em Windows use `apollo-office.exe` com o caminho completo.
+
+```text
+apollo-office --data "./dados" inspect-host --installed-release
+apollo-office --data "./dados" inspect-host --installed-release --approved-worker --vpn-identity --vpn
+```
+
+As três opções novas usam o formato `apollo-office.host-inventory/v2`. Uma falha impede a emissão do relatório. Uma verificação não pedida nem implicada fica nula.
+
+- `--installed-release` exige o registo assinado no disco, a versão e o commit do processo, o executável da plataforma e a ausência de atualização pendente. Confira o manifesto comum e o hash de cada executável com o [pacote aprovado](distribuicao-privada.md#registar-a-primeira-instalação).
+- `--approved-worker` exige o ID e a [aprovação configurada](worker-security.md#assinar-e-verificar). Inclui a consulta Docker. Compara a arquitetura e as camadas observadas com as assinadas e relê a aprovação. Confira o hash e os instantes UTC em segundos Unix. Uma verificação isolada de compatibilidade continua disponível com `--docker`.
+- `--vpn-identity` implica `--installed-release`. Permite carregar a chave da conta de serviço e verifica o certificado do servidor, a cadeia de confiança, o IP e a correspondência da chave. Não abre a porta HTTPS. Para incluir interface e rotas, peça também `--vpn`. Sozinha, a opção `--vpn` continua sem ler a chave.
+
+O relatório não contém credenciais nem endereços. Guarde-o sob controlo da conta do serviço. É uma observação local, sem assinatura própria e sem garantia de continuidade. Confirme no arranque as provas de confiança e no terreno o acesso pela VPN, a recusa fora dela e a coordenação entre as duas instalações. Nenhuma combinação autoriza produção.
 
 ## Assinatura antes do arranque
 
@@ -181,7 +198,7 @@ O cliente Docker do perfil privado tem de ser um ficheiro executável local. Ao 
 
 Depois de validar a assinatura do executável e de fixar a imagem no ambiente da conta do serviço, execute `apollo-office verify-worker` em Linux ou `.\apollo-office.exe verify-worker` em PowerShell. Use o executável candidato. Guarde a saída com os resultados da análise. O comando consulta apenas o motor local e a imagem existente. Não cria base de dados nem contentor, não consulta credenciais e não transfere imagens. Compare o ID, a arquitetura, a versão do Docker, o kernel Linux reportado pelo motor, a memória, os processadores, o cgroup e o seccomp. Em Windows, este kernel é o do motor Linux. Confirme à parte o estado do Windows e do Docker Desktop.
 
-A revisão das ferramentas exigida é `2026.12.27.2`. A etiqueta `io.apollo-office.worker-tools` serve apenas para verificar compatibilidade. O comando de compatibilidade não verifica a assinatura da aprovação. Execute também `verify-worker-approval`. O serviço relê a aprovação ao reativar a máquina, reservar trabalho, retomar um pedido ou iniciar um comando privado. Se for retirada ou expirar, as novas operações são recusadas. Não conte com isso para terminar um processo que já esteja em execução. Uma imagem antiga ou com arquitetura divergente impede a utilização. Se o motor ou a imagem configurada estiverem indisponíveis no primeiro arranque de uma atualização, o serviço tenta reverter antes de abrir o SQLite. Mantenha a imagem anterior e a respetiva configuração até confirmar o novo arranque e verificar a fila. Após reversão, confirme a pausa, restaure a configuração anterior e valide a cópia e os recibos antes de retomar. Não retire o vínculo à imagem para contornar uma falha.
+A revisão das ferramentas exigida é `2026.12.27.2`. A etiqueta `io.apollo-office.worker-tools` serve apenas para verificar compatibilidade. O comando de compatibilidade não verifica a assinatura da aprovação. Execute também `verify-worker-approval` e confirme o vínculo à imagem com `inspect-host --approved-worker`. O serviço relê a aprovação ao reativar a máquina, reservar trabalho, retomar um pedido ou iniciar um comando privado. Se for retirada ou expirar, as novas operações são recusadas. Não conte com isso para terminar um processo que já esteja em execução. Uma imagem antiga ou com arquitetura divergente impede a utilização. Se o motor ou a imagem configurada estiverem indisponíveis no primeiro arranque de uma atualização, o serviço tenta reverter antes de abrir o SQLite. Mantenha a imagem anterior e a respetiva configuração até confirmar o novo arranque e verificar a fila. Após reversão, confirme a pausa, restaure a configuração anterior e valide a cópia e os recibos antes de retomar. Não retire o vínculo à imagem para contornar uma falha.
 
 ### Compatibilidade dos projetos privados
 

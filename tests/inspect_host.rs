@@ -40,6 +40,11 @@ fn result(cmd: &mut Command, valid: bool) -> Value {
     assert!(!err.contains(PRIVATE) && !out.contains(PRIVATE));
     assert_eq!(output.status.success(), valid, "{err}");
     if !valid {
+        assert_eq!(
+            output.status.code(),
+            Some(1),
+            "expected a verification error"
+        );
         assert!(out.is_empty());
         assert!(!err.is_empty());
         return Value::Null;
@@ -93,6 +98,29 @@ fn operating_system_is_observed_without_credentials_data_or_worker() {
         assert!(build.1.parse::<u32>().unwrap() > 0);
     }
     assert!(report["docker"].is_null() && report["wireguard"].is_null());
+    for key in ["installed_release", "worker_approval", "vpn_identity"] {
+        assert!(report.get(key).is_none());
+    }
+    assert!(!dir.exists());
+}
+
+#[test]
+fn missing_local_proofs_cannot_initialize_storage_or_produce_partial_reports() {
+    let dir = new_dir();
+    for option in ["--installed-release", "--approved-worker", "--vpn-identity"] {
+        result(inspect(&dir).arg(option), false);
+        assert!(!dir.exists());
+    }
+    let mut command = inspect(&dir);
+    result(
+        command.env("APOLLO_OFFICE_WORKER_APPROVAL", PRIVATE).args([
+            "--installed-release",
+            "--approved-worker",
+            "--vpn-identity",
+            "--vpn",
+        ]),
+        false,
+    );
     assert!(!dir.exists());
 }
 
@@ -150,6 +178,14 @@ echo '["linux","x86_64",2,8589934592,"2",["name=seccomp,profile=builtin"],"6.18.
     std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
     result(
         run(&program).env("DOCKER_HOST", "tcp://127.0.0.1:1234"),
+        false,
+    );
+    assert!(!marker.exists());
+    result(
+        run(&program).arg("--approved-worker").env(
+            "APOLLO_OFFICE_WORKER_IMAGE_ID",
+            format!("sha256:{}", "a".repeat(64)),
+        ),
         false,
     );
     assert!(!marker.exists());

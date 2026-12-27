@@ -198,7 +198,7 @@ impl Permit {
         })
     }
 
-    pub(super) fn current(&self) -> Result<&Image, String> {
+    fn refresh(&self) -> Result<std::sync::MutexGuard<'_, (String, Window)>, String> {
         // Recheck the protected handle on every admission. Rotation may renew
         // evidence for the same payload. Deletion or a broken renewal blocks it.
         let mut prior = self.checked.lock().map_err(|_| REFUSED)?;
@@ -214,7 +214,23 @@ impl Permit {
         if !prior.1.valid(at) {
             return Err(REFUSED.into());
         }
+        Ok(prior)
+    }
+
+    pub(super) fn current(&self) -> Result<&Image, String> {
+        drop(self.refresh()?);
         Ok(&self.image)
+    }
+
+    #[cfg(any(windows, target_os = "linux"))]
+    pub(crate) fn inventory(&self) -> Result<Value, String> {
+        use sha2::{Digest, Sha256};
+        let prior = self.refresh()?;
+        Ok(serde_json::json!({
+            "approval_sha256":hex::encode(Sha256::digest(prior.0.as_bytes())),
+            "checked_at":prior.1.checked,
+            "expires_at":prior.1.until,
+        }))
     }
 }
 

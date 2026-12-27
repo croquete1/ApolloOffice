@@ -43,18 +43,18 @@ impl Proof {
         Ok(Self(data))
     }
 
-    fn verify(&self, file: &Path) -> io::Result<Value> {
+    fn verify(&self, file: &Path) -> io::Result<(Value, Vec<u8>)> {
         if std::env::var_os("APOLLO_SIGNING_KEY_FILE").is_some() {
             return Err(io::Error::other(
                 "keep the signing key off the application host",
             ));
         }
         let key = channel::key().map_err(|_| invalid())?;
-        let (m, _) = super::signed_manifest(&self.0, &key).map_err(|_| invalid())?;
+        let (m, body) = super::signed_manifest(&self.0, &key).map_err(|_| invalid())?;
         distribution::paired(&m, true).map_err(|_| invalid())?;
         let bytes = read_bounded_update(storage::open(file)?, MAX_UPDATE_BYTES)?;
         distribution::verify_asset(&m, asset(), &bytes, true).map_err(|_| invalid())?;
-        Ok(m)
+        Ok((m, body))
     }
 
     fn write(&self, dir: &Path, name: &str) -> io::Result<()> {
@@ -75,13 +75,67 @@ pub(super) fn required(dd: &Path) -> io::Result<bool> {
 }
 
 fn authenticated(dir: &Path, name: &str, file: &Path, current: bool) -> io::Result<Proof> {
+    Ok(verified(dir, name, file, current)?.0)
+}
+
+fn verified(
+    dir: &Path,
+    name: &str,
+    file: &Path,
+    current: bool,
+) -> io::Result<(Proof, Value, Vec<u8>)> {
     storage::installed(file)?;
     let proof = Proof::from_dir(dir, name)?;
-    let m = proof.verify(file)?;
-    if current && m["v"] != crate::app::V {
+    let (m, body) = proof.verify(file)?;
+    if current && (m["v"] != crate::app::V || m["source_commit"] != super::native::COMMIT) {
         return Err(invalid());
     }
-    Ok(proof)
+    Ok((proof, m, body))
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+#[derive(PartialEq, serde::Serialize)]
+pub(crate) struct InstalledRelease {
+    version: &'static str,
+    source_commit: &'static str,
+    asset: &'static str,
+    asset_sha256: String,
+    manifest_sha256: String,
+}
+
+/// Read a stopped installation without creating a data directory, repairing
+/// permissions or taking the startup path that can initialize SQLite.
+#[cfg(any(windows, target_os = "linux"))]
+pub(crate) fn inspect_installed(configured: &Path) -> io::Result<InstalledRelease> {
+    use sha2::{Digest, Sha256};
+    #[cfg(windows)]
+    let dd = std::path::absolute(configured)?;
+    #[cfg(target_os = "linux")]
+    let dd = configured.canonicalize()?;
+    if dd.parent().is_none() {
+        return Err(invalid());
+    }
+    #[cfg(windows)]
+    crate::windows_storage::installed(&dd.join(CURRENT))?;
+    #[cfg(target_os = "linux")]
+    crate::service_file::check_directory(&dd)?;
+    super::ensure_no_pending_install(&dd)?;
+    let me = std::env::current_exe()?;
+    let (proof, manifest, body) = verified(&dd, CURRENT, &me, true)?;
+    if Proof::from_dir(&dd, CURRENT)? != proof {
+        return Err(invalid());
+    }
+    super::ensure_no_pending_install(&dd)?;
+    Ok(InstalledRelease {
+        version: crate::app::V,
+        source_commit: super::native::COMMIT,
+        asset: asset(),
+        asset_sha256: manifest["files"][asset()]
+            .as_str()
+            .ok_or_else(invalid)?
+            .to_owned(),
+        manifest_sha256: hex::encode(Sha256::digest(body)),
+    })
 }
 
 pub(super) fn candidate(
@@ -151,7 +205,7 @@ pub(crate) fn register(
     version: &str,
     commit: &str,
 ) -> io::Result<()> {
-    if version != crate::app::V {
+    if version != crate::app::V || commit != super::native::COMMIT {
         return Err(invalid());
     }
     storage::installed(me)?;
@@ -161,7 +215,7 @@ pub(crate) fn register(
     let proof = Proof(
         json!({"manifest_body":STANDARD.encode(body),"manifest_sig":std::str::from_utf8(&sig).map_err(|_|invalid())?}),
     );
-    if proof.verify(me)? != expected {
+    if proof.verify(me)?.0 != expected {
         return Err(invalid());
     }
     let current = dd.join(CURRENT);
