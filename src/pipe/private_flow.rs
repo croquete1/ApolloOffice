@@ -257,9 +257,29 @@ pub(crate) fn api(method: &reqwest::Method, path: &str, data: Option<&Value>) ->
                 assert_eq!(method, &reqwest::Method::POST);
                 return comments::post(&mut cell.borrow_mut(), data.expect("comment body"));
             }
+            if method == reqwest::Method::PATCH {
+                let mut f = cell.borrow_mut();
+                let delivery = f.delivery.as_mut().expect("unexpected PATCH");
+                delivery.closures += 1;
+                let a = delivery.app.clone();
+                assert_eq!(path, "repos/croquete1/r/pulls/17");
+                assert_eq!(data, Some(&json!({"state":"closed"})));
+                return f.detection.as_mut().unwrap().close(&a);
+            }
             if path == "graphql" {
                 assert_eq!(method, &reqwest::Method::POST);
                 let body = data.expect("GraphQL payload");
+                if body["query"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("query ClosingEvent(")
+                {
+                    assert_eq!(
+                        body["variables"],
+                        json!({"owner":"croquete1","name":"r","number":3})
+                    );
+                    return cell.borrow().get("closed-by/3");
+                }
                 if body["query"]
                     .as_str()
                     .unwrap()
@@ -296,14 +316,7 @@ pub(crate) fn cli(args: &[&str], input: Option<&str>) -> Option<Result<String, (
                 Ok(hex::encode(rand::random::<[u8;32]>()))
             }
             ["api","rate_limit","--jq",".rate.remaining"] => Ok("4200".into()),
-            ["pr","list","-R",REPO,"--state","merged","--author","croquete1","--base","main","--search","3 in:title,body","--limit","100","--json","number"]=>Ok(json!([{"number":18}]).to_string()),
-            ["api","graphql","-f",query,"-F","o=croquete1","-F","n=r","-F","i=3"] if query.starts_with("query=query(")=>Ok(f.get("closed-by/3").to_string()),
-            ["api","-X","PATCH","repos/croquete1/r/pulls/17","-f","state=closed"]=> {
-                let delivery=f.delivery.as_mut().unwrap();
-                delivery.closures+=1;
-                let a=delivery.app.clone();
-                Ok(f.detection.as_mut().unwrap().close(&a).to_string())
-            }
+            ["api","-X","PATCH",..]|["pr","list","-R",REPO,"--state","merged",..]=>panic!("private closure must use the authorized client"),
             ["pr","view","17","-R",REPO,"--json","number,state,headRefOid"] =>
                 Ok(json!({"number":NUMBER,"state":"OPEN","headRefOid":f.pull()["head"]["sha"]}).to_string()),
             ["pr","view","17","-R",REPO,"--json","number,state,headRefOid,updatedAt,headRefName,headRepositoryOwner,headRepository,baseRefName,baseRefOid,reviewDecision"] =>

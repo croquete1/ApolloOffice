@@ -4,6 +4,7 @@ use crate::app::Ax;
 use crate::pa;
 use crate::sh::{gh_input, ghj};
 mod receipt;
+mod selection;
 pub(crate) use receipt::reconcile;
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
@@ -63,41 +64,8 @@ fn valid_open_target(
 
 const CLOSED_BY_QUERY: &str = "query=query($o:String!,$n:String!,$i:Int!){repository(owner:$o,name:$n){id nameWithOwner issue(number:$i){id number closed timelineItems(last:1,itemTypes:[CLOSED_EVENT]){pageInfo{hasNextPage} nodes{... on ClosedEvent{closer{__typename ... on PullRequest{id number merged repository{id nameWithOwner}}}}}}}}}";
 
-/// Match the last event to the REST objects, including their global IDs.
-/// A copied name or a number shared by two repositories is not proof.
-fn closed_by_pr(response: &Value, repo: &str, issue: &Value, pr: &Value) -> bool {
-    let repository = &response["data"]["repository"];
-    let remote_issue = &repository["issue"];
-    let timeline = &remote_issue["timelineItems"];
-    let matches_node = |node: &Value, expected: &Value| {
-        expected["node_id"]
-            .as_str()
-            .is_some_and(|id| !id.is_empty() && node["id"] == id)
-    };
-    let same_repo = |node: &Value| {
-        matches_node(node, &pr["base"]["repo"])
-            && node["nameWithOwner"]
-                .as_str()
-                .is_some_and(|n| n.eq_ignore_ascii_case(repo))
-    };
-    response.get("errors").is_none()
-        && same_repo(repository)
-        && matches_node(remote_issue, issue)
-        && remote_issue["number"] == issue["number"]
-        && remote_issue["closed"] == true
-        && timeline["pageInfo"]["hasNextPage"] == false
-        && timeline["nodes"].as_array().is_some_and(|events| {
-            let [event] = events.as_slice() else {
-                return false;
-            };
-            let closer = &event["closer"];
-            closer["__typename"] == "PullRequest"
-                && matches_node(closer, pr)
-                && closer["number"] == pr["number"]
-                && closer["merged"] == true
-                && same_repo(&closer["repository"])
-        })
-}
+#[cfg(test)]
+use crate::origin::closure::closed_by_pr;
 
 /// A PR that resolves several issues is not superseded because one of them
 /// was closed elsewhere: only single-issue PRs with a known HEAD qualify.
@@ -219,11 +187,23 @@ pub async fn run(a: &Ax, repo: &str, open: &[Value]) -> Result<(), String> {
         return Ok(());
     }
     crate::steward::record_diagnostic(a, &format!("steward:close_error:{repo}"), &Value::Null);
-    let login = crate::gh::login(a).await;
+    let grant = crate::repository::Grant::read(&a.db, repo, None)?;
+    if grant.private() != a.coordinator.is_some() {
+        return Err("Missing closure coordinator or private authorization".into());
+    }
+    let login = if grant.private() {
+        // The authorized account is checked against /user and the repository
+        // on this candidate's client before any evidence can be used.
+        repo.split_once('/')
+            .ok_or("Invalid closure repository")?
+            .0
+            .to_owned()
+    } else {
+        crate::gh::login(a).await
+    };
     if login.is_empty() {
         return Ok(());
     }
-    let grant = crate::repository::Grant::read(&a.db, repo, None)?;
     let epoch = receipt::epoch(&a.db, repo).map_err(|_| "Closure authorization unavailable")?;
     let metadata = grant.verify(&a.db, None).await?;
     let base = metadata.default_branch.as_str();
@@ -258,13 +238,21 @@ pub async fn run(a: &Ax, repo: &str, open: &[Value]) -> Result<(), String> {
             continue;
         };
         let head = head.as_str();
-        let initial = grant.check_pr(&a.db, number).await?;
-        if !valid_open_target(&initial, number, repo, &login, base, &issue_set)
-            || initial["head"]["sha"] != head
-            || !grant.current(&a.db, None)
-        {
-            continue;
-        }
+        let private = if grant.private() {
+            Some(crate::origin::closure::Candidate::open(a, &grant, base, number).await?)
+        } else {
+            None
+        };
+        let mut selection = selection::Selection {
+            a,
+            grant: &grant,
+            login: &login,
+            base,
+            number,
+            head,
+            issues: &issue_set,
+            private,
+        };
         for issue in &issue_set {
             let Some(issue_number) = issue
                 .parse::<i64>()
@@ -273,119 +261,16 @@ pub async fn run(a: &Ax, repo: &str, open: &[Value]) -> Result<(), String> {
             else {
                 continue;
             };
-            let issue_data = ghj(&["api", &format!("repos/{repo}/issues/{issue}")], 40).await?;
-            if !grant.remote_issue(&issue_data, issue_number) || issue_data["state"] != "closed" {
-                continue;
-            }
-            // Targeted lookup per issue instead of a capped list of every
-            // merged PR; every hit is revalidated through REST below.
-            let merged = ghj(
-                &[
-                    "pr",
-                    "list",
-                    "-R",
-                    repo,
-                    "--state",
-                    "merged",
-                    "--author",
-                    &login,
-                    "--base",
-                    base,
-                    "--search",
-                    &format!("{issue} in:title,body"),
-                    "--limit",
-                    "100",
-                    "--json",
-                    "number",
-                ],
-                90,
-            )
-            .await?;
-            let Some(merged) = merged.as_array() else {
-                return Err(format!(
-                    "{repo}: lista de PRs integradas inválida; nenhuma PR foi fechada"
-                ));
-            };
-            if merged.len() >= 100 {
-                // Ambiguous search result: skip this candidate, keep the others.
-                continue;
-            }
-            let mut selected = None;
-            let mut checked = BTreeSet::new();
-            for entry in merged {
-                let n = entry["number"]
-                    .as_i64()
-                    .filter(|n| *n > 0 && *n != number)
-                    .ok_or("Invalid replacement PR number")?;
-                if !checked.insert(n) {
-                    return Err("Duplicate replacement PR".into());
-                }
-                let candidate = grant.check_pr(&a.db, n).await?;
-                if valid_merged_replacement(&candidate, n, repo, &login, base, issue)
-                    && selected.replace(n).is_some()
-                {
-                    return Err("Multiple possible replacements".into());
-                }
-            }
-            let Some(replacement_number) = selected else {
+            let Some(evidence) = selection.select(issue, issue_number).await? else {
                 continue;
             };
-
-            // Revalida a PR substituta e a issue: a listagem pode estar desatualizada.
-            let replacement_now = grant.check_pr(&a.db, replacement_number).await?;
-            if !grant.owner(&replacement_now["merged_by"])
-                || !valid_merged_replacement(
-                    &replacement_now,
-                    replacement_number,
-                    repo,
-                    &login,
-                    base,
-                    issue,
-                )
-            {
-                continue;
-            }
-            let issue_now = ghj(&["api", &format!("repos/{repo}/issues/{issue}")], 40).await?;
-            if !grant.remote_issue(&issue_now, issue_number) || issue_now["state"] != "closed" {
-                continue;
-            }
-
-            // The issue must have been closed by this merged PR itself (GitHub
-            // closing reference), not merely mention the same number.
-            let (owner, name) = repo.split_once('/').unwrap_or(("", ""));
-            let closers = ghj(
-                &[
-                    "api",
-                    "graphql",
-                    "-f",
-                    CLOSED_BY_QUERY,
-                    "-F",
-                    &format!("o={owner}"),
-                    "-F",
-                    &format!("n={name}"),
-                    "-F",
-                    &format!("i={issue}"),
-                ],
-                40,
-            )
-            .await?;
-            if !closed_by_pr(&closers, repo, &issue_now, &replacement_now) {
-                continue;
-            }
-
-            // Última leitura do alvo e da configuração antes da alteração remota.
-            if grant.verify(&a.db, None).await?.default_branch != base {
-                return Err("Default branch changed before closure".into());
-            }
-            let target_now = grant.check_pr(&a.db, number).await?;
-            if !valid_open_target(&target_now, number, repo, &login, base, &issue_set)
-                || target_now["head"]["sha"].as_str() != Some(head)
-                || a.hold("watcher")
-                || !close_enabled(a, repo)?
-                || !grant.current(&a.db, None)
-            {
-                continue;
-            }
+            let target_now = &evidence.target;
+            let replacement_number = evidence.replacement_number;
+            let target = selection
+                .private
+                .as_ref()
+                .map(|client| client.target(target_now))
+                .transpose()?;
 
             let replacement_url = format!("https://github.com/{repo}/pull/{replacement_number}");
             let comment = if crate::pipe::rp(a, repo)["lang"] == "pt-PT" {
@@ -398,6 +283,7 @@ pub async fn run(a: &Ax, repo: &str, open: &[Value]) -> Result<(), String> {
                 )
             };
             let intent = receipt::Closure {
+                target,
                 repo: repo.to_owned(),
                 number,
                 owner_id: grant.owner_id,
@@ -420,22 +306,9 @@ pub async fn run(a: &Ax, repo: &str, open: &[Value]) -> Result<(), String> {
             let ready = shared
                 .admit(
                     a,
-                    async {
-                        if a.coordinator.is_some() {
-                            if grant.verify(&a.db, None).await?.default_branch != base {
-                                return Err("Default branch changed during coordination".into());
-                            }
-                            let current = grant.check_pr(&a.db, number).await?;
-                            if !valid_open_target(&current, number, repo, &login, base, &issue_set)
-                                || current["head"]["sha"] != intent.head
-                                || current["updated_at"] != intent.updated
-                            {
-                                return Ok(false);
-                            }
-                        }
-                        Ok(true)
-                    },
+                    selection.recheck(issue, issue_number, &evidence),
                     |dispatch| {
+                        let effect = dispatch.snapshot();
                         if a.hold("watcher")
                             || a.drain.load(std::sync::atomic::Ordering::SeqCst)
                             || !intent
@@ -444,29 +317,43 @@ pub async fn run(a: &Ax, repo: &str, open: &[Value]) -> Result<(), String> {
                         {
                             return Ok(None);
                         }
-                        Ok(Some(()))
+                        Ok(Some(effect))
                     },
                 )
                 .await?;
-            if ready.is_none() {
+            let Some(effect) = ready else {
                 continue;
-            }
-            let receipt = ghj(
-                &[
-                    "api",
-                    "-X",
-                    "PATCH",
-                    &format!("repos/{repo}/pulls/{number}"),
-                    "-f",
-                    "state=closed",
-                ],
-                60,
-            )
-            .await?;
-            if !grant.pull_request(&receipt, number) || !intent.confirmed(&receipt) {
-                return Err("PR closure response did not confirm the requested identity".into());
-            }
-            let closed = grant.check_pr(&a.db, number).await?;
+            };
+            let closed = match (selection.private.take(), effect.as_ref()) {
+                (Some(client), Some(effect)) if intent.target.is_some() => {
+                    client
+                        .close(a, &shared, effect, target_now, |tx| {
+                            intent.reserved_in(tx, &grant)
+                        })
+                        .await?
+                }
+                (None, None) if !grant.private() => {
+                    let receipt = ghj(
+                        &[
+                            "api",
+                            "-X",
+                            "PATCH",
+                            &format!("repos/{repo}/pulls/{number}"),
+                            "-f",
+                            "state=closed",
+                        ],
+                        60,
+                    )
+                    .await?;
+                    if !grant.pull_request(&receipt, number) || !intent.confirmed(&receipt) {
+                        return Err(
+                            "PR closure response did not confirm the requested identity".into()
+                        );
+                    }
+                    grant.check_pr(&a.db, number).await?
+                }
+                _ => return Err("Closure dispatch unavailable".into()),
+            };
             if !intent.confirmed(&closed) {
                 return Err("Closure target changed during readback".into());
             }

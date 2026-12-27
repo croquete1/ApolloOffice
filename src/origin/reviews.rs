@@ -34,14 +34,14 @@ fn expected_pull(grant: &Grant, n: i64, pull: &Value, view: &Value) -> bool {
         && view["headRepositoryOwner"]["login"].is_string()
 }
 
-fn time(value: &Value) -> Result<RemoteTime> {
+pub(super) fn time(value: &Value) -> Result<RemoteTime> {
     value
         .as_str()
         .and_then(|s| remote_time(s).ok())
         .ok_or(Error::Invalid)
 }
 
-fn owner(row: &Value) -> Result<()> {
+pub(super) fn owner(row: &Value) -> Result<()> {
     // The caller independently checks the numerical ID and login.
     if row["author_association"] != "OWNER"
         || row["user"].get("type").is_some_and(|kind| kind != "User")

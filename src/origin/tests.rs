@@ -6,6 +6,7 @@ use std::collections::VecDeque;
 
 use crate::github_http::fixture::Script;
 
+mod closure;
 mod issues;
 mod publication;
 mod reviews;

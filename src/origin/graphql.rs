@@ -1,6 +1,17 @@
 //! Cross-check a typed GraphQL projection against the authorized REST detail.
 use super::{Error, Grant, Result, Value};
 
+pub(super) fn valid_node(s: &str) -> bool {
+    !s.is_empty() && s.len() <= 1024 && s.bytes().all(|b| b.is_ascii_graphic())
+}
+
+pub(super) fn node(value: &Value) -> Result<&str> {
+    value
+        .as_str()
+        .filter(|s| valid_node(s))
+        .ok_or(Error::Invalid)
+}
+
 pub(super) fn database_id(value: &Value, id: i64) -> bool {
     id > 0 && (value.as_i64() == Some(id) || value.as_str().is_some_and(|s| s == id.to_string()))
 }

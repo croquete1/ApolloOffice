@@ -282,6 +282,62 @@ impl GitHub {
         self.graphql(QUERY, variables).await
     }
 
+    pub(crate) async fn merged_candidates(
+        &mut self,
+        repo: &str,
+        base: &str,
+        issue: i64,
+    ) -> Result<Value> {
+        if !crate::repository::valid_name(repo) || !(1..=i32::MAX as i64).contains(&issue) {
+            return Err(Error::Invalid);
+        }
+        crate::origin::branch_segment(base)?;
+        let (owner, _) = repo.split_once('/').ok_or(Error::Invalid)?;
+        let query =
+            format!("repo:{repo} is:pr is:merged author:{owner} base:{base} {issue} in:title,body");
+        let mut target =
+            Url::parse("https://api.github.com/search/issues").map_err(|_| Error::Invalid)?;
+        target
+            .query_pairs_mut()
+            .append_pair("q", &query)
+            .append_pair("per_page", "100");
+        let path = format!("search/issues?{}", target.query().ok_or(Error::Invalid)?);
+        self.exchange(
+            Method::GET,
+            &path,
+            None,
+            Page::Complete,
+            target,
+            StatusCode::OK,
+        )
+        .await
+    }
+
+    pub(crate) async fn closing_event(&mut self, repo: &str, number: i64) -> Result<Value> {
+        const QUERY: &str = r#"query ClosingEvent($owner:String!,$name:String!,$number:Int!) {
+          viewer { login id:databaseId }
+          repository(owner:$owner,name:$name) {
+            id nameWithOwner fullDatabaseId owner { login ... on User { id:databaseId } }
+            issue(number:$number) {
+              id fullDatabaseId number closed closedAt updatedAt
+              author { login ... on User { id:databaseId } }
+              timelineItems(last:1,itemTypes:[CLOSED_EVENT]) {
+                pageInfo { hasNextPage }
+                nodes { ... on ClosedEvent {
+                  id createdAt actor { login ... on User { id:databaseId } }
+                  closer { __typename ... on PullRequest {
+                    id fullDatabaseId number merged mergedAt headRefOid baseRefOid
+                    repository { id fullDatabaseId nameWithOwner }
+                  } }
+                } }
+              }
+            }
+          }
+        }"#;
+        self.graphql(QUERY, Self::pull_variables(repo, number)?)
+            .await
+    }
+
     pub(crate) async fn comment_target(&mut self, repo: &str, number: i64) -> Result<Value> {
         const QUERY: &str = r#"query CommentTarget($owner:String!,$name:String!,$number:Int!) {
           viewer { login id:databaseId }

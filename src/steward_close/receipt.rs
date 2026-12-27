@@ -21,6 +21,8 @@ pub(super) struct Closure {
     pub replacement: i64,
     pub updated: String,
     pub comment: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<crate::origin::closure::Identity>,
 }
 
 pub(super) fn epoch(db: &Db, repo: &str) -> Result<String> {
@@ -56,6 +58,7 @@ impl Closure {
             || self.replacement <= 0
             || self.replacement == self.number
             || self.owner_id <= 0
+            || self.target.as_ref().is_some_and(|target| !target.valid())
             || self.repository_id <= 0
             || !crate::db::valid_git_sha(&self.head)
             || self.base.is_empty()
@@ -127,10 +130,7 @@ impl Closure {
             params![self.repo, self.number, self.payload()?],
         )? != 1
             || !current()
-            || !self.exact(&tx, "uncertain", "")?
-            || !self.allowed(&tx, grant)?
-            || !self.tracked(&tx, "open", &self.updated)?
-            || Db::merge_or_update_pending(&tx, &self.repo, self.number)?
+            || !self.reserved_in(&tx, grant)?
         {
             return Err(Error::InvalidQuery);
         }
@@ -138,8 +138,19 @@ impl Closure {
         Ok(true)
     }
 
+    pub(super) fn reserved_in(&self, c: &rusqlite::Transaction<'_>, grant: &Grant) -> Result<bool> {
+        Ok(self.exact(c, "uncertain", "")?
+            && self.allowed(c, grant)?
+            && self.tracked(c, "open", &self.updated)?
+            && !Db::merge_or_update_pending(c, &self.repo, self.number)?)
+    }
+
     pub(super) fn confirmed(&self, row: &Value) -> bool {
         row["number"] == self.number
+            && self
+                .target
+                .as_ref()
+                .is_none_or(|target| target.confirms_closure(row, &self.updated))
             && row["head"]["sha"] == self.head
             && row["base"]["ref"] == self.base
             && row["state"] == "closed"
@@ -374,6 +385,7 @@ mod tests {
         let grant = Grant::read(&db, "o/r", None).unwrap();
         let intent = Closure {
             repo: "o/r".into(),
+            target: None,
             number: 8,
             issue: 1,
             replacement: 9,
@@ -406,6 +418,7 @@ mod tests {
         let g = Grant::read(&a.db, &g.full, None).unwrap();
         let intent = Closure {
             repo: g.full.clone(),
+            target: None,
             number: 8,
             issue: 1,
             replacement: 9,

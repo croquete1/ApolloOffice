@@ -206,8 +206,5 @@ pub(super) fn receipt_node<'r>(grant: &Grant, number: i64, row: &'r Value) -> Re
     {
         return Err(Error::Revoked);
     }
-    row["node_id"]
-        .as_str()
-        .filter(|s| !s.is_empty() && s.len() <= 1024 && s.bytes().all(|b| b.is_ascii_graphic()))
-        .ok_or(Error::Invalid)
+    graphql::node(&row["node_id"])
 }

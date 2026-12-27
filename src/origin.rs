@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 mod activity;
+pub(crate) mod closure;
 mod graphql;
 mod issue;
 pub(crate) mod publication;
@@ -293,6 +294,7 @@ async fn inspect(api: &mut impl Api, grant: &Grant, number: Option<i64>) -> Resu
 #[derive(Clone, Copy)]
 enum Access<'a> {
     Active(Option<i64>),
+    Dispatch(&'a (dyn Fn() -> bool + Sync)),
     Receipt(&'a crate::coordination::Receipt<'a>),
 }
 
@@ -316,6 +318,7 @@ impl<T: Api + Send> Api for Bound<'_, T> {
         }
         guarded_read(&mut self.api, self.db, path, page, || match self.access {
             Access::Active(job) => self.grant.current(self.db, job),
+            Access::Dispatch(authorized) => authorized(),
             Access::Receipt(receipt) => receipt.readable(),
         })
         .await

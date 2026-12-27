@@ -23,6 +23,8 @@ pub(super) struct Record {
     reads: RefCell<Vec<String>>,
     objects: std::collections::BTreeMap<String, Value>,
     change: Option<(&'static str, Ax, &'static str)>,
+    substitute: Option<(&'static str, usize, Value)>,
+    lose_closure_response: bool,
     revoke: Option<Ax>,
     logout: Option<Ax>,
     disconnect: Option<tokio::sync::watch::Sender<bool>>,
@@ -32,6 +34,13 @@ pub(super) struct Record {
 impl Record {
     pub(super) fn read(&self, fixture: &Fixture, path: &str) -> Option<Value> {
         self.reads.borrow_mut().push(path.into());
+        if let Some((target, first, value)) = &self.substitute {
+            if path == *target
+                && self.reads.borrow().iter().filter(|p| *p == target).count() >= *first
+            {
+                return Some(value.clone());
+            }
+        }
         if let Some((after, app, sql)) = &self.change {
             if path == *after && self.reads.borrow().iter().filter(|p| *p == after).count() == 1 {
                 app.db.0.lock().unwrap().execute_batch(sql).unwrap();

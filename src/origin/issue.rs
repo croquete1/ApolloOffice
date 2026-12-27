@@ -8,7 +8,7 @@ use std::time::Duration;
 pub(super) const MAX_PAGES: u32 = 100;
 pub(super) const INVENTORY_TIMEOUT: Duration = Duration::from_secs(180);
 
-async fn detail(api: &mut impl Api, grant: &Grant, number: i64) -> Result<Value> {
+pub(super) async fn detail(api: &mut impl Api, grant: &Grant, number: i64) -> Result<Value> {
     let path = format!("repos/{}/issues/{number}", grant.full);
     let issue = api.get(&path).await?;
     if !grant.remote_issue(&issue, number)
