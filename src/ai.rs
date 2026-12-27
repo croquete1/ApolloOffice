@@ -11,6 +11,11 @@ use std::time::Duration;
 #[folder = "prompts/"]
 struct Pr;
 
+#[test]
+fn release_embedded_prompts_match_sources() {
+    crate::test_support::embedded_files::<Pr>("prompts");
+}
+
 pub fn p(n: &str) -> String {
     Pr::get(&format!("{n}.md"))
         .map(|f| String::from_utf8_lossy(&f.data).to_string())

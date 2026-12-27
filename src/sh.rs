@@ -11,6 +11,7 @@ mod helper;
 pub(crate) use helper::{protected_executable, HostTool};
 pub(crate) mod private;
 mod provider_stream;
+mod watchdog;
 
 #[cfg(all(test, any(windows, target_os = "linux")))]
 #[path = "../tests/fixtures/private-helper.rs"]
@@ -1556,10 +1557,7 @@ fn supervised_job(s: &str, t: u64) -> String {
 }
 
 fn supervised_shell(s: &str, t: u64, header: &str) -> String {
-    let boundary = format!("APOLLO_JOB_{}", hex::encode(rand::random::<[u8; 16]>()));
-    format!(
-        "{{\n_ao_gnu=; _ao_has_gnu_timeout && _ao_gnu=1\n( if [ -n \"$_ao_gnu\" ]; then exec timeout -k 5 {t}s bash -s; else exec bash -s; fi <<'{boundary}'\n{header}{NODE_PRE}{s}\n{boundary}\n) &\n_ao_job=$!\n( while IFS= read -r _ao_line; do :; done; if [ -n \"$_ao_gnu\" ]; then kill -TERM -- \"-$_ao_job\" 2>/dev/null || kill -TERM \"$_ao_job\" 2>/dev/null; ( sleep 6; kill -KILL -- \"-$_ao_job\" ) >/dev/null 2>&1 & else command -v pkill >/dev/null 2>&1 && pkill -TERM -P \"$_ao_job\" 2>/dev/null; kill -TERM \"$_ao_job\" 2>/dev/null; fi ) <&0 &\n_ao_watch=$!\nwait \"$_ao_job\"; _ao_rc=$?\nkill \"$_ao_watch\" 2>/dev/null\nexit \"$_ao_rc\"\n}}\n"
-    )
+    watchdog::shell(format_args!("{header}{NODE_PRE}{s}"), t)
 }
 
 #[derive(Default)]

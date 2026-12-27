@@ -4,6 +4,53 @@ use tokio::sync::{Mutex, MutexGuard};
 
 pub(crate) mod tls;
 
+pub(crate) fn embedded_files<E: rust_embed::RustEmbed>(directory: &str) {
+    use sha2::{Digest, Sha256};
+    use std::collections::BTreeSet;
+    use std::fs;
+    use std::path::Path;
+
+    fn collect(root: &Path, dir: &Path, names: &mut BTreeSet<String>) {
+        for entry in fs::read_dir(dir).unwrap() {
+            let entry = entry.unwrap();
+            let kind = entry.file_type().unwrap();
+            let path = entry.path();
+            if kind.is_dir() {
+                collect(root, &path, names);
+            } else {
+                assert!(kind.is_file(), "unexpected resource type {path:?}");
+                let name = path.strip_prefix(root).unwrap().to_str().unwrap();
+                assert!(names.insert(name.replace('\\', "/")));
+            }
+        }
+    }
+
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join(directory);
+    let mut names = BTreeSet::new();
+    collect(&root, &root, &mut names);
+    assert!(!names.is_empty());
+    let mut embedded = E::iter().map(|name| name.into_owned()).collect::<Vec<_>>();
+    embedded.sort_unstable();
+    assert_eq!(embedded, names.into_iter().collect::<Vec<_>>());
+
+    for name in embedded {
+        let expected = fs::read(root.join(&name)).unwrap();
+        let file = E::get(&name).unwrap();
+        assert_eq!(file.data.as_ref(), expected, "different contents in {name}");
+        let digest: [u8; 32] = Sha256::digest(&expected).into();
+        assert_eq!(
+            file.metadata.sha256_hash(),
+            digest,
+            "wrong SHA-256 for {name}"
+        );
+        // In debug, rust-embed serves the checkout directly for live development.
+        if !cfg!(debug_assertions) {
+            assert_eq!(file.metadata.last_modified(), Some(0), "mtime in {name}");
+            assert_eq!(file.metadata.created(), Some(0), "creation time in {name}");
+        }
+    }
+}
+
 pub(crate) fn protected_directory() -> (PathBuf, TempDirGuard) {
     protected_directory_under(std::env::temp_dir())
 }

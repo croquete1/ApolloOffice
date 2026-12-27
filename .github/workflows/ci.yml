@@ -128,6 +128,24 @@ jobs:
           else
             python3 quality/check_release_identity.py target/release/apollo-office "$GITHUB_SHA"
           fi
+      - name: Embedded release resources
+        timeout-minutes: 20
+        shell: bash
+        run: |
+          set -euo pipefail
+          export APOLLO_OFFICE_BUILD_COMMIT="$GITHUB_SHA"
+          # A filter matching no tests also exits successfully. Require both inventories.
+          cargo test --release --locked --bin apollo-office release_embedded_ -- \
+            --test-threads=1 --format pretty --color never | awk '
+              { sub(/\r$/, ""); print }
+              $0 == "test ai::release_embedded_prompts_match_sources ... ok" { prompts++ }
+              $0 == "test web::release_embedded_ui_matches_sources ... ok" { ui++ }
+              END {
+                if (prompts != 1 || ui != 1) {
+                  print "Expected both embedded resource checks to pass exactly once" > "/dev/stderr"
+                  exit 1
+                }
+              }'
       - name: Process acceptance (seven isolated Linux suites)
         if: runner.os == 'Linux'
         timeout-minutes: 25

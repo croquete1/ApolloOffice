@@ -24,6 +24,11 @@ const DASHBOARD_BODY_LIMIT: usize = 1 << 20;
 #[folder = "ui/"]
 struct Ui;
 
+#[test]
+fn release_embedded_ui_matches_sources() {
+    crate::test_support::embedded_files::<Ui>("ui");
+}
+
 // Keep the authenticated session so the owner can configure the paused office.
 fn wipe_office_data(db: &crate::db::Db) -> rusqlite::Result<()> {
     let mut c = db.0.lock().unwrap();

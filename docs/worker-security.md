@@ -44,7 +44,7 @@ A recolha das 12h05 UTC de 27/12 usou o [commit 9027f50](https://github.com/CVEP
 
 ### Receita 2026.12.27.2 com Cargo reconstruído
 
-O Trivy 0.77.0 usou a base de 27/12 às 07h16m26 UTC, descarregada às 12h01m34 UTC. A imagem contém 361 pacotes Wolfi, 169 componentes Node e dez binários Go. A análise separada do XDo identificou dois pacotes Debian. Zero alertas de qualquer gravidade nas duas leituras. Os grafos Rust contêm 315 entradas do Cargo, 259 do fnm e 651 do pnpm. O Trivy confirmou gix 0.91.0 e gix-transport 0.63.0. Não surgiu `chrono`. A leitura das camadas percorreu 1 476 ficheiros ELF, 224 arquivos e o cabeçalho verificado de libstdc++. Confirmaram-se os 15 ficheiros ativos no contentor parado.
+O Trivy 0.77.0 usou a base de 27/12 às 07h16m26 UTC, descarregada às 13h41m22 UTC. A imagem contém 361 pacotes Wolfi, 169 componentes Node e dez binários Go. A análise separada do XDo identificou dois pacotes Debian. Zero alertas de qualquer gravidade nas duas leituras. Os grafos Rust contêm 315 entradas do Cargo, 259 do fnm e 651 do pnpm. O Trivy confirmou gix 0.91.0 e gix-transport 0.63.0. Não surgiu `chrono`. A leitura das camadas percorreu 1 476 ficheiros ELF, 224 arquivos e o cabeçalho verificado de libstdc++. Confirmaram-se os 15 ficheiros ativos no contentor parado.
 
 O auditor de Windows e uma compilação separada para Linux verificaram os mesmos três executáveis sem os iniciar. Coincidiram os hashes e os grafos de dependências incorporados. Ambos consultaram a revisão RustSec `3efcfee55d810116c8a14adfd04077b56cf006b0`, com 1 691 avisos. As duas verificações usaram `--deny warnings` e confirmaram a correspondência dos grafos de execução com o Trivy. Os quatro ficheiros de dependências também passaram nos dois sistemas. O ensaio Linux correu num contentor local sem privilégios.
 
@@ -56,9 +56,9 @@ O teste seguinte falhou ao tentar apagar `/usr/local/bin/fnm` com o utilizador 6
 
 O [CI de 414e7b2](https://github.com/croquete1/ApolloOffice/actions/runs/52071175499) confirmou os cinco cenários e o ciclo Docker em Ubuntu. A imagem `sha256:b6e77cb26b20999f258b69be8bfc342ca3d90aaf4b5fdf1aad0d750674ba7668` foi analisada com a base Trivy de 27/12 às 07h16m26 UTC e o arquivo OSV das 07h49m05 UTC. O [relatório de 62 ficheiros](https://github.com/croquete1/ApolloOffice/actions/runs/52071175499/artifacts/17966661019) tem SHA-256 `19a0ad87881141c4bb56533243a214366c6319f3e173f5536a18575e846c368c`. A releitura verificou os grafos e os resultados das duas análises. Em comparação com a recolha local das 07h46 UTC, coincidiram os nomes e versões dos pacotes, as 86 correspondências e os 55 registos CVE. Trivy continuou a zero e a análise independente manteve nove altas. O êxito do ensaio com fnm permite testar a imagem. A autorização de distribuição continua bloqueada.
 
-O controlo de distribuição terminou com código 1. O arquivo OSV de 27/12 às 07h49m05 UTC contém 402 733 entradas. Foram registadas 86 correspondências, 55 CVE, nove altas, zero críticas e zero por classificar. Os nove identificadores mantêm-se na tabela de intervenções abaixo. O relatório indica `worker_security_passed=false`. Em ambos os sistemas, `worker-manifest` recusou o relatório real sem emitir texto para assinatura. O mesmo comando aceitou o controlo positivo sintético. Não assinar esta imagem.
+O controlo de distribuição de 27/12 às 13h44 UTC terminou com código 1. O arquivo OSV de 27/12 às 13h34m18 UTC contém 402 733 entradas. Foram registadas 86 correspondências, 55 CVE, nove altas, zero críticas e zero por classificar. Os nove identificadores mantêm-se na tabela de intervenções abaixo. O relatório indica `worker_security_passed=false`. Em ambos os sistemas, `worker-manifest` recusou o relatório real sem emitir texto para assinatura. O mesmo comando aceitou o controlo positivo sintético. Não assinar esta imagem.
 
-A nova recolha local usou as mesmas bases do CI de `414e7b2`. A comparação com a recolha local das 09h25 UTC, de SHA-256 `d9e5c9447e89c4c87b6fe13eec9cda322ca1c27d74f616ea3f7f7a467e5a9a95`, confirmou a mesma configuração de imagem e nenhuma alteração nas correspondências relevantes ou nos 55 registos CVE. A releitura offline reproduziu a decisão com o arquivo OSV e os registos guardados.
+A recolha local manteve a base Trivy das 07h16m26 UTC. Usou RustSec das 12h38m24 UTC e os registos [CVEProject de d3bf020](https://github.com/CVEProject/cvelistV5/tree/d3bf02005cb51ea3ecb0506fe28543fe85c382d1) com data das 13h30m44 UTC. O arquivo tinha 818 698 657 bytes e SHA-256 `f9c4cd123d4715291888fabaab4bd3d4157191a5a6d92062655e4d6f6eadb3ad`. Face à decisão das 12h05 UTC (`322b70cd8877a589072a608f8cab246b616b6c0df02870fbc16106554a18fdec`), a atualização do OSV preservou todas as correspondências e os 55 registos CVE eram idênticos byte a byte. A releitura offline reproduziu a decisão. Às 13h38 UTC, o índice assinado continuava a indicar as mesmas versões nos cinco grupos de pacotes.
 
 Na consulta de 27/12 ao índice x86_64 do fornecedor, só estavam disponíveis Expat 2.11.0-r0, SQLite 3.55.0-r0 e Xvfb 26.1.0-r0 nas linhas usadas. O pacote de desenvolvimento de ICU continuava em 79.1-r3. A declaração [CVE-2026-137326](https://www.cve.org/CVERecord?id=CVE-2026-137326) abrange até 79.1 inclusive. As bibliotecas 77 e 78 também não fornecem a ABI 79 exigida pelos consumidores.
 
@@ -73,14 +73,14 @@ Para [CVE-2026-102010](https://security-tracker.debian.org/tracker/CVE-2026-1020
 | Imagem local | `cdd8da2212880708df97cef9f8cca71e0613564441612b3c798b3e9f7635a9c6` |
 | Configuração linux/amd64 | `76fadedfb4c38bdb037d225d3e0206657a3f692aa82f7004c2326dcc6fb4eba2` |
 | Arquivo Docker | `9945033b62d12c8b0e45fe383f8b7826648aeef23c48517b3589a0a808d47e53` |
-| Análise da imagem | `305e4198992cafffc6db51fe87aba6855e9b68112de513b974314a63631c0c3a` |
-| Análise do XDo | `8d29e5383cc884de8cd67eec2db25918285c63cd841e4e6298380a99dba817df` |
-| Resultado Trivy verificado | `80947a99b97a634bca17115c490bd43363bb4876533559a376e8e7c218c6d290` |
+| Análise da imagem | `27b01dde779c34efc86caeea5e88e0d3fe089826bcfaafda12b1030d5562dc31` |
+| Análise do XDo | `53524c310d3515067c6aa8efc43d5d487dc03287316ffc51e301c538f1a65b71` |
+| Resultado Trivy verificado | `28ca485ac3e881f94b3d12f777f665a609cf01cf716d7c3e89402fb2545eebe5` |
 | Inventário das camadas | `aa7268e914a746611b0dad00c9b9eb1910a4cbe498dcce959d3568cb778d297e` |
-| Grafos Rust | `41a9e8b8d8ef6fcb06ea01a05a613f228643797f6c1096ca65a5da06460b495d` |
-| OSV Wolfi | `90f082536f3cd8da08013c1b55075818082f11302772f4fe286d15f2bc435bce` |
-| Relatório independente | `f6e6a220a909ea13b2707648e7b3a891782f9ff0ca0c0214c7991249ee4fa0ff` |
-| Decisão local de recusa | `322b70cd8877a589072a608f8cab246b616b6c0df02870fbc16106554a18fdec` |
+| Grafos Rust | `a1634f31d271f781366fae7674571d086db0e785c3c236c44651840a1da7b343` |
+| OSV Wolfi | `b43e00d42193d84b637507718bfb418a007f88db4e5912c9c19cbb09e5520351` |
+| Relatório independente | `e2f9a22c8b348811a06573aa3162e0142e1a2558ccbcb47c66793635ef6814b2` |
+| Decisão local de recusa | `6a445d1406ae151f9c595763290d74c1c8af2747a75f90a5094cae10cfb2c916` |
 
 ### Verificação de bases alternativas em 27/12/2026
 
@@ -107,6 +107,12 @@ Os históricos dos pacotes Xvfb referem a correção de CVE-2023-5574 na versão
 Em Tumbleweed, um contentor de ensaio separado executou [Xwayland](https://manpages.opensuse.org/Tumbleweed/xwayland/Xwayland.1.en.html) e [Weston](https://wayland.pages.freedesktop.org/weston/toc/running-weston.html) 16.0.2 sem rede, sem capacidades Linux, com raiz só de leitura e UID 65532. Foi preciso fixar as dimensões também no compositor para obter 1024 × 768. O cliente sem autorização foi recusado. O programa C da receita confirmou XInput2, XRender, XTest, XRecord e XKB. O GLX usou o renderizador por software. O segundo programa C falhou com a ABI 4 do XDo da distribuição e passou ao carregar a biblioteca Debian de ABI 3 da imagem atual, de SHA-256 `24f78cafbd38a06bb68e179df88aaeebf7b0576c1c449f98e75148575b741242`. Ambos os programas foram compilados no worker. O protótipo final tem ID local `sha256:28b279ef3575c478176ede5484acbd741cb5c4efc080c18c98c4d1a4cd702148`.
 
 O protótipo não fornece os comandos `Xvfb` e `xvfb-run`. Houve avisos sobre o diretório do socket e o mapa de teclado. A [matriz do Trivy](https://trivy.dev/docs/latest/coverage/os/) lista Leap 42 e 15 e Tumbleweed. A [cobertura SUSE](https://trivy.dev/docs/latest/coverage/os/suse/) não inclui alertas sem correção. A alternativa exige compatibilidade comprovada dos comandos e uma fonte independente completa antes de considerar a troca. O ensaio não compilou nem validou um worker completo nestas bases. A receita de produção e os requisitos de autorização mantêm-se.
+
+### Verificação da base Alpine em 27/12/2026
+
+Às 13h06 UTC, a consulta dos seis catálogos [Alpine secdb](https://secdb.alpinelinux.org/) de `main` e `community` para 3.24, 3.25 e edge encontrou, entre os nove avisos altos, uma única referência a correção. Os três catálogos `community` atribuem CVE-2023-5574 a `xorg-server 21.1.9-r0`. O [aviso do X.Org](https://www.mail-archive.com/xorg%40lists.x.org/msg07575.html) exclui essa correção da publicação. O Debian ainda [assinala a 21.1.26](https://security-tracker.debian.org/tracker/CVE-2023-5574).
+
+As [receitas 3.25-stable](https://github.com/alpinelinux/aports/tree/92e20496b4f94c8f52c2e6747e2a93b472acf5d4) indicavam Expat 2.11.0-r0, SQLite 3.54.1-r1, ICU 78.3-r0 e GCC 15.2.0-r9. A [receita X.Org 21.1.26-r0](https://github.com/alpinelinux/aports/blob/92e20496b4f94c8f52c2e6747e2a93b472acf5d4/community/xorg-server/APKBUILD) só acrescentava `int10-stub.patch`. O silêncio do catálogo sobre as restantes oito altas não comprova uma correção nem que estas versões estejam afetadas. Não houve substituição da base nem aprovação da imagem com esta evidência.
 
 ### Consulta anterior de 27/12/2026
 
