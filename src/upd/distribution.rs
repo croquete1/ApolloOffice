@@ -154,6 +154,40 @@ pub(super) fn manifest(
     commit: &str,
     verify: bool,
 ) -> Result<Value, String> {
+    Ok(checked(dir, version, commit, verify)?.0)
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+pub(crate) fn match_installations(
+    dir: &Path,
+    version: &str,
+    commit: &str,
+    windows: &Value,
+    linux: &Value,
+) -> Result<String, String> {
+    let (manifest, digest) = checked(dir, version, commit, true)?;
+    let digest = digest.ok_or("missing signed release digest")?;
+    for (asset, record) in [(WINDOWS, windows), (LINUX, linux)] {
+        let expected = json!({
+            "version": version,
+            "source_commit": commit,
+            "asset": asset,
+            "asset_sha256": manifest["files"][asset],
+            "manifest_sha256": digest,
+        });
+        if record != &expected {
+            return Err("installation does not match signed release".into());
+        }
+    }
+    Ok(digest)
+}
+
+fn checked(
+    dir: &Path,
+    version: &str,
+    commit: &str,
+    verify: bool,
+) -> Result<(Value, Option<String>), String> {
     validate_identity(version, commit)?;
     inventory(dir, verify)?;
     let mut expected = json!({"format":FORMAT,"repository":REPOSITORY,"source_commit":commit,
@@ -168,7 +202,7 @@ pub(super) fn manifest(
         if m["v"] != version || m["source_commit"] != commit {
             return Err("unexpected signed release identity".into());
         }
-        Some(m)
+        Some((m, hex::encode(Sha256::digest(&body))))
     } else {
         None
     };
@@ -178,11 +212,11 @@ pub(super) fn manifest(
         expected["files"][name] = json!(hex::encode(Sha256::digest(&bin)));
         expected["sizes"][name] = json!(bin.len());
     }
-    if signed.is_some_and(|s| s != expected) {
+    if signed.as_ref().is_some_and(|(m, _)| m != &expected) {
         return Err("signed release files do not match".into());
     }
     inventory(dir, verify)?;
-    Ok(expected)
+    Ok((expected, signed.map(|(_, digest)| digest)))
 }
 
 #[cfg(test)]

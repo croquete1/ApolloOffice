@@ -65,6 +65,63 @@ fn image() -> Image {
     Image::parse(format!("sha256:{}", "1".repeat(64))).unwrap()
 }
 
+#[cfg(any(windows, target_os = "linux"))]
+#[test]
+fn offline_observations_require_the_exact_signed_worker_at_both_instants() {
+    let key = SigningKey::from_bytes(&rand::random());
+    let pk = public(&key);
+    let at = 100_000;
+    let pin = image();
+    let raw = signed(&key, &data(&pin, at).to_string());
+    let (_, _, window) = validate(&raw, Some(&pk), &pin, at).unwrap();
+    let proof = inventory(&raw, &window);
+    let info = super::super::engine::Engine {
+        cpus: 2,
+        memory: 7 * 1024 * 1024 * 1024,
+        architecture: "amd64",
+        kernel: "6.14.4".into(),
+        version: "29.0.1".into(),
+    };
+    let docker = super::super::engine_report(info, Some(&pin));
+    let check = |description: &Value, record: &Value, seen, now| {
+        check_observation(&raw, &pk, description, record, seen, now)
+    };
+    assert!(check(&docker, &proof, at, at).is_ok());
+    assert!(check(&docker, &proof, at, window.until - 1).is_ok());
+    for (seen, now) in [
+        (at - 1, at),
+        (at + 1, at),
+        (at, window.until),
+        (u64::MAX, at),
+    ] {
+        assert!(check(&docker, &proof, seen, now).is_err());
+    }
+    for (field, wrong) in [
+        ("extra", Value::Null),
+        ("architecture", json!("arm64")),
+        ("image_id", json!(format!("sha256:{}", "9".repeat(64)))),
+        ("worker_tools", json!("stale")),
+        ("cgroup_version", json!(1)),
+        ("seccomp", json!("custom")),
+        ("cpus", json!(0)),
+        ("memory_bytes", json!(7 * 1024_i64 * 1024 * 1024 - 1)),
+        ("docker_server", json!("external")),
+        ("linux_kernel", json!("")),
+    ] {
+        let mut changed = docker.clone();
+        changed[field] = wrong;
+        assert!(check(&changed, &proof, at, at).is_err(), "{field}");
+    }
+    for field in ["approval_sha256", "checked_at", "expires_at"] {
+        let mut changed = proof.clone();
+        changed[field] = Value::Null;
+        assert!(check(&docker, &changed, at, at).is_err(), "{field}");
+    }
+    let rotated = format!("{raw}\n");
+    assert!(check_observation(&rotated, &pk, &docker, &proof, at, at).is_err());
+    assert!(check(&docker, &proof, at, at).is_ok());
+}
+
 #[test]
 fn signed_worker_evidence_never_allows_blockers_or_incomplete_scans() {
     let key = SigningKey::from_bytes(&rand::random());

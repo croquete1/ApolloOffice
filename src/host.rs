@@ -4,10 +4,24 @@ use serde::Serialize;
 
 #[cfg(target_os = "linux")]
 mod linux;
+pub(crate) mod pair;
 #[cfg(windows)]
 mod windows;
 
-#[derive(Serialize)]
+const REVIEW: [&str; 6] = [
+    "os_support_and_running_patches",
+    "service_account",
+    "worker_evidence",
+    "firewall_and_remote_vpn",
+    "peer_coordination",
+    "signed_install_and_recovery",
+];
+
+fn older_windows_build(build: u32, revision: u32) -> bool {
+    matches!(build, 26100 | 26200 | 26300) && revision < 10253
+}
+
+#[derive(PartialEq, Serialize)]
 struct System {
     family: &'static str,
     architecture: String,
@@ -17,6 +31,9 @@ struct System {
     privileged: bool,
     #[cfg(windows)]
     registered_build: String,
+    #[cfg(windows)]
+    #[serde(skip)]
+    client: bool,
     #[cfg(windows)]
     update_reference: Option<&'static str>,
 }
@@ -51,6 +68,9 @@ pub(crate) struct Checks {
     /// Verify the installed release, then check the VPN key, TLS chain and IP without listening.
     #[arg(long)]
     vpn_identity: bool,
+    /// Collect all local checks for one Windows/Linux comparison (64 lowercase hex digits).
+    #[arg(long)]
+    pair_challenge: Option<pair::Challenge>,
 }
 
 pub(crate) async fn inspect(
@@ -58,14 +78,19 @@ pub(crate) async fn inspect(
     data: Option<std::path::PathBuf>,
 ) -> Result<serde_json::Value> {
     #[cfg(target_os = "linux")]
-    let system = linux::current();
+    use linux::current;
     #[cfg(windows)]
-    let system = windows::current();
-    let system = system.map_err(|_| anyhow::anyhow!("could not verify local OS inventory"))?;
+    use windows::current;
+    let read_system =
+        || current().map_err(|_| anyhow::anyhow!("could not verify local OS inventory"));
+    let system = read_system()?;
+    let paired = checks.pair_challenge.is_some();
+    let vpn_identity = checks.vpn_identity || paired;
+    let approved_worker = checks.approved_worker || paired;
     let native_x64 =
         matches!(system.architecture.as_str(), "x86_64" | "amd64") && cfg!(target_arch = "x86_64");
-    let signed = checks.installed_release || checks.vpn_identity;
-    let extended = signed || checks.approved_worker;
+    let signed = checks.installed_release || vpn_identity;
+    let extended = signed || approved_worker;
     let directory = signed.then(|| crate::app::ddir(data));
     let installed = || {
         directory
@@ -75,15 +100,14 @@ pub(crate) async fn inspect(
             .map_err(|_| anyhow::anyhow!("installed release verification failed"))
     };
     let release = installed()?;
-    let (tunnel, identity) = if checks.vpn || checks.vpn_identity {
-        let credential_check = release.as_ref().filter(|_| checks.vpn_identity);
-        crate::vpn::inspect(checks.vpn, credential_check)
+    let inspect_vpn = || async {
+        let credential_check = release.as_ref().filter(|_| vpn_identity);
+        crate::vpn::inspect(checks.vpn || paired, credential_check)
             .await
-            .map_err(|_| anyhow::anyhow!("private tunnel verification failed"))?
-    } else {
-        (None, None)
+            .map_err(|_| anyhow::anyhow!("private tunnel verification failed"))
     };
-    let (engine, approval) = if checks.approved_worker {
+    let vpn = inspect_vpn().await?;
+    let (engine, approval) = if approved_worker {
         let (info, proof) = crate::sh::private::inspect_approved_engine()
             .await
             .map_err(|_| anyhow::anyhow!("signed Docker worker verification failed"))?;
@@ -96,7 +120,14 @@ pub(crate) async fn inspect(
     } else {
         (None, None)
     };
-    if checks.approved_worker || checks.docker || checks.vpn || checks.vpn_identity {
+    if paired {
+        ensure!(
+            inspect_vpn().await? == vpn,
+            "private tunnel observation changed"
+        );
+        ensure!(read_system()? == system, "local OS inventory changed");
+    }
+    if approved_worker || checks.docker || checks.vpn || vpn_identity {
         ensure!(installed()? == release, "installed release changed");
     }
     let mut report = serde_json::json!({
@@ -105,10 +136,9 @@ pub(crate) async fn inspect(
         "system":system,
         "native_x64":native_x64,
         "docker":engine,
-        "wireguard":tunnel,
+        "wireguard":vpn.as_ref().map(|v| v.tunnel()).transpose()?.flatten(),
         "production_authorized":false,
-        "review_required":["os_support_and_running_patches","service_account","worker_evidence",
-            "firewall_and_remote_vpn","peer_coordination","signed_install_and_recovery"]
+        "review_required":REVIEW,
     });
     if extended {
         report["format"] = "apollo-office.host-inventory/v2".into();
@@ -118,7 +148,17 @@ pub(crate) async fn inspect(
             .transpose()
             .map_err(|_| anyhow::anyhow!("signed Docker worker approval unavailable"))?
             .unwrap_or_default();
-        report["vpn_identity"] = identity.unwrap_or_default();
+        report["vpn_identity"] = vpn.as_ref().and_then(|v| v.identity()).unwrap_or_default();
+    }
+    if let Some(challenge) = checks.pair_challenge {
+        let observation = vpn
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("private tunnel required"))?;
+        #[cfg(windows)]
+        {
+            report["system"]["client"] = system.client.into();
+        }
+        pair::attach(&mut report, &challenge, observation.instance())?;
     }
     Ok(report)
 }

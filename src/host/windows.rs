@@ -18,7 +18,7 @@ use winreg::{
 // This reference only identifies builds older than the December 11 update.
 // A higher registry revision cannot establish reboot or servicing status.
 fn reference(installation: &str, build: u32, revision: u32) -> Option<&'static str> {
-    (installation == "Client" && matches!(build, 26100 | 26200 | 26300) && revision < 10253)
+    (installation == "Client" && super::older_windows_build(build, revision))
         .then_some("registered_build_predates_KB5143899")
 }
 
@@ -70,6 +70,7 @@ pub(super) fn current() -> Result<System> {
             system.dwMajorVersion, system.dwMinorVersion, build
         ),
         registered_build: format!("{build}.{revision}"),
+        client: installation == "Client",
         update_reference: reference(&installation, build, revision),
         privileged: crate::windows_storage::elevated()?,
     })

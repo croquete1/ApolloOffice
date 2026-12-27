@@ -11,6 +11,8 @@ use std::time::Duration;
 mod channel;
 pub(crate) use channel::key as trusted_public_key;
 mod distribution;
+#[cfg(any(windows, target_os = "linux"))]
+pub(crate) use distribution::match_installations;
 mod native;
 mod proof;
 pub(crate) use proof::{boot, register};

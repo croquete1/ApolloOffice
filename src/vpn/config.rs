@@ -19,7 +19,9 @@ fn private(ip: Ipv4Addr) -> bool {
     ip.is_private() || (a == 100 && (64..=127).contains(&b))
 }
 
-#[derive(Clone)]
+pub(super) const MAX_PEERS: usize = 16;
+
+#[derive(Clone, PartialEq)]
 pub(super) struct Network {
     pub(super) listener: SocketAddrV4,
     pub(super) interface: String,
@@ -59,7 +61,7 @@ impl Network {
                 private(peer)
                     && peer != *listener.ip()
                     && peer.to_string() == value
-                    && allowed.len() < 16
+                    && allowed.len() < MAX_PEERS
                     && allowed.insert(peer),
                 "invalid, duplicate or excessive VPN peers"
             );

@@ -141,6 +141,11 @@ enum C {
         about = "Read local OS inventory without starting the service or authorizing production"
     )]
     InspectHost(host::Checks),
+    #[cfg(any(windows, target_os = "linux"))]
+    #[command(
+        about = "Compare private Windows and Linux observations with signed offline evidence"
+    )]
+    CompareInstallations(host::pair::Inputs),
     #[command(
         about = "Register this installed executable against a verified private package while stopped"
     )]
@@ -395,6 +400,12 @@ async fn run() -> anyhow::Result<Exit> {
     #[cfg(any(windows, target_os = "linux"))]
     if let Some(C::InspectHost(checks)) = a.c {
         let report = host::inspect(checks, a.data).await?;
+        println!("{report}");
+        return Ok(Exit::Done);
+    }
+    #[cfg(any(windows, target_os = "linux"))]
+    if let Some(C::CompareInstallations(inputs)) = a.c {
+        let report = host::pair::compare(inputs)?;
         println!("{report}");
         return Ok(Exit::Done);
     }

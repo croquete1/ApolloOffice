@@ -60,40 +60,79 @@ pub(crate) struct Server {
     identity: tls::Identity,
 }
 
+#[cfg(any(windows, target_os = "linux"))]
+#[derive(PartialEq)]
+pub(crate) struct Inspection {
+    network: Network,
+    index: Option<u32>,
+    leaf: Option<[u8; 32]>,
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+impl Inspection {
+    pub(crate) fn instance(&self) -> &str {
+        &self.network.instance
+    }
+
+    pub(crate) fn tunnel(&self) -> Result<Option<serde_json::Value>> {
+        self.index
+            .map(|_| tunnel_report(self.network.peers.len()))
+            .transpose()
+    }
+
+    pub(crate) fn identity(&self) -> Option<serde_json::Value> {
+        self.leaf.map(|_| identity_report())
+    }
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+pub(crate) fn identity_report() -> serde_json::Value {
+    serde_json::json!({"protocol":"TLS1.3","chain_and_ip":"verified","key_match":"verified"})
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+pub(crate) fn tunnel_report(peers: usize) -> Result<serde_json::Value> {
+    ensure!(
+        (1..=config::MAX_PEERS).contains(&peers),
+        "invalid private peer count"
+    );
+    Ok(
+        serde_json::json!({"interface":"wireguard","configured_peers":peers,
+        "socket_policy":"verified","scope":"local_interface_only"}),
+    )
+}
+
 /// Neither check opens a listener. Only an explicit identity check may
 /// load the machine-local service key.
 #[cfg(any(windows, target_os = "linux"))]
 pub(crate) async fn inspect(
     network: bool,
     identity: Option<&crate::upd::InstalledRelease>,
-) -> Result<(Option<serde_json::Value>, Option<serde_json::Value>)> {
+) -> Result<Option<Inspection>> {
+    if !network && identity.is_none() {
+        return Ok(None);
+    }
     let config = Config::load()?.context("VPN not configured")?;
-    let tls = if identity.is_some() {
-        tls::Identity::load(&config)?;
-        Some(
-            serde_json::json!({"protocol":"TLS1.3","chain_and_ip":"verified","key_match":"verified"}),
-        )
+    let leaf = if identity.is_some() {
+        Some(tls::Identity::load(&config)?.leaf_digest())
     } else {
         None
     };
-    let tunnel = if network {
-        Some(inspect_network(&config.network).await?)
+    let net = &config.network;
+    let index = if network {
+        let index = interface::inspect(net).await?;
+        let socket = Socket::new(Domain::IPV4, Type::STREAM, None)?;
+        interface::restrict(&socket, net)?;
+        ensure!(interface::current(net, index), "VPN interface changed");
+        Some(index)
     } else {
         None
     };
-    Ok((tunnel, tls))
-}
-
-#[cfg(any(windows, target_os = "linux"))]
-async fn inspect_network(net: &Network) -> Result<serde_json::Value> {
-    let index = interface::inspect(net).await?;
-    let socket = Socket::new(Domain::IPV4, Type::STREAM, None)?;
-    interface::restrict(&socket, net)?;
-    ensure!(interface::current(net, index), "VPN interface changed");
-    Ok(
-        serde_json::json!({"interface":"wireguard","configured_peers":net.peers.len(),
-        "socket_policy":"verified","scope":"local_interface_only"}),
-    )
+    Ok(Some(Inspection {
+        network: config.network,
+        index,
+        leaf,
+    }))
 }
 
 pub(crate) async fn prepare(a: &Ax) -> Result<Option<Server>> {

@@ -224,14 +224,79 @@ impl Permit {
 
     #[cfg(any(windows, target_os = "linux"))]
     pub(crate) fn inventory(&self) -> Result<Value, String> {
-        use sha2::{Digest, Sha256};
         let prior = self.refresh()?;
-        Ok(serde_json::json!({
-            "approval_sha256":hex::encode(Sha256::digest(prior.0.as_bytes())),
-            "checked_at":prior.1.checked,
-            "expires_at":prior.1.until,
-        }))
+        Ok(inventory(&prior.0, &prior.1))
     }
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+fn inventory(raw: &str, window: &Window) -> Value {
+    use sha2::{Digest, Sha256};
+    serde_json::json!({
+        "approval_sha256":hex::encode(Sha256::digest(raw.as_bytes())),
+        "checked_at":window.checked,
+        "expires_at":window.until,
+    })
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DockerObservation {
+    image_id: String,
+    worker_tools: String,
+    docker_server: String,
+    linux_kernel: String,
+    architecture: String,
+    cpus: i64,
+    memory_bytes: i64,
+    cgroup_version: u32,
+    seccomp: String,
+}
+
+/// Compare offline observations only. An inventory can never create a Permit.
+#[cfg(any(windows, target_os = "linux"))]
+pub(crate) fn match_observation(
+    path: &Path,
+    docker: &Value,
+    proof: &Value,
+    observed_at: u64,
+) -> Result<(), String> {
+    let key = crate::upd::trusted_public_key()?;
+    let raw = read(path)?;
+    check_observation(&raw, &key, docker, proof, observed_at, now()?)
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+fn check_observation(
+    raw: &str,
+    key: &str,
+    docker: &Value,
+    proof: &Value,
+    observed_at: u64,
+    at: u64,
+) -> Result<(), String> {
+    let docker: DockerObservation = serde_json::from_value(docker.clone()).map_err(|_| REFUSED)?;
+    let image = Image::parse(docker.image_id)?;
+    let (_, payload, window) = validate(raw, Some(key), &image, at)?;
+    if observed_at > at
+        || !window.valid(observed_at)
+        || proof != &inventory(raw, &window)
+        || docker.worker_tools != inspect::REVISION
+        || docker.architecture != payload.arch
+        || docker.architecture != "amd64"
+        || docker.cgroup_version != 2
+        || docker.seccomp != "builtin"
+        || !super::engine::capacity(
+            docker.cpus,
+            docker.memory_bytes,
+            &docker.linux_kernel,
+            &docker.docker_server,
+        )
+    {
+        return Err(REFUSED.into());
+    }
+    Ok(())
 }
 
 pub(super) fn configured(image: Option<Image>) -> Result<Option<Permit>, String> {

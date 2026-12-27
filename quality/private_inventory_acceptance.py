@@ -21,7 +21,7 @@ def digest(blob):
     return hashlib.sha256(blob).hexdigest()
 
 
-def inspect(binary, root, env, *options, success=True):
+def inspect(binary, root, env, *options, success=True, reason=None):
     proc = subprocess.run([binary, "--data", root / "data", "inspect-host", *options],
                           env=env, cwd=root, capture_output=True, input=b"", timeout=40)
     stdout, stderr = proc.stdout, proc.stderr
@@ -32,6 +32,8 @@ def inspect(binary, root, env, *options, success=True):
             require(private.encode() not in stdout + stderr, "sensitive inspection output")
     if not success:
         require(proc.returncode == 1 and not stdout and stderr, "inspection did not fail closed")
+        if reason is not None:
+            require(reason in stderr, "expected inspection failure was not reached")
         return None
     require(proc.returncode == 0 and not stderr and len(stdout.splitlines()) == 1,
             "private inspection failed")
@@ -192,6 +194,8 @@ def vpn_identity(binary, root, env):
             profile["APOLLO_OFFICE_PRIVATE_INSTALLATION"] = instance
             options = ["--installed-release", "--vpn-identity"]
             row = inspect(binary, root, profile, *options)
+            inspect(binary, root, profile, "--pair-challenge", secrets.token_hex(32),
+                    success=False, reason=b"private tunnel verification failed")
             inspect(binary, root, {**profile, "APOLLO_OFFICE_UPDATE_PUBKEY": "0" * 64},
                     "--vpn-identity", success=False)
             require(inspect(binary, root, profile, "--vpn-identity") == row,

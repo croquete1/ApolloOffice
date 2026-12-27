@@ -455,6 +455,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--verifier", type=Path, required=True)
     parser.add_argument("--automatic", action="store_true", help="use the real automatic watcher instead of the manual update")
+    parser.add_argument("--comparison-approval", type=Path,
+                        help="also drill offline comparison with a disposable signed test worker approval")
     parser.add_argument("--verifier-sha256", required=True)
     for name in ["previous", "candidate"]:
         parser.add_argument("--" + name, type=Path, required=True)
@@ -504,6 +506,9 @@ def main():
         record = apply(binary, root, env, port, candidate, args.automatic)
         from private_inventory_acceptance import installation, vpn_identity
         installation(binary, root, env, candidate, ASSET)
+        if args.comparison_approval:
+            from private_pair_acceptance import compare
+            compare(binary, root, env, args.candidate, candidate, args.comparison_approval)
         if not args.automatic:
             vpn_identity(binary, root, env)
         mode = "automatic watcher" if args.automatic else "manual pause and tampered stage denial"

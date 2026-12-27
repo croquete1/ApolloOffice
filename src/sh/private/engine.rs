@@ -130,6 +130,13 @@ fn version_label(value: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || b".-+_".contains(&c))
 }
 
+pub(super) fn capacity(cpus: i64, memory: i64, kernel: &str, version: &str) -> bool {
+    (1..=4096).contains(&cpus)
+        && memory >= MEMORY + 3 * 1024 * 1024 * 1024
+        && version_label(kernel)
+        && version_label(version)
+}
+
 pub(super) fn host_info(raw: &str) -> Result<Engine, String> {
     let (os, arch, cpus, memory, cgroup, security, kernel, version): (
         String,
@@ -149,10 +156,7 @@ pub(super) fn host_info(raw: &str) -> Result<Engine, String> {
     let mut seccomp = security.iter().filter(|s| s.starts_with("name=seccomp"));
     if os != "linux"
         || cgroup != "2"
-        || !(1..=4096).contains(&cpus)
-        || memory < MEMORY + 3 * 1024 * 1024 * 1024
-        || !version_label(&kernel)
-        || !version_label(&version)
+        || !capacity(cpus, memory, &kernel, &version)
         || seccomp.next().map(String::as_str) != Some("name=seccomp,profile=builtin")
         || seccomp.next().is_some()
     {

@@ -37,6 +37,25 @@ As três opções novas usam o formato `apollo-office.host-inventory/v2`. Uma fa
 
 O relatório não contém credenciais nem endereços. Guarde-o sob controlo da conta do serviço. É uma observação local, sem assinatura própria e sem garantia de continuidade. Confirme no arranque as provas de confiança e no terreno o acesso pela VPN, a recusa fora dela e a coordenação entre as duas instalações. Nenhuma combinação autoriza produção.
 
+### Comparar Windows e Linux
+
+Faça esta verificação com os dois serviços parados, nas respetivas contas finais. Use um verificador de confiança, o pacote emparelhado original e a chave pública `APOLLO_OFFICE_UPDATE_PUBKEY` confirmada por um canal independente. Mantenha a chave privada de assinatura fora das máquinas. Não defina `APOLLO_SIGNING_KEY_FILE`.
+
+1. Gere um valor novo com `python -c "import secrets; print(secrets.token_hex(32))"`. Use os mesmos 64 caracteres minúsculos nas duas recolhas e na comparação. Descarte o valor depois do ensaio.
+2. Em cada máquina, execute o binário instalado com `--data DADOS inspect-host --pair-challenge VALOR`. Este pedido inclui todas as verificações de instalação, worker aprovado, identidade HTTPS e WireGuard. Exige acesso à chave HTTPS local após validar o executável. Repete a leitura do sistema e do túnel depois da consulta Docker. Não abre o painel.
+3. Se o comando terminar com código zero, guarde a linha JSON em UTF-8 sem BOM. Use ficheiros novos num diretório privado, separado do pacote e dos dados. Em Linux use `umask 077` e modo 0600 ou 0400. Em Windows use um diretório privado criado com `init-storage` e conserve as ACL herdadas. Evite redirecionamentos que convertam a saída para UTF-16. Confira os hashes dos ficheiros nas máquinas de origem e no verificador após a transferência por canal autenticado. Repita este cuidado para as aprovações assinadas de cada worker.
+4. Num dos sistemas de confiança, substitua os parâmetros abaixo pelos caminhos absolutos locais. Confirme a versão e os 40 caracteres do commit por um canal independente. Em Windows use o executável correspondente.
+
+```text
+apollo-office compare-installations --pair-challenge VALOR --directory PACOTE --version VERSAO --source-commit COMMIT --windows-inventory RELATORIO_WINDOWS --linux-inventory RELATORIO_LINUX --windows-approval APROVACAO_WINDOWS --linux-approval APROVACAO_LINUX
+```
+
+O comando exige dois relatórios `apollo-office.host-inventory/v3`, contas sem elevação, sistemas x64 e identificadores de instalação distintos. Recusa a indicação de revisão Windows desatualizada e verifica a coerência da compilação declarada. Confere a assinatura dos bytes originais do manifesto, os dois executáveis, os IDs das imagens, as aprovações assinadas e os períodos de validade na recolha e na comparação. Se uma prova expirar ou mudar, obtenha a prova atual e repita o ensaio completo.
+
+O resultado `offline_comparison_only` identifica os hashes dos ficheiros comparados. O valor comum serve para evitar trocas de relatórios entre ensaios. Não autentica a origem nem impede alterações por quem controla os relatórios. O identificador comparado vem da configuração da VPN. Confirme no arranque o vínculo à base local, a conta, as permissões e os controlos de rede. Continuam obrigatórios os testes remotos de isolamento, coordenação e recuperação.
+
+Para reproduzir o teste de processo, acrescente `--comparison-approval CAMINHO` ao [ensaio de atualização](../quality/private_release_acceptance.py). Use apenas aprovações descartáveis de ensaio válidas para a mesma chave pública de teste. A prova lê o registo local real e simula os dois relatórios, incluindo a interface e os sistemas. Nunca use a chave de produção para assinar dados simulados.
+
 ## Assinatura antes do arranque
 
 Usar o [guia de distribuição privada](distribuicao-privada.md) nas duas instalações x64. O perfil privado exige o comprovativo da versão instalada e a chave pública Ed25519 independente. Com o serviço parado, verificar o pacote de quatro ficheiros com um programa de confiança e usar `register-release` antes de abrir o painel. A atualização exige versão superior e mantém o comprovativo da versão anterior com a cópia da base de dados. Uma reversão pausa o escritório. Verificar os recibos antes da retoma.

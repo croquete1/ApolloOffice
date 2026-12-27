@@ -156,6 +156,11 @@ impl Identity {
         identity.verify()?;
         Ok(identity)
     }
+    #[cfg(any(windows, target_os = "linux"))]
+    pub(super) fn leaf_digest(&self) -> [u8; 32] {
+        use sha2::{Digest, Sha256};
+        Sha256::digest(self.chain[0].as_ref()).into()
+    }
 
     pub(super) fn verify(&self) -> Result<()> {
         self.verifier.verify_server_cert(
