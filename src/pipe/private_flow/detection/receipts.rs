@@ -18,7 +18,7 @@ fn target(body: &str) -> (Value, Value) {
         "updated_at":CLOSED,"body":null,"merged":false,"merged_at":null,"comments":1,
         "head":{"repo":repo,"ref":"review","sha":"a".repeat(40)},
         "base":{"repo":repo,"ref":"main","sha":"b".repeat(40)}});
-    let comment = json!({"user":repo["owner"],"id":124,"issue_url":ISSUE,"body":body});
+    let comment = comments::row(repo["owner"].clone(), 124, body);
     object(PULL, pull.clone());
     object(COMMENTS, json!([comment]));
     (pull, comment)
@@ -79,7 +79,7 @@ async fn retired_reply_requires_one_exact_owner_receipt_and_never_resends() {
             assert_eq!(history(), ["user", FULL, PULL, COMMENTS]);
             object(
                 COMMENTS,
-                json!([comment, {"id":125,"user":comment["user"],"issue_url":ISSUE,"body":REPLY}]),
+                json!([comment, comments::row(comment["user"].clone(), 125, REPLY)]),
             );
             let mut duplicate = pull.clone();
             duplicate["comments"] = json!(2);
@@ -88,7 +88,7 @@ async fn retired_reply_requires_one_exact_owner_receipt_and_never_resends() {
             assert_eq!(history(), ["user", FULL, PULL, COMMENTS, PULL]);
             object(
                 COMMENTS,
-                json!([{"id":124,"user":comment["user"],"issue_url":ISSUE,"body":"other"}]),
+                json!([comments::row(comment["user"].clone(), 124, "other")]),
             );
             object(PULL, pull);
             assert_eq!(confirm(&a, &row).await.unwrap(), None);

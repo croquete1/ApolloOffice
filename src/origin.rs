@@ -5,7 +5,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 mod activity;
+mod graphql;
 mod issue;
+pub(crate) mod publication;
 mod receipt;
 pub(crate) mod reviews;
 pub(crate) use activity::oid;

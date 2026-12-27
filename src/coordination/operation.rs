@@ -79,6 +79,10 @@ impl<'a> Dispatch<'a> {
         Self { db, effect: None }
     }
 
+    pub(crate) fn snapshot(&self) -> Option<Effect> {
+        self.effect.cloned()
+    }
+
     pub(crate) fn current_in(
         &self,
         c: &rusqlite::Connection,
@@ -98,6 +102,33 @@ impl Operation {
         self.grant == effect.grant
             && self.task.0 == effect.entry.record.task
             && effect.entry.record.operation.as_ref() == Some(&self.fingerprint)
+    }
+
+    // A prior admission cannot authorize another generation, payload or
+    // target. Check the exact dispatch and its business receipt together.
+    pub(crate) fn authorizes_pull(
+        &self,
+        a: &Ax,
+        grant: &Grant,
+        number: i64,
+        effect: &Effect,
+        pending: impl FnOnce(&rusqlite::Transaction<'_>) -> rusqlite::Result<bool>,
+    ) -> bool {
+        if &self.grant != grant
+            || !self.matches(effect)
+            || !Task::pull(grant, number).is_ok_and(|task| task == self.task)
+            || !dispatch_active(a, Some(effect))
+        {
+            return false;
+        }
+        let mut c = a.db.0.lock().unwrap();
+        let Ok(tx) = c.transaction() else {
+            return false;
+        };
+        let authorized = dispatch_current_in(&tx, Some(effect))
+            && matches!(grant.current_in(&tx, None), Ok(true))
+            && matches!(pending(&tx), Ok(true));
+        authorized && tx.commit().is_ok()
     }
 
     pub(super) fn new(grant: &Grant, task: Task, parts: &[&str]) -> Result<Self> {
@@ -347,15 +378,18 @@ impl Operation {
     }
 }
 
-pub(crate) fn dispatch_current(a: &Ax, effect: Option<&Effect>) -> bool {
-    let active = match (a.coordinator.as_ref(), effect) {
+fn dispatch_active(a: &Ax, effect: Option<&Effect>) -> bool {
+    match (a.coordinator.as_ref(), effect) {
         (None, None) => true,
         (Some(c), Some(e)) => {
             !a.drain.load(Ordering::SeqCst) && e.entry.record.instance == c.instance
         }
         _ => false,
-    };
-    active && dispatch_current_in(&a.db.0.lock().unwrap(), effect)
+    }
+}
+
+pub(crate) fn dispatch_current(a: &Ax, effect: Option<&Effect>) -> bool {
+    dispatch_active(a, effect) && dispatch_current_in(&a.db.0.lock().unwrap(), effect)
 }
 
 pub(crate) fn dispatch_current_in(db: &rusqlite::Connection, effect: Option<&Effect>) -> bool {

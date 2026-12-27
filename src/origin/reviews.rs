@@ -42,7 +42,7 @@ fn time(value: &Value) -> Result<RemoteTime> {
 }
 
 fn owner(row: &Value) -> Result<()> {
-    // Numeric identity and login are checked independently by the page reader.
+    // The caller independently checks the numerical ID and login.
     if row["author_association"] != "OWNER"
         || row["user"].get("type").is_some_and(|kind| kind != "User")
         || !row["performed_via_github_app"].is_null()
@@ -52,7 +52,7 @@ fn owner(row: &Value) -> Result<()> {
     Ok(())
 }
 
-fn dated(row: &Value) -> Result<bool> {
+pub(super) fn dated(row: &Value) -> Result<bool> {
     owner(row)?;
     if !row["body"].is_string() || time(&row["created_at"])? > time(&row["updated_at"])? {
         return Err(Error::Invalid);

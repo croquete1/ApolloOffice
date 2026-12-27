@@ -4,6 +4,7 @@ use crate::web::repository_for_test as post;
 use axum::http::StatusCode;
 
 mod authorization;
+mod closures;
 mod receipts;
 mod reviews;
 mod settings;

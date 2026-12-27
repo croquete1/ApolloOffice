@@ -3,7 +3,11 @@ use super::*;
 const TARGET: &str = "repos/croquete1/r/issues/3";
 
 fn row(id: i64) -> Value {
-    json!({"user":actor(),"id":id,"body":"Example","author_association":"OWNER",
+    let mut user = actor();
+    user["type"] = json!("User");
+    json!({"user":user,"id":id,"body":"Example","author_association":"OWNER","node_id":format!("IC_fixture{id}"),
+        "url":format!("https://api.github.com/repos/{REPO}/issues/comments/{id}"),
+        "updated_at":"2026-03-03T03:03:03Z",
         "created_at":"2026-03-03T03:03:03Z","issue_url":format!("https://api.github.com/{TARGET}")})
 }
 
@@ -220,6 +224,15 @@ async fn https_only_a_complete_stable_pull_can_confirm_a_generated_reply() {
         (2, "/comments", json!(10001)),
         (2, "/comments", json!(-1)),
         (3, "/2/user/id", json!(99)),
+        (3, "/2/user/type", json!("Bot")),
+        (3, "/2/node_id", json!("IC_fixture2")),
+        (3, "/2/updated_at", json!("2026-03-02T03:03:03Z")),
+        (3, "/2/author_association", Value::Null),
+        (
+            3,
+            "/2/url",
+            json!("https://api.github.com/repos/croquete1/r/issues/comments/4"),
+        ),
         (4, "/0/id", json!(100)),
         (
             4,

@@ -11,6 +11,7 @@ const TITLE: &str = "Correct the fixture";
 const NUMBER: i64 = 17;
 
 mod actions;
+mod comments;
 mod detection;
 mod watcher;
 
@@ -28,6 +29,7 @@ struct Fixture {
     pushes: usize,
     creates: usize,
     comments: Vec<String>,
+    delivery: Option<comments::Delivery>,
     branch: String,
     body: String,
     stale: bool,
@@ -104,6 +106,7 @@ impl Fixture {
             pushes: 0,
             creates: 0,
             comments: Vec::new(),
+            delivery: None,
             branch: String::new(),
             body: String::new(),
             stale: false,
@@ -236,9 +239,12 @@ impl Fixture {
                 json!([{"sha":sha,"author":self.actor(),"committer":self.actor(),
                     "commit":{"message":"approved"},"url":format!("https://api.github.com/repos/{REPO}/commits/{sha}")}])
             }
-            "repos/croquete1/r/issues/17/comments?per_page=100" => json!(self.comments.iter().enumerate()
-                .map(|(i,body)|json!({"id":i+1,"user":self.actor(),"body":body,
-                    "issue_url":"https://api.github.com/repos/croquete1/r/issues/17"})).collect::<Vec<_>>()),
+            "repos/croquete1/r/issues/comments/1"=> comments::row(self.actor(),1,&self.comments[0]),
+            "repos/croquete1/r/issues/17/comments?per_page=100" => {
+                let first = if self.delivery.as_ref().is_some_and(|d| d.outcome==comments::Outcome::OtherListing) {2} else {1};
+                json!(self.comments.iter().enumerate()
+                    .map(|(i,body)|comments::row(self.actor(), i64::try_from(i).unwrap()+first, body)).collect::<Vec<_>>())
+            }
             _ => panic!("unexpected fixture read {path}"),
         }
     }
@@ -247,9 +253,20 @@ impl Fixture {
 pub(crate) fn api(method: &reqwest::Method, path: &str, data: Option<&Value>) -> Option<Value> {
     REMOTE_IO
         .try_with(|cell| {
+            if path == "repos/croquete1/r/issues/17/comments" {
+                assert_eq!(method, &reqwest::Method::POST);
+                return comments::post(&mut cell.borrow_mut(), data.expect("comment body"));
+            }
             if path == "graphql" {
                 assert_eq!(method, &reqwest::Method::POST);
-                let body = data.expect("review permissions payload");
+                let body = data.expect("GraphQL payload");
+                if body["query"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("query CommentTarget(")
+                {
+                    return comments::view(&mut cell.borrow_mut(), body);
+                }
                 assert!(body["query"]
                     .as_str()
                     .unwrap()
@@ -279,6 +296,14 @@ pub(crate) fn cli(args: &[&str], input: Option<&str>) -> Option<Result<String, (
                 Ok(hex::encode(rand::random::<[u8;32]>()))
             }
             ["api","rate_limit","--jq",".rate.remaining"] => Ok("4200".into()),
+            ["pr","list","-R",REPO,"--state","merged","--author","croquete1","--base","main","--search","3 in:title,body","--limit","100","--json","number"]=>Ok(json!([{"number":18}]).to_string()),
+            ["api","graphql","-f",query,"-F","o=croquete1","-F","n=r","-F","i=3"] if query.starts_with("query=query(")=>Ok(f.get("closed-by/3").to_string()),
+            ["api","-X","PATCH","repos/croquete1/r/pulls/17","-f","state=closed"]=> {
+                let delivery=f.delivery.as_mut().unwrap();
+                delivery.closures+=1;
+                let a=delivery.app.clone();
+                Ok(f.detection.as_mut().unwrap().close(&a).to_string())
+            }
             ["pr","view","17","-R",REPO,"--json","number,state,headRefOid"] =>
                 Ok(json!({"number":NUMBER,"state":"OPEN","headRefOid":f.pull()["head"]["sha"]}).to_string()),
             ["pr","view","17","-R",REPO,"--json","number,state,headRefOid,updatedAt,headRefName,headRepositoryOwner,headRepository,baseRefName,baseRefOid,reviewDecision"] =>

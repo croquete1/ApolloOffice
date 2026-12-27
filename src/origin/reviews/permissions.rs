@@ -1,6 +1,7 @@
 //! Cross-check each change-request permission against the owner's REST review.
 use super::{Bound, Error, GitHub, Grant, Result, Value};
 use crate::github_http::COMMENTS_PER_PAGE;
+use crate::origin::graphql::{database_id, pull as verified_pull};
 use std::collections::BTreeMap;
 
 #[derive(Default)]
@@ -57,30 +58,14 @@ impl PusherScan {
     }
 }
 
-fn database_id(value: &Value, id: i64) -> bool {
-    id > 0 && (value.as_i64() == Some(id) || value.as_str().is_some_and(|s| s == id.to_string()))
-}
-
 fn connection<'a>(
     data: &'a Value,
     grant: &Grant,
     pull: &Value,
     decision: Option<&str>,
 ) -> Result<&'a Value> {
-    let repo = &data["data"]["repository"];
-    let remote = &repo["pullRequest"];
-    if data.get("errors").is_some()
-        || !grant.owner(&data["data"]["viewer"])
-        || !grant.owner(&repo["owner"])
-        || !grant.owner(&remote["author"])
-        || repo["nameWithOwner"] != grant.full
-        || !database_id(&repo["fullDatabaseId"], grant.repository_id)
-        || !database_id(&remote["fullDatabaseId"], super::positive(&pull["id"])?)
-        || remote["number"] != pull["number"]
-        || remote["state"] != "OPEN"
-        || remote["headRefOid"] != pull["head"]["sha"]
-        || remote["baseRefOid"] != pull["base"]["sha"]
-        || remote["updatedAt"] != pull["updated_at"]
+    let remote = verified_pull(data, grant, pull)?;
+    if remote["state"] != "OPEN"
         || remote.get("reviewDecision") != Some(&serde_json::json!(decision))
     {
         return Err(Error::Revoked);

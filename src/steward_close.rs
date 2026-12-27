@@ -125,36 +125,69 @@ async fn post_comment(
     a: &Ax,
     grant: &crate::repository::Grant,
     intent: &receipt::Closure,
-    at: &str,
+    closed: &Value,
 ) -> Result<(), String> {
-    let path = format!("repos/{}/issues/{}", grant.full, intent.number);
+    if !intent.confirmed(closed) || grant.private() != a.coordinator.is_some() {
+        return Err("Closure changed before comment".into());
+    }
+    let at = closed["updated_at"]
+        .as_str()
+        .ok_or("Missing closure timestamp")?;
     let shared = intent.operation(grant, true)?;
+    let mut prepared = None;
     let ready = shared
         .admit(
             a,
             async {
-                if a.coordinator.is_some() {
-                    grant.verify(&a.db, None).await?;
-                    let current = grant.check_pr(&a.db, intent.number).await?;
-                    if !intent.confirmed(&current) || current["updated_at"] != at {
-                        return Err("Closure changed before comment".into());
-                    }
+                if grant.private() {
+                    let target = crate::origin::publication::Target::open(
+                        a,
+                        grant,
+                        intent.number,
+                        closed,
+                        None,
+                    )
+                    .await?;
+                    prepared = Some(target.prepare().await?);
                 }
                 Ok(true)
             },
             |dispatch| {
+                let effect = dispatch.snapshot();
                 let authorized = !a.hold("watcher")
                     && !a.drain.load(std::sync::atomic::Ordering::SeqCst)
                     && intent
                         .comment_authorized(dispatch, grant, at)
                         .map_err(|_| "Comment receipt unavailable")?;
-                Ok(authorized.then_some(()))
+                Ok(authorized.then_some(effect))
             },
         )
         .await?;
-    if ready.is_none() {
+    let Some(effect) = ready else {
         return Err("Closure comment authorization changed".into());
+    };
+    match (prepared, effect.as_ref()) {
+        (Some(comment), Some(effect)) => {
+            comment
+                .post(a, &shared, Some(effect), &intent.comment, |c| {
+                    intent.comment_ready_in(c, grant, at)
+                })
+                .await?;
+        }
+        (None, None) if !grant.private() => post_standard_comment(grant, intent).await?,
+        _ => return Err("Closure comment dispatch unavailable".into()),
     }
+    shared.observed(a).await?;
+    intent
+        .comment_recorded(&a.db, at)
+        .map_err(|_| "Closure comment receipt unavailable".into())
+}
+
+async fn post_standard_comment(
+    grant: &crate::repository::Grant,
+    intent: &receipt::Closure,
+) -> Result<(), String> {
+    let path = format!("repos/{}/issues/{}", grant.full, intent.number);
     let response = gh_input(
         &[
             "api",
@@ -178,12 +211,8 @@ async fn post_comment(
     {
         return Err("Unconfirmed closure comment identity".into());
     }
-    shared.observed(a).await?;
-    intent
-        .comment_recorded(&a.db, at)
-        .map_err(|_| "Closure comment receipt unavailable".into())
+    Ok(())
 }
-
 /// Fecha no máximo uma PR por ciclo, para poder reconciliar novamente após cada alteração.
 pub async fn run(a: &Ax, repo: &str, open: &[Value]) -> Result<(), String> {
     if a.hold("watcher") || !close_enabled(a, repo)? {
@@ -457,7 +486,7 @@ pub async fn run(a: &Ax, repo: &str, open: &[Value]) -> Result<(), String> {
             {
                 return Err("Closure confirmed but comment authorization changed".into());
             }
-            let comment_error = post_comment(a, &grant, &intent, at).await.err();
+            let comment_error = post_comment(a, &grant, &intent, &closed).await.err();
             let message = format!(
                 "Fechada {repo}#{number}: substituída pela PR #{replacement_number} integrada; issue #{issue} fechada"
             );

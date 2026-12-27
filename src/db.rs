@@ -3984,15 +3984,14 @@ impl Db {
         }
     }
 
-    /// Persist the uncertain state BEFORE the external POST. A crash or
-    /// ambiguous response must never automatically issue a second POST.
-    /// Bind the claim to the payload observed by the delivery worker.
-    pub(crate) fn claim_watcher_reply_for_snapshot(
-        &self,
+    // Rotation changes the scheduling timestamp, never the reply identity.
+    // Reuse the complete claim predicate before and after the remote request.
+    pub(crate) fn watcher_claim_matches(
+        c: &rusqlite::Connection,
         expected: &Value,
         author: &str,
         grant: &crate::repository::Grant,
-        effect: Option<&crate::coordination::Effect>,
+        state: &str,
     ) -> rusqlite::Result<bool> {
         let (Some(id), Some(repo), Some(number), Some(body), Some(head), Some(created)) = (
             expected["id"].as_str(),
@@ -4006,32 +4005,48 @@ impl Db {
         };
         if expected["author"].as_str() != Some(author)
             || expected["state"] != "pending"
+            || !matches!(state, "pending" | "uncertain")
             || grant.full != repo
+            || !grant.current_in(c, None)?
+            || crate::repository::ReplyOrigin::load(c, expected)? != Some(grant.into())
             || !repo
                 .split_once('/')
                 .is_some_and(|(owner, _)| owner.eq_ignore_ascii_case(author))
         {
             return Ok(false);
         }
+        c.query_row(
+                "select exists(select 1 from watcher_outbox where id=? and author=? and state=? and repo=? and num=? and body=? and source_head=? and created=? and exists(select 1 from rp where full=watcher_outbox.repo and on_=1) and source_head<>'' and exists(select 1 from prs where repo=watcher_outbox.repo and num=watcher_outbox.num and st='open' and case when json_valid(d) then json_extract(d,'$.watcher_head') end=watcher_outbox.source_head))",
+                rusqlite::params![id, author, state, repo, number, body, head, created],
+                |row| row.get(0),
+            )
+    }
+
+    /// Persist the uncertain state BEFORE the external POST. A crash or
+    /// ambiguous response must never automatically issue a second POST.
+    /// Bind the claim to the payload observed by the delivery worker.
+    pub(crate) fn claim_watcher_reply_for_snapshot(
+        &self,
+        expected: &Value,
+        author: &str,
+        grant: &crate::repository::Grant,
+        effect: Option<&crate::coordination::Effect>,
+    ) -> rusqlite::Result<bool> {
+        let id = expected["id"]
+            .as_str()
+            .ok_or(rusqlite::Error::InvalidQuery)?;
         let mut c = self.0.lock().unwrap();
         let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        // Rotation intentionally changes updated; it is not payload identity.
         let matches = |state: &str| -> rusqlite::Result<bool> {
             if !crate::coordination::dispatch_current_in(&tx, effect)
                 || effect.is_some_and(|reserved| {
                     !crate::coordination::Operation::reply(grant, expected)
                         .is_ok_and(|op| op.matches(reserved))
                 })
-                || !grant.current_in(&tx, None)?
-                || crate::repository::ReplyOrigin::load(&tx, expected)? != Some(grant.into())
             {
                 return Ok(false);
             }
-            tx.query_row(
-                "select exists(select 1 from watcher_outbox where id=? and author=? and state=? and repo=? and num=? and body=? and source_head=? and created=? and exists(select 1 from rp where full=watcher_outbox.repo and on_=1) and source_head<>'' and exists(select 1 from prs where repo=watcher_outbox.repo and num=watcher_outbox.num and st='open' and case when json_valid(d) then json_extract(d,'$.watcher_head') end=watcher_outbox.source_head))",
-                rusqlite::params![id, author, state, repo, number, body, head, created],
-                |row| row.get(0),
-            )
+            Self::watcher_claim_matches(&tx, expected, author, grant, state)
         };
         if !matches("pending")? {
             return Ok(false);

@@ -8,7 +8,7 @@ const LINES: &str = "repos/croquete1/r/pulls/17/comments?per_page=100";
 const DATE: &str = "2026-02-01T00:01:00Z";
 const OWNER: &str = "croquete1";
 
-fn sample() -> [Value; 4] {
+pub(super) fn sample() -> [Value; 4] {
     let (repo, base) = REMOTE_IO.with(|remote| {
         let f = remote.borrow();
         (f.repository(), f.base.clone())
@@ -51,7 +51,7 @@ fn sample() -> [Value; 4] {
     [pull, issue, review, line]
 }
 
-fn view() -> Value {
+pub(super) fn view() -> Value {
     let base = REMOTE_IO.with(|remote| remote.borrow().base.clone());
     json!({"number":17,"state":"OPEN","reviewDecision":null,"mergedAt":null,"updatedAt":DATE,"title":"Review","url":"https://github.com/croquete1/r/pull/17",
         "headRefOid":"c".repeat(40),"baseRefOid":base,"headRefName":"review","baseRefName":"main",

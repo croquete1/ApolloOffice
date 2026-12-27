@@ -248,7 +248,7 @@ impl Api for GitHub {
 }
 
 impl GitHub {
-    // This is the only non-REST request admitted here. Callers supply typed
+    // Only the fixed read queries below are exposed. Callers supply typed
     // variables, never a document, operation name or destination.
     pub(crate) async fn review_permissions(
         &mut self,
@@ -272,16 +272,41 @@ impl GitHub {
             }
           }
         }"#;
-        if !crate::repository::valid_name(repo)
-            || !(1..=i32::MAX as i64).contains(&number)
-            || cursor.is_some_and(|s| {
-                s.is_empty() || s.len() > 1024 || !s.bytes().all(|b| b.is_ascii_graphic())
-            })
-        {
+        if cursor.is_some_and(|s| {
+            s.is_empty() || s.len() > 1024 || !s.bytes().all(|b| b.is_ascii_graphic())
+        }) {
+            return Err(Error::Invalid);
+        }
+        let mut variables = Self::pull_variables(repo, number)?;
+        variables["cursor"] = serde_json::json!(cursor);
+        self.graphql(QUERY, variables).await
+    }
+
+    pub(crate) async fn comment_target(&mut self, repo: &str, number: i64) -> Result<Value> {
+        const QUERY: &str = r#"query CommentTarget($owner:String!,$name:String!,$number:Int!) {
+          viewer { login id:databaseId }
+          repository(owner:$owner,name:$name) {
+            nameWithOwner fullDatabaseId owner { login ... on User { id:databaseId } }
+            pullRequest(number:$number) {
+              number fullDatabaseId state headRefOid baseRefOid updatedAt
+              author { login ... on User { id:databaseId } }
+            }
+          }
+        }"#;
+        self.graphql(QUERY, Self::pull_variables(repo, number)?)
+            .await
+    }
+
+    fn pull_variables(repo: &str, number: i64) -> Result<Value> {
+        if !crate::repository::valid_name(repo) || !(1..=i32::MAX as i64).contains(&number) {
             return Err(Error::Invalid);
         }
         let (owner, name) = repo.split_once('/').ok_or(Error::Invalid)?;
-        let payload = serde_json::json!({"query":QUERY,"variables":{"owner":owner,"name":name,"number":number,"cursor":cursor}});
+        Ok(serde_json::json!({"owner":owner,"name":name,"number":number}))
+    }
+
+    async fn graphql(&mut self, query: &'static str, variables: Value) -> Result<Value> {
+        let payload = serde_json::json!({"query":query,"variables":variables});
         let url = Url::parse("https://api.github.com/graphql").map_err(|_| Error::Invalid)?;
         self.exchange(
             Method::POST,

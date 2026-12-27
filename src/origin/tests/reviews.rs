@@ -23,7 +23,7 @@ fn inline(id: i64) -> Value {
         "commit_id":TOPIC,"original_line":1,"line":null,"diff_hunk":"@@ -1 +1 @@"})
 }
 
-fn steps() -> Vec<(String, Value)> {
+pub(super) fn discussion() -> (Fixture, Value) {
     let mut f = Fixture::review();
     let mut pr = detail();
     for (field, value) in [
@@ -39,6 +39,11 @@ fn steps() -> Vec<(String, Value)> {
     for i in [5, 8] {
         f.steps[i].1 = pr.clone();
     }
+    (f, pr)
+}
+
+fn steps() -> Vec<(String, Value)> {
+    let (mut f, pr) = discussion();
     let mut page = |path: &str, row: fn(i64) -> Value| {
         if path == "pulls/7/reviews" {
             f.push("pulls/7/reviews?per_page=1", json!([review(1)]));

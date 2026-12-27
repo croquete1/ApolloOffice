@@ -940,6 +940,7 @@ impl ReplyOrigin {
     pub(crate) async fn reconcile(
         a: &crate::app::Ax,
         row: &Value,
+        created: Option<&crate::origin::publication::Created>,
     ) -> std::result::Result<Option<Self>, String> {
         let db = &a.db;
         let origin = Self::load(&db.0.lock().unwrap(), row)
@@ -961,11 +962,21 @@ impl ReplyOrigin {
             let receipt = operation.receipt(a, &pending)?;
             let evidence =
                 crate::origin::observe(&receipt, number, crate::origin::Target::Comments).await?;
-            if !origin.confirmed(&evidence.repository, row, &evidence.comments) {
+            if !origin.confirmed(&evidence.repository, row, &evidence.comments)
+                || created.is_some_and(|proof| {
+                    !evidence
+                        .comments
+                        .iter()
+                        .any(|observed| proof.matches(observed) && observed["body"] == row["body"])
+                })
+            {
                 return Ok(None);
             }
             receipt.observed().await?;
             return Ok(Some(origin));
+        }
+        if created.is_some() {
+            return Err("Missing private comment coordination".into());
         }
         {
             let c = db.0.lock().unwrap();

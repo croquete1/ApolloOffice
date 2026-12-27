@@ -222,12 +222,21 @@ impl Closure {
         let tx = c.transaction()?;
         let authorized = dispatch
             .is_none_or(|d| d.current_in(&tx, &self.repo, |g| self.operation(g, true)))
-            && self.exact(&tx, "comment_uncertain", at)?
-            && self.tracked(&tx, "closed", at)?
-            && self.allowed(&tx, grant)?
-            && !Db::merge_or_update_pending(&tx, &self.repo, self.number)?;
+            && self.comment_ready_in(&tx, grant, at)?;
         tx.commit()?;
         Ok(authorized)
+    }
+
+    pub(super) fn comment_ready_in(
+        &self,
+        c: &rusqlite::Transaction<'_>,
+        grant: &Grant,
+        at: &str,
+    ) -> Result<bool> {
+        Ok(self.exact(c, "comment_uncertain", at)?
+            && self.tracked(c, "closed", at)?
+            && self.allowed(c, grant)?
+            && !Db::merge_or_update_pending(c, &self.repo, self.number)?)
     }
 
     pub(super) fn comment_recorded(&self, db: &Db, at: &str) -> Result<()> {

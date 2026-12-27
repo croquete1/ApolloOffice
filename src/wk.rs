@@ -4172,7 +4172,7 @@ pub(crate) async fn confirm_watcher_delivery(
     a: &Ax,
     row: &Value,
 ) -> Result<Option<ReplyOrigin>, String> {
-    ReplyOrigin::reconcile(a, row).await
+    ReplyOrigin::reconcile(a, row, None).await
 }
 
 #[cfg(test)]
@@ -4276,22 +4276,37 @@ async fn deliver_watcher_outbox(a: &Ax, me: &str, cursor: &mut WatcherDeliveryCu
         let Ok((grant, origin)) = Grant::tracked_pr(&a.db, repo, number).await else {
             continue;
         };
-        // Recheck the remote state before publishing previously queued content.
-        let Ok(pr) = ghj(
-            &[
-                "pr",
-                "view",
-                &number.to_string(),
-                "-R",
-                repo,
-                "--json",
-                "number,state,headRefOid",
-            ],
-            45,
-        )
-        .await
-        else {
-            continue;
+        // Keep the private target and its authenticated client together across
+        // coordination. The standard profile still uses the CLI.
+        let (pr, target) = if grant.private() {
+            let Ok(target) =
+                crate::origin::publication::Target::open(a, &grant, number, &origin, Some(author))
+                    .await
+            else {
+                continue;
+            };
+            (target.view().clone(), Some(target))
+        } else {
+            if a.coordinator.is_some() {
+                continue;
+            }
+            let Ok(pr) = ghj(
+                &[
+                    "pr",
+                    "view",
+                    &number.to_string(),
+                    "-R",
+                    repo,
+                    "--json",
+                    "number,state,headRefOid",
+                ],
+                45,
+            )
+            .await
+            else {
+                continue;
+            };
+            (pr, None)
         };
         if !grant.current(&a.db, None) || !grant.same_pr(&origin, &pr) {
             continue;
@@ -4315,12 +4330,14 @@ async fn deliver_watcher_outbox(a: &Ax, me: &str, cursor: &mut WatcherDeliveryCu
             }
             None => continue,
         }
-        let identity = ghj(&["api", "user"], 45).await.map_err(X::E)?;
-        if !grant.owner(&identity)
-            || !grant.current(&a.db, None)
-            || identity["login"].as_str() != Some(author)
-        {
-            return Err(X::E("GitHub identity changed; delivery deferred".into()));
+        if target.is_none() {
+            let identity = ghj(&["api", "user"], 45).await.map_err(X::E)?;
+            if !grant.owner(&identity)
+                || !grant.current(&a.db, None)
+                || identity["login"].as_str() != Some(author)
+            {
+                return Err(X::E("GitHub identity changed; delivery deferred".into()));
+            }
         }
         if a.hold("watcher") {
             break;
@@ -4333,19 +4350,17 @@ async fn deliver_watcher_outbox(a: &Ax, me: &str, cursor: &mut WatcherDeliveryCu
                 continue;
             }
         };
-        if effect.is_some() {
-            let current = Grant::tracked_pr(&a.db, repo, number).await;
-            if !current.is_ok_and(|(active, fresh)| {
-                active == grant
-                    && fresh["state"] == "open"
-                    && fresh["head"]["sha"] == row["source_head"]
-            }) {
-                crate::coordination::finish(a, effect, false)
-                    .await
-                    .map_err(X::Defer)?;
-                continue;
-            }
-        }
+        let prepared = match (target, effect.as_ref()) {
+            (Some(target), Some(_)) => target.prepare().await.map(Some),
+            (None, None) => Ok(None),
+            _ => Err("Comment coordination changed".to_owned()),
+        };
+        let Ok(prepared) = prepared else {
+            crate::coordination::finish(a, effect, false)
+                .await
+                .map_err(X::Defer)?;
+            continue;
+        };
         let confirmed = crate::coordination::recheck_dispatch(a, effect.as_ref()).await;
         if let Err(error) = &confirmed {
             a.say("watcher", &format!("{tag}: {error}"), None);
@@ -4365,26 +4380,37 @@ async fn deliver_watcher_outbox(a: &Ax, me: &str, cursor: &mut WatcherDeliveryCu
                 .map_err(X::Defer)?;
             continue;
         }
-        match gh_input(
-            &[
-                "pr",
-                "comment",
-                &number.to_string(),
-                "-R",
-                repo,
-                "--body-file",
-                "-",
-            ],
-            60,
-            Some(body.to_string()),
-        )
-        .await
-        {
-            Ok(_) => {
-                if effect.is_some() {
+        let delivery = if let Some(prepared) = prepared {
+            prepared
+                .post(a, &operation, effect.as_ref(), body, |c| {
+                    crate::db::Db::watcher_claim_matches(c, &row, me, &grant, "uncertain")
+                })
+                .await
+                .map(Some)
+        } else {
+            gh_input(
+                &[
+                    "pr",
+                    "comment",
+                    &number.to_string(),
+                    "-R",
+                    repo,
+                    "--body-file",
+                    "-",
+                ],
+                60,
+                Some(body.to_string()),
+            )
+            .await
+            .map(|_| None)
+            .map_err(|_| "Reply delivery uncertain".to_owned())
+        };
+        match delivery {
+            Ok(created) => {
+                if let Some(proof) = created {
                     let mut dispatched = row.clone();
                     dispatched["state"] = json!("uncertain");
-                    if !matches!(confirm_watcher_delivery(a,&dispatched).await,
+                    if !matches!(ReplyOrigin::reconcile(a,&dispatched,Some(&proof)).await,
                         Ok(Some(observed)) if observed==ReplyOrigin::from(&grant))
                     {
                         a.say(

@@ -83,7 +83,17 @@ pub(super) async fn pages(
     initial: &Value,
 ) -> Result<Vec<Value>> {
     let count = size(&initial["comments"])?;
-    visit(api, Discussion::Issues(issue), count, |_| Ok(true)).await
+    let receipt = matches!(api.access, super::Access::Receipt(_));
+    let grant = api.grant;
+    let mut nodes = std::collections::BTreeSet::new();
+    visit(api, Discussion::Issues(issue), count, |row| {
+        if receipt && !nodes.insert(super::publication::receipt_node(grant, issue, row)?.to_owned())
+        {
+            return Err(Error::Invalid);
+        }
+        Ok(true)
+    })
+    .await
 }
 
 pub(super) fn size(value: &Value) -> Result<usize> {
