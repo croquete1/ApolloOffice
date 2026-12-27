@@ -2258,9 +2258,58 @@ fn active_repos(db: &crate::db::Db) -> rusqlite::Result<Vec<String>> {
         .collect())
 }
 
+// A withdrawn repository cannot enter scan(). Only its outstanding
+// operations can obtain a read-only Grant, under their original identity.
+pub(crate) async fn recover_retired(a: &Ax) -> rusqlite::Result<()> {
+    if a.coordinator.is_none() {
+        return Ok(());
+    }
+    let retired = a.db.try_all(
+        "select b.full from repository_bindings b
+          where (b.approved=0 or not exists(select 1 from rp where full=b.full and on_=1))
+            and (exists(select 1 from steward_closures where repo=b.full
+                  and state in ('uncertain','comment_uncertain'))
+              or exists(select 1 from kv where k glob 'steward:merge_attempt:*'
+                  and substr(k,1,length('steward:merge_attempt:' || b.full || '#')) =
+                      'steward:merge_attempt:' || b.full || '#'))
+          order by b.full",
+        pa![],
+    )?;
+    for row in retired {
+        if a.hold("watcher") || a.drain.load(std::sync::atomic::Ordering::SeqCst) {
+            break;
+        }
+        let repo = row["full"].as_str().ok_or(rusqlite::Error::InvalidQuery)?;
+        let grant = Grant::for_receipt(&a.db, repo)?;
+        if let Err(error) = crate::steward_close::reconcile(a, &grant).await {
+            record_diagnostic(
+                a,
+                &format!("steward:close_error:{repo}"),
+                &json!({"at":now(),"error":crate::sh::head(&error,500)}),
+            );
+        }
+        Box::pin(crate::steward_merge::run(
+            a,
+            repo,
+            &[],
+            &[],
+            false,
+            &BTreeSet::new(),
+        ))
+        .await;
+    }
+    Ok(())
+}
+
 pub async fn run(a: Ax) {
     loop {
         if !a.hold("watcher") && !a.drain.load(std::sync::atomic::Ordering::Relaxed) {
+            if let Err(error) = recover_retired(&a).await {
+                eprintln!(
+                    "Steward receipt inventory unavailable: {:?}",
+                    error.sqlite_error_code()
+                );
+            }
             let repos = match active_repos(&a.db) {
                 Ok(repos) => repos,
                 Err(error) => {

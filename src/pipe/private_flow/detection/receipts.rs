@@ -388,3 +388,34 @@ async fn private_receipt_cannot_read_another_pull_or_a_changed_closure() {
         })
         .await;
 }
+
+#[tokio::test]
+async fn steward_scheduler_observes_retired_closures_without_new_comments() {
+    for comment in [false, true] {
+        let (a, _guard, remote) = app();
+        REMOTE_IO
+            .scope(remote, async {
+                closure(&a, comment).await;
+                a.db.0
+                    .lock()
+                    .unwrap()
+                    .execute("delete from rp", [])
+                    .unwrap();
+                let before = requests(&a);
+                Box::pin(crate::steward::recover_retired(&a)).await.unwrap();
+                assert_eq!(
+                    closed_state(&a),
+                    if comment { "complete" } else { "observed" }
+                );
+                let done = requests(&a);
+                assert!(done > before);
+                assert_eq!(record(|r| r.auth_requests), 1);
+                assert!(!history().is_empty());
+                Box::pin(crate::steward::recover_retired(&a)).await.unwrap();
+                assert!(history().is_empty());
+                assert_eq!(requests(&a), done);
+                no_delivery();
+            })
+            .await;
+    }
+}

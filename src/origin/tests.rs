@@ -8,6 +8,7 @@ use crate::github_http::fixture::Script;
 
 mod closure;
 mod issues;
+mod merge;
 mod publication;
 mod reviews;
 

@@ -11,7 +11,7 @@ const SEARCH: &str = concat!(
     "author%3Acroquete1+base%3Amain+3+in%3Atitle%2Cbody&per_page=100"
 );
 
-fn source(closed: bool) -> (Fixture, Value) {
+pub(super) fn source(closed: bool) -> (Fixture, Value) {
     let (mut f, mut pr) = reviews::discussion();
     pr["user"]["type"] = json!("User");
     pr["author_association"] = json!("OWNER");

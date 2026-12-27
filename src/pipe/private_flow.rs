@@ -133,6 +133,13 @@ impl Fixture {
           "fork":false,"disabled":false,"permissions":{"push":true},"owner":self.actor()})
     }
 
+    fn main_branch(&self) -> Value {
+        json!({"name":"main","commit":{
+                "sha":self.base,"parents":[{"sha":self.parent}],"author":self.actor(),
+                "committer":self.actor(),"commit":{"message":"approved"},
+                "url":format!("https://api.github.com/repos/{REPO}/commits/{}",self.base)}})
+    }
+
     fn pull(&self) -> Value {
         assert_eq!(self.creates, 1);
         let remote_head = git(
@@ -190,10 +197,7 @@ impl Fixture {
             | "repos/croquete1/r/pulls?state=all&sort=created&direction=asc&per_page=100" => {
                 json!([])
             }
-            "repos/croquete1/r/branches/main" => json!({"name":"main","commit":{
-                "sha":self.base,"parents":[{"sha":self.parent}],"author":self.actor(),
-                "committer":self.actor(),"commit":{"message":"approved"},
-                "url":format!("https://api.github.com/repos/{REPO}/commits/{}",self.base)}}),
+            "repos/croquete1/r/branches/main" => self.main_branch(),
             "repos/croquete1/r/activity?ref=refs%2Fheads%2Fmain&direction=desc&per_page=1" => {
                 let mut actor = self.actor();
                 let changed = self.revoke_after.as_ref().is_some_and(AfterCall::reached);
@@ -257,6 +261,14 @@ pub(crate) fn api(method: &reqwest::Method, path: &str, data: Option<&Value>) ->
                 assert_eq!(method, &reqwest::Method::POST);
                 return comments::post(&mut cell.borrow_mut(), data.expect("comment body"));
             }
+            if method == reqwest::Method::PUT {
+                return cell
+                    .borrow_mut()
+                    .detection
+                    .as_mut()
+                    .expect("unexpected PUT")
+                    .integrate(path, data.expect("merge body"), false);
+            }
             if method == reqwest::Method::PATCH {
                 let mut f = cell.borrow_mut();
                 let delivery = f.delivery.as_mut().expect("unexpected PATCH");
@@ -316,6 +328,11 @@ pub(crate) fn cli(args: &[&str], input: Option<&str>) -> Option<Result<String, (
                 Ok(hex::encode(rand::random::<[u8;32]>()))
             }
             ["api","rate_limit","--jq",".rate.remaining"] => Ok("4200".into()),
+            ["api","graphql","-f",query,"-F","owner=croquete1","-F","name=r","-F","number=17"] if query.contains("reviewThreads") => Ok(f.get("threads/17").to_string()),
+            ["api","-X","PUT",path,"-f","merge_method=squash","-f",sha] => {
+                let data=json!({"merge_method":"squash","sha":sha.strip_prefix("sha=").unwrap()});
+                Ok(f.detection.as_mut().expect("unexpected PUT").integrate(path, &data, true).to_string())
+            }
             ["api","-X","PATCH",..]|["pr","list","-R",REPO,"--state","merged",..]=>panic!("private closure must use the authorized client"),
             ["pr","view","17","-R",REPO,"--json","number,state,headRefOid"] =>
                 Ok(json!({"number":NUMBER,"state":"OPEN","headRefOid":f.pull()["head"]["sha"]}).to_string()),

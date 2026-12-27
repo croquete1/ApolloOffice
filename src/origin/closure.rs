@@ -39,12 +39,21 @@ impl Identity {
     }
 
     pub(crate) fn matches(&self, row: &Value) -> bool {
+        self.same_pull(row) && row["base"]["sha"] == self.base_sha
+    }
+
+    pub(super) fn base_is(&self, sha: &str) -> bool {
+        self.base_sha == sha
+    }
+
+    // The base can advance when a squash is performed. The commit's
+    // parent is the separate evidence of the original base in that case.
+    pub(super) fn same_pull(&self, row: &Value) -> bool {
         self.valid()
             && row["id"] == self.id
             && row["node_id"] == self.node
             && row["base"]["repo"]["node_id"] == self.repository_node
             && row["head"]["repo"]["node_id"] == self.repository_node
-            && row["base"]["sha"] == self.base_sha
             && row["head"]["ref"] == self.head_ref
     }
 
@@ -89,7 +98,7 @@ fn closed(row: &Value) -> Result<()> {
     Ok(())
 }
 
-fn validate(grant: &Grant, n: i64, row: &Value) -> Result<Identity> {
+pub(super) fn validate(grant: &Grant, n: i64, row: &Value) -> Result<Identity> {
     receipt::validate_pull(grant, n, row)?;
     owned(grant, row)?;
     if row["html_url"] != format!("https://github.com/{}/pull/{n}", grant.full) {

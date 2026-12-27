@@ -40,6 +40,12 @@ impl Receipt<'_> {
         Task::pull(self.grant(), number).is_ok_and(|task| task == self.operation.task)
     }
 
+    pub(crate) fn covers(&self, requested: &Operation) -> bool {
+        self.operation.grant == requested.grant
+            && self.operation.task == requested.task
+            && self.operation.fingerprint == requested.fingerprint
+    }
+
     pub(super) fn stage(&self) -> Option<Stage> {
         let c = self.db.0.lock().unwrap();
         let instance = self.coordinator.instance();
@@ -114,11 +120,18 @@ impl Operation {
         effect: &Effect,
         pending: impl FnOnce(&rusqlite::Transaction<'_>) -> rusqlite::Result<bool>,
     ) -> bool {
-        if &self.grant != grant
-            || !self.matches(effect)
-            || !Task::pull(grant, number).is_ok_and(|task| task == self.task)
-            || !dispatch_active(a, Some(effect))
-        {
+        Task::pull(grant, number).is_ok_and(|task| task == self.task)
+            && self.authorizes(a, grant, effect, pending)
+    }
+
+    pub(crate) fn authorizes(
+        &self,
+        a: &Ax,
+        grant: &Grant,
+        effect: &Effect,
+        pending: impl FnOnce(&rusqlite::Transaction<'_>) -> rusqlite::Result<bool>,
+    ) -> bool {
+        if &self.grant != grant || !self.matches(effect) || !dispatch_active(a, Some(effect)) {
             return false;
         }
         let mut c = a.db.0.lock().unwrap();
@@ -163,6 +176,22 @@ impl Operation {
             &["squash", &number.to_string(), base, sha, head],
         )
         .map_err(|_| "Invalid merge identity".into())
+    }
+
+    // Keep the cross-machine exclusion key for this base. A target-aware
+    // ticket must never be recoverable as a historical HEAD-only intent.
+    pub(crate) fn bound_merge(
+        grant: &Grant,
+        scope: crate::origin::merge::Scope<'_>,
+        target: &crate::origin::merge::Target,
+    ) -> Outcome<Self> {
+        if !target.valid(scope.base_sha) {
+            return Err("Invalid merge target".into());
+        }
+        let binding = serde_json::to_string(target).map_err(|_| "Invalid merge target")?;
+        let mut op = Self::merge(grant, scope.number, scope.base, scope.base_sha, scope.head)?;
+        op.fingerprint = digest(&["squash-v2", &op.fingerprint, &binding]);
+        Ok(op)
     }
 
     pub(crate) fn reply(grant: &Grant, row: &serde_json::Value) -> Outcome<Self> {

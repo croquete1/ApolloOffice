@@ -8,6 +8,7 @@ mod activity;
 pub(crate) mod closure;
 mod graphql;
 mod issue;
+pub(crate) mod merge;
 pub(crate) mod publication;
 mod receipt;
 pub(crate) mod reviews;

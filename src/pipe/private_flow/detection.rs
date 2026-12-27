@@ -5,6 +5,7 @@ use axum::http::StatusCode;
 
 mod authorization;
 mod closures;
+mod merges;
 mod receipts;
 mod reviews;
 mod settings;
@@ -20,6 +21,10 @@ fn object(path: &str, value: Value) {
 #[derive(Default)]
 pub(super) struct Record {
     pub(super) auth_requests: usize,
+    merge_app: Option<Ax>,
+    puts: usize,
+    cli_puts: usize,
+    lose_merge_response: bool,
     reads: RefCell<Vec<String>>,
     objects: std::collections::BTreeMap<String, Value>,
     change: Option<(&'static str, Ax, &'static str)>,

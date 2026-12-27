@@ -58,6 +58,8 @@ Para [fechar uma PR substituída](instalacoes-privadas.md#fechar-uma-pr-substitu
 
 Antes de [publicar comentários](instalacoes-privadas.md#publicar-um-comentário-privado), conservar o cliente que verificou a conta e a PR. Suspender a quota entre a reserva durável e o envio e exigir zero publicações. Confirmar o comentário criado por ID e provar que uma resposta perdida, alterada ou tardia não provoca reenvio. Repetir o percurso do Watcher e o fecho pelo Steward com a conta de serviço antes da ativação.
 
+Na [integração privada](instalacoes-privadas.md#integrar-uma-pr-privada), exigir zero PUT quando a quota ou a prova local mudam durante a reserva. Confirmar um único squash do titular, o pai e a árvore aplicável. Simular perda da resposta, indisponibilidade da base de dados e retirada do projeto. Conferir a recuperação sem reenvio e repetir em dois equipamentos com uma PR de aceitação autorizada antes da ativação.
+
 Ao [confirmar uma entrega incerta](instalacoes-privadas.md#confirmar-uma-entrega-incerta), vincular cada pedido ao conteúdo reservado, à instalação e à intenção original. O Watcher deve confirmar uma entrega anterior após retirada do projeto sem ganhar permissão de escrita no projeto. A perda do recibo interrompe a consulta e uma falha ao guardar a confirmação exige nova prova antes da conclusão.
 
 Antes de receber credenciais, cada [executável da conta de serviço](instalacoes-privadas.md#executáveis-da-conta-de-serviço) tem de passar a verificação do ficheiro e do caminho. Testar a recusa antes do arranque e a retoma depois de corrigir as permissões em Windows e Linux. Verificar a proveniência e as dependências no equipamento de destino.

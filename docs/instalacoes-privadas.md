@@ -363,6 +363,16 @@ Uma aprovação já gravada pode ser concluída localmente após reinício, se o
 - Se o primeiro envio já estiver confirmado e a criação da PR tiver sido cancelada antes de contactar o GitHub, a retoma valida o recibo e a cadeia de intenções canceladas até ao envio. Exige a mesma tarefa, instalação e sequência, os pais exatos e a ponta estável. Uma lacuna, confirmação pendente ou histórico acima do orçamento de leitura exige reconciliação manual.
 - Uma cópia antiga pode ficar atrás do registo comum. Preservar ambas as provas e suspender as tarefas afetadas. Não recriar identificadores ou recibos por inferência. A limpeza integral de uma instalação vinculada fica bloqueada. Para migração de versão, suspender admissões, drenar, verificar backup e restaurar o par executável/base compatível em isolamento.
 
+### Integrar uma PR privada
+
+O [Steward](../src/steward_merge.rs) só tenta integrar uma PR do titular com origem no mesmo repositório, após os controlos de política, alterações, revisão e testes. A primeira verificação da origem, a última leitura da PR, o [pedido de integração](../src/origin/merge.rs) e a confirmação imediata partilham a credencial. A atualização de uma branch é uma operação distinta.
+
+A reserva da base impede uma segunda instalação de decidir em paralelo sobre a mesma base. A intenção de integração inclui o número da PR, o HEAD, a base, os identificadores da PR e do repositório, o ramo de origem e o tipo de prova. Em modo local inclui a árvore testada. Antes e depois do envio e de cada pedido de confirmação, o serviço volta a verificar a quota, a aprovação, a intenção, os bytes da reserva e a prova local aplicável. A perda de um destes elementos interrompe o percurso.
+
+O [PUT de squash](https://docs.github.com/en/rest/pulls/pulls#merge-a-pull-request) fixa o HEAD. Uma alteração concorrente da base ainda pode ser aceite pelo GitHub. Para confirmar o resultado, o serviço exige HTTP 200, uma [nova leitura da PR](https://docs.github.com/en/rest/pulls/pulls#get-a-pull-request) integrada pelo titular e o [objeto do commit](https://docs.github.com/en/rest/git/commits#get-a-commit-object) com a base autorizada como único pai. No modo local, a árvore tem de ser a testada. Se a base divergir, verificar o resultado no GitHub antes de intervir. Uma integração já realizada continua a produzir efeitos mesmo quando o Apollo recusa confirmá-la.
+
+Após uma resposta perdida, o Steward pode confirmar a operação anterior, inclusive depois de retirar a ficha. Nunca repete o PUT. Para recuperar, manter o vínculo numérico original, a intenção partilhada e a reserva local. Restaurar o acesso do titular apenas nos termos autorizados. Se faltar uma prova, conferir o estado no GitHub e conservar os registos. As reservas anteriores continuam legíveis com a respetiva intenção original. Não editar nem converter manualmente o formato 2. Concluir as operações das duas instalações antes de regressar a uma versão anterior.
+
 ### Fechar uma PR substituída
 
 O fecho continua desativado por defeito. Com a opção `steward_close` ativa, o [Steward](../src/steward_close/selection.rs) considera apenas PRs do titular que resolvam uma única issue. Exige uma só substituta integrada na base autorizada e confirma que essa integração fechou a issue. Uma menção ao número da issue é insuficiente.
