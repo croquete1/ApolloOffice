@@ -331,10 +331,14 @@ impl Grant {
     // Supplied only to reconciliation of an already recorded shared intent.
     // The empty generation can never match an active grant.
     pub(crate) fn for_receipt(db: &Db, full: &str) -> Result<Self> {
-        if !valid_name(full) || gh::reserved_repository(full) {
+        Self::for_receipt_in(&db.0.lock().unwrap(), full)
+    }
+
+    fn for_receipt_in(c: &Connection, full: &str) -> Result<Self> {
+        if !registration::allowed_name(full) {
             return Err(Error::InvalidQuery);
         }
-        db.0.lock().unwrap().query_row(
+        c.query_row(
             "select owner_id,repository_id from repository_bindings where full=?
             and owner_id=? and repository_id>0 and repository_id<>?",
             params![
@@ -352,6 +356,18 @@ impl Grant {
                 })
             },
         )
+    }
+
+    pub(crate) fn receipt_bound(&self, c: &Connection, instance: &str) -> bool {
+        let local = match &self.profile {
+            Profile::Private(id) => id == instance,
+            Profile::Observation => true,
+            Profile::Standard => false,
+        };
+        local
+            && Self::for_receipt_in(c, &self.full).is_ok_and(|observed| {
+                self.owner_id == observed.owner_id && self.repository_id == observed.repository_id
+            })
     }
 
     pub(crate) fn private(&self) -> bool {
@@ -912,9 +928,10 @@ impl ReplyOrigin {
     }
 
     pub(crate) async fn reconcile(
-        db: &Db,
+        a: &crate::app::Ax,
         row: &Value,
     ) -> std::result::Result<Option<Self>, String> {
+        let db = &a.db;
         let origin = Self::load(&db.0.lock().unwrap(), row)
             .map_err(|_| "Invalid reply snapshot")?
             .ok_or("Reply origin unavailable")?;
@@ -922,6 +939,31 @@ impl ReplyOrigin {
         let number = row["num"].as_i64().ok_or("Reply number missing")?;
         if row["state"] != "uncertain" {
             return Err("Only uncertain replies may be reconciled".into());
+        }
+        let pending =
+            |c: &Connection| Db::watcher_receipt_matches(c, row, "uncertain", Some(&origin));
+        if a.coordinator.is_some() {
+            let grant = Grant::for_receipt(db, repo).map_err(|_| "Reply binding unavailable")?;
+            if origin != Self::from(&grant) {
+                return Err("Reply binding changed".into());
+            }
+            let operation = crate::coordination::Operation::reply(&grant, row)?;
+            let receipt = operation.receipt(a, &pending)?;
+            let evidence =
+                crate::origin::observe(&receipt, number, crate::origin::Target::Comments).await?;
+            if !origin.confirmed(&evidence.repository, row, &evidence.comments) {
+                return Ok(None);
+            }
+            receipt.observed().await?;
+            return Ok(Some(origin));
+        }
+        {
+            let c = db.0.lock().unwrap();
+            if !crate::coordination::dispatch_current_in(&c, None)
+                || !matches!(pending(&c), Ok(true))
+            {
+                return Err("Reply snapshot unavailable".into());
+            }
         }
         let remote = gh::verify_owned_repository(repo).await?;
         if origin.owner_id != remote.owner_id || origin.repository_id != remote.repository_id {

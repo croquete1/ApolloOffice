@@ -5,8 +5,8 @@ use crate::db::Db;
 use crate::github_http::COMMENTS_PER_PAGE;
 use std::time::Duration;
 
-const MAX_PAGES: u32 = 100;
-const INVENTORY_TIMEOUT: Duration = Duration::from_secs(180);
+pub(super) const MAX_PAGES: u32 = 100;
+pub(super) const INVENTORY_TIMEOUT: Duration = Duration::from_secs(180);
 
 async fn detail(api: &mut impl Api, grant: &Grant, number: i64) -> Result<Value> {
     let path = format!("repos/{}/issues/{number}", grant.full);
@@ -70,6 +70,19 @@ pub(super) async fn inventory(
 ) -> Result<(Value, Vec<Value>)> {
     let grant = api.grant;
     let initial = start(api, grant, issue).await?;
+    let comments = pages(api, issue, &initial).await?;
+    if detail(api, grant, issue).await? != initial {
+        return Err(Error::Revoked);
+    }
+    Ok((initial, comments))
+}
+
+pub(super) async fn pages(
+    api: &mut Bound<'_, GitHub>,
+    issue: i64,
+    initial: &Value,
+) -> Result<Vec<Value>> {
+    let grant = api.grant;
     let count = initial["comments"]
         .as_u64()
         .and_then(|n| usize::try_from(n).ok())
@@ -115,16 +128,14 @@ pub(super) async fn inventory(
                 return Err(Error::Revoked);
             }
             previous = id;
-            if grant
+            let human = grant
                 .comment(&row, issue, true)
-                .map_err(|_| Error::Invalid)?
-            {
+                .map_err(|_| Error::Invalid)?;
+            // Generated replies are evidence of delivery only, never review input.
+            if human || matches!(api.access, super::Access::Receipt(_)) {
                 comments.push(row);
             }
         }
     }
-    if detail(api, grant, issue).await? != initial {
-        return Err(Error::Revoked);
-    }
-    Ok((initial, comments))
+    Ok(comments)
 }

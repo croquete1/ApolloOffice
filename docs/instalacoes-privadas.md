@@ -336,6 +336,16 @@ Uma aprovação já gravada pode ser concluída localmente após reinício, se o
 - Se o primeiro envio já estiver confirmado e a criação da PR tiver sido cancelada antes de contactar o GitHub, a retoma valida o recibo e a cadeia de intenções canceladas até ao envio. Exige a mesma tarefa, instalação e sequência, os pais exatos e a ponta estável. Uma lacuna, confirmação pendente ou histórico acima do orçamento de leitura exige reconciliação manual.
 - Uma cópia antiga pode ficar atrás do registo comum. Preservar ambas as provas e suspender as tarefas afetadas. Não recriar identificadores ou recibos por inferência. A limpeza integral de uma instalação vinculada fica bloqueada. Para migração de versão, suspender admissões, drenar, verificar backup e restaurar o par executável/base compatível em isolamento.
 
+### Confirmar uma entrega incerta
+
+O Watcher pode confirmar uma resposta anterior, mesmo depois de desativar ou remover a ficha do projeto. Também pode reconhecer uma PR entretanto fechada ou com outro HEAD. A prova continua vinculada ao proprietário, ao ID do repositório, ao número da PR, ao autor, ao identificador local, ao HEAD de origem e aos bytes da resposta original. Só se admite uma correspondência exata. Um resultado vazio ou ambíguo mantém a entrega incerta. Não repetir o envio.
+
+Na instalação privada, a [leitura do destino](../src/origin/receipt.rs) usa uma credencial para verificar a conta, o repositório e a [PR](https://docs.github.com/en/rest/pulls/pulls#get-a-pull-request). Para confirmar um comentário, lê todas as páginas com os [limites da conversa privada](#consultar-uma-issue-privada) e repete a leitura da PR. A identidade, o HEAD, a base, o estado, o título, a descrição, a contagem e a hora de alteração têm de coincidir. Qualquer comentário de terceiros suspende a confirmação. O marcador da resposta do Watcher serve para provar a entrega e fica fora da análise de novos pedidos.
+
+No Steward o fecho e o comentário de substituição têm intenções diferentes. Para reconhecer o comentário, a PR tem de continuar fechada sem integração e conservar o HEAD e a base registados. Confirmar o fecho depois de perder a resposta não autoriza enviar o comentário.
+
+Antes e depois de cada consulta, a instalação verifica a quota, a associação numérica e os recibos local e partilhado. Também interrompe a confirmação no repositório de coordenação se a prova local mudar. A rotação da data de uma tentativa pode avançar sem substituir o conteúdo original. O GitHub não garante uma leitura atómica entre páginas ou entre repositórios. Uma alteração passageira entre duas leituras pode não ser observada.
+
 ## Provas e limites
 
 O teste [de concorrência](../src/coordination/tests/pair.rs) usa processos separados, bases SQLite em disco e HTTPS local com certificados de ensaio. Um simulador partilhado responde às operações de Git. Os dois processos disputam a mesma falha e recebem trabalho distinto. Uma página parcial e uma conta adicional impedem a reserva e conservam as falhas para verificação posterior. Um processo termina sem receber a resposta a uma criação já aceite. O outro continua a receber tarefas livres. O ensaio verifica a recusa de uma cópia antiga e de uma referência alterada, a recuperação e a repetição sem nova escrita. As cinco tarefas têm cinco reservas e cinco trabalhos no total.

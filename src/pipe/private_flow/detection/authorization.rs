@@ -11,14 +11,6 @@ fn job_grant(a: &Ax) -> (Job, Grant) {
     (job, grant)
 }
 
-fn change(a: &Ax, after: &'static str, sql: &'static str) {
-    record(|r| r.change = Some((after, a.clone(), sql)));
-}
-
-fn object(path: &str, value: Value) {
-    record(|r| r.objects.insert(path.into(), value));
-}
-
 #[tokio::test]
 async fn suspended_and_stale_jobs_do_not_request_credentials_or_data() {
     let (a, _guard, remote) = app();

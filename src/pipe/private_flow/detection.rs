@@ -4,7 +4,16 @@ use crate::web::repository_for_test as post;
 use axum::http::StatusCode;
 
 mod authorization;
+mod receipts;
 mod settings;
+
+fn change(a: &Ax, after: &'static str, sql: &'static str) {
+    record(|r| r.change = Some((after, a.clone(), sql)));
+}
+
+fn object(path: &str, value: Value) {
+    record(|r| r.objects.insert(path.into(), value));
+}
 
 #[derive(Default)]
 pub(super) struct Record {

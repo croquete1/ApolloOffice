@@ -141,6 +141,9 @@ impl Fixture {
             ],
         );
         let mut row = json!({"id":51,"number":NUMBER,"html_url":submitted_pr_url(REPO,NUMBER),
+            "url":format!("https://api.github.com/repos/{REPO}/pulls/{NUMBER}"),
+            "issue_url":format!("https://api.github.com/repos/{REPO}/issues/{NUMBER}"),
+            "comments":self.comments.len(),
             "user":self.actor(),"state":"open","title":TITLE,"body":self.body,
             "updated_at":"2026-12-27T00:00:00Z","merged":false,"commits":1,
             "head":{"ref":self.branch,"sha":remote_head,"repo":self.repository()},

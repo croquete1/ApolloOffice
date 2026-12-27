@@ -303,31 +303,79 @@ def vault_drill(binary, root, env, port):
     print(ASSET, "vault persistence, rejection, missing key, recovery and removal passed", flush=True)
 
 
+def stage_proof(env, manifest):
+    package = Path(env["APOLLO_OFFICE_UPDATE_DIR"])
+
+    def read(name, limit):
+        with (package / name).open("rb") as stream:
+            raw = stream.read(limit + 1)
+        require(0 < len(raw) <= limit, "invalid signed package metadata size")
+        return raw
+
+    raw = read("latest.json", 128 * 1024)
+    signed = loads(raw)
+    validate(signed, manifest["v"], manifest["source_commit"])
+    require(signed == manifest, "signed package changed before staging")
+    channel = f"dir:{package}\n{env['APOLLO_OFFICE_UPDATE_PUBKEY']}"
+    return {
+        "ready": manifest["v"],
+        "latest": manifest["v"],
+        "sha": manifest["files"][ASSET],
+        "latest_manifest_sha256": hashlib.sha256(raw).hexdigest(),
+        "manifest_body": base64.b64encode(raw).decode("ascii"),
+        "manifest_sig": read("latest.json.sig", 4096).decode("utf-8"),
+        "channel": hashlib.sha256(channel.encode()).hexdigest(),
+    }
+
+
+def confirmed_stage(db, staged, expected):
+    def committed():
+        row = db.execute("select v from kv where k='upd'").fetchone()
+        if row is None:
+            return False
+        state = loads(row[0])
+        require(isinstance(state, dict), "invalid update state")
+        if "ready" not in state:
+            return False
+        require(all(state.get(k) == v for k, v in expected.items()), "wrong staged receipt")
+        return True
+
+    # Atomic rename precedes verification and commit. Existence alone is too early.
+    if not committed():
+        return False
+    require(checksum(staged) == expected["sha"], "stage checksum mismatch")
+    require(committed(), "staged receipt lost while reading executable")
+    return True
+
+
 def apply(binary, root, env, port, new, automatic):
     data = root / "data"
     staged = data / ("update.exe" if os.name == "nt" else "update.bin")
-    expected = new["files"][ASSET]
+    proof = stage_proof(env, new)
+    expected = proof["sha"]
     with service(binary, root, env, port) as log:
         wait_until(lambda: listening(port), "initial startup")
         cookie = login(binary, root, env, port)
-        if automatic:
-            # Exercise the production six-hour watcher at its first two actual
-            # 60-second ticks. Do not fast-forward or call a helper to install.
-            with closing(sqlite3.connect(data / "office.db")) as db:
+        uri = (data / "office.db").as_uri() + "?mode=ro"
+        with closing(sqlite3.connect(uri, uri=True, isolation_level=None)) as db:
+            if automatic:
+                # Exercise the production six-hour watcher at its first two actual
+                # 60-second ticks. Do not fast-forward or call a helper to install.
                 require(db.execute("select v from kv where k='man'").fetchone() == ("false",), "office paused")
-            wait_until(lambda: staged.exists(), "watcher download", 100)
-            require(checksum(staged) == expected, "automatic stage checksum")
-            update(port, cookie, "apply", 409)
-        else:
-            require(update(port, cookie, "check")["ok"] is True, "download rejected")
-            require(checksum(staged) == expected, "wrong local stage")
-            update(port, cookie, "apply", 409)
+                wait_until(lambda: confirmed_stage(db, staged, proof), "watcher download", 100)
+            else:
+                require(update(port, cookie, "check")["ok"] is True, "download rejected")
+                require(confirmed_stage(db, staged, proof), "unconfirmed manual stage")
+        update(port, cookie, "apply", 409)
+        if not automatic:
             code, _, _ = request(port, "/api/act", cookie, {"a": "pause", "on": True})
             require(code == 200, "manual pause failed")
             staged.write_bytes(b"not the authorized candidate")
             update(port, cookie, "apply", 409)
             require(not list(data.glob("update-backup-*")), "premature backup")
             require(update(port, cookie, "check")["ok"] is True, "restaging failed")
+            with closing(sqlite3.connect(uri, uri=True, isolation_level=None)) as db:
+                require(confirmed_stage(db, staged, proof), "unconfirmed replacement")
             require(update(port, cookie, "apply")["ok"] is True, "restart refused")
         wait_until(lambda: b"confirmed healthy" in log.read_bytes() and listening(port), "updated process", 100 if automatic else 40)
         require(checksum(binary) == expected and not staged.exists(), "incorrect installed executable")

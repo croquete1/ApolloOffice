@@ -47,7 +47,7 @@ async fn read(script: &Script) -> Result<Vec<Value>> {
     let mut bound = Bound {
         db: &app.db,
         grant: &grant,
-        job: None,
+        access: Access::Active(None),
         api: script.api.clone(),
     };
     issue::inventory(&mut bound, 3).await.map(|(_, rows)| rows)
@@ -141,5 +141,106 @@ async fn https_byte_budget_is_cumulative_and_cannot_be_extended() {
             assert_eq!(api.get("user").await.is_ok(), success);
         }
         script.assert_reads(reads);
+    }
+}
+
+fn receipt_steps() -> Vec<(String, Value)> {
+    let mut result = steps();
+    let mut pr = detail();
+    let path = format!("repos/{REPO}/pulls/3");
+    pr["number"] = json!(3);
+    pr["id"] = json!(90);
+    pr["url"] = json!(format!("https://api.github.com/{path}"));
+    pr["issue_url"] = json!(format!("https://api.github.com/{TARGET}"));
+    pr["comments"] = json!(101);
+    result[2] = (path.clone(), pr.clone());
+    result[5] = (path, pr);
+    result[4].1[0]["body"] = json!("Sent\n\n<!-- apollo-office-reply:ab -->");
+    result
+}
+
+async fn read_receipt(
+    responses: Vec<(String, Value)>,
+    revoke: bool,
+    reads: usize,
+) -> Result<Vec<Value>> {
+    let ((a, grant), _) = two_installations();
+    let operation =
+        crate::coordination::Operation::pull(&grant, 3, &["closure-comment", "fixture"]).unwrap();
+    operation.begin(&a).await.unwrap().unwrap();
+    let observed = a.clone();
+    let script = Script::start(responses, move |i, path| {
+        if revoke && i == 3 {
+            observed
+                .db
+                .0
+                .lock()
+                .unwrap()
+                .execute("delete from coordination_state", [])
+                .unwrap();
+        }
+        links(i, path)
+    })
+    .await;
+    let receipt = operation.receipt(&a, &|_| Ok(true)).unwrap();
+    let mut bound = Bound {
+        db: &a.db,
+        grant: &grant,
+        access: Access::Receipt(&receipt),
+        api: script.api.clone(),
+    };
+    let seen = receipt::inventory(&mut bound, 3, Target::Comments).await;
+    script.assert_reads(reads);
+    seen.map(|proof| proof.comments)
+}
+
+#[tokio::test]
+async fn https_only_a_complete_stable_pull_can_confirm_a_generated_reply() {
+    let responses = receipt_steps();
+    let comments = read_receipt(responses.clone(), false, 6).await.unwrap();
+    assert_eq!(comments.len(), 101);
+    assert_eq!(comments[100], responses[4].1[0]);
+    assert!(read_receipt(responses, true, 4).await.is_err());
+    for (index, pointer, replacement) in [
+        (2, "/number", json!(9)),
+        (2, "/id", Value::Null),
+        (2, "/user/id", json!(80)),
+        (2, "/head/repo/id", json!(99)),
+        (2, "/base/repo/id", json!(99)),
+        (
+            2,
+            "/url",
+            json!("https://api.github.com/repos/croquete1/r/pulls/4"),
+        ),
+        (
+            2,
+            "/issue_url",
+            json!("https://api.github.com/repos/croquete1/r/issues/4"),
+        ),
+        (2, "/comments", json!(10001)),
+        (2, "/comments", json!(-1)),
+        (3, "/2/user/id", json!(99)),
+        (4, "/0/id", json!(100)),
+        (
+            4,
+            "/0/issue_url",
+            json!("https://api.github.com/repos/croquete1/r/issues/4"),
+        ),
+        (4, "/0/body", Value::Null),
+        (5, "/id", json!(91)),
+        (5, "/comments", json!(102)),
+        (5, "/head/sha", json!(OTHER)),
+        (5, "/base/sha", json!(OTHER)),
+        (5, "/head/ref", json!("other")),
+        (5, "/state", json!("closed")),
+        (5, "/merged", json!(true)),
+        (5, "/updated_at", json!("2026-12-24T11:00:01Z")),
+    ] {
+        let mut responses = receipt_steps();
+        *responses[index].1.pointer_mut(pointer).unwrap() = replacement;
+        assert!(
+            read_receipt(responses, false, index + 1).await.is_err(),
+            "{index} {pointer}"
+        );
     }
 }

@@ -14,7 +14,7 @@ mod remote;
 pub(crate) mod tests;
 pub(crate) use ledger::schema;
 pub(crate) use operation::{
-    dispatch_current, dispatch_current_in, recheck_dispatch, Dispatch, Operation,
+    dispatch_current, dispatch_current_in, recheck_dispatch, Dispatch, Operation, Receipt,
 };
 
 pub(crate) const OWNER: i64 = 16_768_315;
@@ -350,6 +350,19 @@ pub(crate) struct Effect {
 struct Transport<'a> {
     api: Backend,
     db: &'a Db,
+    receipt: Option<&'a Receipt<'a>>,
+}
+
+impl Transport<'_> {
+    fn check(&self) -> Result<()> {
+        if self
+            .receipt
+            .is_some_and(|receipt| receipt.stage().is_none())
+        {
+            return Err(Error::Revoked);
+        }
+        crate::actions::quota_ready(self.db)
+    }
 }
 
 impl Api for Transport<'_> {
@@ -363,7 +376,7 @@ impl Api for Transport<'_> {
         if page != Page::Complete {
             return Err(Error::Invalid);
         }
-        crate::actions::quota_ready(self.db)?;
+        self.check()?;
         let result = match &mut self.api {
             Backend::GitHub(client) => client.call(method, path, data).await,
             #[cfg(test)]
@@ -371,6 +384,9 @@ impl Api for Transport<'_> {
         };
         if let Err(Error::Quota(until)) = result {
             crate::actions::pause(self.db, until)?;
+        }
+        if self.receipt.is_some() && result.is_ok() {
+            self.check()?;
         }
         result
     }
@@ -391,6 +407,7 @@ impl Coordinator {
         Transport {
             api: self.api.clone(),
             db,
+            receipt: None,
         }
     }
 

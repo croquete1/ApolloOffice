@@ -285,24 +285,45 @@ pub(crate) async fn reconcile(
         return Err("Closure target changed".into());
     }
     let n = intent.number;
-    if state == "uncertain" {
-        let row = grant.observe_pr(n).await?;
-        if !intent.confirmed(&row) {
-            return Err("PR closure uncertain. Verify on GitHub before any new action.".into());
-        }
-        intent.operation(grant, false)?.observed(a).await?;
-        intent
-            .finish(db, &row, None)
-            .map_err(|_| "Closure receipt unavailable")?;
+    let comment = state == "comment_uncertain";
+    let operation = intent.operation(grant, comment)?;
+    let matches = |c: &Connection| intent.exact(c, &state, &at);
+    let receipt = if grant.private() || a.coordinator.is_some() {
+        Some(operation.receipt(a, &matches)?)
     } else {
-        let endpoint = format!("repos/{}/issues/{n}/comments?per_page=100", grant.full);
-        let row = grant.observe_pr(n).await?;
-        if !intent.confirmed(&row) {
-            return Err("Closure target changed during comment reconciliation".into());
+        None
+    };
+    let (row, comments) = if let Some(receipt) = &receipt {
+        let valid = |row: &Value| intent.confirmed(row);
+        let target = if comment {
+            crate::origin::Target::ClosedComments(&valid)
+        } else {
+            crate::origin::Target::Pull
+        };
+        let evidence = crate::origin::observe(receipt, n, target).await?;
+        (evidence.pull, evidence.comments)
+    } else {
+        if !crate::coordination::dispatch_current_in(&db.0.lock().unwrap(), None) {
+            return Err("Private closure installation unavailable".into());
         }
-        let rows = crate::sh::apip_unique(&endpoint).await?;
+        let row = grant.observe_pr(n).await?;
+        let rows = if comment && intent.confirmed(&row) {
+            crate::sh::apip_unique(&format!(
+                "repos/{}/issues/{n}/comments?per_page=100",
+                grant.full
+            ))
+            .await?
+        } else {
+            Vec::new()
+        };
+        (row, rows)
+    };
+    if !intent.confirmed(&row) {
+        return Err("PR closure uncertain. Verify on GitHub before any new action.".into());
+    }
+    if comment {
         let url = format!("https://api.github.com/repos/{}/issues/{n}", grant.full);
-        let count = rows
+        let count = comments
             .iter()
             .filter(|row| {
                 grant.owner(&row["user"])
@@ -315,10 +336,18 @@ pub(crate) async fn reconcile(
         if count != 1 {
             return Err("Closure comment uncertain. No automatic replay.".into());
         }
-        intent.operation(grant, true)?.observed(a).await?;
+    }
+    if let Some(receipt) = receipt {
+        receipt.observed().await?;
+    }
+    if comment {
         intent
             .comment_recorded(db, &at)
             .map_err(|_| "Closure comment receipt unavailable")?;
+    } else {
+        intent
+            .finish(db, &row, None)
+            .map_err(|_| "Closure receipt unavailable")?;
     }
     Ok(())
 }

@@ -4178,20 +4178,7 @@ pub(crate) async fn confirm_watcher_delivery(
     a: &Ax,
     row: &Value,
 ) -> Result<Option<ReplyOrigin>, String> {
-    let Some(origin) = ReplyOrigin::reconcile(&a.db, row).await? else {
-        return Ok(None);
-    };
-    if a.coordinator.is_some() {
-        let repo = row["repo"].as_str().ok_or("Missing reply repository")?;
-        let grant = Grant::for_receipt(&a.db, repo).map_err(|_| "Reply binding unavailable")?;
-        if origin != ReplyOrigin::from(&grant) {
-            return Err("Reply binding changed".into());
-        }
-        crate::coordination::Operation::reply(&grant, row)?
-            .observed(a)
-            .await?;
-    }
-    Ok(Some(origin))
+    ReplyOrigin::reconcile(a, row).await
 }
 
 #[cfg(test)]

@@ -6,8 +6,10 @@ use serde_json::Value;
 
 mod activity;
 mod issue;
+mod receipt;
 pub(crate) use activity::oid;
 pub(crate) use issue::{issue, thread};
+pub(crate) use receipt::{observe, Target};
 
 pub(crate) fn positive(v: &Value) -> Result<i64> {
     v.as_i64().filter(|n| *n > 0).ok_or(Error::Invalid)
@@ -270,10 +272,16 @@ async fn inspect(api: &mut impl Api, grant: &Grant, number: Option<i64>) -> Resu
     })
 }
 
+#[derive(Clone, Copy)]
+enum Access<'a> {
+    Active(Option<i64>),
+    Receipt(&'a crate::coordination::Receipt<'a>),
+}
+
 struct Bound<'a, T> {
     db: &'a crate::db::Db,
     grant: &'a Grant,
-    job: Option<i64>,
+    access: Access<'a>,
     api: T,
 }
 
@@ -288,8 +296,9 @@ impl<T: Api + Send> Api for Bound<'_, T> {
         if method != reqwest::Method::GET || data.is_some() {
             return Err(Error::Revoked);
         }
-        guarded_read(&mut self.api, self.db, path, page, || {
-            self.grant.current(self.db, self.job)
+        guarded_read(&mut self.api, self.db, path, page, || match self.access {
+            Access::Active(job) => self.grant.current(self.db, job),
+            Access::Receipt(receipt) => receipt.readable(),
         })
         .await
     }
@@ -345,7 +354,7 @@ async fn operator<'a>(
     Ok(Bound {
         db,
         grant,
-        job,
+        access: Access::Active(job),
         api,
     })
 }

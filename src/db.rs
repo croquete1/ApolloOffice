@@ -4170,17 +4170,14 @@ impl Db {
         }
     }
 
-    pub(crate) fn finish_watcher_reply_for_snapshot(
-        &self,
+    // Rotation may change updated. The state, immutable payload and recorded
+    // numeric identity must still match, even after PR or repository retirement.
+    pub(crate) fn watcher_receipt_matches(
+        c: &rusqlite::Connection,
         expected: &Value,
-        state: &str,
+        status: &str,
         origin: Option<&crate::repository::ReplyOrigin>,
     ) -> rusqlite::Result<bool> {
-        let source = match (state, origin) {
-            ("sent", Some(_)) => "uncertain",
-            ("cancelled", None) => "pending",
-            _ => return Err(rusqlite::Error::InvalidQuery),
-        };
         let (
             Some(id),
             Some(repo),
@@ -4201,23 +4198,36 @@ impl Db {
         else {
             return Err(rusqlite::Error::InvalidQuery);
         };
-        let mut c = self.0.lock().unwrap();
-        let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        // Completion after POST uses the original pending payload. The actual
-        // source state must be uncertain. Rotation may change updated.
-        // Unlike claim, reconciliation must work after PR/repo retirement.
-        let matches = |status: &str| -> rusqlite::Result<bool> {
-            if let Some(origin) = origin {
-                if crate::repository::ReplyOrigin::load(&tx, expected)?.as_ref() != Some(origin) {
-                    return Ok(false);
-                }
+        if let Some(origin) = origin {
+            if crate::repository::ReplyOrigin::load(c, expected)?.as_ref() != Some(origin) {
+                return Ok(false);
             }
-            tx.query_row(
+        }
+        c.query_row(
                 "select exists(select 1 from watcher_outbox where id=? and state=? and repo=? and num=? and author=? and body=? and source_head=? and created=?)",
                 rusqlite::params![id, status, repo, number, author, body, head, created],
                 |row| row.get(0),
             )
+    }
+
+    pub(crate) fn finish_watcher_reply_for_snapshot(
+        &self,
+        expected: &Value,
+        state: &str,
+        origin: Option<&crate::repository::ReplyOrigin>,
+    ) -> rusqlite::Result<bool> {
+        let source = match (state, origin) {
+            ("sent", Some(_)) => "uncertain",
+            ("cancelled", None) => "pending",
+            _ => return Err(rusqlite::Error::InvalidQuery),
         };
+        let id = expected["id"]
+            .as_str()
+            .ok_or(rusqlite::Error::InvalidQuery)?;
+        let mut c = self.0.lock().unwrap();
+        let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        // Completion after POST uses the original pending snapshot.
+        let matches = |status: &str| Self::watcher_receipt_matches(&tx, expected, status, origin);
         if !matches(source)? {
             return Ok(false);
         }

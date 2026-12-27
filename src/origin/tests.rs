@@ -121,7 +121,7 @@ async fn https_inventory_requires_complete_associations_and_members_but_allows_h
         let mut api = Bound {
             db: &app.db,
             grant: &grant,
-            job: None,
+            access: Access::Active(None),
             api: script.api.clone(),
         };
         let result = inspect(&mut api, &grant, Some(7)).await;
@@ -421,7 +421,7 @@ async fn revocation_during_any_lookup_stops_the_next_read_and_discards_the_respo
         let mut bound = Bound {
             db: &a.db,
             grant: &g,
-            job: None,
+            access: Access::Active(None),
             api,
         };
         assert_eq!(

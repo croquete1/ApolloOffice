@@ -16,6 +16,56 @@ pub(crate) struct Operation {
     fingerprint: String,
 }
 
+type Pending<'a> = dyn Fn(&rusqlite::Connection) -> rusqlite::Result<bool> + Sync + 'a;
+
+// A receipt may outlive activation. It can read the original target and
+// complete the exact shared intent, never reserve or dispatch a new effect.
+pub(crate) struct Receipt<'a> {
+    operation: &'a Operation,
+    coordinator: &'a super::Coordinator,
+    db: &'a Db,
+    pending: &'a Pending<'a>,
+}
+
+impl Receipt<'_> {
+    pub(crate) fn db(&self) -> &Db {
+        self.db
+    }
+
+    pub(crate) fn grant(&self) -> &Grant {
+        &self.operation.grant
+    }
+
+    pub(crate) fn for_pull(&self, number: i64) -> bool {
+        Task::pull(self.grant(), number).is_ok_and(|task| task == self.operation.task)
+    }
+
+    pub(super) fn stage(&self) -> Option<Stage> {
+        let c = self.db.0.lock().unwrap();
+        let instance = self.coordinator.instance();
+        if !self.coordinator.bound_to(&c)
+            || !self.grant().receipt_bound(&c, instance)
+            || !(self.pending)(&c).ok()?
+        {
+            return None;
+        }
+        Some(self.operation.saved(&c, instance).ok()?.stage)
+    }
+
+    pub(crate) fn readable(&self) -> bool {
+        self.stage().is_some_and(|stage| stage != Stage::Creating)
+    }
+
+    pub(crate) async fn observed(&self) -> Outcome<()> {
+        let mut transport = self.coordinator.transport(self.db);
+        transport.receipt = Some(self);
+        self.operation
+            .complete(&mut transport, self.db, self.coordinator.instance())
+            .await
+            .map_err(|_| "Shared receipt unavailable. Do not retry the delivery.".to_owned())
+    }
+}
+
 // The synchronous reservation receives exactly the intent verified by
 // admit. Rebuild the expected operation from the local transaction inputs.
 pub(crate) struct Dispatch<'a> {
@@ -181,6 +231,44 @@ impl Operation {
         }
     }
 
+    pub(crate) fn receipt<'a>(
+        &'a self,
+        a: &'a Ax,
+        pending: &'a Pending<'a>,
+    ) -> Outcome<Receipt<'a>> {
+        let coordinator = a
+            .coordinator
+            .as_ref()
+            .ok_or("Private installation unavailable")?;
+        Ok(Receipt {
+            operation: self,
+            coordinator,
+            db: &a.db,
+            pending,
+        })
+    }
+
+    fn saved(&self, c: &rusqlite::Connection, instance: &str) -> Result<Entry> {
+        let saved = ledger::load(c, &self.task.0)?.ok_or(Error::Storage)?;
+        if self.grant.owner_id != OWNER
+            || saved.record.instance != instance
+            || saved.record.operation.as_deref() != Some(&self.fingerprint)
+            || !matches!(saved.record.phase, Phase::Confirmed | Phase::Intent)
+        {
+            return Err(Error::Conflict);
+        }
+        ledger::check(c, &self.grant, &saved, false)?;
+        Ok(saved)
+    }
+
+    fn ready(&self, c: &rusqlite::Connection, instance: &str) -> Result<Entry> {
+        let saved = self.saved(c, instance)?;
+        if saved.stage == Stage::Creating {
+            return Err(Error::Conflict);
+        }
+        Ok(saved)
+    }
+
     // Only call after obtaining independent, positive evidence at the target.
     // No target write (or claim of a missing task) is allowed on this path.
     pub(super) async fn complete(
@@ -189,16 +277,7 @@ impl Operation {
         db: &Db,
         instance: &str,
     ) -> Result<()> {
-        let saved = ledger::load(&db.0.lock().unwrap(), &self.task.0)?.ok_or(Error::Storage)?;
-        if self.grant.owner_id != OWNER
-            || saved.record.instance != instance
-            || saved.record.operation.as_deref() != Some(&self.fingerprint)
-            || saved.stage == Stage::Creating
-            || !matches!(saved.record.phase, Phase::Confirmed | Phase::Intent)
-        {
-            return Err(Error::Conflict);
-        }
-        ledger::check(&db.0.lock().unwrap(), &self.grant, &saved, false)?;
+        let saved = self.ready(&db.0.lock().unwrap(), instance)?;
         remote::repository(api).await?;
         remote::verify(api, &saved).await?;
         let confirmed = remote::confirm(db, &self.grant, saved, false)?;

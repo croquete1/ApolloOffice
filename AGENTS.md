@@ -170,6 +170,8 @@ As falhas repetidas de Rustfmt são um problema de processo: aplicar formataçã
 - Em transferências de configuração, preservar os bytes no navegador e validar o ficheiro no servidor antes de escrever. Verificar os limites do conjunto após combinar as fichas, a conservação das decisões locais e a possibilidade de voltar a exportar. Testar uma operação ignorada e uma alteração indireta de uma linha anterior, com reversão integral.
 - Nas leituras paginadas com reserva, validar a instalação, o recibo e a quota antes e depois de cada pedido. Nos ensaios de reinício, datar a resposta incompleta dentro da vigência da reserva e testar a expiração separadamente. Contar os pedidos no transporte e conservar o último lote confirmado.
 - Ao substituir leituras individuais por um arquivo, vincular a referência oficial ao commit devolvido, limitar o diretório antes de o carregar e exigir publicação recente, seleção completa e conteúdo confirmado. Comparar a seleção com registos reais e distinguir reprodução offline de nova recolha.
+- Em reconciliações de entregas privadas, confirmar o recibo e a intenção que legitimam a consulta em cada leitura do destino e durante a confirmação partilhada. Uma ativação retirada não apaga uma entrega incerta. Testar a perda da escrita final, a retoma sem novo envio e a ausência de nova credencial ou consulta após conclusão.
+- Na aceitação de atualizações, distinguir a publicação do ficheiro do commit do recibo. Verificar o canal e a identidade assinada antes e depois de ler o executável. Testar visibilidade antecipada com ligações independentes e propagar erros de leitura sem alargar prazos.
 
 ## Gestão de armazenamento local e manutenção do ambiente
 

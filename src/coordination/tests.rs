@@ -36,6 +36,7 @@ struct Git {
     interruption: dispatch::Interruption,
     quota: Option<i64>,
     requests: usize,
+    next_read: Option<(Db, &'static str)>,
 }
 #[derive(Clone, Default)]
 pub(super) struct Fixture {
@@ -61,6 +62,10 @@ impl Api for Fixture {
         {
             let mut state = self.state.lock().unwrap();
             state.requests += 1;
+            if let Some((db, sql)) = state.next_read.take() {
+                assert_eq!(method, Method::GET);
+                db.0.lock().unwrap().execute_batch(sql).unwrap();
+            }
             if let Some(until) = state.quota {
                 return Err(Error::Quota(until));
             }
@@ -431,8 +436,16 @@ fn fixture(a: &crate::app::Ax) -> &Fixture {
     api
 }
 
+pub(crate) fn change_during_next_read(a: &crate::app::Ax, sql: &'static str) {
+    fixture(a).state.lock().unwrap().next_read = Some((a.db.clone(), sql));
+}
+
+pub(crate) fn requests(a: &crate::app::Ax) -> usize {
+    fixture(a).state.lock().unwrap().requests
+}
+
 pub(crate) fn assert_offline(a: &crate::app::Ax) {
-    assert_eq!(fixture(a).state.lock().unwrap().requests, 0);
+    assert_eq!(requests(a), 0);
 }
 
 fn application(db: Db, api: &Fixture, id: &str) -> crate::app::Ax {
