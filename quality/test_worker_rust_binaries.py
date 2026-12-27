@@ -1,8 +1,10 @@
 """Negative controls for RustSec coverage of the actual worker tools."""
 import copy
 from datetime import datetime, timezone
+import json
 from pathlib import Path
 import struct
+import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -84,6 +86,89 @@ def trivy_tools():
                          *[{"ID": p["name"] + "@" + p["version"], "Name": p["name"],
                             "Version": p["version"]} for p in packages]]})
     return rows
+
+
+class BinaryAuditorTests(unittest.TestCase):
+    def setUp(self):
+        area = tempfile.TemporaryDirectory()
+        self.addCleanup(area.cleanup)
+        self.work = Path(area.name).resolve()
+        self.executable = self.work / "cargo-audit.exe"
+        self.executable.write_bytes(b"first executable")
+
+    @staticmethod
+    def probe_results():
+        return [
+            subprocess.CompletedProcess([], 0, stdout=b"cargo-audit 0.23.0\n"),
+            subprocess.CompletedProcess([], 0, stdout=b"Usage: cargo audit bin [OPTIONS] <BINARY_PATHS>...\n"),
+        ]
+
+    def test_preflight_requires_both_exact_version_and_bin(self):
+        version, usage = self.probe_results()
+        for responses in ([subprocess.CompletedProcess([], 1, stdout=version.stdout)],
+                          [subprocess.CompletedProcess([], 0, stdout=b"cargo-audit 0.22.0")],
+                          [version, subprocess.CompletedProcess([], 0, stdout=b"Usage: cargo audit [OPTIONS]")],
+                          [version, subprocess.CompletedProcess([], 1, stdout=usage.stdout)]):
+            with (self.subTest(responses=responses),
+                  patch.object(rust.shutil, "which", return_value=str(self.executable)),
+                  patch.object(rust.subprocess, "run", side_effect=responses) as run):
+                with self.assertRaises(ValueError):
+                    rust.prepare_auditor(self.work)
+                self.assertEqual(run.call_count, len(responses))
+
+    def test_preflight_binds_all_copies_and_rejects_replaced_auditor(self):
+        def copy(action, source, dest):
+            self.assertEqual(action, "cp")
+            tool = Path(dest).stem
+            self.assertEqual(source, "container:" + rust.installed_paths("amd64")[tool])
+            data = fixture(zlib.compress(json.dumps(inventory(tool)).encode()))
+            Path(dest).write_bytes(data)
+
+        report = audit()
+        commands = []
+
+        def scan(command, **kwargs):
+            commands.append(command)
+            self.assertEqual(kwargs["cwd"], self.work)
+            tool = Path(command[-1]).stem
+            report["lockfile"]["dependency-count"] = len(inventory(tool)["packages"])
+            return subprocess.CompletedProcess(command, 0, stdout=json.dumps(report).encode())
+
+        with (patch.object(rust.shutil, "which", return_value=str(self.executable)) as locate,
+              patch.object(rust.subprocess, "run", side_effect=self.probe_results()) as run):
+            auditor = rust.prepare_auditor(self.work)
+            locate.return_value = None
+            run.side_effect = scan
+            result = rust.inspect_rust_tools(copy, "container", self.work, "amd64", auditor)
+            self.assertEqual(set(result["tools"]), {"cargo", "fnm", "pnpm"})
+            self.assertEqual(commands, [
+                [self.executable, "audit", "--deny", "warnings", "--format", "json", "bin",
+                 str(self.work / (tool + ".elf"))] for tool in rust.installed_paths("amd64")])
+            locate.assert_called_once_with("cargo-audit")
+            self.executable.write_bytes(b"other executable")
+            with self.assertRaisesRegex(ValueError, "executable changed"):
+                rust.scan_binary(auditor, self.work / "cargo.elf", "cargo", "amd64")
+            self.assertEqual(len(commands), 3)
+
+    def test_valid_report_cannot_override_a_failed_or_changed_auditor(self):
+        tool = "fnm"
+        binary = self.work / "fnm.elf"
+        data = inventory(tool)
+        binary.write_bytes(fixture(zlib.compress(json.dumps(data).encode())))
+        report = audit()
+        report["lockfile"]["dependency-count"] = len(data["packages"])
+        valid = json.dumps(report).encode()
+        auditor = rust.BinaryAuditor(self.executable, rust.sha256(self.executable))
+        for code, output, error in ((1, valid, "returned an error"), (2, b"", "no valid JSON"),
+                                    (0, b"broken", "no valid JSON"), (0, valid, "executable changed")):
+            def invoke(command, **_):
+                if error == "executable changed":
+                    self.executable.write_bytes(b"changed while scanning")
+                return subprocess.CompletedProcess(command, code, stdout=output)
+
+            with (self.subTest(code=code, error=error), patch.object(rust.subprocess, "run", side_effect=invoke),
+                  self.assertRaisesRegex(ValueError, error)):
+                rust.scan_binary(auditor, binary, tool, "amd64")
 
 
 class RustWorkerCoverage(unittest.TestCase):

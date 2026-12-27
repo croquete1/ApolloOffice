@@ -161,6 +161,7 @@ As falhas repetidas de Rustfmt são um problema de processo: aplicar formataçã
 - Uma verificação de inventário só pode carregar uma chave local mediante pedido explícito e depois de verificar a instalação assinada. Testar a opção isolada, a opção combinada e o comportamento anterior sem chaves. Verificar os comprovativos após consultas ao motor e recusar resultados parciais perante retirada ou alteração incompatível.
 - Em comparações offline, confrontar os bytes dos relatórios com os originais sob custódia independente. Verificar assinaturas sobre os bytes originais e validade na observação e na conferência. Um identificador de ensaio comum ajuda a distinguir recolhas e não autentica a máquina. Não converter dados declarados pelo operador em objetos de autorização do serviço.
 - Em protocolos com um orçamento fixo de pedidos, medir a primeira reserva de ponta a ponta e a recuperação. Só partilhar uma leitura da referência entre duas transições consecutivas quando as duas pertencem à mesma transação local, com validação exata, sem I/O remoto intermédio. Testar a falha na segunda escrita, reabrir a base e provar que a primeira operação remota não se repetiu.
+- Antes de exportar uma imagem, verificar também as capacidades opcionais do auditor com os argumentos efetivos. Conservar o caminho absoluto e confirmar os bytes do executável nas invocações seguintes. Perante limitação da fonte, respeitar a espera indicada dentro do orçamento e impedir que uma recolha parcial produza uma decisão.
 
 ## Gestão de armazenamento local e manutenção do ambiente
 

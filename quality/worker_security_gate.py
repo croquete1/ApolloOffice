@@ -20,10 +20,10 @@ import tempfile
 import uuid
 
 from worker_docker import run_docker
-from worker_evidence import TOOLS_LABEL, WORKER_TOOLS, decode, read_evidence, require
+from worker_evidence import TOOLS_LABEL, WORKER_TOOLS, decode, read_evidence, require, sha256
 from worker_native import (EMPTY_TAR, installed_hashes, observe_layer, verify_files,
                            verify_layout, verify_native)
-from worker_rust_binaries import inspect_rust_tools, verified_counts, verify_trivy
+from worker_rust_binaries import inspect_rust_tools, prepare_auditor, verified_counts, verify_trivy
 
 
 TRIVY = "aquasec/trivy@sha256:6c905f47039ccead7e05e9c452b9a880e02d5a410d7eb6b70fa71fd9f7f54a36"
@@ -60,11 +60,6 @@ def write_json(path, value):
     with path.open("x", encoding="utf-8", newline="\n") as out:
         json.dump(value, out, ensure_ascii=False, indent=2, sort_keys=True, allow_nan=False)
         out.write("\n")
-
-
-def sha256(path):
-    with path.open("rb") as src:
-        return hashlib.file_digest(src, "sha256").hexdigest()
 
 
 def verify_db(meta, now):
@@ -312,6 +307,8 @@ def scanner_container(archive, volume):
 
 def run(image_id, evidence):
     require(bool(DIGEST.fullmatch(image_id)), "pass the immutable local image ID")
+    with tempfile.TemporaryDirectory(prefix="apollo-auditor-") as work:
+        auditor = prepare_auditor(Path(work))
     evidence.mkdir(parents=True, mode=0o700, exist_ok=False)
     [inspect] = decode(docker("image", "inspect", image_id))
     require(inspect["Id"] == image_id and inspect["Os"] == "linux"
@@ -382,7 +379,7 @@ def run(image_id, evidence):
         image = decode(native)
         result = verify_reports(image, decode(xdo), config, inspect["RootFS"]["Layers"],
                                 apk, inspect["Architecture"])
-        rust = inspect_rust_tools(docker, cid, temp, inspect["Architecture"])
+        rust = inspect_rust_tools(docker, cid, temp, inspect["Architecture"], auditor)
         rust["image_id"] = image_id
         rust["config"] = config
         write_json(evidence / "rust.json", rust)

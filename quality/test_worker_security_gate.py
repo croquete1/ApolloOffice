@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import stat
+import subprocess
 import tarfile
 import tempfile
 import unittest
@@ -19,6 +20,27 @@ from test_worker_rust_binaries import EXPECTED_COUNTS, evidence as rust_evidence
 
 
 class PrivateScanner(unittest.TestCase):
+    def test_same_version_without_binary_support_stops_before_capture(self):
+        with tempfile.TemporaryDirectory() as work:
+            path = Path(work) / ("cargo-audit.exe" if os.name == "nt" else "cargo-audit")
+            path.write_bytes(b"version alone cannot confirm support")
+            folder = Path(work) / "evidence"
+            with (patch("worker_rust_binaries.shutil.which", return_value=str(path)),
+                  patch("worker_rust_binaries.subprocess.run") as run,
+                  patch.object(gate, "docker", side_effect=AssertionError("premature Docker call")) as docker):
+                run.side_effect = [
+                    subprocess.CompletedProcess([], 0, stdout=b"cargo-audit 0.23.0\n"),
+                    subprocess.CompletedProcess([], 2, stdout=b""),
+                ]
+                with self.assertRaisesRegex(ValueError, "binary-scanning"):
+                    gate.run("sha256:" + "a" * 64, folder)
+                self.assertEqual([call.args[0] for call in run.call_args_list], [
+                    [path.resolve(), "--version"],
+                    [path.resolve(), "audit", "--deny", "warnings", "--format", "json", "bin", "--help"],
+                ])
+                docker.assert_not_called()
+                self.assertFalse(folder.exists())
+
     def test_scanner_keeps_owner_and_private_archive(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "worker.tar"

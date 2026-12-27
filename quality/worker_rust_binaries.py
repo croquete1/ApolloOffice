@@ -3,14 +3,16 @@ from collections import Counter
 from datetime import datetime, timedelta, timezone
 from graphlib import TopologicalSorter
 import hashlib
+import os
 from pathlib import Path
 import re
 import shutil
 import struct
 import subprocess
+from typing import NamedTuple
 import zlib
 
-from worker_evidence import WORKER_TOOLS, decode, read_evidence, require
+from worker_evidence import WORKER_TOOLS, decode, read_evidence, require, sha256
 
 
 MACHINES = {"amd64": 62, "arm64": 183}
@@ -20,6 +22,7 @@ BINARY_LIMIT = 100_000_000
 INDEX_LIMIT = 8_000_000
 SECTION = struct.Struct("<IIQQQQIIQQ")
 AUDITOR = "cargo-audit 0.23.0"
+AUDIT_BIN = ("audit", "--deny", "warnings", "--format", "json", "bin")
 ROOTS = {"fnm": ("fnm", "1.39.0"), "pnpm": ("pnpm-cli", "0.0.1"), "cargo": ("cargo", "0.101.0")}
 EXPECTED = {
     "fnm": {"zip": "9.10.1", "tar": "0.4.47", "indicatif": "0.18.6"},
@@ -155,16 +158,52 @@ def validate_report(report, expected, observed=None):
             "RustSec findings block the worker")
 
 
+class BinaryAuditor(NamedTuple):
+    path: Path
+    digest: str
+
+    def invoke(self, args, work, timeout):
+        # Cargo can install hard-linked executables. Bind the actual bytes
+        # before and after each invocation, independently of later PATH changes.
+        def verify():
+            require(self.path.is_file() and self.path.resolve(strict=True) == self.path
+                    and sha256(self.path) == self.digest, "RustSec executable changed")
+
+        verify()
+        result = subprocess.run([self.path, *args], cwd=work, stdin=subprocess.DEVNULL,
+                                stdout=subprocess.PIPE, timeout=timeout, check=False)
+        verify()
+        return result
+
+
+def prepare_auditor(work):
+    path = shutil.which("cargo-audit")
+    require(path is not None, "install cargo-audit with binary-scanning")
+    executable = Path(path)
+    require(executable.is_absolute() and executable.is_file(), "absolute RustSec path required")
+    executable = executable.resolve(strict=True)
+    require(os.name != "nt" or executable.suffix.lower() == ".exe", "native RustSec executable required")
+    auditor = BinaryAuditor(executable, sha256(executable))
+    version = auditor.invoke(["--version"], work, 30)
+    require(version.returncode == 0 and version.stdout.strip() == AUDITOR.encode("ascii"),
+            "unexpected RustSec scanner")
+    probe = auditor.invoke([*AUDIT_BIN, "--help"], work, 30)
+    require(probe.returncode == 0 and b"Usage: cargo audit bin " in probe.stdout,
+            f"install {AUDITOR} with --features binary-scanning")
+    return auditor
+
+
 def scan_binary(auditor, binary, tool, architecture):
     data = read_evidence(binary, BINARY_LIMIT)
     inventory = inventory_payload(data, architecture)
     count = checked_graph(inventory, tool)
     digest = hashlib.sha256(data).hexdigest()
     del data
-    result = subprocess.run([auditor, "audit", "--deny", "warnings", "--format", "json",
-                             "bin", str(binary)], stdout=subprocess.PIPE,
-                            cwd=binary.parent, timeout=300, check=False)
-    report = decode(result.stdout)
+    result = auditor.invoke([*AUDIT_BIN, str(binary)], binary.parent, 300)
+    try:
+        report = decode(result.stdout)
+    except ValueError:
+        raise ValueError(f"RustSec returned no valid JSON report for {tool}") from None
     require(hashlib.sha256(read_evidence(binary, BINARY_LIMIT)).hexdigest() == digest,
             "worker binary changed during audit")
     validate_report(report, count)
@@ -239,16 +278,10 @@ def verify_trivy(evidence, image):
                     "inconsistent Trivy dependency graph")
 
 
-def inspect_rust_tools(docker, cid, temp, architecture):
-    path = shutil.which("cargo-audit")
-    require(path is not None, "install cargo-audit with binary scanning")
-    auditor = Path(path).resolve(strict=True)
-    version = subprocess.run([auditor, "--version"], cwd=temp, stdout=subprocess.PIPE,
-                             check=True, timeout=30).stdout.decode().strip()
-    require(version == AUDITOR, "unexpected RustSec scanner")
+def inspect_rust_tools(docker, cid, temp, architecture, auditor):
     tools = {}
     for tool, source in installed_paths(architecture).items():
         binary = temp / (tool + ".elf")
         docker("cp", cid + ":" + source, str(binary))
         tools[tool] = {"path": source, **scan_binary(auditor, binary, tool, architecture)}
-    return {"auditor": version, "tools": tools, "checked_at": datetime.now(timezone.utc).isoformat()}
+    return {"auditor": AUDITOR, "tools": tools, "checked_at": datetime.now(timezone.utc).isoformat()}

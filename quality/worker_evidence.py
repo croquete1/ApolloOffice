@@ -1,4 +1,5 @@
 """Common checks on untrusted build evidence."""
+import hashlib
 import json
 import math
 import os
@@ -11,6 +12,11 @@ TOOLS_LABEL = "io.apollo-office.worker-tools"
 def require(condition, reason):
     if not condition:
         raise ValueError(reason)
+
+
+def sha256(path):
+    with path.open("rb") as src:
+        return hashlib.file_digest(src, "sha256").hexdigest()
 
 
 def no_duplicates(pairs):

@@ -130,6 +130,16 @@ class WorkerAdvisories(unittest.TestCase):
                 self.assertEqual(wait.call_args_list, [call(t) for t in waits])
                 self.assertFalse((self.root / (CVE + ".json")).exists())
 
+    def test_explicit_rate_limit_honours_bounded_retry_after(self):
+        limited = self.failure(429, retry="12")
+        with patch("worker_advisories.build_opener") as opener, patch("time.sleep") as wait:
+            request = opener.return_value.open
+            request.side_effect = [limited, self.reply()]
+            self.assertEqual(advisories.read_cve(self.root, CVE, False)["max_base_score"], 8.7)
+            self.assertEqual(request.call_args_list, [call(CVE_URL, timeout=30)] * 2)
+            wait.assert_called_once_with(12)
+            self.assertTrue(limited.closed)
+
     def test_never_retry_or_cache_untrusted_records(self):
         def sample(score_value=2, identifier=CVE, state="PUBLISHED"):
             return json.dumps({"cveMetadata": {"cveId": identifier, "state": state},
@@ -184,7 +194,7 @@ class WorkerAdvisories(unittest.TestCase):
             request.assert_called_once_with(CVE_URL, timeout=30)
             wait.assert_not_called()
 
-    def test_complete_review_is_required_after_temporary_outage(self):
+    def prepare_review(self, *cves):
         image = {"Metadata": {"ImageID": "config"}, "Results": [
             {"Type": "wolfi", "Packages": self.packages}, *trivy_tools()]}
         source = dict(SOURCE)
@@ -197,7 +207,55 @@ class WorkerAdvisories(unittest.TestCase):
             "image_id": "worker", "wolfi": 1, "sha256": hashes, "rust": dict(EXPECTED_COUNTS)})
         with ZipFile(self.archive, "w") as archive:
             archive.writestr("a.json", json.dumps({
-                "id": "a", "affected": [affected()], "aliases": [CVE]}))
+                "id": "a", "affected": [affected()], "aliases": list(cves)}))
+        return image
+
+    def test_online_capture_spaces_unique_records_only_and_replays_without_network(self):
+        second = "CVE-2026-1235"
+        second_url = CVE_URL.replace(CVE, second)
+        self.prepare_review(second, CVE, second)
+        output = self.root / "independent.json"
+        records = self.root / "cves"
+        args = (self.root, self.archive, records, output)
+        calls = []
+
+        def request(url, timeout):
+            calls.append((url, timeout))
+            cve = {CVE_URL: CVE, second_url: second}[url]
+            body = self.reply().getvalue().replace(CVE.encode(), cve.encode())
+            return self.reply(body, url)
+
+        with (patch("worker_advisories.build_opener") as opener,
+              patch("time.sleep", side_effect=lambda delay: calls.append(("pause", delay)))):
+            opener.return_value.open.side_effect = request
+            advisories.review(*args, offline=False, expected_id="worker")
+            capture = json.loads(output.read_bytes())
+            self.assertEqual(capture["review_required"], [CVE, second])
+            output.unlink()
+            advisories.review(*args, offline=True, expected_id="worker")
+            self.assertEqual(json.loads(output.read_bytes())["cves"], capture["cves"])
+        self.assertEqual(calls, [(CVE_URL, 30), ("pause", 1), (second_url, 30)])
+
+    def test_rate_limit_without_retry_after_stops_midway_without_a_verdict(self):
+        second = "CVE-2026-1235"
+        second_url = CVE_URL.replace(CVE, second)
+        self.prepare_review(CVE, second, "CVE-2026-1236")
+        records = self.root / "cves"
+        output = self.root / "independent.json"
+        denied = self.failure(429, second_url)
+        with patch("worker_advisories.build_opener") as opener, patch("time.sleep") as wait:
+            request = opener.return_value.open
+            request.side_effect = [self.reply(), denied]
+            with self.assertRaises(HTTPError):
+                advisories.review(self.root, self.archive, records, output, offline=False, expected_id="worker")
+            self.assertEqual(request.call_args_list, [call(CVE_URL, timeout=30), call(second_url, timeout=30)])
+            wait.assert_called_once_with(1)
+        self.assertTrue(denied.closed)
+        self.assertEqual(list(records.iterdir()), [records / (CVE + ".json")])
+        self.assertFalse(output.exists())
+
+    def test_complete_review_is_required_after_temporary_outage(self):
+        image = self.prepare_review(CVE)
         output = self.root / "independent.json"
         records = self.root / "cves"
         args = (self.root, self.archive, records, output)

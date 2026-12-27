@@ -27,6 +27,7 @@ CVE_ID = re.compile(r"CVE-[0-9]{4}-[0-9]{4,12}")
 WOLFI = "https://osv-vulnerabilities.storage.googleapis.com/Wolfi/all.zip"
 RECORD_LIMIT = 8 * 1024**2
 ARCHIVE_LIMIT = 1024**3
+CVE_INTERVAL_SECONDS = 1
 ARCH = {"amd64": "x86_64", "arm64": "aarch64"}
 
 
@@ -67,6 +68,8 @@ def open_advisory(url, timeout):
             with error:
                 if (error.geturl() != url or error.code not in (429, 502, 503, 504)
                         or attempt == 2):
+                    raise
+                if error.code == 429 and one_header(error.headers, "Retry-After") is None:
                     raise
                 delay = retry_delay(error.headers, 2 ** attempt)
                 status = error.code
@@ -259,8 +262,11 @@ def review(evidence, archive, records, output, offline, modified=None, expected_
             index[cve].add(row["package"])
     records.mkdir(mode=0o700, parents=True, exist_ok=modified is None)
     require(not records.is_symlink(), "unsafe CVE directory")
-    cves = {cve: {**read_cve(records, cve, offline), "packages": sorted(index[cve])}
-            for cve in sorted(index)}
+    cves = {}
+    for cve in sorted(index):
+        if cves and not offline:
+            time.sleep(CVE_INTERVAL_SECONDS)
+        cves[cve] = {**read_cve(records, cve, offline), "packages": sorted(index[cve])}
     unknown, attention = cvss_review(rows, cves)
     if modified is not None:
         require(not offline and expected_id is not None, "fresh capture requires an expected image")
