@@ -11,8 +11,15 @@ use reqwest::Method;
 use serde::{Deserialize, Serialize};
 
 type Outcome<T> = std::result::Result<T, String>;
-// Two complete source checks, one PUT and the two independent readbacks.
-const REQUESTS: u32 = 2 * SOURCE_REQUESTS + 3;
+mod checks;
+mod inputs;
+mod threads;
+pub(crate) use threads::ThreadScan;
+
+// Two source checks and policy observations. Each can read three feeds
+// of checks, three of discussion and one thread connection. The cumulative
+// byte limit also spans the PUT and the two independent confirmations.
+const REQUESTS: u32 = 2 * (SOURCE_REQUESTS + 9 + 7 * super::issue::MAX_PAGES) + 4;
 
 #[derive(Clone, Copy)]
 pub(crate) struct Scope<'a> {
@@ -70,6 +77,7 @@ pub(crate) struct Candidate<'a> {
     api: Bound<'a, GitHub>,
     number: i64,
     last: Option<(Value, Identity)>,
+    evidence: Option<checks::Evidence>,
 }
 
 impl<'a> Candidate<'a> {
@@ -90,6 +98,7 @@ impl<'a> Candidate<'a> {
             api,
             number,
             last: None,
+            evidence: None,
         })
     }
 

@@ -161,9 +161,8 @@ async fn identity(api: &mut impl Api, grant: &Grant) -> Result<crate::gh::OwnedR
     Ok(identity)
 }
 
-pub(crate) async fn head(api: &mut impl Api, grant: &Grant) -> Result<Head> {
+async fn branch(api: &mut impl Api, grant: &Grant, branch: String) -> Result<(Head, Value)> {
     let full = &grant.full;
-    let branch = identity(api, grant).await?.default_branch;
     let encoded = branch_segment(&branch)?;
     let row = api.get(&format!("repos/{full}/branches/{encoded}")).await?;
     let sha = row["commit"]["sha"]
@@ -180,6 +179,12 @@ pub(crate) async fn head(api: &mut impl Api, grant: &Grant) -> Result<Head> {
         branch,
         sha: sha.into(),
     };
+    Ok((target, row))
+}
+
+pub(crate) async fn head(api: &mut impl Api, grant: &Grant) -> Result<Head> {
+    let name = identity(api, grant).await?.default_branch;
+    let (target, row) = branch(api, grant, name).await?;
     associated(api, grant, &target, &row["commit"]).await?;
     Ok(target)
 }
@@ -470,7 +475,7 @@ pub(crate) async fn published_topic(
 
 // GET /pulls/n/files follows a moving branch. Bind both ends of a private
 // comparison before reading any file metadata or associated patches.
-async fn compare(api: &mut impl Api, grant: &Grant, detail: &Value) -> Result<Vec<Value>> {
+async fn comparison(api: &mut impl Api, grant: &Grant, detail: &Value) -> Result<Value> {
     let full = &grant.full;
     let n = positive(&detail["number"])?;
     let base = activity::oid(&detail["base"]["sha"])?;
@@ -487,7 +492,7 @@ async fn compare(api: &mut impl Api, grant: &Grant, detail: &Value) -> Result<Ve
         return Err(Error::Invalid);
     }
     let route = format!("repos/{full}/compare/{base}...{head}");
-    let mut result = api.get(&format!("{route}?per_page=100&page=1")).await?;
+    let result = api.get(&format!("{route}?per_page=100&page=1")).await?;
     let merge = activity::oid(&result["merge_base_commit"]["sha"])?;
     let behind = result["behind_by"].as_u64().ok_or(Error::Invalid)?;
     let rows = result["commits"].as_array().ok_or(Error::Invalid)?;
@@ -519,6 +524,11 @@ async fn compare(api: &mut impl Api, grant: &Grant, detail: &Value) -> Result<Ve
             return Err(Error::Revoked);
         }
     }
+    Ok(result)
+}
+
+async fn compare(api: &mut impl Api, grant: &Grant, detail: &Value) -> Result<Vec<Value>> {
+    let mut result = comparison(api, grant, detail).await?;
     match result["files"].take() {
         Value::Array(rows) => Ok(rows),
         _ => Err(Error::Invalid),

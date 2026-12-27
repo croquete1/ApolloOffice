@@ -6,6 +6,8 @@ use crate::{
 };
 use std::sync::{Arc, Mutex};
 
+mod inputs;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Case {
     Valid,

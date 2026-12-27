@@ -8,6 +8,8 @@ use crate::sh::{apip_counted, apip_unique, ghj};
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
 
+mod inputs;
+
 fn allowed_file(path: &str) -> bool {
     if path.is_empty() {
         return false;
@@ -400,51 +402,7 @@ fn ci_verified(checks: &Value, status: &Value) -> bool {
         || (status["state"] == "success" && contexts.iter().all(|r| r["state"] == "success"))
 }
 
-// Missing, repeated or unresolved threads never authorize a merge.
-#[derive(Default)]
-struct ThreadScan {
-    ids: std::collections::BTreeSet<String>,
-    cursors: std::collections::BTreeSet<String>,
-    total: Option<u64>,
-}
-
-impl ThreadScan {
-    fn accept(&mut self, threads: &Value) -> Result<Option<String>, &'static str> {
-        let total = threads["totalCount"]
-            .as_u64()
-            .ok_or("missing thread count")?;
-        if self.total.is_some_and(|previous| previous != total) {
-            return Err("thread count changed during pagination");
-        }
-        self.total = Some(total);
-        let nodes = threads["nodes"]
-            .as_array()
-            .ok_or("missing review threads")?;
-        for node in nodes {
-            let id = node["id"]
-                .as_str()
-                .filter(|s| !s.is_empty())
-                .ok_or("missing thread id")?;
-            if node["isResolved"] != true || !self.ids.insert(id.to_string()) {
-                return Err("unresolved, invalid or repeated review thread");
-            }
-        }
-        match threads["pageInfo"]["hasNextPage"].as_bool() {
-            Some(false) if self.ids.len() as u64 == total => Ok(None),
-            Some(true) if !nodes.is_empty() && (self.ids.len() as u64) < total => {
-                let cursor = threads["pageInfo"]["endCursor"]
-                    .as_str()
-                    .filter(|s| !s.is_empty())
-                    .ok_or("missing thread cursor")?;
-                if !self.cursors.insert(cursor.to_string()) {
-                    return Err("repeated thread cursor");
-                }
-                Ok(Some(cursor.to_string()))
-            }
-            _ => Err("incomplete thread inventory"),
-        }
-    }
-}
+use merge::ThreadScan;
 
 async fn review_threads_resolved(repo: &str, number: i64) -> Result<bool, String> {
     let Some((owner, name)) = repo.split_once('/') else {
@@ -1360,34 +1318,6 @@ fn required_checks_satisfied(protection: &Value, checks: &Value, statuses: &Valu
     })
 }
 
-async fn merge_mode(
-    repo: &str,
-    base: &str,
-    branch: &Value,
-    local_enabled: bool,
-) -> Result<(MergeMode, Option<Value>), String> {
-    if branch["protected"] == true {
-        let rules = ghj(
-            &["api", &format!("repos/{repo}/branches/{base}/protection")],
-            40,
-        )
-        .await?;
-        let mode = if has_required_status_checks(&rules) {
-            MergeMode::Protected
-        } else {
-            MergeMode::Blocked
-        };
-        return Ok((mode, Some(rules)));
-    }
-    // Só aceitar a ausência EXPLÍCITA de proteção, e nunca um 403/valor omitido.
-    let mode = if branch["protected"] == false && local_enabled {
-        MergeMode::Local
-    } else {
-        MergeMode::Blocked
-    };
-    Ok((mode, None))
-}
-
 /// Agenda apenas uma revalidação pendente por repositório.
 /// Sem provas não há merge: o worker executará testes reais e Reviewer no HEAD.
 fn queue_recheck(a: &Ax, repo: &str, number: i64, head: &str, base: &str, detail: &Value) -> bool {
@@ -2149,16 +2079,19 @@ async fn try_one(a: &Ax, repo: &str, listed: &Value, assessed: &Value) -> Result
     let diagnostic =
         merge_diagnostic(&a.db, repo, number).map_err(|_| "Merge diagnostic unavailable")?;
     let grant = crate::repository::Grant::authorized(&a.db, repo, None).await?;
-    let mut private = if grant.private() {
+    let private = if grant.private() {
         Some(merge::Candidate::open(a, &grant, number).await?)
     } else {
         None
     };
-    let detail = if let Some(client) = &mut private {
-        client.pull().await?
-    } else {
-        ghj(&["api", &format!("repos/{repo}/pulls/{number}")], 45).await?
+    let mut inputs = inputs::Reads {
+        private,
+        repo,
+        number,
+        listed,
     };
+    let detail = inputs.pull(45).await?;
+
     let Some(base) = detail["base"]["ref"].as_str() else {
         return Ok(false);
     };
@@ -2173,15 +2106,10 @@ async fn try_one(a: &Ax, repo: &str, listed: &Value, assessed: &Value) -> Result
     {
         return Ok(false);
     }
-    let metadata = ghj(&["api", &format!("repos/{repo}")], 40).await?;
-    if !grant.repository(&metadata)
-        || metadata["default_branch"] != base
-        || metadata["archived"] != false
-        || metadata["disabled"] != false
-    {
+    if !inputs.eligible(&grant, base).await? {
         return Ok(false);
     }
-    let branch = ghj(&["api", &format!("repos/{repo}/branches/{base}")], 40).await?;
+    let branch = inputs.branch(base).await?;
     let current_base = branch["commit"]["sha"].as_str().unwrap_or("");
     if !valid_sha(current_base) || !grant.current(&a.db, None) {
         return Ok(false);
@@ -2198,14 +2126,11 @@ async fn try_one(a: &Ax, repo: &str, listed: &Value, assessed: &Value) -> Result
         }) {
             return Ok(false);
         }
-        let login = crate::gh::login(a).await;
+        let login = inputs.login(a).await?;
         if can_update_branch(&detail, repo, base, current_base, &login) {
-            let latest = if let Some(client) = &mut private {
-                client.pull().await?
-            } else {
-                ghj(&["api", &format!("repos/{repo}/pulls/{number}")], 40).await?
-            };
-            let fresh_base = ghj(&["api", &format!("repos/{repo}/branches/{base}")], 40).await?;
+            let latest = inputs.pull(40).await?;
+            let fresh_base = inputs.branch(base).await?;
+
             if !grant.pull_request(&latest, number)
                 || !grant.current(&a.db, None)
                 || !same_update_target(&detail, &latest, repo, base, &login)
@@ -2228,7 +2153,7 @@ async fn try_one(a: &Ax, repo: &str, listed: &Value, assessed: &Value) -> Result
     if detail["mergeable"] != true || detail["mergeable_state"] != "clean" {
         return Ok(false);
     }
-    let (mode, protection) = merge_mode(repo, base, &branch, local_enabled).await?;
+    let (mode, protection) = inputs.mode(base, &branch, local_enabled).await?;
     if mode == MergeMode::Blocked
         || (mode == MergeMode::Protected && candidate(listed, assessed).is_err())
     {
@@ -2236,7 +2161,7 @@ async fn try_one(a: &Ax, repo: &str, listed: &Value, assessed: &Value) -> Result
     }
     if mode == MergeMode::Local {
         // Nunca usar o modo livre para integrar PRs de terceiros nem branches externas.
-        let me = crate::gh::login(a).await;
+        let me = inputs.login(a).await?;
         if me.is_empty()
             || detail["user"]["login"] != me
             || detail["head"]["repo"]["full_name"] != repo
@@ -2249,23 +2174,17 @@ async fn try_one(a: &Ax, repo: &str, listed: &Value, assessed: &Value) -> Result
     if changed == 0 || changed >= 100 {
         return Ok(false);
     }
-    let files = ghj(
-        &[
-            "api",
-            &format!("repos/{repo}/pulls/{number}/files?per_page=100"),
-        ],
-        45,
-    )
-    .await?;
+    let files = inputs.files().await?;
+
     if !safe_file_inventory(&files, changed) {
         return Ok(false);
     }
-    let (checks, statuses) = all_checks(repo, &head).await?;
+    let (checks, statuses) = inputs.checks(&head).await?;
     if !check_gate(&checks, &statuses, mode, protection.as_ref()) {
         return Ok(false);
     }
-    let reviews =
-        json!(apip_unique(&format!("repos/{repo}/pulls/{number}/reviews?per_page=100")).await?);
+    let reviews = inputs.reviews().await?;
+
     let expected = ExpectedMerge {
         number,
         repo,
@@ -2276,12 +2195,12 @@ async fn try_one(a: &Ax, repo: &str, listed: &Value, assessed: &Value) -> Result
         mode,
         protection,
     };
-    if !review_threads_resolved(repo, number).await? || !review_gate(&reviews, &expected) {
+    if !inputs.threads_resolved().await? || !review_gate(&reviews, &expected) {
         return Ok(false);
     }
     // Bind both merge modes to the actual commit object, not just an
     // echoed HEAD in PR/check metadata. Local proof must use this tree too.
-    let commit = ghj(&["api", &format!("repos/{repo}/git/commits/{head}")], 45).await?;
+    let commit = inputs.commit(&head).await?;
     let Some(tree) = commit_tree_for_head(&commit, &head) else {
         return Ok(false);
     };
@@ -2289,11 +2208,8 @@ async fn try_one(a: &Ax, repo: &str, listed: &Value, assessed: &Value) -> Result
         // A árvore testada tem de já conter a main atual como ancestral.
         // Caso contrário, o update-branch cria um commit normal (sem force-push),
         // e a PR será novamente testada e revista no próximo ciclo.
-        let ancestry = ghj(
-            &["api", &format!("repos/{repo}/compare/{base_sha}...{head}")],
-            45,
-        )
-        .await?;
+        let ancestry = inputs.ancestry(base_sha, &head).await?;
+
         if !comparison_proves_ancestry(&ancestry, base_sha, &head) {
             if ancestry["status"] == "diverged" {
                 let previous = load_branch_update(&a.db, repo, number)
@@ -2303,14 +2219,10 @@ async fn try_one(a: &Ax, repo: &str, listed: &Value, assessed: &Value) -> Result
                 }) {
                     return Ok(false);
                 }
-                let login = crate::gh::login(a).await;
-                let latest = if let Some(client) = &mut private {
-                    client.pull().await?
-                } else {
-                    ghj(&["api", &format!("repos/{repo}/pulls/{number}")], 40).await?
-                };
-                let fresh_base =
-                    ghj(&["api", &format!("repos/{repo}/branches/{base}")], 40).await?;
+                let login = inputs.login(a).await?;
+                let latest = inputs.pull(40).await?;
+                let fresh_base = inputs.branch(base).await?;
+
                 if !grant.pull_request(&latest, number)
                     || !grant.current(&a.db, None)
                     || !same_update_target(&detail, &latest, repo, base, &login)
@@ -2333,7 +2245,8 @@ async fn try_one(a: &Ax, repo: &str, listed: &Value, assessed: &Value) -> Result
     }
 
     crate::coordination::ensure_pull(a, &grant, number, None).await?;
-    let target = private
+    let target = inputs
+        .private
         .as_ref()
         .map(|client| client.target((mode == MergeMode::Local).then_some(tree)))
         .transpose()?;
@@ -2342,51 +2255,43 @@ async fn try_one(a: &Ax, repo: &str, listed: &Value, assessed: &Value) -> Result
         .admit(
             a,
             async {
-                if a.coordinator.is_some()
-                    && grant.verify(&a.db, None).await?.default_branch != base
-                {
-                    return Ok(false);
+                if a.coordinator.is_some() {
+                    let current = match &mut inputs.private {
+                        Some(client) => client.default_branch().await?,
+                        None => grant.verify(&a.db, None).await?.default_branch,
+                    };
+                    if current != base {
+                        return Ok(false);
+                    }
                 }
+
                 // Reconfirmar a configuração e os SHAs imediatamente antes de um ato mutável.
                 if a.hold("watcher") || !merge_policy_enabled(&a.db, repo, mode)? {
                     return Ok(false);
                 }
                 // Reject changed or incomplete file evidence before the final remote gates.
-                let current_files = ghj(
-                    &[
-                        "api",
-                        &format!("repos/{repo}/pulls/{number}/files?per_page=100"),
-                    ],
-                    45,
-                )
-                .await?;
+                let current_files = inputs.files().await?;
+
                 if !safe_file_inventory(&current_files, changed) || current_files != files {
                     return Ok(false);
                 }
                 // Ler novamente revisões, threads, checks, base e PR antes do PUT.
                 // Uma resposta incompleta ou erro da API aborta o merge.
                 let read: Result<FinalReads, String> = async {
-                    let reviews = json!(
-                        apip_unique(&format!("repos/{repo}/pulls/{number}/reviews?per_page=100"))
-                            .await?
-                    );
-                    let threads_resolved = review_threads_resolved(repo, number).await?;
-                    let (checks, statuses) = all_checks(repo, &head).await?;
-                    let branch =
-                        ghj(&["api", &format!("repos/{repo}/branches/{base}")], 40).await?;
-                    let (mode, protection) = merge_mode(repo, base, &branch, local_enabled).await?;
-                    let current_commit =
-                        ghj(&["api", &format!("repos/{repo}/git/commits/{head}")], 45).await?;
+                    let reviews = inputs.reviews().await?;
+                    let threads_resolved = inputs.threads_resolved().await?;
+                    let (checks, statuses) = inputs.checks(&head).await?;
+                    let branch = inputs.branch(base).await?;
+                    let (mode, protection) = inputs.mode(base, &branch, local_enabled).await?;
+                    let current_commit = inputs.commit(&head).await?;
+
                     if commit_tree_for_head(&current_commit, &head) != Some(tree) {
                         return Err(
                             "PR commit tree unavailable or inconsistent before merge".into()
                         );
                     }
-                    let pr = if let Some(client) = &mut private {
-                        client.pull().await?
-                    } else {
-                        ghj(&["api", &format!("repos/{repo}/pulls/{number}")], 40).await?
-                    };
+                    let pr = inputs.pull(40).await?;
+
                     if !grant.pull_request(&pr, number) {
                         return Err("PR actor or repository changed before merge".into());
                     }
@@ -2454,7 +2359,7 @@ async fn try_one(a: &Ax, repo: &str, listed: &Value, assessed: &Value) -> Result
     let Some((effect, reservation)) = admitted else {
         return Ok(false);
     };
-    let confirm = match (private, target.as_ref(), effect.as_ref()) {
+    let confirm = match (inputs.private, target.as_ref(), effect.as_ref()) {
         (Some(client), Some(target), Some(effect)) => {
             client
                 .squash(a, expected.scope(), target, effect, |tx| {

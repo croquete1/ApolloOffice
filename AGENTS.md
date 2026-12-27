@@ -181,6 +181,7 @@ As falhas repetidas de Rustfmt são um problema de processo: aplicar formataçã
 - Na aceitação de cópias SQLite, verificar a integridade dos índices e as chaves estrangeiras na mesma transação de leitura. Verificar a origem antes de uma cópia que reconstrua índices. Ensaiar a recusa com recibos e hashes coerentes e exigir um controlo positivo depois de corrigir a cópia descartável.
 - Distinguir a falha de uma ferramenta do prazo excedido pelo supervisor. Exigir origem, estado, fase e canais de saída exatos antes de agendar nova tentativa. Preservar a associação à máquina sem conceder exceções de retoma. Testar falha de persistência e concorrência antes de iniciar a configuração.
 - Ao confirmar um squash, distinguir a comparação do HEAD no pedido da validação posterior da base pelo pai único do commit. Conservar a exclusão por base entre instalações, vincular a intenção à identidade e prova originais e impedir que uma reserva nova seja aceite como histórica após perder campos.
+- Ao usar verificações do GitHub para decidir uma integração, cruzar os conjuntos com as execuções da mesma aplicação e do mesmo commit. Conferir as identidades entre as duas leituras e a PR devolvida em cada página das discussões. Testar a perda de um resultado com contagens internamente coerentes e a substituição da PR no último pedido, mantendo o HEAD.
 
 ## Gestão de armazenamento local e manutenção do ambiente
 

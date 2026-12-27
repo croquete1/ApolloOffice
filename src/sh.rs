@@ -2336,27 +2336,35 @@ pub async fn apip_unique(p: &str) -> Result<Vec<Value>, String> {
 
 /// Counted REST objects (check-runs and combined commit status) have a
 /// different response shape from list endpoints. Every page must agree.
-fn counted_pages(
-    output: &str,
-    field: &str,
-    expected_sha: Option<&str>,
-) -> Result<(Value, u64), String> {
-    let mut rows = Vec::new();
-    let mut page_count = 0u64;
-    let mut total = None;
-    let mut state = None;
-    for (pages, page) in serde_json::Deserializer::from_str(output)
-        .into_iter::<UniqueGhJson>()
-        .enumerate()
-    {
-        let UniqueGhJson(page) = page.map_err(|e| format!("gh counted page JSON: {e}"))?;
-        page_count = page_count.saturating_add(1);
+pub(crate) struct CountedPages<'a> {
+    rows: Vec<Value>,
+    page_count: u64,
+    total: Option<u64>,
+    state: Option<String>,
+    field: &'a str,
+    expected_sha: Option<&'a str>,
+}
+
+impl<'a> CountedPages<'a> {
+    pub(crate) fn new(field: &'a str, expected_sha: Option<&'a str>) -> Self {
+        Self {
+            rows: Vec::new(),
+            page_count: 0,
+            total: None,
+            state: None,
+            field,
+            expected_sha,
+        }
+    }
+
+    pub(crate) fn push(&mut self, mut page: Value) -> Result<(), String> {
+        self.page_count = self.page_count.saturating_add(1);
         let count = page["total_count"].as_u64().ok_or("missing total_count")?;
-        if total.is_some_and(|prior| prior != count) {
+        if self.total.is_some_and(|prior| prior != count) {
             return Err("total_count changed during pagination".into());
         }
-        total = Some(count);
-        if let Some(sha) = expected_sha {
+        self.total = Some(count);
+        if let Some(sha) = self.expected_sha {
             if page["sha"] != sha {
                 return Err("combined status SHA differs from requested SHA".into());
             }
@@ -2364,31 +2372,63 @@ fn counted_pages(
                 .as_str()
                 .filter(|v| matches!(*v, "success" | "pending" | "failure"))
                 .ok_or("invalid combined status")?;
-            if state.as_ref().is_some_and(|prior: &String| prior != value) {
+            if self
+                .state
+                .as_ref()
+                .is_some_and(|prior: &String| prior != value)
+            {
                 return Err("combined status changed during pagination".into());
             }
-            state = Some(value.to_string());
+            self.state = Some(value.to_string());
         }
-        let items = page[field].as_array().ok_or("missing counted page rows")?;
-        if items.is_empty() && (count != 0 || pages > 0) {
+        let items = page
+            .get_mut(self.field)
+            .and_then(Value::as_array_mut)
+            .ok_or("missing counted page rows")?;
+        if items.is_empty() && (count != 0 || self.page_count > 1) {
             return Err("unexpected empty counted page".into());
         }
-        rows.extend(items.iter().cloned());
-        if rows.len() as u64 > count || rows.len() > 10_000 {
+        self.rows.append(items);
+        if self.rows.len() as u64 > count || self.rows.len() > 10_000 {
             return Err("counted page inventory exceeds safe bounds".into());
         }
+        Ok(())
     }
-    let count = total.ok_or("empty counted page stream")?;
-    unique_ids(&rows)?;
-    if rows.len() as u64 != count {
-        return Err("incomplete counted page inventory".into());
+
+    pub(crate) fn finish(self) -> Result<(Value, u64), String> {
+        let Self {
+            rows,
+            page_count,
+            total,
+            state,
+            field,
+            ..
+        } = self;
+        let count = total.ok_or("empty counted page stream")?;
+        unique_ids(&rows)?;
+        if rows.len() as u64 != count {
+            return Err("incomplete counted page inventory".into());
+        }
+        let mut result = serde_json::json!({"total_count":count});
+        result[field] = Value::Array(rows);
+        if let Some(value) = state {
+            result["state"] = serde_json::json!(value);
+        }
+        Ok((result, page_count))
     }
-    let mut result = serde_json::json!({"total_count":count});
-    result[field] = serde_json::json!(rows);
-    if let Some(value) = state {
-        result["state"] = serde_json::json!(value);
+}
+
+fn counted_pages(
+    output: &str,
+    field: &str,
+    expected_sha: Option<&str>,
+) -> Result<(Value, u64), String> {
+    let mut list = CountedPages::new(field, expected_sha);
+    for page in serde_json::Deserializer::from_str(output).into_iter::<UniqueGhJson>() {
+        let UniqueGhJson(page) = page.map_err(|e| format!("gh counted page JSON: {e}"))?;
+        list.push(page)?;
     }
-    Ok((result, page_count))
+    list.finish()
 }
 
 pub async fn apip_counted(

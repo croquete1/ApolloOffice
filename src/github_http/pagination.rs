@@ -4,6 +4,7 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 
 const MAX_LINK_BYTES: usize = 16 * 1024;
+pub(crate) const COMMIT_PAGE_SIZE: usize = 100;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Discussion {
@@ -24,6 +25,31 @@ impl Discussion {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum CommitFeed {
+    Suites,
+    Runs,
+    Status,
+}
+
+impl CommitFeed {
+    pub(crate) fn segment(self) -> &'static str {
+        match self {
+            Self::Suites => "check-suites",
+            Self::Runs => "check-runs",
+            Self::Status => "status",
+        }
+    }
+
+    pub(crate) fn field(self) -> &'static str {
+        match self {
+            Self::Suites => "check_suites",
+            Self::Runs => "check_runs",
+            Self::Status => "statuses",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Page {
     Complete,
     // These consume only the history up to a checked SHA or branch creation.
@@ -38,6 +64,11 @@ pub(crate) enum Page {
         feed: Discussion,
         number: usize,
         last: usize,
+    },
+    Checks {
+        repository: i64,
+        feed: CommitFeed,
+        number: usize,
     },
     Runs {
         repository: i64,
@@ -135,6 +166,30 @@ impl Page {
                 let route = feed.route()?;
                 let links = relations(path, link, repository, &route, "page")?;
                 check_numbered(links, number, last)
+            }
+            Self::Checks {
+                repository,
+                feed,
+                number,
+            } => {
+                let suffix = format!(
+                    "/{}?per_page={COMMIT_PAGE_SIZE}&page={number}",
+                    feed.segment()
+                );
+                let (_, head) = path
+                    .strip_suffix(&suffix)
+                    .and_then(|p| p.rsplit_once("/commits/"))
+                    .ok_or(Error::Invalid)?;
+                let total = body["total_count"]
+                    .as_u64()
+                    .and_then(|n| usize::try_from(n).ok())
+                    .ok_or(Error::Invalid)?;
+                if number == 0 || !crate::db::valid_git_sha(head) {
+                    return Err(Error::Invalid);
+                }
+                let route = format!("commits/{head}/{}", feed.segment());
+                let links = relations(path, link, repository, &route, "page")?;
+                check_numbered(links, number, total.div_ceil(COMMIT_PAGE_SIZE).max(1))
             }
             Self::Runs {
                 repository,

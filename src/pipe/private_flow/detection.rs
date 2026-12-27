@@ -21,6 +21,7 @@ fn object(path: &str, value: Value) {
 #[derive(Default)]
 pub(super) struct Record {
     pub(super) auth_requests: usize,
+    pub(super) cli_reads: usize,
     merge_app: Option<Ax>,
     puts: usize,
     cli_puts: usize,

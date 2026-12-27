@@ -31,7 +31,7 @@ impl From<rusqlite::Error> for Error {
 pub(crate) type Result<T> = std::result::Result<T, Error>;
 
 mod pagination;
-pub(crate) use pagination::{Discussion, Page, COMMENTS_PER_PAGE};
+pub(crate) use pagination::{CommitFeed, Discussion, Page, COMMENTS_PER_PAGE, COMMIT_PAGE_SIZE};
 
 pub(crate) trait Api {
     fn request(
@@ -272,6 +272,39 @@ impl GitHub {
             }
           }
         }"#;
+        self.pull_connection(QUERY, repo, number, cursor).await
+    }
+
+    pub(crate) async fn merge_threads(
+        &mut self,
+        repo: &str,
+        number: i64,
+        cursor: Option<&str>,
+    ) -> Result<Value> {
+        const QUERY: &str = r#"query MergeThreads($owner:String!,$name:String!,$number:Int!,$cursor:String) {
+          viewer { login id:databaseId }
+          repository(owner:$owner,name:$name) {
+            id nameWithOwner fullDatabaseId owner { login ... on User { id:databaseId } }
+            pullRequest(number:$number) {
+              id number fullDatabaseId state headRefOid baseRefOid updatedAt isDraft mergeable mergeStateStatus reviewDecision
+              author { login ... on User { id:databaseId } }
+              reviewThreads(first:100,after:$cursor) {
+                totalCount pageInfo { hasNextPage endCursor }
+                nodes { id isResolved pullRequest { id } }
+              }
+            }
+          }
+        }"#;
+        self.pull_connection(QUERY, repo, number, cursor).await
+    }
+
+    async fn pull_connection(
+        &mut self,
+        query: &'static str,
+        repo: &str,
+        number: i64,
+        cursor: Option<&str>,
+    ) -> Result<Value> {
         if cursor.is_some_and(|s| {
             s.is_empty() || s.len() > 1024 || !s.bytes().all(|b| b.is_ascii_graphic())
         }) {
@@ -279,7 +312,7 @@ impl GitHub {
         }
         let mut variables = Self::pull_variables(repo, number)?;
         variables["cursor"] = serde_json::json!(cursor);
-        self.graphql(QUERY, variables).await
+        self.graphql(query, variables).await
     }
 
     pub(crate) async fn merged_candidates(

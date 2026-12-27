@@ -60,6 +60,8 @@ Antes de [publicar comentários](instalacoes-privadas.md#publicar-um-comentário
 
 Na [integração privada](instalacoes-privadas.md#integrar-uma-pr-privada), exigir zero PUT quando a quota ou a prova local mudam durante a reserva. Confirmar um único squash do titular, o pai e a árvore aplicável. Simular perda da resposta, indisponibilidade da base de dados e retirada do projeto. Conferir a recuperação sem reenvio e repetir em dois equipamentos com uma PR de aceitação autorizada antes da ativação.
 
+Exercitar a [validação dos resultados](../src/origin/merge/checks.rs) com páginas de 100 e 1 elementos, execuções de outra aplicação, omissão após leitura válida e perda de autorização. A troca da identidade da PR na última página das discussões tem de impedir o pedido, mesmo que o HEAD permaneça igual. Não usar autorização local para suprir a falta de aprovação independente numa branch protegida.
+
 Ao [confirmar uma entrega incerta](instalacoes-privadas.md#confirmar-uma-entrega-incerta), vincular cada pedido ao conteúdo reservado, à instalação e à intenção original. O Watcher deve confirmar uma entrega anterior após retirada do projeto sem ganhar permissão de escrita no projeto. A perda do recibo interrompe a consulta e uma falha ao guardar a confirmação exige nova prova antes da conclusão.
 
 Antes de receber credenciais, cada [executável da conta de serviço](instalacoes-privadas.md#executáveis-da-conta-de-serviço) tem de passar a verificação do ficheiro e do caminho. Testar a recusa antes do arranque e a retoma depois de corrigir as permissões em Windows e Linux. Verificar a proveniência e as dependências no equipamento de destino.

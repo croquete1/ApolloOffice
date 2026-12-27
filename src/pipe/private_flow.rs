@@ -299,14 +299,15 @@ pub(crate) fn api(method: &reqwest::Method, path: &str, data: Option<&Value>) ->
                 {
                     return comments::view(&mut cell.borrow_mut(), body);
                 }
-                assert!(body["query"]
-                    .as_str()
-                    .unwrap()
-                    .starts_with("query ReviewPermissions("));
                 assert_eq!(
                     body["variables"],
                     json!({"owner":"croquete1","name":"r","number":17,"cursor":null})
                 );
+                let query = body["query"].as_str().unwrap();
+                if query.starts_with("query MergeThreads(") {
+                    return cell.borrow().get("threads/17");
+                }
+                assert!(query.starts_with("query ReviewPermissions("));
             } else {
                 assert_eq!(method, &reqwest::Method::GET);
                 assert!(data.is_none());
@@ -319,6 +320,11 @@ pub(crate) fn api(method: &reqwest::Method, path: &str, data: Option<&Value>) ->
 pub(crate) fn cli(args: &[&str], input: Option<&str>) -> Option<Result<String, (String, bool)>> {
     REMOTE_IO.try_with(|cell| {
         let mut f=cell.borrow_mut();
+        if matches!(args, ["api", ..] | ["pr","view",..]) {
+            if let Some(record) = &mut f.detection {
+                record.cli_reads += 1;
+            }
+        }
         assert!(!f.offline,"unexpected CLI during local recovery");
         match args {
             ["auth","token","--hostname","github.com"] => {

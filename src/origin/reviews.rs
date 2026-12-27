@@ -196,21 +196,18 @@ pub(crate) async fn read(
         .map_err(|_| "Private review inventory or authorization not verified".into())
 }
 
-pub(super) async fn inventory(
+struct DiscussionRows {
+    issues: Vec<Value>,
+    reviews: Vec<Value>,
+    inline: Vec<Value>,
+    index: Reviews,
+}
+
+async fn discussion(
     api: &mut Bound<'_, GitHub>,
     number: i64,
-    view: &Value,
-) -> Result<Inventory> {
-    api.api.limit_bytes(crate::sh::MAX_GH_STDOUT);
-    let grant = api.grant;
-    let pull = inspect(api, grant, Some(number))
-        .await?
-        .pull
-        .ok_or(Error::Invalid)?;
-    receipt::validate_pull(grant, number, &pull)?;
-    if !expected_pull(grant, number, &pull, view) {
-        return Err(Error::Revoked);
-    }
+    pull: &Value,
+) -> Result<DiscussionRows> {
     let inline_count = issue::size(&pull["review_comments"])?;
     let issue_count = issue::size(&pull["comments"])?;
     let issues = issue::visit(api, Discussion::Issues(number), issue_count, dated).await?;
@@ -227,6 +224,48 @@ pub(super) async fn inventory(
         index.inline(row)
     })
     .await?;
+    Ok(DiscussionRows {
+        issues,
+        reviews,
+        inline,
+        index,
+    })
+}
+
+pub(super) async fn merge_reviews(
+    api: &mut Bound<'_, GitHub>,
+    number: i64,
+    pull: &Value,
+) -> Result<Value> {
+    let DiscussionRows { reviews, index, .. } = discussion(api, number, pull).await?;
+    // A draft or a filtered review cannot stand in for a complete inventory.
+    if index.pending || index.submitted.len() != reviews.len() {
+        return Err(Error::Revoked);
+    }
+    Ok(Value::Array(reviews))
+}
+
+pub(super) async fn inventory(
+    api: &mut Bound<'_, GitHub>,
+    number: i64,
+    view: &Value,
+) -> Result<Inventory> {
+    api.api.limit_bytes(crate::sh::MAX_GH_STDOUT);
+    let grant = api.grant;
+    let pull = inspect(api, grant, Some(number))
+        .await?
+        .pull
+        .ok_or(Error::Invalid)?;
+    receipt::validate_pull(grant, number, &pull)?;
+    if !expected_pull(grant, number, &pull, view) {
+        return Err(Error::Revoked);
+    }
+    let DiscussionRows {
+        issues,
+        reviews,
+        inline,
+        index,
+    } = discussion(api, number, &pull).await?;
     let authorized = permissions::read(api, &pull, view, &index.requested).await?;
     let current = receipt::pull(api, grant, number).await?;
     if !expected_pull(grant, number, &current, view) || !same_pull(&pull, &current) {
