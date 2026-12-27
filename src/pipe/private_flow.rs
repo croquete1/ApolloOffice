@@ -26,6 +26,8 @@ struct Fixture {
     branch: String,
     body: String,
     stale: bool,
+    revoke_after: Option<(PathBuf, u64)>,
+    revoked: std::cell::Cell<bool>,
     lose_read: bool,
     wrong_pr: bool,
     topic: Topic,
@@ -89,6 +91,8 @@ impl Fixture {
             branch: String::new(),
             body: String::new(),
             stale: false,
+            revoke_after: None,
+            revoked: std::cell::Cell::new(false),
             lose_read: true,
             wrong_pr: false,
             topic: Topic::Owned,
@@ -132,7 +136,8 @@ impl Fixture {
                 "state":"open","assignees":[],"comments":0,"title":"Fixture issue","body":"Expected result","labels":[],
                 "repository_url":"https://api.github.com/repos/croquete1/r",
                 "html_url":"https://github.com/croquete1/r/issues/3"}),
-            "repos/croquete1/r/issues/3/comments?per_page=100"
+            "repos/croquete1/r/issues?state=open&sort=created&direction=asc&per_page=100"
+            | "repos/croquete1/r/issues/3/comments?per_page=100"
             | "repos/croquete1/r/issues/3/timeline?per_page=100"
             | "repos/croquete1/r/pulls?state=all&sort=created&direction=asc&per_page=100" => {
                 json!([])
@@ -143,7 +148,13 @@ impl Fixture {
                 "url":format!("https://api.github.com/repos/{REPO}/commits/{}",self.base)}}),
             "repos/croquete1/r/activity?ref=refs%2Fheads%2Fmain&direction=desc&per_page=1" => {
                 let mut actor = self.actor();
-                if self.stale {
+                let changed = self.revoke_after.as_ref().is_some_and(|(path, calls)| {
+                    std::fs::metadata(path).is_ok_and(|m| m.len() == *calls)
+                });
+                if changed {
+                    self.revoked.set(true);
+                }
+                if self.stale || changed {
                     actor["id"] = json!(999);
                 }
                 json!([{"id":93,"actor":actor,"ref":"refs/heads/main","before":self.parent,
@@ -256,7 +267,66 @@ fn state(a: &Ax, j: &mut Job, st: &str) {
     assert_eq!(j.st, st);
 }
 
-async fn checked_checkout(a: &Ax) -> Job {
+async fn retry_checked(a: &Ax, mut job: Job, provider: &Provider) -> Job {
+    let id = job.id;
+    let prior = provider.calls();
+    job.d["va"] = json!(1);
+    job.d["hint"] = json!("obsolete");
+    state(a, &mut job, "drop");
+    a.db.run(
+        "insert into ses(id,exp) values('owner-test',?)",
+        pa![now() + 60_000],
+    );
+    let request =
+        |owner| approval::tests::send(a, "/api/act", Some(json!({"a":"requeue","id":id})), owner);
+    assert_eq!(request(false).await.0.as_u16(), 401);
+    REMOTE_IO.with(|io| io.borrow_mut().stale = true);
+    let response = request(true).await;
+    assert_eq!(response.0.as_u16(), 409, "{response:?}");
+    assert_eq!(a.db.jg(id).unwrap().d, job.d);
+    assert_eq!(a.db.jg(id).unwrap().st, "drop");
+    assert_eq!(provider.calls(), prior);
+    effects(0, 0);
+    REMOTE_IO.with(|io| io.borrow_mut().stale = false);
+    let response = request(true).await;
+    assert_eq!(response.0.as_u16(), 200, "{response:?}");
+    assert_eq!(request(true).await.0.as_u16(), 409);
+    a.db.run("delete from ses where id='owner-test'", pa![]);
+    let pending = a.db.jg(id).unwrap();
+    assert_eq!(pending.st, "vet");
+    assert_eq!(pending.d["private_worker"], job.d["private_worker"]);
+    for key in [
+        "va",
+        "hint",
+        "private_source",
+        "private_grant",
+        "br",
+        "base",
+    ] {
+        assert!(pending.d.get(key).is_none(), "{key}");
+    }
+    assert!(crate::sh::private::binding(a, &pending).is_err());
+    assert_eq!(provider.calls(), prior);
+
+    provider.expected("#3 Fixture issue\nby croquete1\nlabels: \n\nExpected result");
+    provider.answer("guard.json", &json!({"issue":{"inj":false}}));
+    provider.answer(
+        "vet.json",
+        &json!({"ok":true,"why":"verified","cx":"simple","hint":"fresh"}),
+    );
+    crate::wk::verify_private_retry(a, id).await;
+    let current = a.db.jg(id).unwrap();
+    assert_eq!(current.st, "ready", "{}", current.why);
+    assert_eq!(current.d["hint"], "fresh");
+    assert_eq!(current.d["body"], "Expected result");
+    assert_eq!(provider.calls(), prior + 2);
+    assert!(!crate::wk::admit_vet(a, id));
+    crate::sh::private::verify_job(a, &current).unwrap();
+    effects(0, 0);
+    current
+}
+
+fn fixture_issue(a: &Ax) -> Job {
     let id = a.db.jnew(
         REPO,
         3,
@@ -269,13 +339,58 @@ async fn checked_checkout(a: &Ax) -> Job {
         None,
         0.0,
     );
-    let mut job = a.db.try_jg(id).unwrap().unwrap();
+    a.db.try_jg(id).unwrap().unwrap()
+}
+
+#[tokio::test]
+async fn private_manual_retry_checks_current_source_and_runs_guard_and_vet() {
+    let _lock = crate::test_support::lock_provider_command_env().await;
+    let ((mut a, _), _) = crate::coordination::tests::two_installations();
+    crate::sh::private::tests::configure(&mut a, "local", None);
+    let _approval = approvals(&mut a);
+    a.db.run(
+        "update rp set trust='trusted',mode='ask',ci='bash test.sh'",
+        pa![],
+    );
+    let provider = Provider::new(&a);
+    REMOTE_IO
+        .scope(RefCell::new(Fixture::new(&a)), async {
+            assert_eq!(
+                crate::coordination::claim_issue(&a, REPO, 3).await,
+                Ok(true)
+            );
+            let mut job = fixture_issue(&a);
+            let grant = crate::repository::Grant::for_job(&a.db, &job)
+                .await
+                .unwrap();
+            job.d["private_worker"] = json!(crate::sh::private::reserve(&a, &job, &grant).unwrap());
+            job.d["private_grant"] = grant.evidence();
+            job.d["private_source"] =
+                json!({"base":{"branch":"main","sha":"a".repeat(40)},"topic":null});
+            job.d["base"] = json!("a".repeat(40));
+            job.d["br"] = json!(bslug(&job));
+            job.d["mn"] = json!("main");
+            let done = Box::pin(retry_checked(&a, job, &provider)).await;
+            let fresh = grant.source(&a.db, &done).await.unwrap().unwrap();
+            REMOTE_IO.with(|io| assert_eq!(fresh.base.sha, io.borrow().base));
+        })
+        .await;
+}
+
+async fn checked_checkout(a: &Ax, provider: &Provider) -> Job {
+    let mut job = fixture_issue(a);
+    let id = job.id;
     REMOTE_IO.with(|io| io.borrow_mut().stale = true);
     assert!(prep(a, &mut job).await.is_err());
     assert!(a.db.jg(id).unwrap().d.get("private_worker").is_none());
     REMOTE_IO.with(|io| io.borrow_mut().stale = false);
     prep(a, &mut job).await.unwrap();
     REMOTE_IO.with(|io| assert_eq!(job.d["base"], io.borrow().base));
+    let original = job.d["private_source"].clone();
+    job = Box::pin(retry_checked(a, job, provider)).await;
+    prep(a, &mut job).await.unwrap();
+    assert_eq!(job.d["private_source"], original);
+    eprintln!("Private manual recovery confirmed fresh Guard, Vet and Docker checkout");
     state(a, &mut job, "fix");
     ok(a,&job,r#"set -e
 printf '%s\n' 'if grep -qx after value; then echo "test fixture ... ok"; else echo "test fixture ... FAILED"; exit 1; fi' > test.sh
@@ -454,6 +569,210 @@ async fn recover(a: &Ax, job: Job) {
     eprintln!("Private publication fixture confirmed one Git push and one simulated PR creation");
 }
 
+struct Provider {
+    root: PathBuf,
+    _program: crate::test_support::EnvVarGuard,
+}
+
+impl Provider {
+    fn new(a: &Ax) -> Self {
+        let root = a.dd.parent().unwrap().to_path_buf();
+        let executable = root.join(format!("apollo-fixture{}", std::env::consts::EXE_SUFFIX));
+        let status = std::process::Command::new("rustc")
+            .args([
+                "--edition=2021",
+                "-Dwarnings",
+                "--crate-name",
+                "apollo_fixture",
+            ])
+            .arg(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/src/pipe/private_flow/fixture.rs"
+            ))
+            .arg("-o")
+            .arg(&executable)
+            .current_dir(&root)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        assert!(crate::sh::protected_executable(&executable));
+        let _program =
+            crate::test_support::EnvVarGuard::set("APOLLO_OFFICE_CLAUDE", executable.as_os_str());
+        a.db.try_ks(
+            "set",
+            &json!({"md":{"guard":"cc:sonnet","hunter":"cc:sonnet","vet":"cc:sonnet"}}),
+        )
+        .unwrap();
+        assert_eq!(a.md("guard"), "cc:sonnet");
+        assert_eq!(a.md("hunter"), "cc:sonnet");
+        assert_eq!(a.md("vet"), "cc:sonnet");
+        Self { root, _program }
+    }
+
+    fn answer(&self, file: &str, value: &Value) {
+        let data = json!({"type":"result","subtype":"success","is_error":false,
+            "result":value.to_string(),"total_cost_usd":0.0,
+            "usage":{"input_tokens":10,"output_tokens":5,
+                     "cache_creation_input_tokens":0,"cache_read_input_tokens":0}});
+        std::fs::write(self.root.join(file), data.to_string()).unwrap();
+    }
+
+    fn expected(&self, text: &str) {
+        std::fs::write(self.root.join("expected"), text).unwrap();
+    }
+
+    fn calls(&self) -> u64 {
+        match std::fs::metadata(self.root.join("calls")) {
+            Ok(meta) => meta.len(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
+            Err(e) => panic!("provider marker failed: {e}"),
+        }
+    }
+}
+
+pub(crate) fn approvals(a: &mut Ax) -> crate::routing::policy::tests::Fixture {
+    let approvals = crate::routing::policy::tests::Fixture::new(a);
+    approvals.write(
+        "policy.json",
+        &json!({
+            "version":1,"instance":a.coordinator.as_ref().unwrap().instance(),
+            "expires_at":crate::db::now()/1000+3600,
+            "providers":[{"provider":"cc","model":"sonnet","access":"subscription"}]
+        }),
+    );
+    approvals
+}
+
+#[tokio::test]
+async fn guard_integrity_checks_the_complete_batch_before_starting_a_private_cli() {
+    let _lock = crate::test_support::lock_provider_command_env().await;
+    let ((mut a, _), _) = crate::coordination::tests::two_installations();
+    let _approval = approvals(&mut a);
+    let provider = Provider::new(&a);
+    let text = "é".repeat(1750);
+    provider.expected(&text);
+    provider.answer("guard.json", &json!({"h0":{"inj":false}}));
+    REMOTE_IO
+        .scope(RefCell::new(Fixture::new(&a)), async {
+            let check = |items| crate::wk::guard_repo(&a, items, "scout", REPO);
+            let mut batch: Vec<_> = (0..10).map(|k| (format!("h{k}"), text.clone())).collect();
+            batch.push(("h10".into(), format!("{text}x")));
+            assert!(matches!(check(batch).await, Err(X::Defer(_))));
+            assert_eq!(provider.calls(), 0);
+            provider.answer("guard.json", &json!({"other":{"inj":false}}));
+            let good = vec![("h0".into(), text.clone())];
+            assert!(matches!(check(good.clone()).await, Err(X::E(_))));
+            assert_eq!(provider.calls(), 1);
+            provider.answer("guard.json", &json!({"h0":{"inj":false}}));
+            let result = check(good).await.unwrap();
+            assert_eq!(result["h0"]["inj"], false);
+            assert_eq!(provider.calls(), 2);
+            effects(0, 0);
+        })
+        .await;
+}
+
+fn no_finding(a: &Ax, id: i64, provider: &Provider, calls: u64) {
+    assert_eq!(provider.calls(), calls);
+    let observed = a.db.try_jg(id).unwrap().unwrap();
+    assert_eq!(observed.st, "hunt");
+    assert!(observed.d.get("hunter_result").is_none());
+    assert!(observed.d.get("hunter_child").is_none());
+    assert!(a
+        .db
+        .try_all("select id from jobs where kind='fix' and num=0", vec![])
+        .unwrap()
+        .is_empty());
+    effects(0, 0);
+}
+
+async fn discoveries(a: &Ax, provider: &Provider) {
+    let row = json!({"title":"File mismatch","desc":"Unexpected value","where":"value","proof":"Comparison failed"});
+    provider
+        .expected("File mismatch\n\nUnexpected value\n\nWhere: value\nProof: Comparison failed");
+    provider.answer("hunter.json", &json!({"finds":[row]}));
+    provider.answer("guard.json", &json!({"h0":{"inj":false}}));
+
+    let id = a.db.queue_hunter(REPO).unwrap().unwrap();
+    let mut job = a.db.try_jg(id).unwrap().unwrap();
+    job.d["h"] = json!("local");
+    state(a, &mut job, "ready");
+    let grant = crate::repository::Grant::for_job(&a.db, &job)
+        .await
+        .unwrap();
+    crate::coordination::ensure_job(a, &grant, &job)
+        .await
+        .unwrap();
+    Box::pin(prep(a, &mut job)).await.unwrap();
+    assert_eq!(provider.calls(), 0);
+
+    // Keep the commit unchanged. Only the authenticated activity actor changes
+    // after Hunter and, independently, after Guard has answered.
+    for calls in [1, 3] {
+        REMOTE_IO.with(|io| {
+            let mut f = io.borrow_mut();
+            f.revoke_after = Some((provider.root.join("calls"), calls));
+            f.revoked.set(false);
+        });
+        let result = Box::pin(hunt(a, &mut job)).await;
+        assert!(matches!(result, Err(X::Defer(_))), "{result:?}");
+        REMOTE_IO.with(|io| {
+            let mut f = io.borrow_mut();
+            assert!(f.revoked.get());
+            f.revoke_after = None;
+        });
+        no_finding(a, id, provider, calls);
+    }
+
+    let mut oversized = row.clone();
+    oversized["proof"] = json!("é".repeat(1750));
+    provider.answer("hunter.json", &json!({"finds":[oversized]}));
+    assert!(
+        matches!(Box::pin(hunt(a, &mut job)).await, Err(X::E(msg)) if msg.starts_with("Hunter:"))
+    );
+    no_finding(a, id, provider, 4);
+    provider.answer("hunter.json", &json!({"finds":[row]}));
+    provider.answer("guard.json", &json!({"h1":{"inj":false}}));
+    assert!(
+        matches!(Box::pin(hunt(a, &mut job)).await, Err(X::E(msg)) if msg.starts_with("Guard"))
+    );
+    no_finding(a, id, provider, 6);
+    provider.answer("guard.json", &json!({"h0":{"inj":true}}));
+    assert_eq!(Box::pin(hunt(a, &mut job)).await.unwrap(), 0);
+    assert_eq!(provider.calls(), 8);
+    assert!(finish_hunter_tx(a, &job, 0).unwrap());
+    assert!(findings::history(&a.db, &grant).unwrap().is_empty());
+    clean(a, &job).await;
+    effects(0, 0);
+
+    provider.answer("guard.json", &json!({"h0":{"inj":false}}));
+    let next = a.db.queue_hunter(REPO).unwrap().unwrap();
+    Box::pin(go(a, next, "local")).await;
+    let parent = a.db.try_jg(next).unwrap().unwrap();
+    assert_eq!(
+        parent.st, "done",
+        "Hunter state {}: {}",
+        parent.st, parent.why
+    );
+    assert_eq!(parent.d["hunter_result"], 1);
+    let child_id = parent.d["hunter_child"]["job"].as_i64().unwrap();
+    let child = a.db.try_jg(child_id).unwrap().unwrap();
+    assert_eq!(child.st, "vet");
+    assert_eq!(
+        child.d["body"],
+        "Unexpected value\n\nWhere: value\nProof: Comparison failed"
+    );
+    findings::verify(&a.db, &grant, &child).unwrap();
+    assert_eq!(provider.calls(), 10);
+    Box::pin(go(a, next, "local")).await;
+    assert_eq!(provider.calls(), 10);
+    assert_eq!(findings::history(&a.db, &grant).unwrap().len(), 1);
+    effects(0, 0);
+    eprintln!(
+        "Private Hunter confirmed source rechecks, exact Guard input and one durable finding"
+    );
+}
+
 pub(crate) async fn publication(a: &Ax, peer: &Ax) {
     REMOTE_IO
         .scope(RefCell::new(Fixture::new(a)), async {
@@ -466,7 +785,10 @@ pub(crate) async fn publication(a: &Ax, peer: &Ax) {
                 crate::coordination::claim_issue(peer, REPO, 4).await,
                 Ok(true)
             );
-            let checked = Box::pin(checked_checkout(a)).await;
+            let _lock = crate::test_support::lock_provider_command_env().await;
+            let provider = Provider::new(a);
+            Box::pin(discoveries(a, &provider)).await;
+            let checked = Box::pin(checked_checkout(a, &provider)).await;
             let approved = Box::pin(decide(a, checked)).await;
             effects(0, 0);
             Box::pin(recover(a, approved)).await;

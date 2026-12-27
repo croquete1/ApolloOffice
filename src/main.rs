@@ -77,6 +77,14 @@ struct ReleaseArgs {
     source_commit: String,
 }
 
+#[derive(clap::Args)]
+struct WorkerArgs {
+    #[arg(long)]
+    image_id: String,
+    #[arg(long)]
+    file: PathBuf,
+}
+
 #[derive(Subcommand)]
 enum C {
     #[cfg(windows)]
@@ -124,6 +132,10 @@ enum C {
         about = "Inspect the pinned private worker and local Docker engine without starting a container"
     )]
     VerifyWorker,
+    #[command(about = "Validate an unsigned worker security report before offline signing")]
+    WorkerManifest(WorkerArgs),
+    #[command(about = "Verify signed worker security evidence without starting Docker")]
+    VerifyWorkerApproval(WorkerArgs),
     #[cfg(any(windows, target_os = "linux"))]
     #[command(
         about = "Read local OS inventory without starting the service or authorizing production"
@@ -325,15 +337,9 @@ async fn start_checked(
 ) -> anyhow::Result<(Ax, tokio::net::TcpListener, Option<vpn::Server>)> {
     upd::boot(dd, me, pending)?;
     let private = std::env::var_os("APOLLO_OFFICE_PRIVATE_INSTALLATION").is_some();
-    let worker = sh::private::Image::configured(private)
-        .map_err(|_| anyhow::anyhow!("invalid private worker image configuration"))?;
-    // A configured but incompatible worker must fail update health before
-    // the candidate can migrate SQLite, load credentials or open a listener.
-    if let (true, Some(image)) = (pending, &worker) {
-        sh::private::verify_image(image)
-            .await
-            .map_err(anyhow::Error::msg)?;
-    }
+    let worker = sh::private::startup(private, pending)
+        .await
+        .map_err(anyhow::Error::msg)?;
     let d = open(dd)?;
     upd::hold_recovered_office(dd, &d)?;
     let l = tokio::net::TcpListener::bind(("127.0.0.1", port))
@@ -401,6 +407,16 @@ async fn run() -> anyhow::Result<Exit> {
     if let Some(C::InspectHost { docker, vpn }) = a.c {
         let report = host::inspect(docker, vpn).await?;
         println!("{report}");
+        return Ok(Exit::Done);
+    }
+    if let Some(C::WorkerManifest(args) | C::VerifyWorkerApproval(args)) = &a.c {
+        let body = sh::private::approval::report(
+            &args.file,
+            &args.image_id,
+            matches!(a.c, Some(C::VerifyWorkerApproval(_))),
+        )
+        .map_err(anyhow::Error::msg)?;
+        std::io::Write::write_all(&mut std::io::stdout(), body.as_bytes())?;
         return Ok(Exit::Done);
     }
     if matches!(a.c, Some(C::VerifyWorker)) {

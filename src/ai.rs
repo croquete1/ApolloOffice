@@ -18,9 +18,12 @@ pub fn p(n: &str) -> String {
 }
 
 pub fn wrap(id: &str, t: &str) -> String {
-    let n: String = hex::encode(rand::random::<[u8; 4]>());
-    let t = t.replace(&format!("untrusted-{n}"), "untrusted");
-    format!("<untrusted-{n} id=\"{id}\">\n{t}\n</untrusted-{n}>")
+    loop {
+        let n = hex::encode(rand::random::<[u8; 16]>());
+        if !t.contains(&format!("untrusted-{n}")) {
+            return format!("<untrusted-{n} id=\"{id}\">\n{t}\n</untrusted-{n}>");
+        }
+    }
 }
 
 pub fn pj(t: &str) -> Value {
@@ -40,16 +43,33 @@ pub fn pj(t: &str) -> Value {
 
 pub fn by_id(js: &Value, ids: &[String]) -> Option<Value> {
     let o = js.as_object()?;
+    if ids.is_empty()
+        || o.len() != ids.len()
+        || !o.values().all(Value::is_object)
+        || ids.iter().any(String::is_empty)
+        || ids.iter().collect::<std::collections::HashSet<_>>().len() != ids.len()
+    {
+        return None;
+    }
     if ids.iter().all(|i| o.contains_key(i)) {
         return Some(js.clone());
     }
-    let v: Vec<&Value> = o.values().collect();
-    if v.len() != ids.len() || !v.iter().all(|x| x.is_object()) {
+    // Older single-repository responses can use canonical issue numbers.
+    // These are display aliases only. Authorization still needs the exact IDs.
+    let (repo, _) = ids.first()?.split_once('#')?;
+    if repo.is_empty() {
         return None;
     }
-    Some(Value::Object(
-        ids.iter().cloned().zip(v.into_iter().cloned()).collect(),
-    ))
+    let mut matched = serde_json::Map::new();
+    for id in ids {
+        let (prefix, number) = id.split_once('#')?;
+        let n = number.parse::<i64>().ok()?;
+        if prefix != repo || n <= 0 || n.to_string() != number {
+            return None;
+        }
+        matched.insert(id.clone(), o.get(number)?.clone());
+    }
+    Some(Value::Object(matched))
 }
 
 #[derive(Clone)]
@@ -1675,6 +1695,26 @@ mod t {
             2
         );
         assert!(by_id(&json!({"1": {}}), &ids).is_none());
+    }
+
+    #[test]
+    fn guard_integrity_rejects_positional_remapping() {
+        let ids = vec!["r#2".to_string(), "r#10".to_string()];
+        assert!(by_id(
+            &json!({"other#2":{"inj":false},"other#10":{"inj":true}}),
+            &ids
+        )
+        .is_none());
+        assert!(by_id(&json!({"r#2":{},"r#10":{},"extra":{}}), &ids).is_none());
+        assert!(by_id(&json!({"2":{},"3":{}}), &ids).is_none());
+        let numbered = json!({"10":{"inj":true},"2":{"inj":false}});
+        let normalized = by_id(&numbered, &ids).unwrap();
+        assert_eq!(normalized["r#2"]["inj"], false);
+        assert_eq!(normalized["r#10"]["inj"], true);
+        let repeated = vec!["r#2".to_string(), "r#2".to_string()];
+        assert!(by_id(&json!({"r#2":{}}), &repeated).is_none());
+        let mixed = vec!["r#2".to_string(), "s#10".to_string()];
+        assert!(by_id(&numbered, &mixed).is_none());
     }
 
     #[tokio::test]

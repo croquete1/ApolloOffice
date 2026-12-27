@@ -10,22 +10,30 @@ import struct
 import subprocess
 import zlib
 
-from worker_evidence import decode, read_evidence, require
+from worker_evidence import WORKER_TOOLS, decode, read_evidence, require
 
 
 MACHINES = {"amd64": 62, "arm64": 183}
 ARCHES = {"amd64": "x64", "arm64": "arm64"}
+RUST_ARCHES = {"amd64": "x86_64", "arm64": "aarch64"}
 BINARY_LIMIT = 100_000_000
 INDEX_LIMIT = 8_000_000
 SECTION = struct.Struct("<IIQQQQIIQQ")
 AUDITOR = "cargo-audit 0.23.0"
-ROOTS = {"fnm": ("fnm", "1.39.0"), "pnpm": ("pnpm-cli", "0.0.1")}
+ROOTS = {"fnm": ("fnm", "1.39.0"), "pnpm": ("pnpm-cli", "0.0.1"), "cargo": ("cargo", "0.101.0")}
 EXPECTED = {
     "fnm": {"zip": "9.10.1", "tar": "0.4.47", "indicatif": "0.18.6"},
     "pnpm": {
         "signed_note": "0.4.0", "pgp": "0.23.1", "curve25519-dalek": "5.1.0",
         "ed25519-dalek": "3.0.0", "crypto-bigint": "0.7.12", "rsa": "0.10.0",
         "libsqlite3-sys": "0.41.0", "rusqlite": "0.44.0", "h2": "0.4.21",
+    },
+    "cargo": {
+        "libsqlite3-sys": "0.41.0", "rusqlite": "0.44.0", "git2": "0.22.0",
+        "libgit2-sys": "0.19.0+2.0.0", "faster-hex": "2.2.0", "gix-transport": "0.63.0",
+        "libz-sys": "1.1.33", "imbl": "7.1.0", "gix": "0.91.0", "serde_json": "1.0.157",
+        "url": "2.5.9", "filetime": "0.2.30", "curl-sys": "0.4.91+curl-8.22.0",
+        "libssh2-sys": "0.3.4",
     },
 }
 
@@ -96,6 +104,10 @@ def checked_graph(inventory, tool):
         require(name not in ("chrono", "bincode"), "unapproved legacy worker dependency")
         if name in EXPECTED[tool]:
             require(version == EXPECTED[tool][name], "unexpected worker dependency version")
+            if tool == "cargo":
+                require(package["source"] == "crates.io"
+                        and package.get("kind", "runtime") == "runtime",
+                        "unexpected Cargo dependency source or role")
         if package.get("root"):
             require((name, version) == ROOTS[tool] and package["source"] == "local"
                     and package.get("kind", "runtime") == "runtime",
@@ -161,15 +173,21 @@ def scan_binary(auditor, binary, tool, architecture):
 
 
 def installed_paths(architecture):
+    target = RUST_ARCHES[architecture] + "-unknown-linux-gnu"
     return {
+        "cargo": f"/usr/local/rustup/toolchains/1.100.1-{target}/bin/cargo",
         "fnm": "/usr/local/bin/fnm",
         "pnpm": ("/usr/local/lib/node_modules/pnpm/node_modules/@pnpm/"
                  f"exe.linux-{ARCHES[architecture]}/pnpm"),
     }
 
 
-def verified_counts(evidence, source):
+def verified_counts(evidence, source, *, historical=False):
     installed = installed_paths(source["architecture"])
+    if historical and "worker_tools" not in source:
+        del installed["cargo"]
+    else:
+        require(source.get("worker_tools") == WORKER_TOOLS, "unexpected worker toolchain")
     require(evidence["auditor"] == AUDITOR and evidence["image_id"] == source["image_id"]
             and evidence["config"] == source["config"] and set(evidence["tools"]) == set(installed),
             "Rust audit identity mismatch")

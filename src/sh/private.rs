@@ -4,6 +4,7 @@ use crate::{db::Job, repository::Grant};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
+pub(crate) mod approval;
 mod engine;
 mod inspect;
 pub(super) use engine::{command, remove_overrides};
@@ -35,7 +36,13 @@ fn identifier(s: &str) -> bool {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct Image(String);
+struct Payload {
+    arch: String,
+    layers: Value,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct Image(String, Option<Payload>);
 
 impl Image {
     fn parse(value: String) -> Result<Self, String> {
@@ -43,7 +50,7 @@ impl Image {
             .strip_prefix("sha256:")
             .filter(|hex| identifier(hex))
             .ok_or(REFUSED)?;
-        Ok(Self(value))
+        Ok(Self(value, None))
     }
     pub(crate) fn configured(private: bool) -> Result<Option<Self>, String> {
         match std::env::var(IMAGE_SETTING) {
@@ -54,8 +61,12 @@ impl Image {
     }
 }
 
+pub(crate) fn approved(a: &App) -> Result<&Image, String> {
+    a.private_image.as_ref().ok_or(REFUSED)?.current()
+}
+
 pub(crate) fn eligible(a: &App, h: &Ho) -> bool {
-    a.coordinator.is_none() || (a.private_image.is_some() && h.dk && h.ssh.is_empty())
+    a.coordinator.is_none() || (h.dk && h.ssh.is_empty() && approved(a).is_ok())
 }
 
 fn local_endpoint() -> bool {
@@ -69,19 +80,30 @@ fn pinned<'a>(a: &'a App, h: &Ho) -> Result<&'a Image, String> {
     if !local_endpoint() {
         return Err(REFUSED.into());
     }
-    a.private_image
-        .as_ref()
-        .ok_or_else(|| "Private worker image is not pinned".into())
+    approved(a)
 }
 
 pub(crate) async fn check_host(a: &App, h: &Ho) -> Result<i64, String> {
     let image = pinned(a, h)?;
     let capacity = engine::verified(image).await?.cpus;
+    pinned(a, h)?;
     Ok(super::cap_docker_cpu(capacity, Some(capacity), h.cpu))
 }
 
-/// Read-only check shared by the operator CLI and update health gate.
-/// A matching tool revision is a compatibility check, not a scan verdict.
+pub(crate) async fn startup(
+    private: bool,
+    pending: bool,
+) -> Result<Option<approval::Permit>, String> {
+    let mut image = Image::configured(private)?;
+    // Verify a pending upgrade against Docker before opening SQLite. The
+    // approved platform and layers must also equal those the engine returned.
+    if let (true, Some(pin)) = (pending, &mut image) {
+        pin.1 = Some(engine::observed(pin).await?.1);
+    }
+    approval::configured(image)
+}
+
+/// Read-only compatibility check. This cannot authorize a worker.
 pub(crate) async fn verify_image(image: &Image) -> Result<Value, String> {
     let info = engine::verified(image).await?;
     Ok(engine_report(info, Some(image)))
@@ -334,6 +356,24 @@ pub(crate) fn binding(a: &App, j: &Job) -> Result<String, String> {
 }
 
 pub(crate) fn verify_job(a: &App, j: &Job) -> Result<(), String> {
+    // A private retry keeps its volume pinned through Vet. Only validate
+    // that reservation here. Plan::current still forbids worker I/O in Vet.
+    if j.st == "vet" && j.d.get("private_worker").is_some() {
+        let c = a.db.0.lock().unwrap();
+        let raw: String = c
+            .query_row(
+                "select d from jobs where id=?1 and repo=?2 and st='vet' and kind='fix'",
+                rusqlite::params![j.id, j.repo],
+                |row| row.get(0),
+            )
+            .map_err(|_| REFUSED)?;
+        return (j.d.get("private_source").is_none()
+            && j.d.get("private_grant").is_none()
+            && crate::codex_usage::unique_json(&raw).ok().as_ref() == Some(&j.d)
+            && checkpoint(a, &c, j, &j.d).map_err(|_| REFUSED)?)
+        .then_some(())
+        .ok_or_else(|| REFUSED.into());
+    }
     if (j.d.get("private_worker").is_some()
         || j.d.get("private_source").is_some()
         || j.d.get("private_grant").is_some())

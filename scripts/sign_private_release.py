@@ -44,12 +44,12 @@ def regular(path, limit, private=False):
         raise
 
 
-def call(args, work, descriptor, public=None):
+def call(args, work, descriptor, public=None, *, also=()):
     env = dict(CLEAN_ENV)
     if public is not None:
         env["APOLLO_OFFICE_UPDATE_PUBKEY"] = public
     return subprocess.run(args, cwd=work, env=env, stdin=subprocess.DEVNULL,
-                          capture_output=True, timeout=90, check=True, pass_fds=(descriptor,)).stdout
+                          capture_output=True, timeout=90, check=True, pass_fds=(descriptor, *also)).stdout
 
 
 def write(path, data, mode=0o600):
@@ -70,6 +70,25 @@ def stage(source, stage_dir, expected):
                 or hashlib.sha256(payload).hexdigest() != expected[name]):
             raise ValueError("artifact differs from the independently selected digest")
         write(stage_dir / name, payload, 0o700 if name == LINUX else 0o600)
+
+
+def sign_bytes(body, key_path, public, work):
+    # Sign the validated bytes from an anonymous handle. Do not reopen an
+    # operator-controlled input by name between validation and signing.
+    with regular(key_path, 16384, private=True) as key, tempfile.TemporaryFile(dir=work) as statement:
+        fd = key.fileno()
+        key_file = f"/proc/self/fd/{fd}"
+        der = call([OPENSSL, "pkey", "-in", key_file, "-pubout", "-outform", "DER"], work, fd)
+        if der != ED25519_SPKI + bytes.fromhex(public):
+            raise ValueError("signer differs from the independent Ed25519 key")
+        statement.write(body)
+        statement.seek(0)
+        data = statement.fileno()
+        signature = call([OPENSSL, "pkeyutl", "-sign", "-rawin", "-inkey", key_file,
+                          "-in", f"/proc/self/fd/{data}"], work, fd, also=(data,))
+    if len(signature) != 64:
+        raise ValueError("incorrect signature size")
+    return signature
 
 
 def sign(args):
@@ -111,15 +130,7 @@ def sign(args):
                 raise ValueError("incorrect manifest inventory")
             index = stage_dir / "latest.json"
             write(index, body)
-            with regular(key_path, 16384, private=True) as key:
-                fd = key.fileno()
-                key_file = f"/proc/self/fd/{fd}"
-                der = call([OPENSSL, "pkey", "-in", key_file, "-pubout", "-outform", "DER"], work, fd)
-                if der != ED25519_SPKI + bytes.fromhex(public):
-                    raise ValueError("signer differs from the independent Ed25519 key")
-                signature = call([OPENSSL, "pkeyutl", "-sign", "-rawin", "-inkey", key_file, "-in", str(index)], work, fd)
-            if len(signature) != 64:
-                raise ValueError("incorrect signature size")
+            signature = sign_bytes(body, key_path, public, work)
             write(stage_dir / "latest.json.sig", base64.b64encode(signature))
             verified = call([tool, "verify-release", *flags], work, verifier.fileno(), public)
             if verified != body:

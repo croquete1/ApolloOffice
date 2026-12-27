@@ -7,6 +7,10 @@ use crate::repository::Grant;
 use crate::sh::ghj;
 use serde_json::{json, Value};
 
+mod private;
+#[cfg(test)]
+mod private_tests;
+
 const MAX_AUTO_ATTEMPTS: u64 = 2;
 const RETRY_DELAY_MS: i64 = 5 * 60 * 1000;
 const MAX_AUTO_AGE_MS: i64 = 48 * 60 * 60 * 1000;
@@ -28,11 +32,20 @@ fn category(reason: &str) -> &'static str {
 
 fn published_or_approved(j: &Job) -> bool {
     j.pr.is_some()
-        || j.d["published_sha"].is_string()
-        || j.d["ap"] == true
-        || j.d["sq"] == true
-        || j.d.get("fork_intent").is_some()
-        || j.d.get("fix_push_intent").is_some()
+        || ["ap", "sq"]
+            .iter()
+            .any(|key| j.d.get(*key).is_some_and(|v| v != false))
+        || [
+            "published_sha",
+            "fork_intent",
+            "fix_push_intent",
+            "private_approval",
+            "publication_actor",
+            "local_rewrite_intent",
+            "private_rewritten_head",
+        ]
+        .iter()
+        .any(|key| j.d.get(*key).is_some())
 }
 
 fn attempts(j: &Job) -> Option<u64> {
@@ -43,7 +56,13 @@ fn attempts(j: &Job) -> Option<u64> {
 }
 
 fn eligible(j: &Job, automatic: bool) -> bool {
-    if j.st != "drop" || j.kind != "fix" || !j.d.is_object() || published_or_approved(j) {
+    if j.id <= 0
+        || j.num < 0
+        || j.st != "drop"
+        || j.kind != "fix"
+        || !j.d.is_object()
+        || published_or_approved(j)
+    {
         return false;
     }
     if !automatic {
@@ -58,6 +77,7 @@ fn eligible(j: &Job, automatic: bool) -> bool {
 }
 
 struct RecoverySnapshot {
+    raw: String,
     grant: Grant,
     updated: i64,
     activation: String,
@@ -70,7 +90,7 @@ const RECOVERY_INVALID: &str = "Trabalho inexistente ou metadados inválidos";
 fn recovery_job(a: &Ax, id: i64) -> Result<(Job, RecoverySnapshot), &'static str> {
     let rows =
         a.db.try_all(
-            "select jobs.*, rp.recovery_activation as recovery_activation, rp.ci as recovery_ci
+            "select jobs.*, jobs.d as retry_raw_data, rp.recovery_activation as recovery_activation, rp.ci as recovery_ci
              from jobs join rp on rp.full=jobs.repo
              where jobs.id=? and not exists(select 1 from kv where k=?)",
             pa![id, format!("submit_publication:{id}")],
@@ -88,7 +108,12 @@ fn recovery_job(a: &Ax, id: i64) -> Result<(Job, RecoverySnapshot), &'static str
         Some(id),
     )
     .map_err(|_| RECOVERY_INVALID)?;
+    let raw = row["retry_raw_data"].as_str().ok_or(RECOVERY_INVALID)?;
+    if crate::codex_usage::unique_json(raw).ok().as_ref() != Some(&row["d"]) {
+        return Err(RECOVERY_INVALID);
+    }
     let snapshot = RecoverySnapshot {
+        raw: raw.to_owned(),
         grant,
         updated: row["t1"].as_i64().ok_or(RECOVERY_INVALID)?,
         activation,
@@ -100,7 +125,9 @@ fn recovery_job(a: &Ax, id: i64) -> Result<(Job, RecoverySnapshot), &'static str
     if !row["d"].is_object() {
         return Err(RECOVERY_INVALID);
     }
-    Ok((Job::of(row), snapshot))
+    let job = Job::of(row);
+    private::validate(a, &snapshot.grant, &job)?;
+    Ok((job, snapshot))
 }
 
 fn open_issue(issue: &Value, number: i64) -> bool {
@@ -182,12 +209,16 @@ where
     // branch principal mudar. Mantém as provas cired que ainda correspondem.
     let path = format!("repos/{}/commits/HEAD", job.repo);
     let generation = crate::gh::begin_head_observation(a, &job.repo);
-    let head = remote(
-        snapshot.grant.clone(),
-        vec!["api".into(), path, "--jq".into(), "{s: .sha}".into()],
-        60,
-    )
-    .await?;
+    let head = if snapshot.grant.private() {
+        json!({"s":private::head(a,&snapshot.grant,&job).await?})
+    } else {
+        remote(
+            snapshot.grant.clone(),
+            vec!["api".into(), path, "--jq".into(), "{s: .sha}".into()],
+            60,
+        )
+        .await?
+    };
     validate_default_head(&head)?;
     retry_snapshot_with_head(a, &job, &snapshot, false, Some((generation, &head)))
         .map_err(|error| error.to_string())
@@ -208,6 +239,18 @@ fn retry_snapshot(
     automatic: bool,
 ) -> Result<bool, &'static str> {
     retry_snapshot_with_head(a, j, snapshot, automatic, None)
+}
+
+fn conflicting_issue(c: &rusqlite::Connection, job: &Job) -> rusqlite::Result<bool> {
+    if job.num == 0 {
+        return Ok(false);
+    }
+    c.query_row(
+        "select exists(select 1 from jobs where repo=?1 and num=?2 and kind='fix'
+        and id<>?3 and (st is not 'drop' or pr is not null))",
+        rusqlite::params![job.repo, job.num, job.id],
+        |r| r.get(0),
+    )
 }
 
 fn retry_snapshot_with_head(
@@ -239,11 +282,8 @@ fn retry_snapshot_with_head(
     if automatic && repo["auto_recover_drops"] != 1 {
         return Err("Recuperação automática desativada");
     }
-    if j.num > 0
-        && a.db.try_n(
-            "select count(*) from jobs where repo=? and num=? and kind='fix' and id<>? and (st<>'drop' or pr is not null)",
-            pa![j.repo.clone(), j.num, id],
-        ).map_err(|_| "Falha SQLite ao verificar trabalhos duplicados")? != 0
+    if conflicting_issue(&a.db.0.lock().unwrap(), j)
+        .map_err(|_| "Falha SQLite ao verificar trabalhos duplicados")?
     {
         return Err("Já existe outro trabalho ativo para a mesma issue");
     }
@@ -308,7 +348,12 @@ fn retry_snapshot_with_head(
             map.remove(key);
         }
     }
-    let next_state = if !automatic && (j.why.starts_with("Guard") || j.why.starts_with("Vet")) {
+    if snapshot.grant.private() {
+        private::reset(j, &mut data);
+    }
+    let next_state = if snapshot.grant.private()
+        || !automatic && (j.why.starts_with("Guard") || j.why.starts_with("Vet"))
+    {
         "vet"
     } else {
         "ready"
@@ -357,10 +402,7 @@ fn commit_retry(
            and not exists(select 1 from kv where k='submit_publication:' || jobs.id)
            and case when typeof(jobs.d)='text' and json_valid(jobs.d)
                     then json_type(jobs.d)='object' else 0 end
-           and not exists(select fullkey,type,atom from json_tree(jobs.d)
-             except select fullkey,type,atom from json_tree(?8))
-           and not exists(select fullkey,type,atom from json_tree(?8)
-             except select fullkey,type,atom from json_tree(jobs.d))
+           and jobs.d=?8
            and exists(select 1 from rp where full=jobs.repo and on_=1
              and recovery_activation=?16 and ci=?17
              and trim(ci)<>'' and (?9=0 or auto_recover_drops=1))
@@ -369,7 +411,7 @@ fn commit_retry(
              select 1 from jobs as other
              where other.repo=jobs.repo and other.num=jobs.num
                and other.kind='fix' and other.id<>jobs.id
-               and (other.st<>'drop' or other.pr is not null)
+               and (other.st is not 'drop' or other.pr is not null)
            ))",
         rusqlite::params![
             next_state,
@@ -379,7 +421,7 @@ fn commit_retry(
             job.id,
             snapshot.updated,
             job.why,
-            job.d.to_string(),
+            snapshot.raw,
             automatic,
             format!("kill:{}", job.id),
             job.repo,
@@ -429,7 +471,12 @@ fn commit_retry(
         ],
         |row| row.get(0),
     )?;
-    if !exact || !snapshot.grant.current_in(&tx, Some(job.id))? {
+    if !exact
+        || !snapshot.grant.current_in(&tx, Some(job.id))?
+        || conflicting_issue(&tx, job)?
+        || job.d.get("private_worker").is_some()
+            && !crate::sh::private::checkpoint(a, &tx, job, data)?
+    {
         return Err(rusqlite::Error::InvalidQuery);
     }
     tx.commit()?;
@@ -522,7 +569,10 @@ async fn scan_with<F, Fut, I, InventoryFut>(
                 Ok(prs) => prs,
                 Err(_) => continue,
             };
-            if has_related_pr(&current_prs, job.num) {
+            if has_related_pr(&current_prs, job.num)
+                || snapshot.grant.private()
+                    && private::head(a, &snapshot.grant, &job).await.is_err()
+            {
                 continue;
             }
             if retry_snapshot(a, &job, &snapshot, true) == Ok(true) {
@@ -552,7 +602,8 @@ pub fn report(a: &Ax, repo: &str) -> Value {
             let publication_pending = row["publication_pending"] == 1;
             let j = Job::of(row);
             let cause = category(&j.why);
-            let can_retry = valid_metadata && !publication_pending && eligible(&j, true);
+            let can_retry = valid_metadata && !publication_pending && eligible(&j, true)
+                && recovery_job(a,j.id).is_ok_and(|(current,_)| current.d==j.d && current.why==j.why && eligible(&current,true));
             let used = if valid_metadata { attempts(&j) } else { None };
             json!({
                 "id": j.id,

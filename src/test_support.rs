@@ -1,8 +1,21 @@
-#[cfg(unix)]
 use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
-#[cfg(unix)]
 use tokio::sync::{Mutex, MutexGuard};
+
+pub(crate) fn protected_directory() -> (PathBuf, TempDirGuard) {
+    let root = std::env::temp_dir()
+        .canonicalize()
+        .unwrap()
+        .join(format!("apollo-fixture-{:032x}", rand::random::<u128>()));
+    #[cfg(windows)]
+    let root = std::env::temp_dir().join(root.file_name().unwrap());
+    #[cfg(windows)]
+    crate::windows_storage::prepare(&root, true).unwrap();
+    #[cfg(unix)]
+    crate::service_file::directory(&root, true).unwrap();
+    let cleanup = TempDirGuard::new(root.clone());
+    (root, cleanup)
+}
 
 pub(crate) struct TempDirGuard(Option<PathBuf>);
 
@@ -24,10 +37,8 @@ impl Drop for TempDirGuard {
     }
 }
 
-#[cfg(unix)]
 static PROVIDER_COMMAND_ENV_LOCK: Mutex<()> = Mutex::const_new(());
 
-#[cfg(unix)]
 pub(crate) async fn lock_provider_command_env() -> MutexGuard<'static, ()> {
     PROVIDER_COMMAND_ENV_LOCK.lock().await
 }
@@ -76,13 +87,11 @@ esac
     EnvVarGuard::set("APOLLO_OFFICE_GH", path.as_os_str())
 }
 
-#[cfg(unix)]
 pub(crate) struct EnvVarGuard {
     key: &'static str,
     previous: Option<OsString>,
 }
 
-#[cfg(unix)]
 impl EnvVarGuard {
     pub(crate) fn set(key: &'static str, value: &OsStr) -> Self {
         let previous = std::env::var_os(key);
@@ -91,7 +100,6 @@ impl EnvVarGuard {
     }
 }
 
-#[cfg(unix)]
 impl Drop for EnvVarGuard {
     fn drop(&mut self) {
         if let Some(value) = &self.previous {

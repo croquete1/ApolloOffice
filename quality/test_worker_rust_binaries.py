@@ -11,6 +11,11 @@ import zlib
 import worker_rust_binaries as rust
 
 
+EXPECTED_COUNTS = {"fnm": 4, "pnpm": 10, "cargo": 15}
+SOURCE = {"image_id": "worker", "config": "config", "architecture": "amd64",
+          "worker_tools": "2026.12.27.2"}
+
+
 def section(name, kind, start, length):
     return rust.SECTION.pack(name, kind, 0, 0, start, length, 0, 0, 1, 0)
 
@@ -51,15 +56,18 @@ def audit():
 
 def evidence():
     tools = {}
+    database = audit()["database"]
     for tool, path in (("fnm", "/usr/local/bin/fnm"),
+                       ("cargo", "/usr/local/rustup/toolchains/1.100.1-x86_64-unknown-linux-gnu/bin/cargo"),
                        ("pnpm", "/usr/local/lib/node_modules/pnpm/node_modules/"
                                 "@pnpm/exe.linux-x64/pnpm")):
         packages = inventory(tool)
         report = audit()
         report["lockfile"]["dependency-count"] = len(packages["packages"])
-        tools[tool] = {"path": path, "sha256": ("b" if tool == "fnm" else "c") * 64,
+        report["database"] = copy.deepcopy(database)
+        digest = {"fnm": "b", "pnpm": "c", "cargo": "d"}[tool] * 64
+        tools[tool] = {"path": path, "sha256": digest,
                        "inventory": packages, "rustsec": report}
-    tools["pnpm"]["rustsec"]["database"] = copy.deepcopy(tools["fnm"]["rustsec"]["database"])
     return {"image_id": "worker", "config": "config", "tools": tools, "auditor": rust.AUDITOR,
             "checked_at": datetime.now(timezone.utc).isoformat()}
 
@@ -116,11 +124,38 @@ class RustWorkerCoverage(unittest.TestCase):
             with self.assertRaises(ValueError):
                 rust.checked_graph(changed, tool)
 
-    def test_artifact_binds_both_installed_tools_and_audit_to_the_image(self):
-        source = {"image_id": "worker", "config": "config", "architecture": "amd64"}
+    def test_cargo_requires_published_dependencies_fixed_gix_and_runtime_sqlite(self):
+        for name, key, value in (("faster-hex", "source", "local"),
+                                 ("gix", "version", "0.85.0"),
+                                 ("gix-transport", "source", "local"),
+                                 ("libsqlite3-sys", "kind", "build"),
+                                 ("rusqlite", "version", "0.40.1"),
+                                 ("git2", "source", "git")):
+            data = inventory("cargo")
+            next(p for p in data["packages"] if p["name"] == name)[key] = value
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                rust.checked_graph(data, "cargo")
+
+    def test_legacy_replay_is_never_an_alternative_for_a_current_capture(self):
+        old = dict(SOURCE)
+        del old["worker_tools"]
+        report = evidence()
+        with self.assertRaises(ValueError):
+            rust.verified_counts(report, old)
+        del report["tools"]["cargo"]
+        for historical, source in ((True, SOURCE), (False, SOURCE), (False, old),
+                                   (True, {**old, "worker_tools": None})):
+            with self.assertRaises(ValueError):
+                rust.verified_counts(report, source, historical=historical)
+        self.assertEqual(rust.verified_counts(report, old, historical=True), {"fnm": 4, "pnpm": 10})
+
+    def test_artifact_binds_all_installed_tools_and_audit_to_the_image(self):
+        source = dict(SOURCE)
         valid = evidence()
         counts = rust.verified_counts(valid, source)
-        self.assertEqual(counts, {"fnm": 4, "pnpm": 10})
+        self.assertEqual(counts, EXPECTED_COUNTS)
+        self.assertEqual(rust.installed_paths("arm64")["cargo"],
+                         "/usr/local/rustup/toolchains/1.100.1-aarch64-unknown-linux-gnu/bin/cargo")
         for field in ("image_id", "config", "auditor"):
             with self.assertRaises(ValueError):
                 rust.verified_counts({**valid, field: "foreign"}, source)
@@ -147,8 +182,7 @@ class RustWorkerCoverage(unittest.TestCase):
         fnm["packages"].append({"name": "sample-build", "version": "1.0.0",
                                 "source": "crates.io", "kind": "build"})
         data["tools"]["fnm"]["rustsec"]["lockfile"]["dependency-count"] += 1
-        self.assertEqual(rust.verified_counts(data, {"image_id": "worker", "config": "config",
-                                                     "architecture": "amd64"})["fnm"], 5)
+        self.assertEqual(rust.verified_counts(data, SOURCE)["fnm"], 5)
         actual = trivy_tools()
         rust.verify_trivy(data, {"Results": actual})
         for entries in (actual[:1], actual + [actual[0]], []):

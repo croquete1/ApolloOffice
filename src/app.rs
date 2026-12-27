@@ -80,7 +80,7 @@ pub struct App {
     pub actions_poll: bool,
     pub(crate) coordinator: Option<crate::coordination::Coordinator>,
     pub(crate) provider_files: crate::routing::policy::Files,
-    pub(crate) private_image: Option<crate::sh::private::Image>,
+    pub(crate) private_image: Option<crate::sh::private::approval::Permit>,
     pub me: PathBuf,
     pub lv: Mutex<Lv>,
     pub(crate) probes: Arc<Mutex<crate::net::ProbeBook>>,

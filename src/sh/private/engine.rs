@@ -182,11 +182,19 @@ pub(super) async fn local_info() -> Result<Engine, String> {
     host_info(&docker(&["info", "--format", INFO]).await?)
 }
 
-pub(super) async fn verified(pin: &Image) -> Result<Engine, String> {
+pub(super) async fn observed(pin: &Image) -> Result<(Engine, super::Payload), String> {
     let engine = local_info().await?;
     let image = object("image", &pin.0).await?;
     inspect::image(&image, pin, engine.architecture)?;
-    Ok(engine)
+    let payload = super::Payload {
+        arch: engine.architecture.into(),
+        layers: image["RootFS"]["Layers"].clone(),
+    };
+    Ok((engine, payload))
+}
+
+pub(super) async fn verified(pin: &Image) -> Result<Engine, String> {
+    observed(pin).await.map(|(engine, _)| engine)
 }
 
 pub(super) async fn lookup(plan: &Plan) -> Result<Option<String>, String> {

@@ -4,6 +4,9 @@ import math
 import os
 import stat
 
+WORKER_TOOLS = "2026.12.27.2"
+TOOLS_LABEL = "io.apollo-office.worker-tools"
+
 
 def require(condition, reason):
     if not condition:

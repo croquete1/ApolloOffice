@@ -14,7 +14,8 @@ import unittest
 from unittest.mock import patch
 
 import worker_security_gate as gate
-from test_worker_rust_binaries import evidence as rust_evidence, trivy_tools
+from test_worker_native import COUNTS as NATIVE_COUNTS, layer_bytes, sample_native
+from test_worker_rust_binaries import EXPECTED_COUNTS, evidence as rust_evidence, trivy_tools
 
 
 class PrivateScanner(unittest.TestCase):
@@ -103,6 +104,7 @@ class SecurityGateTests(unittest.TestCase):
         now = datetime.fromisoformat(rust["checked_at"])
         source = {
             "image_id": image_id, "config": self.config, "architecture": "amd64",
+            "worker_tools": "2026.12.27.2",
             "scanner": gate.TRIVY, "version": "Version: " + gate.TRIVY_VERSION,
             "database": {"Version": 2, "UpdatedAt": (now - timedelta(hours=2)).isoformat(),
                          "DownloadedAt": (now - timedelta(hours=1)).isoformat(),
@@ -113,10 +115,12 @@ class SecurityGateTests(unittest.TestCase):
         native = copy.deepcopy(self.native)
         native["Results"].extend(trivy_tools())
         data = {"source.json": source, "rust.json": rust, "image.json": native,
-                "inventory.json": {"layers": self.layers, "installed": self.installed},
+                "inventory.json": {"layers": self.layers, "installed": self.installed,
+                                   **sample_native(rust)},
                 "xdo.json": self.xdo}
         files = {name: json.dumps(value).encode() for name, value in data.items()}
-        scan = {**self.verify(), "image_id": image_id, "rust": {"fnm": 4, "pnpm": 10},
+        scan = {**self.verify(), "image_id": image_id, "rust": dict(EXPECTED_COUNTS),
+                "native": dict(NATIVE_COUNTS),
                 "sha256": {name: hashlib.sha256(value).hexdigest() for name, value in files.items()}}
         files["result.json"] = json.dumps(scan).encode()
         return image_id, files
@@ -126,7 +130,7 @@ class SecurityGateTests(unittest.TestCase):
         self.assertTrue(gate.replay_snapshot(files, image_id, live=True)["passed"])
         with self.assertRaises(ValueError):
             gate.replay_snapshot(files, self.config, live=False)
-        for field in ("passed", "wolfi", "rust", "sha256"):
+        for field in ("passed", "wolfi", "rust", "native", "sha256"):
             result = json.loads(files["result.json"])
             result[field] = 1
             with self.assertRaisesRegex(ValueError, "recorded result"):
@@ -137,6 +141,9 @@ class SecurityGateTests(unittest.TestCase):
         for name, key, wrong in (
                 ("inventory.json", "installed", self.installed.replace("V:1", "V:2")),
                 ("inventory.json", "layers", [image_id]),
+                ("inventory.json", "native", {}),
+                ("inventory.json", "active", {}),
+                ("source.json", "worker_tools", "2026.12.26.2"),
                 ("source.json", "archive_sha256", "invalid"),
                 ("source.json", "scanner", "trivy:latest"),
                 ("source.json", "version", "Version: 0.1.0"),
@@ -257,7 +264,7 @@ class SecurityGateTests(unittest.TestCase):
     def test_config_anchored_to_inspected_id_and_exact_layer_order(self):
         with tempfile.TemporaryDirectory() as tmp:
             archive = Path(tmp) / "worker.tar"
-            layer = b"contents"
+            layer = layer_bytes([("sample", b"contents")])
             self.layers = ["sha256:" + hashlib.sha256(layer).hexdigest()]
             with tarfile.open(archive, "w") as tar:
                 def add(data, name=None):
@@ -271,20 +278,26 @@ class SecurityGateTests(unittest.TestCase):
                 info = tarfile.TarInfo("layer.tar")
                 info.size = len(layer)
                 tar.addfile(info, BytesIO(layer))
-                config = add({"architecture": "amd64", "os": "linux",
+                labels = {"Labels": {"io.apollo-office.worker-tools": "2026.12.27.2"},
+                          "User": "65532:65532"}
+                config = add({"architecture": "amd64", "os": "linux", "config": labels,
                               "rootfs": {"diff_ids": self.layers}})
                 manifest = add({"config": {"digest": config}})
                 index = add({"manifests": [{"platform": {"os": "linux", "architecture": "amd64"},
                                             "digest": manifest}]})
                 add([{"Config": "blobs/sha256/" + config[7:], "Layers": ["layer.tar"]}],
                     "manifest.json")
-            inspect = {"Os": "linux", "Architecture": "amd64", "RootFS": {"Layers": self.layers}}
+            inspect = {"Os": "linux", "Architecture": "amd64", "RootFS": {"Layers": self.layers},
+                       "Config": labels}
             for identity in (config, manifest, index):
-                self.assertEqual(gate.read_config(archive, {**inspect, "Id": identity}), config)
-            for change in ({"Architecture": "arm64"}, {"RootFS": {"Layers": [config]}}):
+                self.assertEqual(gate.read_config(archive, {**inspect, "Id": identity}), (config, {}))
+            for change in ({"Architecture": "arm64"}, {"RootFS": {"Layers": [config]}},
+                           {"Config": {"Labels": {}}},
+                           {"Config": {**labels, "User": "0"}},
+                           {"Config": {"Labels": {gate.TOOLS_LABEL: "2026.12.26.2"}}}):
                 with self.assertRaises(ValueError):
                     gate.read_config(archive, {**inspect, "Id": config, **change})
-            archive.write_bytes(archive.read_bytes().replace(layer, b"tampered", 1))
+            archive.write_bytes(archive.read_bytes().replace(b"contents", b"tampered", 1))
             with self.assertRaisesRegex(ValueError, "layer contents"):
                 gate.read_config(archive, {**inspect, "Id": config})
 
@@ -292,12 +305,13 @@ class SecurityGateTests(unittest.TestCase):
         raw = BytesIO()
         with tarfile.open(fileobj=raw, mode="w") as tar:
             info = tarfile.TarInfo("blob")
-            packed = gzip.compress(b"contents")
+            data = layer_bytes([("sample", b"contents")])
+            packed = gzip.compress(data)
             info.size = len(packed)
             tar.addfile(info, BytesIO(packed))
         raw.seek(0)
         with tarfile.open(fileobj=raw) as tar:
-            for content in (b"contents", packed):
+            for content in (data, packed):
                 digest = "sha256:" + hashlib.sha256(content).hexdigest()
                 args = (tar, {"blob": tar.getmember("blob")}, ["blob"], [digest])
                 if content == packed:
@@ -305,6 +319,48 @@ class SecurityGateTests(unittest.TestCase):
                         gate.verify_layers(*args)
                 else:
                     gate.verify_layers(*args)
+
+    def test_workdir_requires_an_exact_empty_tar_in_both_metadata_and_bytes(self):
+        data = layer_bytes([("sample", b"contents")])
+        first = "sha256:" + hashlib.sha256(data).hexdigest()
+        empty = "sha256:" + hashlib.sha256(bytes(1024)).hexdigest()
+        for tail in (bytes(1024), bytes(1023), bytes(1025), b"X" + bytes(1023)):
+            raw = BytesIO()
+            with tarfile.open(fileobj=raw, mode="w") as tar:
+                for name, body in (("fs", data), ("workdir", gzip.compress(tail))):
+                    info = tarfile.TarInfo(name)
+                    info.size = len(body)
+                    tar.addfile(info, BytesIO(body))
+            raw.seek(0)
+            with tarfile.open(fileobj=raw) as tar:
+                args = (tar, {m.name: m for m in tar}, ["fs", "workdir"])
+                with self.assertRaises(ValueError):
+                    gate.verify_layers(*args, [first, first])
+                if tail == bytes(1024):
+                    self.assertEqual(gate.verify_layers(*args, [first, empty]), {})
+                else:
+                    with self.assertRaisesRegex(ValueError, "WORKDIR"):
+                        gate.verify_layers(*args, [first, empty])
+
+    def test_digest_budget_is_shared_with_the_tar_reader(self):
+        requests = []
+
+        class Reader(BytesIO):
+            def read(self, size=-1):
+                requests.append(size)
+                return super().read(size)
+
+        stream = gate.LayerReader(Reader(b"abcde"))
+        stream.remaining = 3
+        self.assertEqual(stream.read(2), b"ab")
+        for size in (-1, 0, 1024**2 + 1):
+            with self.assertRaisesRegex(ValueError, "unbounded"):
+                stream.read(size)
+        with self.assertRaisesRegex(ValueError, "budget"):
+            stream.read(1024)
+        self.assertEqual(requests, [2, 2])
+        with self.assertRaisesRegex(ValueError, "one verified layer"):
+            gate.verify_layers(None, {}, ["one", "two"], ["first", "second"])
 
     @patch("worker_node_acceptance.worker_image_id")
     def test_ci_requires_preflight_on_matching_worker(self, image_id):

@@ -2,11 +2,63 @@
 
 O serviço Windows e o serviço Linux usam o mesmo [worker Linux](../src/worker.Dockerfile). Os testes descritos abaixo correram no Docker Desktop com Linux amd64. Cada instalação precisa de validar a sua imagem concreta, o motor, o kernel ativo, os volumes, os comandos dos projetos autorizados e a recuperação. Não há aprovação para produção.
 
+## Aprovação do worker antes de qualquer trabalho privado
+
+O painel pode operar com o worker suspenso. A habilitação local exige uma aprovação de segurança válida para a imagem nesse motor. Cada motor tem de ser ensaiado. A assinatura do executável e os restantes critérios de produção continuam obrigatórios.
+
+1. Prepare um cliente Docker local e um diretório privado novo para a análise. Não monte credenciais no scanner. Confirme a versão da receita, o ID integral, a plataforma e as camadas. Execute [o controlo de distribuição](../quality/worker_release_gate.py) com o auditor de binários Rust disponível no `PATH`. Use o ID observado por `docker image inspect`. A variável `id` representa esse valor nas instruções abaixo. O diretório final não pode existir.
+2. Em Linux execute `python3 -I quality/worker_release_gate.py "$id" "$work/trivy"`. Em Windows execute `py -3 -I quality/worker_release_gate.py $id "$work\trivy"`. Confirme o código de saída, incluindo `$LASTEXITCODE` no PowerShell. A ferramenta consulta bases recentes, verifica a exportação e relê o inventário e os dados independentes. Perante qualquer erro, pare. Preserve as provas e mantenha o worker suspenso.
+3. Só um resultado integralmente aprovado pode seguir para assinatura. A presença de `worker-security.json` por si só é insuficiente. Confirme `worker_security_passed=true`, zero alertas altos ou críticos do Trivy, `review_required=[]`, `unclassified=[]` e auditorias válidas para os três binários Rust. `production_authorized` tem de ser falso. Recuse bases expiradas, resultados de outra imagem e leituras históricas como substituto de uma consulta atual.
+4. Num ambiente de confiança independente, compare a prova com o artefacto aprovado, os resultados dos testes e os hashes. Verifique a origem do relatório e a identidade do verificador por canal independente. Um hash fornecido apenas com o ficheiro não o autentica. Transfira o relatório sem alterar os bytes. Nunca leve a chave privada ao scanner, ao serviço ou à imagem.
+
+### Assinar e verificar
+
+Use a estação de assinatura Linux desligada da rede, Python 3.11 ou superior, OpenSSL, o [assinador](../scripts/sign_worker_security.py) revisto e uma cópia independente do verificador Linux. Todos os caminhos são absolutos, em diretórios privados, sem ligações simbólicas. A cópia do verificador deve ter uma única ligação e modo 0700. Reserve um diretório só para o relatório. Mantenha a chave privada fora do checkout e separada da entrada, da saída e do verificador. Configure `APOLLO_SIGNING_KEY_FILE` e a chave pública Ed25519 independente `APOLLO_OFFICE_UPDATE_PUBKEY` conforme o [procedimento de distribuição](distribuicao-privada.md). Não use chaves de teste.
+
+Com os caminhos e SHA-256 já validados e um destino novo, execute
+
+```bash
+set -euo pipefail
+umask 077
+python3 -I scripts/sign_worker_security.py \
+  --report "$report" --report-sha256 "$report_sha256" --image-id "$id" \
+  --verifier "$verifier" --verifier-sha256 "$verifier_sha256" \
+  --destination "$approval"
+```
+
+O verificador valida a declaração antes da assinatura e volta a verificar a assinatura antes da publicação local do ficheiro. Registe o SHA-256 da aprovação. Transfira apenas a aprovação e as provas necessárias para um diretório protegido da conta do serviço. Compare o SHA-256 recebido e valide a declaração nessa conta com `./apollo-office verify-worker-approval --image-id "$id" --file "$approval"` ou `.\apollo-office.exe verify-worker-approval --image-id $id --file $approval`. Use o verificador de confiança com a chave pública configurada. O comando devolve a declaração validada. Compare os bytes com o relatório aprovado, sem os recodificar.
+
+A validade termina no primeiro dos seguintes prazos, em UTC. A data da próxima atualização do Trivy, 24 horas desde a atualização da sua base, 24 horas desde a modificação do arquivo OSV ou sete dias desde a atualização do RustSec. Uma data futura ou a igualdade com o instante de expiração impede a utilização. Planeie a nova análise e assinatura antes desse prazo. Para renovar a mesma imagem com as mesmas camadas, instale o novo ficheiro já verificado de forma atómica no mesmo caminho, mantendo as proteções. O processo em execução recusa voltar a uma declaração anterior à última aceite. A proteção contra reversões entre reinícios depende também da custódia da aprovação, do relógio e dos registos operacionais.
+
 ## Disponibilidade do inventário
 
-O [CI de 507e74d](https://github.com/croquete1/ApolloOffice/actions/runs/51967803987) passou em Windows e Ubuntu. O [artefacto](https://github.com/croquete1/ApolloOffice/actions/runs/51967803987/artifacts/17924480178) contém 62 ficheiros e tem SHA-256 `692238da30efc136823dd410e5e565bf5e3afc95aeff2ef4e28f5f0e75989754`. Imagem `sha256:7a0a98bde214a542faedada942cabff2f019815cc4919ac0af01f528a320dafe`, configuração `sha256:21bb1fe6c9731af8f8ccb0629f27d7d3d32a620c09a397b5bcd6b4749554f9ca`, arquivo Docker `sha256:2ddc1fac35cc0aa8198c29b598fb8b497e5054d03ebd015599c19d31ec1ac837`. Base Trivy de 26/12/2026 às 13h10m01 UTC, descarregada às 16h55m33 UTC. A verificação dos relatórios, dos grafos Rust, do inventário e dos 55 CVE reproduziu zero alertas do Trivy e nove avisos altos independentes.
+O [CI de 78abed2](https://github.com/croquete1/ApolloOffice/actions/runs/52036171172) passou em Windows e Ubuntu. O [artefacto](https://github.com/croquete1/ApolloOffice/actions/runs/52036171172/artifacts/17954390291) contém 62 ficheiros e tem SHA-256 `b11ed9a8ca3ec97fc7d7c864df6bb3f7e8e74d412cf61d6596a673650efb7932`. Imagem `sha256:f0d556d79a68e52f395c01f42037d27b5d136aaffe79525799b4d4ad31e6d78b`, configuração `sha256:3c2f37d897ebe99139031068a7208adff9518c24db17fec09d0583763e1e4317`, arquivo Docker `sha256:e763f655c5eb7f8d2d4f3f6dbee32ee792313b75560f1ee4757336821e317bd5`. Base Trivy de 27/12/2026 às 01h17m07 UTC, descarregada às 04h06m33 UTC. O SHA-256 de `result.json` é `df70a3c8d0ba80e687df076027a22bb49a913d49006f3e5a7a73b036fe9b3ea6`. Os grafos de fnm e pnpm, os 55 registos CVE e os inventários foram verificados de novo. O Trivy registou zero alertas e a consulta independente nove altas. Esta imagem ainda usava o Cargo da distribuição Rust.
 
-### Nova consulta de 27/12/2026
+### Receita 2026.12.27.2 com Cargo reconstruído
+
+O Trivy 0.77.0 usou a base de 27/12 às 01h17m07 UTC, descarregada às 04h31m11 UTC. A imagem contém 361 pacotes Wolfi, 169 componentes Node e dez binários Go. A análise separada do XDo identificou dois pacotes Debian. Zero alertas de qualquer gravidade nas duas leituras. Os grafos Rust contêm 315 entradas do Cargo, 259 do fnm e 651 do pnpm. O Trivy confirmou gix 0.91.0 e gix-transport 0.63.0. Não surgiu `chrono`. A leitura das camadas percorreu 1 476 ficheiros ELF, 224 arquivos e o cabeçalho verificado de libstdc++. Confirmaram-se os 15 ficheiros ativos no contentor parado.
+
+A CLI de diagnóstico confirmou o motor e a imagem exata. Passaram os testes de permissões e dos consumidores Python. Em Docker Desktop, o ensaio privado confirmou o isolamento entre repositórios, a execução offline, a revogação, uma descoberta persistente, uma recuperação manual com nova análise e uma única publicação Git local. Os fornecedores e o GitHub foram simulados. A aprovação de teste existiu apenas no executável de testes. A execução real do serviço exige uma prova de segurança admissível e independente.
+
+O controlo de distribuição terminou com código 1. O arquivo OSV de 27/12 às 01h33m58 UTC contém 402 733 entradas. Foram registadas 86 correspondências, 55 CVE, nove altas, zero críticas e zero por classificar. Os nove identificadores mantêm-se na tabela de intervenções abaixo. O relatório indica `worker_security_passed=false`. A releitura offline reproduziu a decisão. Em ambos os sistemas, `worker-manifest` recusou o relatório real sem emitir texto para assinatura. O mesmo comando aceitou o controlo positivo sintético. Não assinar esta imagem.
+
+| Objeto de 27/12 | SHA-256 |
+| --- | --- |
+| Dockerfile com LF | `9ba720f1755ef122370e78f5b2162d1171ac8bde8c5e550f53a423bec249d4ae` |
+| Receita enviada com os seis ficheiros | `8fc8992a325b081d1435b12e8a078ccd707f832ac4d98697f8615910d891435d` |
+| Imagem local | `cdd8da2212880708df97cef9f8cca71e0613564441612b3c798b3e9f7635a9c6` |
+| Configuração linux/amd64 | `76fadedfb4c38bdb037d225d3e0206657a3f692aa82f7004c2326dcc6fb4eba2` |
+| Arquivo Docker | `c9333597706ec118fd4b104022e5871535f2025443f57f8634e577d24d8f95b8` |
+| Análise da imagem | `52a5794b9e88e095ac836de8d6b8ebcfb15dca15a675ad6a3fe79af058417e49` |
+| Análise do XDo | `477c218abf47a38afbdeb4bcd3ba79060d3b6ac8b193391ff4f7d4868198dbd2` |
+| Resultado Trivy verificado | `cb41ca13fe4928249c10b7b742ce3aac680dfad113b3c71765bf3952fcdbb811` |
+| Inventário das camadas | `aa7268e914a746611b0dad00c9b9eb1910a4cbe498dcce959d3568cb778d297e` |
+| Grafos Rust | `55a8930244d4d3aa2748063b8a5f840387df6caf6bf43cb43ce6ab82108c4c15` |
+| OSV Wolfi | `056933e798b89c77757040c7d51bd96ecad0fe22a984bf597daa8dd9f1e11b4e` |
+| Relatório independente | `e3cfc15e6cf5357f0057c1d62eed2248ea45159b810f286ba429d63fcf1e3653` |
+| Decisão local de recusa | `3089a1949406d7791a50bf229c1b5ff159e56a002ddfe0d285be9b1ef7e4241a` |
+
+### Consulta anterior de 27/12/2026
 
 Analisei novamente a imagem local `sha256:7667aa9b6fffa7a52252f767ea621c4db87e15f27f6db231a765c17ae4d418eb` sem reconstrução. Configuração `sha256:966022e518c25645638eea6480620672d715ad7ae0c7ec0e2735146c501b514f` e arquivo Docker `sha256:d797b2f72e75c00785e019bb4cb7e449c5881e6dac7157236daba459572826ca`. A base do Trivy 0.77.0 de 26/12 às 19h10m49 UTC foi descarregada em 27/12 às 00h45m57 UTC. Zero alertas. A única diferença de versão no inventário APK face ao CI de 507e74d foi `libdav1d` (1.5.5-r0 local e 1.6.0-r0 no CI).
 
@@ -31,7 +83,17 @@ As leituras HTTPS de OSV e CVE admitem até duas repetições para 429, 502, 503
 
 ## Dependências incorporadas
 
-O Trivy e a auditoria do `Cargo.lock` do serviço têm coberturas diferentes. A receita `2026.12.26.2` inclui controlos adicionais sobre os executáveis efetivamente instalados. Os arquivos de código e os ficheiros aplicados às ferramentas modificadas têm hashes fixados na receita. As compilações das ferramentas modificadas e as regressões sobre os binários instalados correm sem rede.
+O Trivy e a auditoria do `Cargo.lock` do serviço têm coberturas diferentes. A receita `2026.12.27.2` inclui controlos adicionais sobre os executáveis efetivamente instalados. Os arquivos de código e os ficheiros aplicados às ferramentas modificadas têm hashes fixados na receita. As compilações das ferramentas modificadas e as regressões sobre os binários instalados correm sem rede.
+
+### Cargo e cópias nativas
+
+O Cargo distribuído com a toolchain 1.100.1 continha uma cópia de SQLite 3.53.2 com FTS5. O pacote alternativo Rust de Wolfi também continha SQLite. O [código do Cargo](https://github.com/rust-lang/cargo/commit/3acc79c0c841844675bc53a605922dbfc441e750) é agora recompilado a partir do arquivo com hash fixado, com [alterações locais](../src/worker/cargo.patch) e [dependências fixadas](../src/worker/cargo.lock). O binário identifica a compilação Apollo Office. Usa as bibliotecas do sistema para SQLite e curl. A revisão preserva o cliente Git e verifica os testes de cache, metadados, compilação offline e submódulos.
+
+A auditoria do ficheiro de dependências original assinalou 16 vulnerabilidades e 20 avisos, incluindo dependências de desenvolvimento. Na primeira reconstrução, a auditoria RustSec passou. O Trivy de 27/12 às 01h17 UTC encontrou uma alta no executável da imagem `sha256:dbf09eb90bf4440f326f3ff0203fa33f17de10a267f502ccbc0cf96adf231190`. A versão 0.85.0 de gix estava abrangida pelo [GHSA-q54r-jf2p-rfr2](https://github.com/advisories/GHSA-q54r-jf2p-rfr2). O relatório ficou preservado e a aprovação bloqueada.
+
+A nova receita adapta as [alterações de compatibilidade do Cargo](https://github.com/rust-lang/cargo/commit/03f7f2adf32dadc9a2db02cf4dc744a5f334c735) à versão 1.100.1, usa gix 0.91.0, gix-transport 0.63.0 e faster-hex 2.2.0 do registo. A abertura de repositórios para transferência exige confiança verificada. Os erros de TLS mantêm o diagnóstico original, sem sugerir a troca de transporte. A auditoria RustSec passou nas 524 dependências do novo ficheiro. Passaram 189 testes da biblioteca, 12 de cargo-util e 245 de integração selecionados. Ficaram 31 ignorados pelas regras originais e 4 141 fora da seleção. O ensaio de rede isolada usou resolução de nomes por ficheiro e recusa local da ligação do submódulo. A validação da imagem exige a leitura do grafo incorporado no binário final, em conjunto com os de fnm e pnpm.
+
+A [inspeção nativa](../quality/worker_native.py) percorre as camadas que alimentam o Trivy e verifica também a cópia visível dos ficheiros críticos no contentor parado. Procura bibliotecas incorporadas, versões e ligações de SQLite, ICU, Expat e Xvfb, o cabeçalho de libstdc++ e permissões da toolchain. A imagem final tem uma camada de conteúdo e admite a camada vazia identificada de `WORKDIR`. O [frontend do Dockerfile](https://docs.docker.com/reference/dockerfile/#copy---exclude) está fixado por digest. A montagem de `/dev` pertence ao motor. A cópia final omite os cinco nós de dispositivo da base. A análise percorre a imagem distribuída inteira. O utilizador predefinido é 65532:65532 e os ficheiros da toolchain são protegidos contra escrita pelo worker.
 
 ### Node e bibliotecas nativas
 
@@ -103,7 +165,7 @@ umask 077
 work=$(mktemp -d)
 cargo install cargo-audit --version 0.23.0 --locked --features binary-scanning
 cargo audit bin --help >/dev/null
-for lock in Cargo.lock src/worker/fnm.lock src/worker/auditable.lock; do
+for lock in Cargo.lock src/worker/fnm.lock src/worker/auditable.lock src/worker/cargo.lock; do
     cargo audit --deny warnings --file "$lock"
 done
 
@@ -113,17 +175,14 @@ docker build --progress=plain --target nodebuild --output type=cacheonly \
 docker build --progress=plain --iidfile "$work/id" \
     --file src/worker.Dockerfile src/worker
 id=$(docker image inspect --format '{{.Id}}' "$(cat "$work/id")")
-python3 quality/worker_security_gate.py "$id" "$work/trivy"
-python3 quality/worker_advisories.py --fresh "$id" "$work/trivy" \
-    "$work/wolfi.zip" "$work/trivy/cves" "$work/trivy/independent.json"
-python3 quality/worker_security_gate.py --replay "$id" "$work/trivy"
+python3 -I quality/worker_release_gate.py "$id" "$work/trivy"
 ```
 
-O contexto da compilação direta é `src/worker`. O serviço [incorpora esses mesmos quatro ficheiros](../src/sh.rs) na receita enviada por stdin. A identidade da receita inclui os conteúdos. O CI constrói pelo caminho do serviço e usa o ID observado no contentor de teste antes da substituição. Verifique a imagem exata escolhida em cada instalação pelo [procedimento local](instalacoes-privadas.md#verificar-antes-de-atualizar).
+O contexto da compilação direta é `src/worker`. O serviço [incorpora esses mesmos seis ficheiros](../src/sh.rs) na receita enviada por stdin. A identidade da receita inclui os conteúdos. O CI constrói pelo caminho do serviço e usa o ID observado no contentor de teste antes da substituição. Verifique a imagem exata escolhida em cada instalação pelo [procedimento local](instalacoes-privadas.md#verificar-antes-de-atualizar).
 
 O CI e `--fresh` confirmam o ID, a cobertura e a frescura da análise antes de descarregar OSV. Recusam redirecionamentos, leituras incompletas, arquivos OSV com mais de 24 horas e registos CVE já presentes. Verificam novamente os relatórios e registos antes de guardar o inventário. Para investigar uma captura histórica, `--replay` valida a leitura do Trivy no instante original e `--offline` no verificador de avisos exige o arquivo e os registos guardados, com outro nome de saída. A utilização de um arquivo fornecido localmente fica identificada em separado. Nenhuma destas leituras históricas estabelece frescura atual.
 
-1. Conservar `source.json`, `inventory.json`, `rust.json`, `image.json`, `xdo.json`, `result.json`, `independent.json`, o arquivo OSV e os registos de CVE. No CI, o arquivo OSV é temporário e o inventário contém o respetivo hash e data. A retenção temporária dos relatórios no CI é de 30 dias. Guardar a evidência necessária à distribuição antes de expirar. Os hashes verificam integridade relativa à captura. A distribuição requer a assinatura independente do artefacto.
+1. Conservar, quando disponíveis, `worker-security.json` e o resultado da inspeção nativa, além de `source.json`, `inventory.json`, `rust.json`, `image.json`, `xdo.json`, `result.json`, `independent.json`, o arquivo OSV e os registos de CVE. No CI, o arquivo OSV é temporário e o inventário contém o respetivo hash e data. A retenção temporária dos relatórios no CI é de 30 dias. Guardar a evidência necessária à distribuição antes de expirar. Os hashes verificam integridade relativa à captura. A distribuição requer a assinatura independente do artefacto.
 2. O scanner fixado por digest descarrega uma base nova. As análises correm sem rede, sem montar o socket do Docker no scanner e sem executar a imagem candidata. Comparam-se configuração, ordem e conteúdo das camadas, plataforma e inventário APK instalado. O payload de XDo mantém os registos Debian e uma segunda leitura dedicada. O Trivy tem de reconhecer os pacotes, o SO, as versões e as ferramentas Go, Node e Rust. Qualquer alerta alto ou crítico bloqueia, tal como cobertura inválida, base expirada ou gravidade desconhecida. Não usar exclusões, VEX ou filtros de severidade.
 3. [O Trivy não cobre avisos Wolfi sem versão corrigida](https://trivy.dev/docs/latest/coverage/os/wolfi/). A consulta independente mantém as correspondências pelo pacote e pelo nome da origem, mesmo quando um subpacote poderá não ser afetado. Regista a maior pontuação CVSS publicada por CNA ou ADP no [CVE List V5](https://github.com/CVEProject/cvelistV5). A conclusão do inventário não aprova a imagem. Exigir revisão de cada correspondência, incluindo entradas sem CVE ou pontuação, validação das correções nos consumidores e resolução de todos os riscos altos e críticos. Não dispensar inspeção de componentes incorporados estaticamente, binários de terceiros ou do host.
 4. Testar os trabalhos representativos antes de mudar de imagem. A base usa glibc e APK. Comandos de projeto dependentes de apt ou da disposição Debian exigem validação ou migração prévia. O Xvfb suporta um ecrã de protocolo por servidor. Substituir configurações Zaphod por servidores separados ou saídas num único ecrã e testar o projeto. Manter a versão anterior e a cópia verificada para recuperação em isolamento. Não autorizar execução de trabalho numa imagem com alertas pendentes.

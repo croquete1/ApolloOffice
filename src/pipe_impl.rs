@@ -7472,12 +7472,23 @@ where
     }
 }
 
+fn hunter_body(row: &Value) -> String {
+    format!("{}\n\nWhere: {}\nProof: {}",
+        row["desc"].as_str().unwrap_or(""),
+        row["where"].as_str().unwrap_or(""),
+        row["proof"].as_str().unwrap_or(""))
+}
+
+fn hunter_report(row: &Value) -> String {
+    format!("{}\n\n{}",row["title"].as_str().unwrap_or(""),hunter_body(row))
+}
+
 fn hunter_findings(response: &Value) -> R<&[Value]> {
     let rows = response["finds"].as_array().ok_or_else(|| X::E("Hunter: missing findings array".into()))?;
     if rows.len()>1 || rows.iter().any(|row| {
         ["title","where","desc","proof"].iter().any(|field| {
             !row[*field].as_str().is_some_and(|s| !s.trim().is_empty())
-        })
+        }) || hunter_report(row).len() > crate::wk::GUARD_INPUT_LIMIT
     }) {
         return Err(X::E("Hunter: malformed or unproven finding".into()));
     }
@@ -7808,18 +7819,7 @@ async fn hunt(a: &Ax, j: &mut Job) -> R<i64> {
         a,
         fs.iter()
             .enumerate()
-            .map(|(k, x)| {
-                (
-                    format!("h{k}"),
-                    format!(
-                        "{}\n{}\n{}\n{}",
-                        x["title"].as_str().unwrap_or(""),
-                        x["where"].as_str().unwrap_or(""),
-                        x["desc"].as_str().unwrap_or(""),
-                        x["proof"].as_str().unwrap_or("")
-                    ),
-                )
-            })
+            .map(|(k, x)| (format!("h{k}"), hunter_report(x)))
             .collect(),
         "hunter",
         Some(j.id),
@@ -7842,7 +7842,7 @@ async fn hunt(a: &Ax, j: &mut Job) -> R<i64> {
             continue;
         }
         let data=json!({"ms":[md],"hunt":{"title":x["title"],"where":x["where"],"proof":x["proof"]},
-            "title":x["title"],"body":format!("{}\n\nWhere: {}\nProof: {}",x["desc"].as_str().unwrap_or(""),x["where"].as_str().unwrap_or(""),x["proof"].as_str().unwrap_or("-"))});
+          "title":x["title"],"body":hunter_body(x)});
         guarded = Some(data);
     }
     findings::confirm(a,j,&grant).await?;

@@ -4133,6 +4133,16 @@ open(os.path.join(d, "finished"), "w").write("0")
     }
 
     #[test]
+    fn guard_integrity_requires_the_entire_hunter_report_in_bytes() {
+        let prefix="A\n\nB\n\nWhere: C\nProof: ";
+        let limit=3500-prefix.len();
+        let report=|proof:String|json!({"finds":[{"title":"A","where":"C","desc":"B","proof":proof}]});
+        assert!(hunter_findings(&report("a".repeat(limit))).is_ok());
+        assert!(hunter_findings(&report("a".repeat(limit+1))).is_err());
+        assert!(hunter_findings(&report(format!("{}é","a".repeat(limit-1)))).is_err());
+    }
+
+    #[test]
     fn review_lane_reservations_fail_closed_and_preserve_existing_work() {
         let db = crate::db::Db::mem();
         db.run("insert into hs(id,ln,on_) values('local',2,1),('other',1,0)", pa![]);

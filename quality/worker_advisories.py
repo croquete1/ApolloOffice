@@ -214,6 +214,13 @@ def collect(archive, packages, architecture):
     return len(entries), rows
 
 
+def cvss_review(rows, cves):
+    unknown = [row["advisory"] for row in rows if not row["cves"]]
+    attention = [key for key, value in cves.items()
+                 if value["max_base_score"] is None or value["max_base_score"] >= 7]
+    return unknown, attention
+
+
 def review(evidence, archive, records, output, offline, modified=None, expected_id=None):
     result = read_evidence(evidence / "result.json", REPORT_LIMIT)
     scan = decode(result)
@@ -233,7 +240,7 @@ def review(evidence, archive, records, output, offline, modified=None, expected_
     require(present or historical, "Rust audit required")
     if present:
         audit = checked_report("rust.json")
-        counts = verified_counts(audit, source)
+        counts = verified_counts(audit, source, historical=offline and expected_id is None)
         verify_trivy(audit, image)
         require(scan["rust"] == counts
                 and all(type(n) is int for n in scan["rust"].values()), "Rust count mismatch")
@@ -254,9 +261,7 @@ def review(evidence, archive, records, output, offline, modified=None, expected_
     require(not records.is_symlink(), "unsafe CVE directory")
     cves = {cve: {**read_cve(records, cve, offline), "packages": sorted(index[cve])}
             for cve in sorted(index)}
-    unknown = [row["advisory"] for row in rows if not row["cves"]]
-    attention = [key for key, value in cves.items()
-                 if value["max_base_score"] is None or value["max_base_score"] >= 7]
+    unknown, attention = cvss_review(rows, cves)
     if modified is not None:
         require(not offline and expected_id is not None, "fresh capture requires an expected image")
         replay(evidence, expected_id, live=True)
@@ -265,16 +270,20 @@ def review(evidence, archive, records, output, offline, modified=None, expected_
     for cve, value in cves.items():
         require(read_cve(records, cve, True)["record_sha256"] == value["record_sha256"],
                 "CVE changed during review")
-    write_json(output, {"image_id": source["image_id"], "osv_sha256": archive_hash,
-                        "osv_last_modified": modified, "trivy_result_sha256": hashlib.sha256(result).hexdigest(),
-                        "capture": "fresh" if modified is not None else "offline" if offline else "local_archive",
-                        "osv_records": total, "generated_at": datetime.now(timezone.utc).isoformat(),
-                        "rust_verified": present,
-                        "unclassified": unknown, "review_required": attention, "entries": rows,
-                        "cves": cves})
+    capture = {
+        "image_id": source["image_id"], "osv_sha256": archive_hash,
+        "osv_last_modified": modified, "trivy_result_sha256": hashlib.sha256(result).hexdigest(),
+        "capture": "fresh" if modified is not None else "offline" if offline else "local_archive",
+        "osv_records": total, "generated_at": datetime.now(timezone.utc).isoformat(),
+        "rust_verified": present,
+        "unclassified": unknown, "review_required": attention, "entries": rows,
+        "cves": cves,
+    }
+    write_json(output, capture)
     print(f"{total} records, {len(rows)} open matches, {len(cves)} CVEs, "
           f"{len(attention)} high/critical or unscored, {len(unknown)} without CVE IDs")
     print("Manual review is required. This is not a release verdict.")
+    return capture
 
 
 def review_live(image_id, evidence, archive, records, output):
@@ -285,7 +294,7 @@ def review_live(image_id, evidence, archive, records, output):
     modified = download_archive(archive)
     require(read_evidence(evidence / "result.json", REPORT_LIMIT) == result, "scan changed during download")
     replay(evidence, image_id, live=True)
-    review(evidence, archive, records, output, offline=False, modified=modified, expected_id=image_id)
+    return review(evidence, archive, records, output, offline=False, modified=modified, expected_id=image_id)
 
 
 def review_ci():

@@ -819,7 +819,7 @@ print(json.dumps({"id":2,"result":json.loads(Path(sys.argv[0]).with_name("quota.
         print("F07: actual daemon quota RPC, owner opt-in, restart/reset and measured reserve; no inference or jobs", flush=True)
 
 
-def private_profile_proof(root, binary, env):
+def private_profile_proof(root, binary, env, image, approval):
     """Sign synthetic metadata for the staged Linux process only.
 
     These bytes exercise startup receipt validation. There is deliberately no
@@ -845,6 +845,8 @@ def private_profile_proof(root, binary, env):
         openssl("genpkey", "-algorithm", "ED25519", "-out", "ephemeral.pem")
         der = openssl("pkey", "-in", "ephemeral.pem", "-pubout", "-outform", "DER")
         assert len(der) == 44 and der[:12].hex() == "302a300506032b6570032100"
+        from worker_approval_fixture import sign_for_process
+        sign_for_process(Path(tmp), binary, image, der[-32:].hex(), approval)
         signature = openssl("pkeyutl", "-sign", "-rawin", "-inkey", "ephemeral.pem", "-in", "manifest")
     proof = {"manifest_body": base64.b64encode(body).decode("ascii"),
              "manifest_sig": base64.b64encode(signature).decode("ascii")}
@@ -879,7 +881,7 @@ def private_profile_scenario(source_binary):
                          'test "$*" = app-server || exit 2\n'
                          'test -z "$APOLLO_OFFICE_COORDINATION_TOKEN_FILE$APOLLO_OFFICE_PRIVATE_INSTALLATION" || echo leak > "$HOME/quota-leak"\n'
                          'test -z "$APOLLO_OFFICE_VAULT_KEY_FILE" || echo leak > "$HOME/quota-leak"\n'
-                         'test -z "$APOLLO_OFFICE_WORKER_IMAGE_ID$APOLLO_OFFICE_UPDATE_PUBKEY$APOLLO_OFFICE_UPDATE_DIR$APOLLO_SIGNING_KEY_FILE" || echo leak > "$HOME/quota-leak"\n'
+                         'test -z "$APOLLO_OFFICE_WORKER_IMAGE_ID$APOLLO_OFFICE_WORKER_APPROVAL$APOLLO_OFFICE_UPDATE_PUBKEY$APOLLO_OFFICE_UPDATE_DIR$APOLLO_SIGNING_KEY_FILE" || echo leak > "$HOME/quota-leak"\n'
                          'test -z "$APOLLO_OFFICE_GOOGLE_ID$APOLLO_OFFICE_GOOGLE_SECRET$GH_TOKEN" || echo leak > "$HOME/quota-leak"\n'
                          'test -z "$APOLLO_OFFICE_PROVIDER_APPROVALS$APOLLO_OFFICE_FREE_APPROVALS" || echo leak > "$HOME/quota-leak"\n'
                          'test -z "$OPENAI_BASE_URL$ANTHROPIC_BASE_URL$CLAUDE_CODE_OAUTH_TOKEN$APOLLO_UNRELATED" || echo leak > "$HOME/quota-leak"\n'
@@ -896,7 +898,7 @@ def private_profile_scenario(source_binary):
                       'test "$GH_HOST" = github.com && test -n "$GH_TOKEN" || exit 17\n'
                       'test -z "$APOLLO_OFFICE_VAULT_KEY_FILE" || exit 14\n'
                       'test -z "$APOLLO_OFFICE_PRIVATE_INSTALLATION" || exit 12\n'
-                      'test -z "$APOLLO_OFFICE_WORKER_IMAGE_ID" || exit 15\n'
+                      'test -z "$APOLLO_OFFICE_WORKER_IMAGE_ID$APOLLO_OFFICE_WORKER_APPROVAL" || exit 15\n'
                       'test -z "$APOLLO_OFFICE_VPN_KEY_FILE$APOLLO_OFFICE_VPN_ADDR$APOLLO_OFFICE_UPDATE_PUBKEY$APOLLO_OFFICE_UPDATE_DIR$APOLLO_SIGNING_KEY_FILE" || exit 14\n'
                       'if test "$*" = "api user"; then\n'
                       '  echo invoked >> "$HOME/gh-identity"\n'
@@ -964,8 +966,10 @@ def private_profile_scenario(source_binary):
             with closing(db_connection(root)) as db:
                 return db.execute("select instance from private_installation").fetchall()
 
-        public, proof = private_profile_proof(root, binary, base)
+        worker = root / "worker-approval.json"
+        public, proof = private_profile_proof(root, binary, base, private["APOLLO_OFFICE_WORKER_IMAGE_ID"], worker)
         private["APOLLO_OFFICE_UPDATE_PUBKEY"] = public
+        private["APOLLO_OFFICE_WORKER_APPROVAL"] = str(worker)
         receipt = root / "data" / "installed-release.json"
         reject(private)
         receipt.write_text(json.dumps({**proof, "manifest_sig": "absent"}), encoding="ascii")
@@ -979,6 +983,18 @@ def private_profile_scenario(source_binary):
                        capture_output=True, timeout=20)
         assert not bound(), "invalid release enrolled the service"
         assert not (root / "home" / "gh-invocations").exists(), "credential read before release verification"
+        reject({k: v for k, v in private.items() if k != "APOLLO_OFFICE_WORKER_APPROVAL"})
+        reject({k: v for k, v in private.items() if k != "APOLLO_OFFICE_WORKER_IMAGE_ID"})
+        reject({**private, "APOLLO_OFFICE_WORKER_IMAGE_ID": "sha256:" + secrets.token_hex(32)})
+        worker.chmod(0o640)
+        reject(private)
+        worker.chmod(0o600)
+        envelope = worker.read_bytes()
+        worker.write_bytes(envelope.replace(b'"signature": "', b'"signature": "x', 1))
+        assert worker.read_bytes() != envelope
+        reject(private)
+        worker.write_bytes(envelope)
+        assert not bound() and not (root / "home" / "gh-invocations").exists(), "credential read before worker approval"
         vault.chmod(0o640)
         reject(private)
         vault.chmod(0o400)

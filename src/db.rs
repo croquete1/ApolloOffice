@@ -1,3 +1,6 @@
+pub(crate) mod followup;
+#[cfg(test)]
+mod followup_tests;
 pub(crate) mod security;
 use rusqlite::{params_from_iter, types::ValueRef, Connection, OptionalExtension, ToSql};
 use serde::de::{self, MapAccess, Visitor};
@@ -178,18 +181,17 @@ create index if not exists coderabbit_findings_pr on coderabbit_findings(repo,nu
 create table if not exists coderabbit_cycles(repo text not null, number integer not null, cycles integer not null check(cycles>=0), primary key(repo,number));
 ";
 
-// Binaries predating durable job and reply identities must never resume this queue.
-pub(crate) const SCHEMA_VERSION: i64 = 22;
+// Older binaries cannot enforce private follow-up receipts during recovery.
+pub(crate) const SCHEMA_VERSION: i64 = 24;
 /// F12.1 rollback guard: while any trust policy exists that binaries without
 /// trust tiers would ignore (an untrusted repository, or a machine restricted
 /// to one tier) the database is marked with this version, which those
 /// binaries refuse to open.
-pub(crate) const UNTRUSTED_SCHEMA_VERSION: i64 = 23;
+pub(crate) const UNTRUSTED_SCHEMA_VERSION: i64 = 25;
 const MAX_SCHEMA_VERSION: i64 = UNTRUSTED_SCHEMA_VERSION;
 
 /// Marks the schema version from the current trust tiers, inside the caller's
-/// transaction (20 without trust policies, 21 with any untrusted repository
-/// or any machine whose tier is not `any`).
+/// transaction. Any untrusted repository or restricted host uses the higher version.
 pub(crate) fn sync_trust_schema_version(tx: &rusqlite::Transaction) -> rusqlite::Result<()> {
     let untrusted: bool = tx.query_row(
         "select exists(select 1 from rp where trust='untrusted')
@@ -929,6 +931,7 @@ fn init(c: &mut Connection) -> anyhow::Result<()> {
         }
     }
     crate::repository::migrate(&tx, version)?;
+    followup::schema(&tx)?;
     crate::actions::schema(&tx)?;
     crate::coordination::schema(&tx)?;
     tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
@@ -4444,19 +4447,24 @@ impl Db {
 
     fn ack_merged_in_tx(
         tx: &rusqlite::Transaction<'_>,
-        repo: &str,
+        grant: &crate::repository::Grant,
         number: i64,
         updated: &str,
         ids: &[String],
         complete: bool,
     ) -> rusqlite::Result<()> {
+        let repo = grant.full.as_str();
         let matched: bool = tx.query_row(
             Self::MERGED_SNAPSHOT,
             rusqlite::params![repo, number, updated],
             |row| row.get(0),
         )?;
         let unique = ids.iter().collect::<std::collections::HashSet<_>>();
-        if !matched || unique.len() != ids.len() || ids.iter().any(|id| id.trim().is_empty()) {
+        if !matched
+            || crate::repository::snapshot(tx, repo, None)?.as_ref() != Some(grant)
+            || unique.len() != ids.len()
+            || ids.iter().any(|id| id.trim().is_empty())
+        {
             return Err(rusqlite::Error::InvalidQuery);
         }
         if complete {
@@ -4467,12 +4475,30 @@ impl Db {
                 Self::persist_comment_ack(tx, repo, id)?;
             }
         }
+        let retained: bool = tx.query_row(
+            Self::MERGED_SNAPSHOT,
+            rusqlite::params![repo, number, updated],
+            |row| row.get(0),
+        )?;
+        if !retained || crate::repository::snapshot(tx, repo, None)?.as_ref() != Some(grant) {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
+        for id in ids {
+            let present: bool = tx.query_row(
+                "select exists(select 1 from cm where id=?)",
+                [format!("{repo}:{id}")],
+                |row| row.get(0),
+            )?;
+            if !present {
+                return Err(rusqlite::Error::InvalidQuery);
+            }
+        }
         Ok(())
     }
 
-    pub fn ack_merged_comments(
+    pub(crate) fn ack_merged_comments(
         &self,
-        repo: &str,
+        grant: &crate::repository::Grant,
         number: i64,
         updated: &str,
         ids: &[String],
@@ -4480,15 +4506,15 @@ impl Db {
     ) -> rusqlite::Result<()> {
         let mut c = self.0.lock().unwrap();
         let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        Self::ack_merged_in_tx(&tx, repo, number, updated, ids, complete)?;
+        Self::ack_merged_in_tx(&tx, grant, number, updated, ids, complete)?;
         tx.commit()?;
         crate::app::chg();
         Ok(())
     }
 
-    pub fn queue_followup_and_ack(
+    pub(crate) fn queue_followup_and_ack(
         &self,
-        repo: &str,
+        grant: &crate::repository::Grant,
         number: i64,
         updated: &str,
         ids: &[String],
@@ -4497,6 +4523,10 @@ impl Db {
     ) -> rusqlite::Result<bool> {
         let mut c = self.0.lock().unwrap();
         let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let repo = grant.full.as_str();
+        if crate::repository::snapshot(&tx, repo, None)?.as_ref() != Some(grant) {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
         let merged: bool = tx.query_row(
             Self::MERGED_SNAPSHOT,
             rusqlite::params![repo, number, updated],
@@ -4521,7 +4551,7 @@ impl Db {
             }
         }
         if seen == ids.len() {
-            Self::ack_merged_in_tx(&tx, repo, number, updated, ids, complete)?;
+            Self::ack_merged_in_tx(&tx, grant, number, updated, ids, complete)?;
             tx.commit()?;
             return Ok(true);
         }
@@ -4550,13 +4580,16 @@ impl Db {
             .as_str()
             .filter(|v| !v.trim().is_empty())
             .ok_or(rusqlite::Error::InvalidQuery)?;
+        let source = format!("merged PR {repo} comments");
+        crate::wk::vet_report(Some(&source), title, body)
+            .map_err(|_| rusqlite::Error::InvalidQuery)?;
         let t = now();
         let encoded = json!({
             "title": title,
             "body": body,
             "after": number,
             "source_comments": ids,
-            "ext": {"src": format!("merged PR {repo} comments")}
+            "ext": {"src": source}
         })
         .to_string();
         if tx.execute("insert into jobs(repo,num,kind,title,url,st,why,d,prio,t0,t1) values(?,0,'fix',?,?,'vet',?,?,-1.0,?,?)",
@@ -4564,7 +4597,9 @@ impl Db {
             return Err(rusqlite::Error::InvalidQuery);
         }
         let job = tx.last_insert_rowid();
-        Self::ack_merged_in_tx(&tx, repo, number, updated, ids, complete)?;
+        followup::record(&tx, grant, job, updated)?;
+        Self::ack_merged_in_tx(&tx, grant, number, updated, ids, complete)?;
+        followup::confirm(&tx, grant, job, updated)?;
         let persisted: bool = tx.query_row(
             "select exists(select 1 from jobs where id=?1 and repo=?2 and num=0 and pr is null and kind='fix' and st='vet' and title=?3 and url=?4 and why=?5 and d=?6 and prio=-1.0 and t0=?7 and t1=?7)",
             rusqlite::params![job, repo, title, url, why, encoded, t],
@@ -5125,8 +5160,12 @@ mod comment_cursor_tests {
     fn comment_ack_is_atomic_and_preserves_other_metadata() {
         let db = Db::mem();
         db.run("insert into rp(on_,full) values(1,'a/b')", vec![]);
+        crate::test_support::bind_scheduler_fixtures(&db);
+        let grant = crate::repository::Grant::read(&db, "a/b", None).unwrap();
         let ids = vec!["review-1".to_string()];
-        assert!(db.ack_merged_comments("a/b", 1, "new", &ids, true).is_err());
+        assert!(db
+            .ack_merged_comments(&grant, 1, "new", &ids, true)
+            .is_err());
         assert_eq!(db.n("select count(*) from cm", vec![]), 0);
         db.run(
             "insert into prs(repo,num,st,upd,d) values(?,?,'merged','new',?)",
@@ -5136,8 +5175,10 @@ mod comment_cursor_tests {
                 r#"{"auto_merge":true}"#.to_string()
             ],
         );
-        db.ack_merged_comments("a/b", 1, "new", &ids, true).unwrap();
-        db.ack_merged_comments("a/b", 1, "new", &ids, true).unwrap();
+        db.ack_merged_comments(&grant, 1, "new", &ids, true)
+            .unwrap();
+        db.ack_merged_comments(&grant, 1, "new", &ids, true)
+            .unwrap();
         assert_eq!(db.n("select count(*) from cm", vec![]), 1);
         let row = db
             .one("select d from prs where repo='a/b' and num=1", vec![])
@@ -7871,10 +7912,55 @@ mod strict_db_tests {
 #[cfg(test)]
 mod late_followup_tests {
     use super::*;
+
+    fn approved(db: &Db) -> crate::repository::Grant {
+        crate::test_support::approve_fixture(db);
+        crate::repository::Grant::read(db, "o/r", None).unwrap()
+    }
+
+    #[test]
+    fn guard_integrity_rejects_followup_before_queue_or_ack() {
+        let db = Db::mem();
+        let grant = approved(&db);
+        db.run(
+            "insert into prs(repo,num,st,upd,d) values('o/r',1,'merged','new',?)",
+            crate::pa![json!({"comment_seen_at":"old"}).to_string()],
+        );
+        let max = 3500 - "from: merged PR o/r comments\nfollow-up\n\n".len();
+        let request = |body: String| {
+            json!({"title":"follow-up","body":body,
+            "url":"https://github.com/o/r/pull/1","why":"maintainer"})
+        };
+        let ids = vec!["i1".into(), "i2".into()];
+        let oversized = request(format!("{}é", "a".repeat(max - 1)));
+        for complete in [true, false] {
+            assert!(db
+                .queue_followup_and_ack(&grant, 1, "new", &ids, &oversized, complete)
+                .is_err());
+            assert_eq!(db.n("select count(*) from jobs", vec![]), 0);
+            assert_eq!(db.n("select count(*) from cm", vec![]), 0);
+            assert_eq!(
+                db.n(
+                    "select count(*) from prs where json_extract(d,'$.comment_seen_at')='old'",
+                    vec![]
+                ),
+                1
+            );
+        }
+        let exact = request("a".repeat(max));
+        assert!(db
+            .queue_followup_and_ack(&grant, 1, "new", &ids, &exact, true)
+            .unwrap());
+        assert_eq!(db.n("select count(*) from jobs", vec![]), 1);
+        assert!(ids
+            .iter()
+            .all(|id| db.comment_acknowledged("o/r", id).unwrap()));
+    }
+
     #[test]
     fn followup_commit_replay_and_pending_batch_are_atomic() {
         let db = Db::mem();
-        db.run("insert into rp(on_,full) values(1,'o/r')", vec![]);
+        let grant = approved(&db);
         db.run(
             "insert into prs(repo,num,st,upd,d) values('o/r',1,'merged','t1','{}')",
             vec![],
@@ -7883,35 +7969,35 @@ mod late_followup_tests {
         let first = vec!["i1".into()];
         let second = vec!["i2".into()];
         assert!(db
-            .queue_followup_and_ack("o/r", 1, "t1", &first, &request, true)
+            .queue_followup_and_ack(&grant, 1, "t1", &first, &request, true)
             .unwrap());
         assert!(db
-            .queue_followup_and_ack("o/r", 1, "t1", &first, &request, true)
+            .queue_followup_and_ack(&grant, 1, "t1", &first, &request, true)
             .unwrap());
         assert_eq!(db.n("select count(*) from jobs", vec![]), 1);
         db.run("update prs set upd='t2' where repo='o/r' and num=1", vec![]);
         assert!(db
-            .queue_followup_and_ack("o/r", 1, "t1", &second, &request, true)
+            .queue_followup_and_ack(&grant, 1, "t1", &second, &request, true)
             .is_err());
         assert!(!db
-            .queue_followup_and_ack("o/r", 1, "t2", &second, &request, true)
+            .queue_followup_and_ack(&grant, 1, "t2", &second, &request, true)
             .unwrap());
         assert!(!db.comment_acknowledged("o/r", "i2").unwrap());
         db.run("update jobs set st='done'", vec![]);
         assert!(db
-            .queue_followup_and_ack("o/r", 1, "t2", &second, &request, true)
+            .queue_followup_and_ack(&grant, 1, "t2", &second, &request, true)
             .unwrap());
         assert_eq!(db.n("select count(*) from jobs", vec![]), 2);
         assert!(db.comment_acknowledged("o/r", "i2").unwrap());
         assert!(db
-            .queue_followup_and_ack("o/r", 2, "t3", &["i3".into()], &request, true)
+            .queue_followup_and_ack(&grant, 2, "t3", &["i3".into()], &request, true)
             .is_err());
         assert!(!db.comment_acknowledged("o/r", "i3").unwrap());
     }
     #[test]
     fn revoked_repository_cannot_consume_merged_comments() {
         let db = Db::mem();
-        db.run("insert into rp(on_,full) values(1,'o/r')", vec![]);
+        let grant = approved(&db);
         db.run(
             "insert into prs(repo,num,st,upd,d) values('o/r',1,'merged','t','{}')",
             vec![],
@@ -7921,11 +8007,11 @@ mod late_followup_tests {
         for sql in ["update rp set on_=0", "delete from rp"] {
             db.run(sql, vec![]);
             assert!(db
-                .queue_followup_and_ack("o/r", 1, "t", &ids, &request, true)
+                .queue_followup_and_ack(&grant, 1, "t", &ids, &request, true)
                 .is_err());
             for complete in [false, true] {
                 assert!(db
-                    .ack_merged_comments("o/r", 1, "t", &ids, complete)
+                    .ack_merged_comments(&grant, 1, "t", &ids, complete)
                     .is_err());
             }
             assert!(!db.comment_acknowledged("o/r", "i1").unwrap());
@@ -7937,7 +8023,7 @@ mod late_followup_tests {
     fn ignored_merged_ack_rolls_back_followup_and_preserves_cursor() {
         for complete in [false, true] {
             let db = Db::mem();
-            db.run("insert into rp(on_,full) values(1,'o/r')", vec![]);
+            let grant = approved(&db);
             db.run(
                 "insert into prs(repo,num,st,upd,d) values('o/r',1,'merged','new',?)",
                 crate::pa![json!({"comment_seen_at":"old"}).to_string()],
@@ -7952,7 +8038,7 @@ mod late_followup_tests {
                 )
                 .unwrap();
             assert!(db
-                .queue_followup_and_ack("o/r", 1, "new", &ids, &request, complete)
+                .queue_followup_and_ack(&grant, 1, "new", &ids, &request, complete)
                 .is_err());
             assert_eq!(db.n("select count(*) from jobs", vec![]), 0);
             assert_eq!(db.n("select count(*) from cm", vec![]), 0);
@@ -7963,10 +8049,10 @@ mod late_followup_tests {
             );
             db.run("drop trigger ignore_ack", vec![]);
             assert!(db
-                .queue_followup_and_ack("o/r", 1, "new", &ids, &request, complete)
+                .queue_followup_and_ack(&grant, 1, "new", &ids, &request, complete)
                 .unwrap());
             assert!(db
-                .queue_followup_and_ack("o/r", 1, "new", &ids, &request, complete)
+                .queue_followup_and_ack(&grant, 1, "new", &ids, &request, complete)
                 .unwrap());
             assert_eq!(db.n("select count(*) from jobs", vec![]), 1);
             assert_eq!(db.n("select count(*) from cm", vec![]), 2);
@@ -7980,7 +8066,7 @@ mod late_followup_tests {
             "create trigger mutate_job after insert on cm begin delete from jobs where kind='fix'; end;",
         ] {
             let db = Db::mem();
-            db.run("insert into rp(on_,full) values(1,'o/r')", vec![]);
+            let grant = approved(&db);
             db.run(
                 "insert into prs(repo,num,st,upd,d) values('o/r',1,'merged','new',?)",
                 crate::pa![json!({"comment_seen_at":"old"}).to_string()],
@@ -7989,7 +8075,7 @@ mod late_followup_tests {
             let ids = vec!["i1".into()];
             db.0.lock().unwrap().execute_batch(fault).unwrap();
             assert!(db
-                .queue_followup_and_ack("o/r", 1, "new", &ids, &request, true)
+                .queue_followup_and_ack(&grant, 1, "new", &ids, &request, true)
                 .is_err());
             assert!(!db.comment_acknowledged("o/r", "i1").unwrap());
             assert_eq!(db.n("select count(*) from jobs", vec![]), 0);
@@ -8000,7 +8086,7 @@ mod late_followup_tests {
             );
             db.run("drop trigger mutate_job", vec![]);
             assert!(db
-                .queue_followup_and_ack("o/r", 1, "new", &ids, &request, true)
+                .queue_followup_and_ack(&grant, 1, "new", &ids, &request, true)
                 .unwrap());
             assert!(db.comment_acknowledged("o/r", "i1").unwrap());
             assert_eq!(db.n("select count(*) from jobs", vec![]), 1);
@@ -8011,7 +8097,7 @@ mod late_followup_tests {
     fn ignored_followup_insert_preserves_comments_and_cursor() {
         for complete in [false, true] {
             let db = Db::mem();
-            db.run("insert into rp(on_,full) values(1,'o/r')", vec![]);
+            let grant = approved(&db);
             db.run(
                 "insert into prs(repo,num,st,upd,d) values('o/r',1,'merged','new',?)",
                 crate::pa![json!({"comment_seen_at":"old"}).to_string()],
@@ -8026,7 +8112,7 @@ mod late_followup_tests {
                 )
                 .unwrap();
             assert!(db
-                .queue_followup_and_ack("o/r", 1, "new", &ids, &request, complete)
+                .queue_followup_and_ack(&grant, 1, "new", &ids, &request, complete)
                 .is_err());
             assert!(!db.comment_acknowledged("o/r", "i1").unwrap());
             assert_eq!(db.n("select count(*) from jobs", vec![]), 0);
@@ -8037,7 +8123,7 @@ mod late_followup_tests {
             );
             db.run("drop trigger ignore_followup", vec![]);
             assert!(db
-                .queue_followup_and_ack("o/r", 1, "new", &ids, &request, complete)
+                .queue_followup_and_ack(&grant, 1, "new", &ids, &request, complete)
                 .unwrap());
             assert!(db.comment_acknowledged("o/r", "i1").unwrap());
             assert_eq!(db.n("select count(*) from jobs", vec![]), 1);
@@ -8047,7 +8133,7 @@ mod late_followup_tests {
                 if complete { "new" } else { "old" }
             );
             assert!(db
-                .queue_followup_and_ack("o/r", 1, "new", &ids, &request, complete)
+                .queue_followup_and_ack(&grant, 1, "new", &ids, &request, complete)
                 .unwrap());
             assert_eq!(db.n("select count(*) from jobs", vec![]), 1);
         }
@@ -8056,16 +8142,16 @@ mod late_followup_tests {
     #[test]
     fn partial_merged_ack_preserves_cursor_until_complete() {
         let db = Db::mem();
-        db.run("insert into rp(on_,full) values(1,'o/r')", vec![]);
+        let grant = approved(&db);
         db.run(
             "insert into prs(repo,num,st,upd,d) values('o/r',1,'merged','new',?)",
             crate::pa![json!({"comment_seen_at":"old"}).to_string()],
         );
         assert!(db
-            .ack_merged_comments("o/r", 1, "old", &["i1".into()], false)
+            .ack_merged_comments(&grant, 1, "old", &["i1".into()], false)
             .is_err());
         assert!(!db.comment_acknowledged("o/r", "i1").unwrap());
-        db.ack_merged_comments("o/r", 1, "new", &["i1".into()], false)
+        db.ack_merged_comments(&grant, 1, "new", &["i1".into()], false)
             .unwrap();
         assert!(db.comment_acknowledged("o/r", "i1").unwrap());
         assert_eq!(
@@ -8073,7 +8159,7 @@ mod late_followup_tests {
                 .unwrap()["d"]["comment_seen_at"],
             "old"
         );
-        db.ack_merged_comments("o/r", 1, "new", &["i2".into()], true)
+        db.ack_merged_comments(&grant, 1, "new", &["i2".into()], true)
             .unwrap();
         assert_eq!(
             db.one("select d from prs where repo='o/r' and num=1", vec![])

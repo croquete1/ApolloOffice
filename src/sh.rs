@@ -216,6 +216,7 @@ const SERVICE_SETTINGS: &[&str] = &[
     "APOLLO_OFFICE_GOOGLE_SECRET",
     "APOLLO_OFFICE_PRIVATE_INSTALLATION",
     "APOLLO_OFFICE_WORKER_IMAGE_ID",
+    "APOLLO_OFFICE_WORKER_APPROVAL",
     "APOLLO_OFFICE_COORDINATION_TOKEN_FILE",
     "APOLLO_OFFICE_VAULT",
     "APOLLO_OFFICE_VAULT_RESET",
@@ -1301,7 +1302,7 @@ fi
 if [ -z "$present" ]; then
   m=$(( $(docker info --format '{{{{.MemTotal}}}}' 2>/dev/null || echo 0) / 1048576 - 3072 ))
   [ "$m" -lt 2048 ] && m=2048
-  present=$(docker create --init --name {name} --label apollo-office.trust=untrusted --label apollo-office.repo={qrepo} --restart unless-stopped --cap-drop ALL --security-opt no-new-privileges --network bridge --ipc private --cgroupns private --cpus {cpu} --cpu-shares 128 --memory "$m"m --memory-swap "$m"m -v {name}-work:/work -v {name}-cargo:/usr/local/cargo/registry -v {name}-npm:/var/cache/apollo-npm {im} sleep infinity) || exit 3
+  present=$(docker create --init --name {name} --label apollo-office.trust=untrusted --label apollo-office.repo={qrepo} --restart unless-stopped --cap-drop ALL --security-opt no-new-privileges --network bridge --ipc private --cgroupns private --cpus {cpu} --cpu-shares 128 --user 0:0 --memory "$m"m --memory-swap "$m"m -v {name}-work:/work -v {name}-cargo:/usr/local/cargo/registry -v {name}-npm:/var/cache/apollo-npm {im} sleep infinity) || exit 3
   valid_container_id "$present" || exit 7
   inspect_isolated "$present" || exit 7
   docker start "$present" >/dev/null || exit 3
@@ -1755,6 +1756,8 @@ pub const DF: &str = include_str!("worker.Dockerfile");
 // literal BuildKit heredocs for the same audited inputs as a checkout build.
 const WORKER_INPUTS: &[(&str, &str)] = &[
     ("auditable.lock", include_str!("worker/auditable.lock")),
+    ("cargo.lock", include_str!("worker/cargo.lock")),
+    ("cargo.patch", include_str!("worker/cargo.patch")),
     ("fnm.lock", include_str!("worker/fnm.lock")),
     ("fnm.patch", include_str!("worker/fnm.patch")),
     ("pnpm.patch", include_str!("worker/pnpm.patch")),
@@ -1880,7 +1883,7 @@ if [ -n "$old" ] && {{ [ "$old" != {im} ] || [ "$ini" = false ] || [ "$ini" = '<
 r=$(docker inspect -f '{{{{.State.Running}}}}' {ct} 2>/dev/null)
 m=$(( $(docker info --format '{{{{.MemTotal}}}}' 2>/dev/null || echo 0) / 1048576 - 3072 ))
 [ "$m" -lt 2048 ] && m=2048
-if [ -z "$r" ]; then out=$(docker run -d --init --name {ct} --restart unless-stopped --cpus {cpu} --cpu-shares 128 --memory "$m"m --memory-swap "$m"m -v {work}:/work -v {cargo}:/usr/local/cargo/registry -v {npm}:/var/cache/apollo-npm {im} sleep infinity 2>&1) || [ "$(docker inspect -f '{{{{.State.Running}}}}' {ct} 2>/dev/null)" = true ] || docker start {ct} >/dev/null 2>&1 || {{ printf '%s\n' "$out" >&2; exit 3; }}; elif [ "$r" != true ]; then docker start {ct} >/dev/null || exit 3; fi
+if [ -z "$r" ]; then out=$(docker run -d --init --name {ct} --restart unless-stopped --cpus {cpu} --cpu-shares 128 --user 0:0 --memory "$m"m --memory-swap "$m"m -v {work}:/work -v {cargo}:/usr/local/cargo/registry -v {npm}:/var/cache/apollo-npm {im} sleep infinity 2>&1) || [ "$(docker inspect -f '{{{{.State.Running}}}}' {ct} 2>/dev/null)" = true ] || docker start {ct} >/dev/null 2>&1 || {{ printf '%s\n' "$out" >&2; exit 3; }}; elif [ "$r" != true ]; then docker start {ct} >/dev/null || exit 3; fi
 docker update --cpus {cpu} --cpu-shares 128 --memory "$m"m --memory-swap "$m"m {ct} >/dev/null || {{ echo 'cannot apply worker resource limits' >&2; exit 7; }}
 docker images apollo-office-build --format '{{{{.Repository}}}}:{{{{.Tag}}}}' | grep -vx {im} | xargs -r docker rmi >/dev/null 2>&1
 echo ok {}"#,
@@ -2519,6 +2522,12 @@ mod t {
         );
         for marker in [
             "cargo auditable build --frozen --release --manifest-path fnm/Cargo.toml",
+            "cargo auditable build --frozen --release -p cargo --bin cargo",
+            "cargo test --frozen -p cargo -p cargo-util --lib",
+            "COPY --from=rustdist /usr/local/rustup/ /usr/local/rustup/",
+            "readelf -d ../cargo-built > ../cargo.link",
+            "grep -F 'Shared library: [libsqlite3.so.0]' ../cargo.link",
+            "grep -F 'Shared library: [libcurl.so.4]' ../cargo.link",
             "cargo auditable build --frozen --release -p pnpm-cli",
             "LIBSQLITE3_SYS_USE_PKG_CONFIG=1",
             "readelf -d pnpm-built | grep -F 'Shared library: [libsqlite3.so.0]'",
@@ -2535,7 +2544,11 @@ mod t {
 
     #[test]
     fn worker_image_pins_all_bases_and_requires_complete_updates() {
-        let base = DF.lines().next().unwrap().strip_suffix(" AS sdk").unwrap();
+        let mut lines = DF.lines();
+        let frontend = lines.next().unwrap();
+        assert_eq!(frontend, "# syntax=docker/dockerfile:1@sha256:572cebbc2b15e6f84c077742952674889cb63cd5e9b80abdffcbe587b6f19183");
+        assert_eq!(worker_recipe().lines().next(), Some(frontend));
+        let base = lines.next().unwrap().strip_suffix(" AS sdk").unwrap();
         let digest = base
             .strip_prefix("FROM rust:1.100.1-slim-trixie@sha256:")
             .unwrap();
@@ -2575,6 +2588,28 @@ mod t {
             assert!(hash.bytes().all(|b| b.is_ascii_hexdigit()));
         }
         assert!(DF.contains("COPY --from=xdosdk /xdo/ /opt/apollo-xdo/"));
+        let (built, final_stage) = DF.split_once("\nFROM scratch\n").unwrap();
+        assert!(built.contains("FROM patched AS verified\n"));
+        let copy = final_stage.split_once("\nENV ").unwrap().0;
+        assert_eq!(
+            copy.split_whitespace()
+                .filter(|word| *word != "\\")
+                .collect::<Vec<_>>(),
+            [
+                "COPY",
+                "--from=verified",
+                "--exclude=dev/console",
+                "--exclude=dev/null",
+                "--exclude=dev/random",
+                "--exclude=dev/urandom",
+                "--exclude=dev/zero",
+                "/",
+                "/",
+            ]
+        );
+        assert_eq!(final_stage.matches("COPY ").count(), 1);
+        assert!(final_stage.contains("USER 65532:65532\n"));
+        assert!(!final_stage.contains("RUN ") && !final_stage.contains("FROM "));
         assert!(DF.contains("cp -L /etc/debian_version"));
         assert!(DF.contains("dpkg-query -s \"$pkg\" >> \"$dest/var/lib/dpkg/status\""));
         assert!(DF.contains("dpkg-deb -f \"$1\" Version"));
@@ -4385,7 +4420,7 @@ mod t {
     async fn private_service_settings_never_reach_cli_or_worker_children() {
         for strip_worker_secrets in [false, true] {
             let args=vec!["-c".into(),
-                "test -z \"$APOLLO_OFFICE_VAULT$APOLLO_OFFICE_VAULT_RESET$APOLLO_OFFICE_VAULT_KEY_FILE$APOLLO_OFFICE_GOOGLE_SECRET$APOLLO_OFFICE_GOOGLE_ID$APOLLO_OFFICE_VPN_KEY_FILE$APOLLO_OFFICE_VPN_ADDR$APOLLO_OFFICE_VPN_PEERS$APOLLO_OFFICE_VPN_CERT_FILE$APOLLO_OFFICE_VPN_CA_FILE$APOLLO_OFFICE_VPN_INTERFACE$APOLLO_OFFICE_WORKER_IMAGE_ID$APOLLO_OFFICE_UPDATE_DIR$APOLLO_OFFICE_UPDATE_URL$APOLLO_OFFICE_UPDATE_PUBKEY$APOLLO_OFFICE_BUILD_COMMIT$APOLLO_SIGNING_KEY_FILE\" && printf '%s:%s:%s' \"$APOLLO_OFFICE_PRIVATE_INSTALLATION\" \"$APOLLO_OFFICE_COORDINATION_TOKEN_FILE\" \"$APOLLO_FIXTURE_MODE\"".into()];
+                "test -z \"$APOLLO_OFFICE_VAULT$APOLLO_OFFICE_VAULT_RESET$APOLLO_OFFICE_VAULT_KEY_FILE$APOLLO_OFFICE_GOOGLE_SECRET$APOLLO_OFFICE_GOOGLE_ID$APOLLO_OFFICE_VPN_KEY_FILE$APOLLO_OFFICE_VPN_ADDR$APOLLO_OFFICE_VPN_PEERS$APOLLO_OFFICE_VPN_CERT_FILE$APOLLO_OFFICE_VPN_CA_FILE$APOLLO_OFFICE_VPN_INTERFACE$APOLLO_OFFICE_WORKER_IMAGE_ID$APOLLO_OFFICE_WORKER_APPROVAL$APOLLO_OFFICE_UPDATE_DIR$APOLLO_OFFICE_UPDATE_URL$APOLLO_OFFICE_UPDATE_PUBKEY$APOLLO_OFFICE_BUILD_COMMIT$APOLLO_SIGNING_KEY_FILE\" && printf '%s:%s:%s' \"$APOLLO_OFFICE_PRIVATE_INSTALLATION\" \"$APOLLO_OFFICE_COORDINATION_TOKEN_FILE\" \"$APOLLO_FIXTURE_MODE\"".into()];
             let mut env: Vec<(String, String)> = SERVICE_SETTINGS
                 .iter()
                 .chain(crate::vpn::SETTINGS)

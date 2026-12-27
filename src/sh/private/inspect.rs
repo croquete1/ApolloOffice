@@ -5,7 +5,7 @@ use serde_json::{json, Value};
 pub(super) const PATH: &str =
     "PATH=/usr/local/cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 const TOOLS: &str = "io.apollo-office.worker-tools";
-pub(super) const REVISION: &str = "2026.12.26.2";
+pub(super) const REVISION: &str = "2026.12.27.2";
 const ENV: &[&str] = &[
     PATH,
     "SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt",
@@ -43,13 +43,56 @@ fn require(ok: bool) -> Result<(), String> {
     }
 }
 
+pub(super) fn single_payload(layers: &Value) -> bool {
+    // The existing WORKDIR can add a tar containing just two zero blocks.
+    const EMPTY_TAR: &str =
+        "sha256:5f70bf18a086007016e948b04aed3b82103a36bea41755b6cddfaf10ace3c6ef";
+    let layer = match layers.as_array().map(Vec::as_slice) {
+        Some([layer]) => layer,
+        Some([layer, empty]) if empty == EMPTY_TAR => layer,
+        _ => return false,
+    };
+    layer != EMPTY_TAR
+        && layer
+            .as_str()
+            .and_then(|s| s.strip_prefix("sha256:"))
+            .is_some_and(super::identifier)
+}
+
+#[test]
+fn one_worker_payload_with_optional_empty_workdir() {
+    use sha2::{Digest, Sha256};
+    let payload = format!("sha256:{}", "a".repeat(64));
+    let empty = format!("sha256:{}", hex::encode(Sha256::digest([0; 1024])));
+    assert!(single_payload(&json!([payload])));
+    assert!(single_payload(&json!([payload, empty])));
+    for layers in [
+        json!([]),
+        json!([empty]),
+        json!([empty, payload]),
+        json!([payload, payload]),
+        json!([payload, empty, empty]),
+        json!([null, empty]),
+    ] {
+        assert!(!single_payload(&layers));
+    }
+}
+
 pub(super) fn image(v: &Value, pin: &Image, arch: &str) -> Result<(), String> {
     let c = &v["Config"];
     require(
         v["Id"] == pin.0
+            && v["RootFS"]["Type"] == "layers"
+            && single_payload(&v["RootFS"]["Layers"])
             && v["Os"] == "linux"
             && matches!(arch, "amd64" | "arm64")
             && v["Architecture"] == arch
+            && pin.1.as_ref().is_none_or(|expected| {
+                expected.arch == arch && expected.layers == v["RootFS"]["Layers"]
+            })
+            && c["User"] == USER
+            && c["WorkingDir"] == "/work"
+            && c["Cmd"] == json!(["/bin/sh", "-l"])
             && empty(&c["Entrypoint"])
             && empty(&c["Volumes"])
             && empty(&c["OnBuild"])

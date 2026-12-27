@@ -103,6 +103,7 @@ jobs:
           "$audit_bin" audit bin --help >/dev/null
           cargo audit --deny warnings
           cargo audit --deny warnings --file src/worker/auditable.lock
+          cargo audit --deny warnings --file src/worker/cargo.lock
           cargo audit --deny warnings --file src/worker/fnm.lock
       - name: Clippy
         if: runner.os == 'Linux'

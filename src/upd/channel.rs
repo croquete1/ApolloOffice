@@ -32,7 +32,7 @@ fn signing_key(key: Option<&str>) -> Result<String, String> {
     Ok(key.to_ascii_lowercase())
 }
 
-pub(super) fn key() -> Result<String, String> {
+pub(crate) fn key() -> Result<String, String> {
     signing_key(std::env::var("APOLLO_OFFICE_UPDATE_PUBKEY").ok().as_deref())
 }
 

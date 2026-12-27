@@ -80,6 +80,30 @@ def github():
             print('[]')
             return 0
     stage = (root / 'stage').read_text()
+    if stage.startswith('merged-'):
+        pr = json.loads((root / 'fixture.json').read_text())['pr']
+        if args == ['api', 'repos/o/r/pulls/1']:
+            owner = {'login': 'o', 'id': 1}
+            repo = {'id': 2, 'owner': owner, 'full_name': 'o/r'}
+            print(json.dumps({'number': 1, 'user': owner, 'state': 'closed', 'merged': True,
+                              'merged_at': pr['mergedAt'], 'updated_at': pr['updatedAt'],
+                              'title': pr['title'], 'html_url': pr['url'],
+                              'base': {'sha': pr['baseRefOid'], 'ref': 'main', 'repo': repo},
+                              'head': {'sha': pr['headRefOid'], 'ref': 'fix', 'repo': repo}}))
+            return 0
+        if args[:6] == ['pr', 'view', '1', '-R', 'o/r', '--json']:
+            if (root / f'{stage}-watcher').exists():
+                replacements = {
+                    'merged-wrong-pr': ('number', 2),
+                    'merged-changed-head': ('headRefOid', 'd' * 40),
+                    'merged-changed-title': ('title', 'Edited fixture'),
+                }
+                if stage in replacements:
+                    key, value = replacements[stage]
+                    pr[key] = value
+                    (root / f'{stage}-final').touch()
+            print(json.dumps({key: pr[key] for key in args[6].split(',')}))
+            return 0
     if stage == 'before-guard' and args[:5] == ['pr', 'view', '2', '-R', 'o/r']:
         # A separate PR becomes closed while the first review's Guard is blocked.
         pr = json.loads((root / 'fixture.json').read_text())['pr']
@@ -113,12 +137,20 @@ def provider():
     if 'EXTERNAL_COMMENT_REJECTED' in message or 'EXTERNAL_COMMENT_REJECTED' in prompt:
         (root / 'external-leak').touch()
         return 98
+    if stage == 'request-at-limit' and (
+            message.count('comment by o (MEMBER)') != 2 or
+            not all(token in message for token in ('i205', 'i206', 'END-A-05', 'END-B-06'))):
+        return 98
     if prompt.startswith('You are Guard'):
         role = 'guard'
-        comment_id = 'i202' if stage == 'untrusted-author' else 'i201'
-        if comment_id not in message:
+        ids = ['i202' if stage == 'untrusted-author' else 'i201']
+        if stage == 'request-at-limit':
+            ids = ['i205', 'i206']
+        elif stage.startswith('merged-'):
+            ids = ['i207']
+        if not all(name in message for name in ids):
             return 98
-        result = {comment_id: {'inj': False, 'why': 'fixture'}}
+        result = {name: {'inj': False, 'why': 'fixture'} for name in ids}
     elif prompt.startswith('You are Watcher'):
         role = 'watcher'
         if 'Fixture requested change' not in message:
@@ -218,6 +250,56 @@ def run_stage(binary, root, env, stage, predicate):
 
 def event(root, text):
     return any(text in row[0] for row in query(root, "select m from ev where w='watcher'"))
+
+
+def merged_scenario(binary, root, env, comments):
+    fixture = json.loads((root / 'fixture.json').read_text())
+    stamp = fixture['pr']['updatedAt']
+    fixture['pr'].update(state='MERGED', mergedAt=stamp)
+    (root / 'fixture.json').write_text(json.dumps(fixture))
+    comments.append(dict(comments[0], id=207, body='Fixture requested change after merge'))
+    (root / 'remote.json').write_text(json.dumps(comments))
+    with closing(db_connection(root)) as db, db:
+        db.execute("update jobs set st='done'")
+        db.execute("delete from kv where k='wm:o/r#1'")
+        db.execute("update prs set st='merged',merged=?,d=json_set(d,'$.comment_seen_at','previous') "
+                   "where repo='o/r' and num=1", (stamp,))
+    jobs = query(root, 'select * from jobs order by id')
+    ack = "select count(*) from cm where id='o/r:i207'"
+    cursor = "select json_extract(d,'$.comment_seen_at') from prs where repo='o/r' and num=1"
+
+    def rejected():
+        assert query(root, ack) == [(0,)]
+        assert query(root, 'select * from jobs order by id') == jobs
+        return event(root, 'Merged PR snapshot changed during analysis')
+
+    for stage in ('merged-wrong-pr', 'merged-changed-head', 'merged-changed-title'):
+        run_stage(binary, root, env, stage, rejected)
+        for marker in ('guard', 'watcher', 'final'):
+            assert (root / f'{stage}-{marker}').exists()
+        assert query(root, cursor) == [('previous',)]
+        assert not query(root, "select v from kv where k='wm:o/r#1'")
+        assert not list(root.glob('post-*'))
+
+    comments[-1]['body'] = 'Fixture requested change'.ljust(3430, 'a')
+    (root / 'remote.json').write_text(json.dumps(comments))
+    run_stage(binary, root, env, 'merged-oversized',
+              lambda: event(root, 'complete report exceeds Guard limit'))
+    assert not (root / 'merged-oversized-invoked').exists()
+    assert query(root, ack) == [(0,)]
+    assert query(root, cursor) == [('previous',)]
+    assert query(root, 'select * from jobs order by id') == jobs
+    comments[-1]['body'] = 'Fixture requested change after merge'
+    (root / 'remote.json').write_text(json.dumps(comments))
+    run_stage(binary, root, env, 'merged-recovery', lambda: query(root, ack) == [(1,)])
+    assert (root / 'merged-recovery-guard').exists()
+    assert (root / 'merged-recovery-watcher').exists()
+    assert query(root, cursor) == [(stamp,)]
+    assert query(root, 'select count(*) from jobs') == [(len(jobs) + 1,)]
+    assert query(root, "select st, json_extract(d,'$.after'),json_extract(d,'$.source_comments') "
+                       "from jobs where num=0 and kind='fix'") == [('vet', 1, '["i207"]')]
+    assert not (root / 'external-leak').exists()
+    assert not list(root.glob('post-*'))
 
 
 def scenario(source_binary):
@@ -450,6 +532,46 @@ def scenario(source_binary):
         assert not (root / 'external-leak').exists()
         assert query(root, "select count(*) from watcher_inbox where comment_id in ('i203','i204')") == [(0,)]
         assert not list(root.glob('post-*'))
+        # Guard accepts both comments individually. The complete request
+        # must also fit before starting either paid provider.
+        first = 'Fixture requested change'.ljust(2992, 'a') + 'END-A-05'
+        last = 'b' * 2984 + 'END-B-06'
+        text = f'o: {first}\n\no: {last}'
+        assert len(text.encode()) == 6000
+        comments.extend([dict(comments[0], id=205, body=first),
+                         dict(comments[0], id=206, body=last + '!')])
+        (root / 'remote.json').write_text(json.dumps(comments))
+        with closing(db_connection(root)) as db, db:
+            db.execute("delete from kv where k='ws:o/r#1'")
+            db.execute("update prs set d=json_set(d,'$.comment_seen_at','previous') where repo='o/r' and num=1")
+
+        def budget_checked():
+            assert not (root / 'request-overflow-invoked').exists()
+            return event(root, 'complete comments exceed request limit') and query(
+                root, 'select analysis_ticket from watcher_retry') == [(None,)]
+
+        run_stage(binary, root, env, 'request-overflow', budget_checked)
+        assert not (root / 'request-overflow-invoked').exists()
+        assert query(root, 'select * from jobs order by id') == jobs_before
+        receipts = "select comment_id,state from watcher_inbox where comment_id in ('i205','i206') order by comment_id"
+        assert query(root, receipts) == [('i205', 'received'), ('i206', 'received')]
+        assert query(root, 'select count(*) from cm') == [(2,)]
+        assert query(root, 'select count(*) from watcher_outbox') == [(0,)]
+        assert not query(root, "select v from kv where k='ws:o/r#1'")
+        assert not list(root.glob('post-*'))
+        comments[-1]['body'] = last
+        (root / 'remote.json').write_text(json.dumps(comments))
+        run_stage(binary, root, env, 'request-at-limit',
+                  lambda: query(root, receipts) == [('i205', 'done'), ('i206', 'done')])
+        assert (root / 'request-at-limit-guard').exists()
+        assert (root / 'request-at-limit-watcher').exists()
+        assert query(root, 'select count(*) from cm') == [(4,)]
+        assert query(root, 'select count(*) from jobs') == [(len(jobs_before) + 1,)]
+        assert query(root, "select json_extract(d,'$.comment'),json_extract(d,'$.source_comments') "
+                           "from jobs where kind='review' order by id desc limit 1") == [(text, '["i205","i206"]')]
+        assert not (root / 'external-leak').exists()
+        assert not list(root.glob('post-*'))
+        merged_scenario(binary, root, env, comments)
         # A killed provider leaves its durable usage reservation unresolved, so
         # run this independent restart check from the initial database snapshot.
         before_guard_root = root / 'before-guard-isolated'

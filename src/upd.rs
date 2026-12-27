@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 mod channel;
+pub(crate) use channel::key as trusted_public_key;
 mod distribution;
 mod native;
 mod proof;

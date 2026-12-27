@@ -1425,7 +1425,8 @@ async fn process_open_review(
     use crate::ai::wrap;
     use crate::app::X;
     use crate::wk::{
-        comments, defer_oversized_comments, errm, guard_repo, pending_checked, pushers,
+        comment_request, comments, defer_oversized_comments, errm, guard_comments, pending_checked,
+        pushers, wrapped_comments,
     };
 
     let r = p["repo"]
@@ -1581,25 +1582,11 @@ async fn process_open_review(
             &format!("{tag}: {} new comment(s)", nw.len()),
             None,
         );
-        let g = guard_repo(
-            a,
-            nw.iter()
-                .map(|c| {
-                    (
-                        c["id"].as_str().unwrap_or("").to_string(),
-                        c["t"].as_str().unwrap_or("").to_string(),
-                    )
-                })
-                .collect(),
-            "watcher",
-            &r,
-        )
-        .await?;
-        for c in nw.iter().filter(|c| {
-            g[c["id"].as_str().unwrap_or("")]["inj"]
-                .as_bool()
-                .unwrap_or(false)
-        }) {
+        let g = guard_comments(a, &nw, &r).await?;
+        for c in nw
+            .iter()
+            .filter(|c| g[c["id"].as_str().unwrap_or("")]["inj"] == true)
+        {
             a.note(
                 "Guard: suspicious comment",
                 &format!(
@@ -1615,11 +1602,7 @@ async fn process_open_review(
         }
         let okc: Vec<&Value> = nw
             .iter()
-            .filter(|c| {
-                !g[c["id"].as_str().unwrap_or("")]["inj"]
-                    .as_bool()
-                    .unwrap_or(false)
-            })
+            .filter(|c| g[c["id"].as_str().unwrap_or("")]["inj"] == false)
             .collect();
         if !okc.is_empty() {
             let mc: Vec<&Value> = okc
@@ -1667,25 +1650,13 @@ async fn process_open_review(
                 .unwrap_or_default();
             let pr = format!(
                 "PR {tag}: {}\n\n{}\n\n{}\n\n{}",
-                v["title"].as_str().unwrap_or(""),
+                wrap("title", v["title"].as_str().unwrap_or("")),
                 wrap(
                     "description",
-                    &crate::sh::head(pv["body"].as_str().unwrap_or(""), 4000)
+                    &crate::sh::clip(pv["body"].as_str().unwrap_or(""), 4000)
                 ),
-                wrap("files", &crate::sh::head(&fl, 2000)),
-                src.iter()
-                    .map(|c| wrap(
-                        c["id"].as_str().unwrap_or(""),
-                        &format!(
-                            "{} by {} ({})\n\n{}",
-                            c["k"].as_str().unwrap_or(""),
-                            c["by"].as_str().unwrap_or(""),
-                            c["as"].as_str().unwrap_or(""),
-                            crate::sh::head(c["t"].as_str().unwrap_or(""), 4000)
-                        )
-                    ))
-                    .collect::<Vec<_>>()
-                    .join("\n\n")
+                wrap("files", &crate::sh::clip(&fl, 2000)),
+                wrapped_comments(src)
             );
             let decision = decide_comment_review(a, &r, pr, ma, me).await?;
             let by = okc
@@ -1698,7 +1669,7 @@ async fn process_open_review(
             if let Some(ch) = decision.change {
                 let data = carry_checks(
                     &p["d"],
-                    json!({"change": ch, "comment": crate::sh::head(&mc.iter().map(|c| format!("{}: {}", c["by"].as_str().unwrap_or(""), c["t"].as_str().unwrap_or(""))).collect::<Vec<_>>().join("\n\n"), 6000), "branch": hrn, "head": hd, "source_head":source_head}),
+                    json!({"change": ch, "comment": comment_request(mc)?, "branch": hrn, "head": hd, "source_head":source_head}),
                 );
                 let request = json!({"title":v["title"],"url":v["url"],"change":ch,"data":data,"reply":outbound});
                 if !admit_comment_review(

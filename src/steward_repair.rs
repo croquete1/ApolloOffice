@@ -102,7 +102,7 @@ fn actionable_request(
     let request = parts.join("\n\n");
     // The Guard inspects at most 3500 bytes. Never authorize a prefix and
     // forward a longer review, even when it came from a maintainer.
-    if request.len() > 3500 {
+    if request.len() > crate::wk::GUARD_INPUT_LIMIT {
         return None;
     }
     Some((id, request, since))

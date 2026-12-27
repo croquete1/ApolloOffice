@@ -13,7 +13,7 @@ from urllib.error import HTTPError, URLError
 from zipfile import ZipFile
 
 import worker_advisories as advisories
-from test_worker_rust_binaries import evidence as rust_evidence, trivy_tools
+from test_worker_rust_binaries import EXPECTED_COUNTS, SOURCE, evidence as rust_evidence, trivy_tools
 
 
 CVE = "CVE-2026-1234"
@@ -187,14 +187,14 @@ class WorkerAdvisories(unittest.TestCase):
     def test_complete_review_is_required_after_temporary_outage(self):
         image = {"Metadata": {"ImageID": "config"}, "Results": [
             {"Type": "wolfi", "Packages": self.packages}, *trivy_tools()]}
-        source = {"image_id": "worker", "config": "config", "architecture": "amd64"}
+        source = dict(SOURCE)
         hashes = {}
         for name, value in (("image.json", image), ("source.json", source), ("xdo.json", {}),
                             ("rust.json", rust_evidence())):
             advisories.write_json(self.root / name, value)
             hashes[name] = advisories.sha256(self.root / name)
         advisories.write_json(self.root / "result.json", {
-            "image_id": "worker", "wolfi": 1, "sha256": hashes, "rust": {"fnm": 4, "pnpm": 10}})
+            "image_id": "worker", "wolfi": 1, "sha256": hashes, "rust": dict(EXPECTED_COUNTS)})
         with ZipFile(self.archive, "w") as archive:
             archive.writestr("a.json", json.dumps({
                 "id": "a", "affected": [affected()], "aliases": [CVE]}))

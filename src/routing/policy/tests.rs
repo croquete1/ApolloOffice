@@ -13,17 +13,7 @@ pub(crate) struct Fixture {
 
 impl Fixture {
     pub(crate) fn new(a: &mut Ax) -> Self {
-        let root = std::env::temp_dir()
-            .canonicalize()
-            .unwrap()
-            .join(format!("apollo-policy-{:032x}", rand::random::<u128>()));
-        #[cfg(windows)]
-        let root = std::env::temp_dir().join(root.file_name().unwrap());
-        #[cfg(windows)]
-        crate::windows_storage::prepare(&root, true).unwrap();
-        #[cfg(unix)]
-        crate::service_file::directory(&root, true).unwrap();
-        let _cleanup = TempDirGuard::new(root.clone());
+        let (root, _cleanup) = crate::test_support::protected_directory();
         let app = Arc::get_mut(a).unwrap();
         app.dd = root.join("data");
         crate::service_file::directory(&app.dd, true).unwrap();

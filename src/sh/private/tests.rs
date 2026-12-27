@@ -5,10 +5,10 @@ use crate::{
 use std::sync::Arc;
 
 pub(crate) fn configure(a: &mut Ax, id: &str, image: Option<Image>) {
-    Arc::get_mut(a).unwrap().private_image =
-        Some(image.unwrap_or_else(|| Image::parse(format!("sha256:{}", "a".repeat(64))).unwrap()));
+    let pin = image.unwrap_or_else(|| Image::parse(format!("sha256:{}", "a".repeat(64))).unwrap());
+    Arc::get_mut(a).unwrap().private_image = Some(approval::tests::fixture(pin));
     a.db.run(
-        "insert into hs(id,ssh,dk,on_,cpu,ln,ci) values(?,'',1,1,1,1,1)",
+        "insert into hs(id,ssh,dk,on_,cpu,ln,ci,t0) values(?,'',1,1,1,1,1,1)",
         pa![id.to_string()],
     );
     a.db.try_ks(&format!("cpu:{id}"), &json!(1)).unwrap();
@@ -167,6 +167,28 @@ fn worker_reservation_requires_an_unchanged_host_and_approval_through_commit() {
 }
 
 #[tokio::test]
+async fn worker_approval_revocation_stops_current_and_future_jobs_before_docker() {
+    let ((mut a, g), _) = two_installations();
+    configure(&mut a, "local", None);
+    let j = claimed(&a, &g);
+    let h = sh::try_ho(&a, "local").unwrap().unwrap();
+    let plan = Plan::new(&a, &h, &g.full, Some(j.id)).unwrap();
+    assert!(eligible(&a, &h));
+    plan.current(&a, &h).unwrap();
+    a.private_image.as_ref().unwrap().revoke_fixture();
+    assert!(!eligible(&a, &h));
+    assert!(plan.current(&a, &h).is_err());
+    assert!(reserve(&a, &j, &g).is_err());
+    assert!(verify_job(&a, &j).is_err());
+    assert_eq!(
+        target(&a, &h, Request::job(&j)).await,
+        Err(approval::REFUSED.into())
+    );
+    assert_eq!(check_host(&a, &h).await, Err(approval::REFUSED.into()));
+    assert_eq!(a.db.jg(j.id).unwrap().d, j.d);
+}
+
+#[tokio::test]
 async fn stale_job_or_model_session_is_rejected_before_launch() {
     let ((mut a, g), _) = two_installations();
     configure(&mut a, "local", None);
@@ -190,8 +212,9 @@ async fn stale_job_or_model_session_is_rejected_before_launch() {
     session.worker = None;
     assert_eq!(target(&a, &h, (&session).into()).await, Err(REFUSED.into()));
     session.worker = Some((j.id, j.s("private_worker")));
-    Arc::get_mut(&mut a).unwrap().private_image =
-        Some(Image::parse(format!("sha256:{}", "b".repeat(64))).unwrap());
+    Arc::get_mut(&mut a).unwrap().private_image = Some(approval::tests::fixture(
+        Image::parse(format!("sha256:{}", "b".repeat(64))).unwrap(),
+    ));
     assert!(grant.current(&a, &h).is_err());
     assert_eq!(target(&a, &h, (&session).into()).await, Err(REFUSED.into()));
     assert_eq!(target(&a, &h, Request::job(&j)).await, Err(REFUSED.into()));
@@ -237,7 +260,9 @@ async fn actual_pin() -> Image {
             .await
             .unwrap()
     };
-    Image::parse(raw).unwrap()
+    let mut pin = Image::parse(raw).unwrap();
+    pin.1 = Some(engine::observed(&pin).await.unwrap().1);
+    pin
 }
 
 async fn execute(a: &Ax, j: &Job, script: &str) -> String {
@@ -254,6 +279,28 @@ async fn inspect_mutations(plan: &Plan) -> String {
     inspect::image(&image, &plan.image, arch).unwrap();
     let other = if arch == "amd64" { "arm64" } else { "amd64" };
     assert!(inspect::image(&image, &plan.image, other).is_err());
+    for (field, wrong) in [
+        ("/Config/User", json!("0")),
+        ("/Config/WorkingDir", json!("/root")),
+        ("/Config/Cmd", json!(["/bin/bash"])),
+        ("/RootFS/Layers", json!([])),
+        ("/RootFS/Layers", json!(["sha256:wrong"])),
+        (
+            "/RootFS/Layers",
+            json!([format!("sha256:{}", "f".repeat(64))]),
+        ),
+        (
+            "/RootFS/Layers",
+            json!([image["RootFS"]["Layers"][0], image["RootFS"]["Layers"][0]]),
+        ),
+    ] {
+        let mut changed = image.clone();
+        *changed.pointer_mut(field).unwrap() = wrong;
+        assert!(
+            inspect::image(&changed, &plan.image, arch).is_err(),
+            "{field}"
+        );
+    }
     image["Config"]["Labels"]
         .as_object_mut()
         .unwrap()
@@ -532,6 +579,25 @@ test "$pnpm_config_pm_on_fail" = error
 test "$pnpm_config_offline" = true
 echo 'fn main(){}' > main.rs
 rustc main.rs && ./main || exit 1
+cargo_path=$(rustup which cargo)
+test "$cargo_path" = "/usr/local/rustup/toolchains/1.100.1-$(rustc --print host-tuple)/bin/cargo"
+test ! -w "$cargo_path"
+test ! -w /usr/local/cargo/bin
+test "$(cargo --version)" = 'cargo 1.100.1 (3acc79c0c 2026-11-05) (Apollo Office worker)'
+readelf -d "$cargo_path" > "$TMPDIR/cargo.link"
+grep -Fq 'Shared library: [libsqlite3.so.0]' "$TMPDIR/cargo.link"
+grep -Fq 'Shared library: [libcurl.so.4]' "$TMPDIR/cargo.link"
+(
+    mkdir -p "$HOME/work/smoke/src"
+    cd "$HOME/work/smoke"
+    printf '%s\n' '[package]' 'name="smoke"' 'version="0.1.0"' 'edition="2024"' > Cargo.toml
+    echo 'fn main(){println!("ready")}' > src/main.rs
+    cargo generate-lockfile --quiet --offline
+    cargo run --quiet --frozen > "$TMPDIR/cargo.ran"
+    test "$(cat "$TMPDIR/cargo.ran")" = ready
+    cargo build --quiet --frozen --target wasm32-unknown-unknown
+    test -s target/wasm32-unknown-unknown/debug/smoke.wasm
+)
 printf '#include <xdo.h>\nint main(){xdo_t *x=xdo_new(0);if(!x)return 1;xdo_free(x);return 0;}\n'| cc -x c - -o "$TMPDIR/gui" -lxdo
 xvfb-run -a "$TMPDIR/gui"
 echo isolated"#).await;
@@ -637,19 +703,11 @@ pub(crate) async fn real_docker_private_workers() {
     let pin = actual_pin().await;
     let ((mut a, g), (peer, _)) = two_installations();
     configure(&mut a, "local", Some(pin));
-    let approvals = crate::routing::policy::tests::Fixture::new(&mut a);
-    approvals.write(
-        "policy.json",
-        &json!({
-            "version":1,"instance":a.coordinator.as_ref().unwrap().instance(),
-            "expires_at":crate::db::now()/1000+3600,
-            "providers":[{"provider":"cc","model":"sonnet","access":"subscription"}]
-        }),
-    );
+    let _approvals = crate::pipe::private_flow::approvals(&mut a);
     // Changing the CI command rotates the authorization. Configure it
     // before deriving any scope, including the teardown receipt.
     a.db.run(
-        "update rp set trust='trusted',mode='ask',ci='bash test.sh'",
+        "update rp set trust='trusted',mode='ask',ci='bash test.sh',hunt=1",
         pa![],
     );
     let g = Grant::read(&a.db, &g.full, None).unwrap();

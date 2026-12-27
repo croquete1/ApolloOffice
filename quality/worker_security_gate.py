@@ -19,7 +19,10 @@ import tarfile
 import tempfile
 import uuid
 
-from worker_evidence import decode, read_evidence, require
+from worker_docker import run_docker
+from worker_evidence import TOOLS_LABEL, WORKER_TOOLS, decode, read_evidence, require
+from worker_native import (EMPTY_TAR, installed_hashes, observe_layer, verify_files,
+                           verify_layout, verify_native)
 from worker_rust_binaries import inspect_rust_tools, verified_counts, verify_trivy
 
 
@@ -50,8 +53,7 @@ SCAN = [
 
 
 def docker(*args, timeout=180):
-    return subprocess.run(["docker", *args], stdout=subprocess.PIPE,
-                          check=True, timeout=timeout).stdout
+    return run_docker(args, stdout=subprocess.PIPE, check=True, timeout=timeout).stdout
 
 
 def write_json(path, value):
@@ -74,21 +76,43 @@ def verify_db(meta, now):
             "expired, future or inconsistent Trivy database")
 
 
+class LayerReader:
+    def __init__(self, stream):
+        self.stream = stream
+        self.remaining = 20 * 1024**3
+        self.digest = hashlib.sha256()
+
+    def read(self, size):
+        require(0 < size <= 1024**2, "unbounded worker layer read")
+        block = self.stream.read(min(size, self.remaining + 1))
+        self.remaining -= len(block)
+        require(self.remaining >= 0, "worker layers exceed verification budget")
+        self.digest.update(block)
+        return block
+
+
+def layer_stream(stack, image, layer):
+    require(layer.isreg() and layer.size > 0, "missing layer data")
+    raw = stack.enter_context(image.extractfile(layer))
+    if raw.peek(2).startswith(b"\x1f\x8b"):
+        return stack.enter_context(gzip.GzipFile(fileobj=raw))
+    return raw
+
+
 def verify_layers(image, members, names, expected):
-    remaining = 20 * 1024**3
-    for path, digest in zip(names, expected, strict=True):
-        require(bool(DIGEST.fullmatch(digest)), "invalid DiffID")
-        layer = members[path]
-        require(layer.isreg() and layer.size > 0, "missing layer data")
-        with image.extractfile(layer) as raw:
-            data = gzip.GzipFile(fileobj=raw) if raw.peek(2).startswith(b"\x1f\x8b") else raw
-            actual = hashlib.sha256()
-            with data:
-                while block := data.read(min(remaining + 1, 1024**2)):
-                    remaining -= len(block)
-                    require(remaining >= 0, "worker layers exceed verification budget")
-                    actual.update(block)
-            require(actual.hexdigest() == digest[7:], "unexpected layer contents")
+    verify_layout(expected)
+    require(isinstance(names, list) and len(names) == len(expected), "unexpected layer count")
+    digest = expected[0]
+    require(bool(DIGEST.fullmatch(digest)), "invalid DiffID")
+    with ExitStack() as stack:
+        if len(names) == 2:
+            empty = layer_stream(stack, image, members[names[1]])
+            require(empty.read(len(EMPTY_TAR) + 1) == EMPTY_TAR, "non-empty WORKDIR layer")
+        stream = LayerReader(layer_stream(stack, image, members[names[0]]))
+        native = observe_layer(stream)
+        require(not stream.read(1) and stream.digest.hexdigest() == digest[7:],
+                "unexpected layer contents")
+        return native
 
 
 def read_config(archive, inspect):
@@ -117,6 +141,10 @@ def read_config(archive, inspect):
         raw = read(manifest["Config"])
         identity = "sha256:" + hashlib.sha256(raw).hexdigest()
         config = decode(raw)
+        require(config["config"]["Labels"].get(TOOLS_LABEL) == WORKER_TOOLS
+                and inspect["Config"]["Labels"].get(TOOLS_LABEL) == WORKER_TOOLS
+                and config["config"]["User"] == inspect["Config"]["User"] == "65532:65532",
+                "unverified worker toolchain")
         layers = inspect["RootFS"]["Layers"]
         require(layers and config["rootfs"]["diff_ids"] == layers
                 and len(manifest["Layers"]) == len(layers), "image layers do not match")
@@ -130,8 +158,7 @@ def read_config(archive, inspect):
                                 and entry["platform"]["architecture"] == inspect["Architecture"]]
                 index = blob(descriptor["digest"])
             require(index["config"]["digest"] == identity, "wrong OCI configuration")
-        verify_layers(image, members, manifest["Layers"], layers)
-        return identity
+        return identity, verify_layers(image, members, manifest["Layers"], layers)
 
 
 def package_index(result):
@@ -229,7 +256,11 @@ def replay_snapshot(files, image_id, *, live):
             "invalid installed inventory")
     calculated = verify_reports(image, xdo, source["config"], layers, parse_apk(installed),
                                 source["architecture"])
-    calculated["rust"] = verified_counts(rust, source)
+    calculated["rust"] = verified_counts(rust, source, historical=not live)
+    if live or "worker_tools" in source:
+        calculated["native"] = verify_native(inventory, rust, source["architecture"])
+    else:
+        require("native" not in inventory and "active" not in inventory, "ambiguous legacy capture")
     verify_trivy(rust, image)
     calculated["image_id"] = image_id
     calculated["sha256"] = {name: hashlib.sha256(files[name]).hexdigest() for name in REPORTS}
@@ -241,14 +272,18 @@ def replay_snapshot(files, image_id, *, live):
     return calculated
 
 
-def replay(evidence, image_id, *, live):
+def snapshot(evidence):
     files = {}
     remaining = REPORT_LIMIT
     for name in (*REPORTS, "result.json"):
         data = read_evidence(evidence / name, remaining)
         files[name] = data
         remaining -= len(data)
-    return replay_snapshot(files, image_id, live=live)
+    return files
+
+
+def replay(evidence, image_id, *, live):
+    return replay_snapshot(snapshot(evidence), image_id, live=live)
 
 
 def scanner_container(archive, volume):
@@ -305,7 +340,8 @@ def run(image_id, evidence):
         archive = temp / "worker.tar"
         docker("image", "save", "-o", str(archive), image_id, timeout=1800)
         container = scanner_container(archive, volume)
-        config = read_config(archive, inspect)
+        config, files = read_config(archive, inspect)
+        verify_files(files, inspect["Architecture"])
         docker(*container, TRIVY, "image", "--download-db-only", "--no-progress", timeout=600)
         isolated = [*container, "--network=none"]
 
@@ -317,11 +353,13 @@ def run(image_id, evidence):
 
         initial_db = database()
         version = docker(*isolated, TRIVY, "--version").decode().strip()
-        write_json(evidence / "inventory.json", {
+        inventory = {
             "layers": inspect["RootFS"]["Layers"], "installed": installed_bytes.decode("utf-8"),
-        })
+            "native": files,
+        }
         write_json(evidence / "source.json", {
             "scanner": TRIVY, "version": version, "database": initial_db,
+            "worker_tools": inspect["Config"]["Labels"][TOOLS_LABEL],
             "image_id": image_id, "config": config, "architecture": inspect["Architecture"],
             "archive_sha256": sha256(archive), "apk_sha256": hashlib.sha256(installed_bytes).hexdigest(),
         })
@@ -350,11 +388,17 @@ def run(image_id, evidence):
         write_json(evidence / "rust.json", rust)
         result["rust"] = verified_counts(rust, decode(read_evidence(evidence / "source.json", REPORT_LIMIT)))
         verify_trivy(rust, image)
+        inventory["active"] = installed_hashes(docker, cid, temp, inspect["Architecture"], rust)
+        result["native"] = verify_native(inventory, rust, inspect["Architecture"])
+        write_json(evidence / "inventory.json", inventory)
         result["image_id"] = image_id
         result["sha256"] = {name: sha256(evidence / name) for name in REPORTS}
     write_json(evidence / "result.json", result)
     print(json.dumps(result, sort_keys=True))
-    replay(evidence, image_id, live=True)
+    checked = replay(evidence, image_id, live=True)
+    require(json.dumps(checked, sort_keys=True) == json.dumps(result, sort_keys=True),
+            "scan changed during readback")
+    return checked
 
 
 def ci_target():

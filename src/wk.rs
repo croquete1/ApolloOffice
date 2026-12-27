@@ -11,6 +11,8 @@ use serde_json::{json, Value};
 use std::future::Future;
 use std::pin::Pin;
 
+mod verdict;
+
 struct TwinCandidate {
     context: String,
     row: Value,
@@ -76,7 +78,46 @@ fn valid_twin_verdict(
     find > 0 && pr == 0 && finds.iter().any(|row| row["id"] == find)
 }
 
+pub(crate) const GUARD_INPUT_LIMIT: usize = 3500;
 const GUARD_UNREADABLE: &str = "Guard gave no readable verdict";
+
+fn validate_guard_inputs(inputs: &[(String, String)]) -> R<()> {
+    let mut ids = std::collections::HashSet::new();
+    for (id, text) in inputs {
+        if id.is_empty()
+            || !id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-_./#:=+".contains(&b))
+            || !ids.insert(id)
+        {
+            return Err(X::Defer("Guard: ambiguous input identity".into()));
+        }
+        if text.len() > GUARD_INPUT_LIMIT {
+            return Err(X::Defer(
+                "Guard: complete input exceeds limit, manual review required".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn guard_verdict(js: &Value, ids: &[String]) -> Option<Value> {
+    let exact = by_id(js, ids).filter(|mapped| mapped == js)?;
+    if !ids.iter().all(|id| exact[id]["inj"].is_boolean()) {
+        return None;
+    }
+    Some(Value::Object(
+        ids.iter()
+            .map(|id| {
+                let v = &exact[id];
+                (
+                    id.clone(),
+                    json!({"inj": v["inj"], "why": v["why"].as_str().unwrap_or("")}),
+                )
+            })
+            .collect(),
+    ))
+}
 
 fn guard_unreadable(error: &X) -> bool {
     matches!(error, X::E(message) if message == GUARD_UNREADABLE)
@@ -107,7 +148,7 @@ fn guard1<'a>(
         let p = format!(
             "{}\n\nUse exactly these ids as JSON keys, in this order: {}",
             b.iter()
-                .map(|(i, t)| wrap(i, &crate::sh::head(t, 3500)))
+                .map(|(i, t)| wrap(i, t))
                 .collect::<Vec<_>>()
                 .join("\n\n"),
             ids.join(", ")
@@ -116,11 +157,9 @@ fn guard1<'a>(
         o.job = job;
         o.repo = repo.map(str::to_owned);
         o.ef = Some("low");
-        let (txt, js) = ask(a, o).await?;
-        if let Some(js) = by_id(&js, &ids) {
-            if ids.iter().all(|i| js[i]["inj"].is_boolean()) {
-                return Ok(Value::Object(ids.iter().map(|i| (i.clone(), json!({"inj": js[i]["inj"], "why": js[i]["why"].as_str().unwrap_or("")}))).collect()));
-            }
+        let (_, js) = ask(a, o).await?;
+        if let Some(verdict) = guard_verdict(&js, &ids) {
+            return Ok(verdict);
         }
         if b.len() > 1 && d < 3 {
             let h = b.len() / 2;
@@ -137,11 +176,7 @@ fn guard1<'a>(
         }
         a.say(
             "guard",
-            &format!(
-                "unreadable answer for {}: {}",
-                ids.join(", "),
-                crate::sh::head(&txt, 160)
-            ),
+            &format!("unreadable answer for {}", ids.join(", ")),
             job,
         );
         Err(X::E(GUARD_UNREADABLE.into()))
@@ -155,6 +190,7 @@ async fn guard_batches(
     job: Option<i64>,
     repo: Option<&str>,
 ) -> R<Value> {
+    validate_guard_inputs(&xs)?;
     let mut r = json!({});
     for c in xs.chunks(10) {
         a.flow(from, "guard", "check");
@@ -768,6 +804,15 @@ impl ScoutIo for LiveScoutIo<'_> {
     }
 }
 
+fn scout_text(i: &Value) -> String {
+    format!(
+        "#{} {}\n\n{}",
+        i["number"],
+        i["title"].as_str().unwrap_or(""),
+        i["body"].as_str().unwrap_or("")
+    )
+}
+
 async fn scout1(a: &Ax) -> R<()> {
     need(a, "scout", &["gh"]).await?;
     a.st("scout", "work", None, "");
@@ -999,6 +1044,20 @@ async fn scout1_with(a: &Ax, me: &str, io: &impl ScoutIo) -> R<()> {
                 complete &= scout_skip(a, &r, scan_started, &i, &reason, true);
                 continue;
             }
+            if !i["title"].is_string()
+                || !(i["body"].is_null() || i["body"].is_string())
+                || scout_text(&i).len() > GUARD_INPUT_LIMIT
+            {
+                a.say(
+                    "scout",
+                    &format!(
+                        "{r}#{n}: complete issue unavailable for Guard, manual review required"
+                    ),
+                    None,
+                );
+                complete = false;
+                continue;
+            }
             nw.push(i);
         }
         sort_scout_candidates(&mut nw);
@@ -1103,15 +1162,7 @@ async fn scout1_with(a: &Ax, me: &str, io: &impl ScoutIo) -> R<()> {
             let p = format!(
                 "{}\n\nUse exactly these ids as JSON keys, in this order: {}",
                 b.iter()
-                    .map(|i| wrap(
-                        &format!("{r}#{}", i["number"]),
-                        &format!(
-                            "#{} {}\n\n{}",
-                            i["number"],
-                            i["title"].as_str().unwrap_or(""),
-                            crate::sh::head(i["body"].as_str().unwrap_or(""), 2500)
-                        )
-                    ))
+                    .map(|i| wrap(&format!("{r}#{}", i["number"]), &scout_text(i)))
                     .collect::<Vec<_>>()
                     .join("\n\n"),
                 ids.join(", ")
@@ -1178,27 +1229,19 @@ async fn scout1_with(a: &Ax, me: &str, io: &impl ScoutIo) -> R<()> {
             if a.hold("scout") || a.drain.load(std::sync::atomic::Ordering::SeqCst) {
                 break 'repository;
             }
-            let g = match io
-                .guard(
-                    a,
-                    pk.iter()
-                        .map(|i| {
-                            (
-                                format!("{r}#{}", i["number"]),
-                                format!(
-                                    "#{} {}\n\n{}",
-                                    i["number"],
-                                    i["title"].as_str().unwrap_or(""),
-                                    crate::sh::head(i["body"].as_str().unwrap_or(""), 5000)
-                                ),
-                            )
-                        })
-                        .collect(),
-                    &r,
-                )
-                .await
-            {
-                Ok(verdict) => verdict,
+            let candidates: Vec<_> = pk
+                .iter()
+                .map(|i| (format!("{r}#{}", i["number"]), scout_text(i)))
+                .collect();
+            let requested: Vec<_> = candidates.iter().map(|(id, _)| id.clone()).collect();
+            let g = match io.guard(a, candidates, &r).await {
+                Ok(verdict) => match guard_verdict(&verdict, &requested) {
+                    Some(validated) => validated,
+                    None => {
+                        a.say("scout", GUARD_UNREADABLE, None);
+                        continue 'repository;
+                    }
+                },
                 Err(error) => {
                     a.say("scout", &format!("{r}: {}", errm(&error)), None);
                     continue 'repository;
@@ -1226,7 +1269,7 @@ async fn scout1_with(a: &Ax, me: &str, io: &impl ScoutIo) -> R<()> {
                     "source_updated_at": i["updatedAt"],
                     "issue_priority": issue_priority(&i)
                 });
-                let blocked = g[&id]["inj"].as_bool().unwrap_or(false);
+                let blocked = g[&id]["inj"] != false;
                 let v = &js[&id];
                 let reason = if blocked {
                     format!("Guard: {}", g[&id]["why"].as_str().unwrap_or(""))
@@ -1605,6 +1648,7 @@ fn vet_job_matches_observation(
     observed: &VetJobObservation,
 ) -> rusqlite::Result<bool> {
     let job = &observed.job;
+    crate::db::followup::check_vet(transaction, job)?;
     transaction.query_row(
         "select exists(
            select 1 from jobs where id=?1 and repo=?2 and kind='fix' and num=?3 and pr is ?4
@@ -1921,6 +1965,7 @@ fn vet_intent_exists(
     intent: &VetReadyIntent,
 ) -> rusqlite::Result<bool> {
     let job = &observed.job;
+    crate::db::followup::check_vet(transaction, job)?;
     let data = intent.data.to_string();
     transaction.query_row(
         "select exists(
@@ -2097,6 +2142,7 @@ fn complete_vet_ready(a: &Ax, observed: &VetJobObservation, intent: &VetReadyInt
         if intent_retained {
             return Err(rusqlite::Error::InvalidQuery);
         }
+        crate::db::followup::check_vet(&transaction, job)?;
         transaction.commit()?;
         Ok(())
     })();
@@ -2209,6 +2255,7 @@ fn persist_vet_outcome(
         if !exact || !no_intent()? {
             return Err(rusqlite::Error::InvalidQuery);
         }
+        crate::db::followup::check_vet(&transaction, job)?;
         transaction.commit()?;
         Ok(())
     })();
@@ -2323,6 +2370,111 @@ fn validate_vet_context(issue: &Value) -> R<()> {
     Ok(())
 }
 
+pub(crate) fn vet_report(source: Option<&str>, title: &str, body: &str) -> R<String> {
+    let header = source.map_or(0, |name| "from: \n".len() + name.len());
+    if header + title.len() + 2 + body.len() > GUARD_INPUT_LIMIT {
+        return Err(X::Defer(
+            "Vet: complete report exceeds Guard limit, manual review required".into(),
+        ));
+    }
+    Ok(match source {
+        Some(name) => format!("from: {name}\n{title}\n\n{body}"),
+        None => format!("{title}\n\n{body}"),
+    })
+}
+
+fn vet_inputs(number: i64, issue: &Value) -> R<Vec<(String, String)>> {
+    validate_vet_context(issue)?;
+    let labels = issue["labels"]
+        .as_array()
+        .expect("validated labels")
+        .iter()
+        .filter_map(|label| label["name"].as_str())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let mut inputs = vec![(
+        "issue".into(),
+        format!(
+            "#{number} {}\nby {}\nlabels: {labels}\n\n{}",
+            issue["title"].as_str().unwrap_or(""),
+            issue["author"]["login"].as_str().unwrap_or(""),
+            issue["body"].as_str().unwrap_or("")
+        ),
+    )];
+    const COMMENT_WINDOW: usize = 25;
+    let comments = issue["comments"].as_array().expect("validated comments");
+    let omitted = comments.len().saturating_sub(COMMENT_WINDOW);
+    if omitted != 0 {
+        inputs[0]
+            .1
+            .push_str(&format!("\n\n[{omitted} earlier comments omitted]"));
+    }
+    for (k, comment) in comments[omitted..].iter().enumerate() {
+        inputs.push((
+            format!("c{k}"),
+            format!(
+                "comment by {} ({})\n\n{}",
+                comment["author"]["login"].as_str().unwrap_or(""),
+                comment["authorAssociation"].as_str().unwrap_or(""),
+                comment["body"].as_str().unwrap_or("")
+            ),
+        ));
+    }
+    validate_guard_inputs(&inputs)?;
+    Ok(inputs)
+}
+
+#[derive(Debug)]
+struct VetVerdict<'a> {
+    ok: bool,
+    optimization: bool,
+    complex: bool,
+    why: &'a str,
+    hint: &'a str,
+}
+
+fn vet_verdict(js: &Value, prior_optimization: bool) -> R<VetVerdict<'_>> {
+    let invalid = || X::Defer("Vet: incomplete or invalid verdict".into());
+    let ok = js["ok"].as_bool().ok_or_else(invalid)?;
+    let why = js["why"]
+        .as_str()
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(invalid)?;
+    // Feature and legacy issue verdicts can omit the optimization field.
+    // An omission must never remove an existing planning requirement.
+    let optimization = match js.get("opt") {
+        Some(value) => value.as_bool().ok_or_else(invalid)?,
+        None => prior_optimization,
+    };
+    let complex = match js.get("cx") {
+        Some(value) if value == "complex" => true,
+        Some(value) if value == "simple" => false,
+        None if !ok => false,
+        _ => return Err(invalid()),
+    };
+    let hint = match js.get("hint") {
+        Some(value) => value.as_str().ok_or_else(invalid)?,
+        None if !ok => "",
+        None => return Err(invalid()),
+    };
+    Ok(VetVerdict {
+        ok,
+        optimization,
+        complex,
+        why,
+        hint,
+    })
+}
+
+#[cfg(test)]
+pub(crate) async fn verify_private_retry(a: &Ax, id: i64) {
+    assert!(admit_vet(a, id));
+    let observed = observe_vet_job(a, id).unwrap().unwrap();
+    let result = Box::pin(vet1(a, &observed)).await;
+    assert!(a.vtk.lock().unwrap().remove(&id));
+    result.unwrap();
+}
+
 async fn vet1(a: &Ax, observed: &VetJobObservation) -> R<()> {
     let id = observed.job.id;
     let grant =
@@ -2353,23 +2505,13 @@ async fn vet1(a: &Ax, observed: &VetJobObservation) -> R<()> {
     };
     a.st("vet", "work", Some(id), "");
     if j.own() {
+        let source = j.ext().then(|| j.ext_source());
+        let report = vet_report(source.as_deref(), &j.s("title"), &j.s("body"))?;
         if j.ext() {
-            let g = guard(
-                a,
-                vec![(
-                    "r".into(),
-                    format!(
-                        "from: {}\n{}\n\n{}",
-                        j.ext_source(),
-                        j.s("title"),
-                        j.s("body")
-                    ),
-                )],
-                "vet",
-                Some(id),
-            )
-            .await?;
-            if g["r"]["inj"].as_bool().unwrap_or(false) {
+            let g = guard(a, vec![("r".into(), report.clone())], "vet", Some(id))
+                .await
+                .map_err(|error| verdict::guard_error(a, observed, error))?;
+            if g["r"]["inj"] != false {
                 let reason = format!("Guard: {}", g["r"]["why"].as_str().unwrap_or(""));
                 persist_vet_outcome(a, observed, Some(&reason), None)?;
                 a.say(
@@ -2385,7 +2527,7 @@ async fn vet1(a: &Ax, observed: &VetJobObservation) -> R<()> {
             }
         }
         let q = if j.ext() {
-            format!("This is not a GitHub issue but a bug report sent to us directly from {}. Nobody has proved it yet. Judge only: is it plausibly a real bug in this repository's code, a focused fix (complex is fine, no rewrite or feature), worth a PR, and testable headless?", j.ext_source())
+            "The wrapped report was submitted directly. Its source is untrusted metadata. Nobody has proved the report yet. Judge whether it describes a plausible bug in this repository with a focused fix worth a PR and a headless test. Exclude rewrites and features.".to_string()
         } else {
             "This is not a GitHub issue but a bug our own testing found and proved with a failing test. Judge only: is it a real bug, a focused fix (complex is fine, no rewrite or feature), worth a PR, and testable headless?".to_string()
         };
@@ -2396,22 +2538,26 @@ async fn vet1(a: &Ax, observed: &VetJobObservation) -> R<()> {
             format!(
                 "Repository {}. {q}\n\n{}{rl}",
                 j.repo,
-                wrap("issue", &format!("{}\n\n{}", j.s("title"), j.s("body")))
+                wrap("issue", &report)
             ),
         );
         o.job = Some(id);
         o.ef = Some("low");
         let (_, js) = ask(a, o).await?;
-        if !js["ok"].as_bool().unwrap_or(false) {
-            let reason = format!("Vet: {}", js["why"].as_str().unwrap_or("no answer"));
+        let verdict = vet_verdict(&js, false).map_err(|_| verdict::invalid(a, observed))?;
+        if !verdict.ok {
+            let reason = format!("Vet: {}", verdict.why);
             persist_vet_outcome(a, observed, Some(&reason), None)?;
             return Ok(());
         }
         let (h, ot) = crate::gh::twins(a, &j.repo, &j.wh()).await.map_err(X::E)?;
-        let of = a.db.try_all("select id, d from jobs where repo=? and num=0 and kind='fix' and id<>? and st not in ('drop','done') and (st<>'vet' or id<?) order by id desc", pa![j.repo.clone(), id, id])
-            .map_err(|e| X::Lim(format!("Vet: local duplicate inventory unavailable: {e}")))?;
+        let inventory = || {
+            crate::pipe::findings::vet_candidates(&a.db, &grant, id)
+                .map_err(|_| X::Defer("Vet: local duplicate inventory unavailable".into()))
+        };
+        let of = inventory()?;
         if !h.is_empty() || !ot.is_empty() || !of.is_empty() {
-            let bug = wrap("bug", &format!("{}\n\n{}", j.s("title"), j.s("body")));
+            let bug = wrap("bug", &report);
             let mut candidates = Vec::new();
             for x in h {
                 let context = wrap(
@@ -2428,7 +2574,7 @@ async fn vet1(a: &Ax, observed: &VetJobObservation) -> R<()> {
                                 .collect::<Vec<_>>()
                                 .join(", "))
                             .unwrap_or_default(),
-                        crate::sh::head(x["body"].as_str().unwrap_or(""), 3000)
+                        crate::sh::clip(x["body"].as_str().unwrap_or(""), 3000)
                     ),
                 );
                 candidates.push(TwinCandidate {
@@ -2444,7 +2590,7 @@ async fn vet1(a: &Ax, observed: &VetJobObservation) -> R<()> {
                         "Other open PR #{}: {}\n{}",
                         x["number"],
                         x["title"].as_str().unwrap_or(""),
-                        crate::sh::head(
+                        crate::sh::clip(
                             &x["body"]
                                 .as_str()
                                 .unwrap_or("")
@@ -2461,7 +2607,7 @@ async fn vet1(a: &Ax, observed: &VetJobObservation) -> R<()> {
                     pr: true,
                 });
             }
-            for x in of {
+            for x in &of {
                 let context = wrap(
                     &format!("find{}", x["id"]),
                     &format!(
@@ -2472,7 +2618,7 @@ async fn vet1(a: &Ax, observed: &VetJobObservation) -> R<()> {
                             .as_str()
                             .or(x["d"]["ext"]["where"].as_str())
                             .unwrap_or(""),
-                        crate::sh::head(
+                        crate::sh::clip(
                             &x["d"]["body"]
                                 .as_str()
                                 .unwrap_or("")
@@ -2485,7 +2631,7 @@ async fn vet1(a: &Ax, observed: &VetJobObservation) -> R<()> {
                 );
                 candidates.push(TwinCandidate {
                     context,
-                    row: x,
+                    row: json!({"id":x["id"]}),
                     pr: false,
                 });
             }
@@ -2507,8 +2653,11 @@ async fn vet1(a: &Ax, observed: &VetJobObservation) -> R<()> {
                 o.job = Some(id);
                 o.ef = Some("low");
                 let (_, dj) = ask(a, o).await?;
+                if grant.private() && inventory()? != of {
+                    return Err(X::Defer("Vet: local duplicate inventory changed".into()));
+                }
                 if !valid_twin_verdict(&dj, &prs, &[], &finds) {
-                    return Err(X::E("Vet returned an invalid duplicate target".into()));
+                    return Err(verdict::invalid(a, observed));
                 }
                 if dj["dup"] == true {
                     let w = if dj["find"].as_i64().unwrap_or(0) > 0 {
@@ -2531,14 +2680,10 @@ async fn vet1(a: &Ax, observed: &VetJobObservation) -> R<()> {
             }
         }
         let mut d = j.d.clone();
-        d["hint"] = json!(js["hint"].as_str().unwrap_or(""));
-        d["cx"] = json!(if js["cx"] == "complex" {
-            "complex"
-        } else {
-            "simple"
-        });
+        d["hint"] = json!(verdict.hint);
+        d["cx"] = json!(if verdict.complex { "complex" } else { "simple" });
         let k = if j.ext() { "report" } else { "Hunter find" };
-        let why = format!("{k}: {}", js["why"].as_str().unwrap_or(""));
+        let why = format!("{k}: {}", verdict.why);
         let message = format!("{} {} approved: {}", j.repo, k.to_lowercase(), j.s("title"));
         persist_vet_ready(
             a,
@@ -2567,72 +2712,26 @@ async fn vet1(a: &Ax, observed: &VetJobObservation) -> R<()> {
     else {
         return Ok(());
     };
-    let cs = i["comments"].as_array().expect("validated comments");
-    let cs = &cs[cs.len().saturating_sub(25)..];
-    let mut gs: Vec<(String, String)> = cs
+    // The issue can change since Scout. Check precisely the context Vet will read.
+    let inputs = vet_inputs(j.num, &i)?;
+    let ps = inputs
         .iter()
-        .enumerate()
-        .map(|(k, c)| {
-            (
-                format!("c{k}"),
-                c["body"].as_str().unwrap_or("").to_string(),
-            )
-        })
-        .collect();
-    if j.d["gi"].as_bool().unwrap_or(false) {
-        gs.push((
-            "issue".into(),
-            format!(
-                "#{} {}\n\n{}",
-                j.num,
-                i["title"].as_str().unwrap_or(""),
-                crate::sh::head(i["body"].as_str().unwrap_or(""), 5000)
-            ),
-        ));
-    }
-    if !gs.is_empty() {
-        let g = guard(a, gs, "vet", Some(id)).await?;
-        if let Some((k, v)) = g
-            .as_object()
-            .and_then(|o| o.iter().find(|(_, v)| v["inj"].as_bool().unwrap_or(false)))
-        {
-            let reason = format!(
-                "Guard: {} {}",
-                if k == "issue" { "issue" } else { "comment" },
-                v["why"].as_str().unwrap_or("")
-            );
-            persist_vet_outcome(a, observed, Some(&reason), None)?;
-            return Ok(());
-        }
-    }
-    let mut ps = vec![wrap(
-        "issue",
-        &format!(
-            "#{} {}\nby {}\nlabels: {}\n\n{}",
-            j.num,
-            i["title"].as_str().unwrap_or(""),
-            i["author"]["login"].as_str().unwrap_or(""),
-            i["labels"]
-                .as_array()
-                .map(|l| l
-                    .iter()
-                    .filter_map(|x| x["name"].as_str())
-                    .collect::<Vec<_>>()
-                    .join(", "))
-                .unwrap_or_default(),
-            crate::sh::head(i["body"].as_str().unwrap_or(""), 8000)
-        ),
-    )];
-    for (k, c) in cs.iter().enumerate() {
-        ps.push(wrap(
-            &format!("c{k}"),
-            &format!(
-                "comment by {} ({})\n\n{}",
-                c["author"]["login"].as_str().unwrap_or(""),
-                c["authorAssociation"].as_str().unwrap_or(""),
-                crate::sh::head(c["body"].as_str().unwrap_or(""), 3000)
-            ),
-        ));
+        .map(|(id, text)| wrap(id, text))
+        .collect::<Vec<_>>();
+    let g = guard(a, inputs, "vet", Some(id))
+        .await
+        .map_err(|error| verdict::guard_error(a, observed, error))?;
+    if let Some((k, v)) = g
+        .as_object()
+        .and_then(|o| o.iter().find(|(_, v)| v["inj"] != false))
+    {
+        let reason = format!(
+            "Guard: {} {}",
+            if k == "issue" { "issue" } else { "comment" },
+            v["why"].as_str().unwrap_or("")
+        );
+        persist_vet_outcome(a, observed, Some(&reason), None)?;
+        return Ok(());
     }
     let mut o = Ask::new(
         "vet",
@@ -2643,8 +2742,9 @@ async fn vet1(a: &Ax, observed: &VetJobObservation) -> R<()> {
     o.job = Some(id);
     o.ef = Some("low");
     let (_, js) = ask(a, o).await?;
-    if !js["ok"].as_bool().unwrap_or(false) {
-        let reason = format!("Vet: {}", js["why"].as_str().unwrap_or("no answer"));
+    let verdict = vet_verdict(&js, j.opt()).map_err(|_| verdict::invalid(a, observed))?;
+    if !verdict.ok {
+        let reason = format!("Vet: {}", verdict.why);
         persist_vet_outcome(a, observed, Some(&reason), None)?;
         return Ok(());
     }
@@ -2652,19 +2752,19 @@ async fn vet1(a: &Ax, observed: &VetJobObservation) -> R<()> {
     d["va"] = json!(now());
     // Keep optimizations distinct from feature requests: they need a plan, but
     // must preserve behavior and pass checks both before and after the change.
-    let opt = js["opt"].as_bool().unwrap_or(false);
+    let opt = verdict.optimization;
     vet_classification(&mut d, opt);
     d["cx"] = json!(
-        if js["cx"] == "complex" || j.s("cx") == "complex" || j.feat() || opt {
+        if verdict.complex || j.s("cx") == "complex" || j.feat() || opt {
             "complex"
         } else {
             "simple"
         }
     );
-    d["hint"] = json!(js["hint"].as_str().unwrap_or(""));
-    d["body"] = json!(crate::sh::head(i["body"].as_str().unwrap_or(""), 8000));
+    d["hint"] = json!(verdict.hint);
+    d["body"] = i["body"].clone();
     d["title"] = json!(i["title"].as_str().unwrap_or(""));
-    let why = js["why"].as_str().unwrap_or("").to_string();
+    let why = verdict.why.to_string();
     let title = i["title"].as_str().unwrap_or(&j.title).to_string();
     let flow_target = j.tag();
     let message = format!("{} approved: {why}", j.tag());
@@ -2691,8 +2791,10 @@ pub(crate) fn admit_vet_locked(a: &Ax, id: i64) -> bool {
         || a.hold("vet")
         || !matches!(
             a.db.try_n(
-                "select count(*) from jobs where id=? and st='vet' and exists(select 1 from rp where full=jobs.repo and on_=1)",
-                pa![id]
+                "select count(*) from jobs where id=? and st='vet' and exists(select 1 from rp where full=jobs.repo and on_=1)
+                    and not exists(select 1 from job_schedule s where s.job=jobs.id
+                    and (typeof(s.retry_after)<>'integer' or s.retry_after<0 or s.retry_after>?))",
+                pa![id, now()]
             ),
             Ok(1)
         )
@@ -3003,20 +3105,48 @@ pub(crate) async fn pushers(r: &str, n: i64) -> Result<Vec<String>, String> {
     }
 }
 
+const MERGED_FIELDS: &str =
+    "number,state,mergedAt,updatedAt,title,url,baseRefName,headRefOid,baseRefOid";
+
+fn merged_identity(grant: &Grant, number: i64, origin: &Value, v: &Value) -> bool {
+    v["number"] == number
+        && v["state"] == "MERGED"
+        && v["mergedAt"].as_str().and_then(issue_updated_at).is_some()
+        && valid_pr_timestamp(v).is_ok()
+        && valid_pr_base(v).is_ok()
+        && v["title"].as_str().is_some_and(|s| !s.trim().is_empty())
+        && v["url"].as_str().is_some_and(|s| {
+            s.eq_ignore_ascii_case(&format!("https://github.com/{}/pull/{number}", grant.full))
+        })
+        && ["headRefOid", "baseRefOid"]
+            .iter()
+            .all(|key| v[*key].as_str().is_some_and(crate::db::valid_git_sha))
+        && grant.same_pr(origin, v)
+        && origin["state"] == "closed"
+        && origin["merged"] == true
+        && origin["merged_at"] == v["mergedAt"]
+        && origin["updated_at"] == v["updatedAt"]
+        && origin["base"]["ref"] == v["baseRefName"]
+        && origin["title"] == v["title"]
+        && origin["html_url"] == v["url"]
+}
+
 async fn recheck_merged_evidence(
     db: &crate::db::Db,
-    repo: &str,
+    grant: &Grant,
     number: i64,
     me: &str,
     original: &Value,
     observed: &[Value],
 ) -> R<()> {
+    let repo = grant.full.as_str();
     let current = comments(db, repo, number, me).await?;
     if !same_comment_inventory(observed, &current) {
         return Err(X::E(
             "Merged PR comments changed during analysis; comments remain pending".into(),
         ));
     }
+    let origin = grant.check_pr(db, number).await.map_err(X::Defer)?;
     let fresh = ghj(
         &[
             "pr",
@@ -3025,13 +3155,16 @@ async fn recheck_merged_evidence(
             "-R",
             repo,
             "--json",
-            "state,mergedAt,updatedAt,baseRefName",
+            MERGED_FIELDS,
         ],
         60,
     )
     .await
     .map_err(X::E)?;
-    if !same_merged_snapshot(original, &fresh) {
+    if !grant.current(db, None)
+        || !merged_identity(grant, number, &origin, &fresh)
+        || !same_merged_snapshot(original, &fresh)
+    {
         return Err(X::E(
             "Merged PR snapshot changed during analysis; comments remain pending".into(),
         ));
@@ -3041,14 +3174,28 @@ async fn recheck_merged_evidence(
 
 fn same_merged_snapshot(before: &Value, after: &Value) -> bool {
     before["state"] == "MERGED"
-        && after["state"] == "MERGED"
-        && ["mergedAt", "updatedAt", "baseRefName"].iter().all(|key| {
-            before[*key].as_str().is_some_and(|value| !value.is_empty())
-                && before[*key] == after[*key]
+        && before["number"].as_i64().is_some_and(|n| n > 0)
+        && MERGED_FIELDS.split(',').all(|key| {
+            (key == "number" || before[key].as_str().is_some_and(|s| !s.is_empty()))
+                && before[key] == after[key]
         })
 }
 
-async fn late(a: &Ax, r: &str, n: i64, me: &str, v: &Value) -> R<()> {
+fn followup_report(
+    r: &str,
+    n: i64,
+    v: &Value,
+    change: &str,
+    comments: &str,
+) -> R<(String, String)> {
+    let title = format!("Follow-up to #{n}: {}", v["title"].as_str().unwrap_or(""));
+    let body = format!("{change}\n\nRequested after #{n} was merged ({}). Open a new pull request from the default branch that references #{n}.\n\nMaintainer comment:\n{comments}", v["url"].as_str().unwrap_or(""));
+    vet_report(Some(&format!("merged PR {r} comments")), &title, &body)?;
+    Ok((title, body))
+}
+
+async fn late(a: &Ax, grant: &Grant, n: i64, me: &str, v: &Value) -> R<()> {
+    let r = grant.full.as_str();
     let tag = format!("{r}#{n}");
     let updated = v["updatedAt"]
         .as_str()
@@ -3087,63 +3234,32 @@ async fn late(a: &Ax, r: &str, n: i64, me: &str, v: &Value) -> R<()> {
         );
     }
     if nw.is_empty() {
-        recheck_merged_evidence(&a.db, r, n, me, v, &observed).await?;
-        a.db.ack_merged_comments(r, n, updated, &ids, complete)
+        recheck_merged_evidence(&a.db, grant, n, me, v, &observed).await?;
+        a.db.ack_merged_comments(grant, n, updated, &ids, complete)
             .map_err(|e| X::E(e.to_string()))?;
         return Ok(());
     }
+    // Even the shortest valid verdict must fit the downstream Vet input.
+    followup_report(r, n, v, "x", &comment_request(&nw)?)?;
     if a.coordinator.is_some() {
-        let grant = Grant::read(&a.db, r, None).map_err(X::Defer)?;
-        crate::coordination::ensure_pull(a, &grant, n, None)
+        crate::coordination::ensure_pull(a, grant, n, None)
             .await
             .map_err(X::Defer)?;
-        recheck_merged_evidence(&a.db, r, n, me, v, &observed).await?;
+        recheck_merged_evidence(&a.db, grant, n, me, v, &observed).await?;
     }
-    let g = guard_repo(
-        a,
-        nw.iter()
-            .map(|c| {
-                (
-                    c["id"].as_str().unwrap_or("").to_string(),
-                    c["t"].as_str().unwrap_or("").to_string(),
-                )
-            })
-            .collect(),
-        "watcher",
-        r,
-    )
-    .await?;
+    let g = guard_comments(a, &nw, r).await?;
     let ok: Vec<&Value> = nw
         .iter()
-        .filter(|c| {
-            !g[c["id"].as_str().unwrap_or("")]["inj"]
-                .as_bool()
-                .unwrap_or(false)
-        })
+        .filter(|c| g[c["id"].as_str().unwrap_or("")]["inj"] == false)
         .collect();
     if ok.is_empty() {
-        recheck_merged_evidence(&a.db, r, n, me, v, &observed).await?;
-        a.db.ack_merged_comments(r, n, updated, &ids, complete)
+        recheck_merged_evidence(&a.db, grant, n, me, v, &observed).await?;
+        a.db.ack_merged_comments(grant, n, updated, &ids, complete)
             .map_err(|e| X::E(e.to_string()))?;
         return Ok(());
     }
-    let cs = ok
-        .iter()
-        .map(|c| {
-            wrap(
-                c["id"].as_str().unwrap_or(""),
-                &format!(
-                    "{} by {} ({})\n\n{}",
-                    c["k"].as_str().unwrap_or(""),
-                    c["by"].as_str().unwrap_or(""),
-                    c["as"].as_str().unwrap_or(""),
-                    crate::sh::head(c["t"].as_str().unwrap_or(""), 4000)
-                ),
-            )
-        })
-        .collect::<Vec<_>>()
-        .join("\n\n");
-    let pr = format!("PR {tag}: {}\n\nThis PR is already merged. Set act only if a maintainer asks for a follow-up change or reports a problem the merged change caused; the change will become a new pull request from the default branch. A thank-you or merge notice is not a request.\n\n{cs}", v["title"].as_str().unwrap_or(""));
+    let cs = wrapped_comments(&ok);
+    let pr = format!("PR {tag}: {}\n\nThis PR is already merged. Set act only if a maintainer asks for a follow-up change or reports a problem the merged change caused; the change will become a new pull request from the default branch. A thank-you or merge notice is not a request.\n\n{cs}", wrap("title", v["title"].as_str().unwrap_or("")));
     let mut o = Ask::new("watcher", a.md("watcher"), P("watcher"), pr);
     o.repo = Some(r.to_string());
     o.ef = Some("low");
@@ -3157,8 +3273,8 @@ async fn late(a: &Ax, r: &str, n: i64, me: &str, v: &Value) -> R<()> {
         .as_bool()
         .ok_or_else(|| X::E("Watcher gave no readable follow-up verdict".into()))?;
     if !act {
-        recheck_merged_evidence(&a.db, r, n, me, v, &observed).await?;
-        a.db.ack_merged_comments(r, n, updated, &ids, complete)
+        recheck_merged_evidence(&a.db, grant, n, me, v, &observed).await?;
+        a.db.ack_merged_comments(grant, n, updated, &ids, complete)
             .map_err(|e| X::E(e.to_string()))?;
         return Ok(());
     }
@@ -3167,13 +3283,12 @@ async fn late(a: &Ax, r: &str, n: i64, me: &str, v: &Value) -> R<()> {
         .filter(|s| !s.trim().is_empty())
         .ok_or_else(|| X::E("missing follow-up change".into()))?
         .to_string();
-    let ti = format!("Follow-up to #{n}: {}", v["title"].as_str().unwrap_or(""));
-    let body = format!("{ch}\n\nRequested after #{n} was merged ({}). Open a new pull request from the default branch that references #{n}.\n\nMaintainer comment:\n{}", v["url"].as_str().unwrap_or(""), crate::sh::head(&ok.iter().map(|c| format!("{}: {}", c["by"].as_str().unwrap_or(""), c["t"].as_str().unwrap_or(""))).collect::<Vec<_>>().join("\n\n"), 6000));
+    let (ti, body) = followup_report(r, n, v, &ch, &comment_request(ok)?)?;
     let request = json!({"title":ti,"body":body,"url":v["url"],"why":format!("follow-up requested by {by} after merge")});
-    recheck_merged_evidence(&a.db, r, n, me, v, &observed).await?;
+    recheck_merged_evidence(&a.db, grant, n, me, v, &observed).await?;
     if !a
         .db
-        .queue_followup_and_ack(r, n, updated, &ids, &request, complete)
+        .queue_followup_and_ack(grant, n, updated, &ids, &request, complete)
         .map_err(|e| X::E(e.to_string()))?
     {
         a.say(
@@ -3502,6 +3617,64 @@ pub(crate) async fn recheck_review_evidence(
     recheck_review_snapshot(repo, number, original).await
 }
 
+fn comment_text(row: &Value) -> String {
+    let body = row["t"].as_str().unwrap_or("");
+    if ["k", "by", "as"].iter().all(|key| row.get(key).is_none()) {
+        return body.to_string();
+    }
+    format!(
+        "{} by {} ({})\n\n{body}",
+        row["k"].as_str().unwrap_or(""),
+        row["by"].as_str().unwrap_or(""),
+        row["as"].as_str().unwrap_or("")
+    )
+}
+
+pub(crate) async fn guard_comments(a: &Ax, rows: &[Value], repo: &str) -> R<Value> {
+    // Validate the whole candidate batch before any provider can be charged.
+    // Keep the final check when building the request from accepted comments.
+    comment_request(rows)?;
+    let inputs = rows
+        .iter()
+        .map(|row| {
+            (
+                row["id"].as_str().unwrap_or("").to_string(),
+                comment_text(row),
+            )
+        })
+        .collect();
+    guard_repo(a, inputs, "watcher", repo).await
+}
+
+pub(crate) fn wrapped_comments(rows: &[&Value]) -> String {
+    rows.iter()
+        .map(|row| wrap(row["id"].as_str().unwrap_or(""), &comment_text(row)))
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
+
+pub(crate) fn comment_request<'a>(rows: impl IntoIterator<Item = &'a Value>) -> R<String> {
+    const REQUEST_LIMIT: usize = 6000;
+    let mut request = String::new();
+    for row in rows {
+        let author = row["by"].as_str().unwrap_or("");
+        let text = row["t"]
+            .as_str()
+            .ok_or_else(|| X::Defer("Watcher: comment unavailable".into()))?;
+        let sep = if request.is_empty() { "" } else { "\n\n" };
+        if request.len() + sep.len() + author.len() + 2 + text.len() > REQUEST_LIMIT {
+            return Err(X::Defer(
+                "Watcher: complete comments exceed request limit, manual review required".into(),
+            ));
+        }
+        request.push_str(sep);
+        request.push_str(author);
+        request.push_str(": ");
+        request.push_str(text);
+    }
+    Ok(request)
+}
+
 // Guard's existing per-input limit is 3500 bytes. Never authorize a human
 // comment based on only its prefix, or acknowledge its deferred receipt.
 pub(crate) fn defer_oversized_comments(
@@ -3509,7 +3682,9 @@ pub(crate) fn defer_oversized_comments(
 ) -> std::collections::BTreeSet<String> {
     let mut deferred = std::collections::BTreeSet::new();
     rows.retain(|row| {
-        if row["t"].as_str().is_none_or(|text| text.len() > 3500) {
+        if row["t"].as_str().is_none_or(|text| {
+            text.len() > GUARD_INPUT_LIMIT || comment_text(row).len() > GUARD_INPUT_LIMIT
+        }) {
             if let Some(id) = row["id"].as_str() {
                 deferred.insert(id.to_string());
             }
@@ -3641,13 +3816,13 @@ async fn watch_pr(
                 "-R",
                 &r,
                 "--json",
-                "number,state,mergedAt,updatedAt,title,url,baseRefName",
+                MERGED_FIELDS,
             ],
             60,
         )
         .await
         .map_err(X::E)?;
-        if !grant.current(&a.db, None) || !grant.same_pr(&origin, &v) || v["state"] != "MERGED" {
+        if !grant.current(&a.db, None) || !merged_identity(&grant, n, &origin, &v) {
             return Err(X::E("merged PR identity changed".into()));
         }
         let up = valid_pr_timestamp(&v)?;
@@ -3656,7 +3831,7 @@ async fn watch_pr(
         a.db.persist_watcher_pr_metadata(&p, &v, ("merged", &up, &base), &default_branch)
             .map_err(|error| X::E(format!("could not persist merged PR metadata: {error}")))?;
         if p["d"]["comment_seen_at"].as_str() != Some(up.as_str()) {
-            late(a, &r, n, me, &v).await?;
+            late(a, &grant, n, me, &v).await?;
         }
         a.db.ks(&wk, &json!(now()));
         return Ok(());
@@ -3733,7 +3908,7 @@ async fn watch_pr(
     let up = valid_pr_timestamp(&v)?;
     let base = valid_pr_base(&v)?;
     let st = match v["state"].as_str() {
-        Some("MERGED") if v["mergedAt"].as_str().and_then(issue_updated_at).is_some() => "merged",
+        Some("MERGED") if merged_identity(&grant, n, &origin, &v) => "merged",
         Some("OPEN") if v["mergedAt"].is_null() => "open",
         Some("CLOSED") if v["mergedAt"].is_null() => "closed",
         _ => return Err(X::E("invalid PR state or merge timestamp".into())),
@@ -3775,7 +3950,7 @@ async fn watch_pr(
             "lm",
             &json!({"repo": r, "num": n, "title": v["title"], "url": v["url"], "t": now()}),
         );
-        late(a, &r, n, me, &v).await?;
+        late(a, &grant, n, me, &v).await?;
         a.db.ks(&format!("wm:{tag}"), &json!(now()));
         return Ok(());
     }
@@ -4254,6 +4429,133 @@ pub async fn watch(a: Ax) {
 mod t {
     use super::*;
 
+    #[test]
+    fn guard_integrity_requires_exact_boolean_verdicts() {
+        let ids = ["r#2".into(), "r#10".into()];
+        let correct = json!({"r#10":{"inj": true}, "r#2":{"inj":false}});
+        let accepted = guard_verdict(&correct, &ids).unwrap();
+        assert_eq!(accepted["r#2"]["inj"], false);
+        assert_eq!(accepted["r#10"]["inj"], true);
+        for bad in [
+            json!({"2":{"inj": false}, "10":{"inj":true}}),
+            json!({"other#2":{"inj": false}, "other#10":{"inj":true}}),
+            json!({"r#2":{"inj":false}}),
+            json!({"r#2":{"inj":false},"r#10":{"inj":true},"x":{"inj":true}}),
+            json!({"r#2":{"inj":false},"r#10":{"inj":"false"}}),
+            json!({"r#2":{"inj":false},"r#10":{}}),
+            crate::ai::pj(r#"{"r#2":{"inj":true,"inj":false},"r#10":{"inj":true}}"#),
+        ] {
+            assert!(guard_verdict(&bad, &ids).is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn guard_integrity_rejects_bad_late_inputs_before_dispatch() {
+        let a = std::sync::Arc::new(crate::app::App::new(
+            crate::db::Db::mem(),
+            std::env::temp_dir(),
+            1,
+            "x".into(),
+        ));
+        let good: Vec<_> = (0..10)
+            .map(|k| (format!("c{k}"), "é".repeat(1750)))
+            .collect();
+        validate_guard_inputs(&good).unwrap();
+        for bad in [
+            ("c10", format!("{}x", "é".repeat(1750))),
+            ("c1", "same ID".into()),
+            ("", "no ID".into()),
+            ("c\"#1", "invalid ID".into()),
+        ] {
+            let mut rows = good.clone();
+            rows.push((bad.0.into(), bad.1));
+            let result = guard_repo(&a, rows, "watcher", "o/r").await;
+            assert!(matches!(result, Err(X::Defer(message)) if message.starts_with("Guard:")));
+        }
+    }
+
+    #[test]
+    fn guard_integrity_vet_requires_a_typed_decision_before_changing_the_queue() {
+        let valid = json!({"ok":true,"opt":false,"cx":"simple","hint":"test","why":"bug"});
+        assert!(vet_verdict(&valid, false).unwrap().ok);
+        let mut legacy = valid.clone();
+        legacy.as_object_mut().unwrap().remove("opt");
+        for prior in [true, false] {
+            let verdict = vet_verdict(&legacy, prior).unwrap();
+            assert!(verdict.ok);
+            assert_eq!(verdict.optimization, prior);
+        }
+        assert!(
+            !vet_verdict(&json!({"ok":false,"why":"unrelated"}), false)
+                .unwrap()
+                .ok
+        );
+        for (key, value) in [
+            ("ok", json!("false")),
+            ("ok", json!(0)),
+            ("opt", json!(1)),
+            ("cx", json!("unknown")),
+            ("why", json!("  ")),
+            ("hint", json!([])),
+        ] {
+            let mut row = valid.clone();
+            row[key] = value;
+            assert!(matches!(vet_verdict(&row, false), Err(X::Defer(_))));
+            assert!(matches!(vet_verdict(&row, true), Err(X::Defer(_))));
+            if key == "opt" {
+                continue;
+            }
+            row.as_object_mut().unwrap().remove(key);
+            assert!(matches!(vet_verdict(&row, false), Err(X::Defer(_))));
+        }
+    }
+
+    #[test]
+    fn guard_integrity_vet_marks_the_comment_window_before_screening() {
+        let mut issue = json!({"title":"t","author":{"login":"o"},"body":"b","labels":[],
+            "comments": (0..27).map(|id|json!({"author":{"login":"o"},"authorAssociation":"OWNER",
+                "body":format!("body-{id}")})).collect::<Vec<_>>()});
+        let rows = vet_inputs(1, &issue).unwrap();
+        assert_eq!(rows.len(), 26);
+        assert!(rows[0].1.contains("[2 earlier comments omitted]"));
+        assert!(rows[1].1.ends_with("body-2"));
+        assert!(rows[25].1.ends_with("body-26"));
+        issue["comments"][0]["body"] = Value::Null;
+        assert!(vet_inputs(1, &issue).is_err());
+    }
+
+    #[test]
+    fn guard_integrity_vet_checks_unchanged_issue_and_comment_bytes() {
+        let mut issue = json!({
+            "title":"New title","author":{"login":"alice"},"body":"paragraph",
+            "labels":[{"name":"fix"}], "comments":[{
+                "author":{"login":"bob"},"authorAssociation":"OWNER","body":"é".repeat(1650)
+            }]
+        });
+        let inputs = vet_inputs(4, &issue).unwrap();
+        assert_eq!(
+            inputs[0],
+            (
+                "issue".into(),
+                "#4 New title\nby alice\nlabels: fix\n\nparagraph".into()
+            )
+        );
+        assert_eq!(
+            inputs[1],
+            (
+                "c0".into(),
+                format!("comment by bob (OWNER)\n\n{}", "é".repeat(1650))
+            )
+        );
+        issue["comments"][0]["body"] = json!("é".repeat(1750));
+        assert!(vet_inputs(4, &issue).is_err());
+        issue["comments"] = json!([]);
+        issue["body"] = json!("a".repeat(3500));
+        assert!(vet_inputs(4, &issue).is_err());
+        issue["body"] = json!("");
+        assert_eq!(vet_inputs(4, &issue).unwrap().len(), 1);
+    }
+
     struct ScoutFixtureIo;
 
     impl ScoutIo for ScoutFixtureIo {
@@ -4262,6 +4564,7 @@ mod t {
                 "number": 1,
                 "updatedAt": "2026-01-01T00:00:00Z",
                 "title": "Fixture",
+                "body": if repo == "o/h-size" { "é".repeat(1750) } else { String::new() },
                 "url": format!("https://github.com/{repo}/issues/1"),
                 "labels": [],
                 "assignees": []
@@ -4273,6 +4576,10 @@ mod t {
         }
 
         async fn refs(&self, repo: &str, numbers: &[i64]) -> Result<ScoutRefs, String> {
+            assert_ne!(
+                repo, "o/h-size",
+                "oversized issue reached reference lookups"
+            );
             assert_eq!(numbers, &[1]);
             if repo == "o/a-refs" {
                 return Err("unavailable inventory".into());
@@ -4315,6 +4622,7 @@ mod t {
             assert_eq!(candidates[0].0, format!("{repo}#1"));
             match repo {
                 "o/d-guard" => return Err(X::E("Guard unavailable".into())),
+                "o/i-verdict" => return Ok(json!({(format!("{repo}#1")): {"why":"missing"}})),
                 "o/e-closed" => {}
                 "o/z-drain" => a.drain.store(true, std::sync::atomic::Ordering::SeqCst),
                 _ => panic!("unexpected Guard admission for {repo}"),
@@ -4327,7 +4635,15 @@ mod t {
     async fn scout_pass_isolates_failed_repositories_and_preserves_admission_gates() {
         let db = crate::db::Db::mem();
         db.run("insert into hs(id,ln,dk,on_) values('local',1,0,1)", pa![]);
-        let failed = ["o/a-refs", "o/b-model", "o/c-id", "o/d-guard", "o/z-drain"];
+        let failed = [
+            "o/a-refs",
+            "o/b-model",
+            "o/c-id",
+            "o/d-guard",
+            "o/h-size",
+            "o/i-verdict",
+            "o/z-drain",
+        ];
         let completed = ["o/e-closed", "o/f-open", "o/g-merged"];
         for repo in failed.iter().chain(completed.iter()) {
             db.run(
@@ -6637,20 +6953,67 @@ mod watcher_evidence_inventory_tests {
 
     #[test]
     fn merged_snapshot_requires_same_state_merge_time_and_update() {
-        let original =
-            json!({"state":"MERGED","mergedAt":"m","updatedAt":"u","baseRefName":"main"});
+        let original = json!({"state":"MERGED","mergedAt":"m","updatedAt":"u","baseRefName":"main",
+                "number":1,"title":"Fix","url":"https://github.com/o/r/pull/1",
+                "headRefOid":"a".repeat(40),"baseRefOid":"b".repeat(40)});
+        let mut other = original.clone();
+        other["number"] = json!(2);
+        assert!(!same_merged_snapshot(&original, &other));
+        for key in MERGED_FIELDS.split(',') {
+            let mut partial = original.clone();
+            partial.as_object_mut().unwrap().remove(key);
+            assert!(!same_merged_snapshot(&partial, &partial));
+            assert!(!same_merged_snapshot(&original, &partial));
+        }
         assert!(same_merged_snapshot(&original, &original));
         for (key, value) in [
             ("state", "OPEN"),
             ("mergedAt", "other"),
             ("updatedAt", "new"),
             ("baseRefName", "dev"),
+            ("headRefOid", "other"),
+            ("baseRefOid", "other"),
+            ("title", "Changed"),
+            ("url", "https://github.com/o/r/pull/2"),
         ] {
             let mut changed = original.clone();
             changed[key] = json!(value);
             assert!(!same_merged_snapshot(&original, &changed));
         }
         assert!(!same_merged_snapshot(&json!({}), &json!({})));
+    }
+
+    #[test]
+    fn guard_integrity_uses_complete_comment_requests_or_defers() {
+        let a = json!({"by":"alice","t":"A".repeat(3000)});
+        let remaining = 6000 - "alice: \n\nbob: ".len() - 3000;
+        let mut b = json!({"by":"bob","t":"B".repeat(remaining)});
+        let request = comment_request([&a, &b]).unwrap();
+        assert_eq!(
+            request,
+            format!(
+                "alice: {}\n\nbob: {}",
+                "A".repeat(3000),
+                "B".repeat(remaining)
+            )
+        );
+        b["t"] = json!(format!("{}é", "B".repeat(remaining - 1)));
+        assert!(matches!(comment_request([&a, &b]), Err(X::Defer(_))));
+    }
+
+    #[test]
+    fn guard_integrity_includes_comment_metadata_without_losing_other_receipts() {
+        let n = 3500 - "review by alice (OWNER)\n\n".len();
+        let row =
+            |id, size| json!({"id":id,"k":"review","by":"alice","as":"OWNER","t":"a".repeat(size)});
+        let mut rows = vec![row("r1", n), row("r2", n + 1), row("r3", 1)];
+        assert_eq!(
+            defer_oversized_comments(&mut rows)
+                .into_iter()
+                .collect::<Vec<_>>(),
+            vec!["r2"]
+        );
+        assert_eq!(rows, vec![row("r1", n), row("r3", 1)]);
     }
 
     #[test]

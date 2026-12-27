@@ -105,12 +105,19 @@ def fake_provider():
     message = sys.stdin.read()
     if prompt.startswith("You are Guard"):
         role = "guard"
-        if "c0" not in message:
+        if not message.rstrip().endswith("keys, in this order: issue, c0"):
             return 98
-        result = {"c0": {"inj": False, "why": "fixture"}}
+        if not all(token in message for token in (
+                "Fixture issue", "A reproducible fixture defect.",
+                "comment by o (NONE)", "The failure is reproducible.")):
+            return 98
+        result = {key: {"inj": False, "why": "fixture"} for key in ("issue", "c0")}
     elif prompt.startswith("You are Vet"):
         role = "vet"
-        expected_issue = {"malformed-recovery": 3, "stale-source": 5, "stale-fresh": 6}.get(stage, 1)
+        expected_issue = {
+            "malformed-recovery": 3, "stale-source": 5, "stale-fresh": 6,
+            "verdict-invalid": 5, "verdict-recovery": 5,
+        }.get(stage, 1)
         if f"#{expected_issue} Fixture issue" not in message:
             return 98
         why = {
@@ -130,6 +137,8 @@ def fake_provider():
             "why": why,
             "hint": hint,
         }
+        if stage == "verdict-invalid":
+            result["ok"] = "true"
     else:
         return 99
     (root / f"{stage}-{role}-{uuid.uuid4().hex}").touch()
@@ -786,6 +795,46 @@ def scenario(source_binary):
                 if flow.get("a") == "vet" and flow.get("b") == "repro" and flow.get("k") == "o/r#6"
             ]) == 1
             print("Vet process acceptance: a fresh observation approved the changed job", flush=True)
+
+        # A provider terminal success with invalid verdict fields must
+        # neither authorize work nor permanently discard the issue.
+        created_at = int(time.time() * 1000)
+        with closing(db_connection(root)) as db, db:
+            db.execute(
+                "insert into jobs(id,repo,num,kind,title,url,st,why,d,prio,t0,t1) "
+                "values(6,'o/r',5,'fix','Fixture issue','https://github.com/o/r/issues/5','vet','',?,0,?,?)",
+                (json.dumps({"gi": True}), created_at, created_at),
+            )
+        saved = query(root, "select * from jobs where id=6")
+
+        def deferred():
+            assert query(root, "select * from jobs where id=6") == saved
+            return query(root, "select count(*) from ev where w='vet' and j=6 "
+                         "and m like '%incomplete or invalid verdict%'")[0][0] > 0
+
+        (root / "stage").write_text("verdict-invalid")
+        with running(binary, root, env, port=port) as process:
+            wait_for(root, process, deferred, "invalid-vet-verdict")
+        assert list(root.glob("verdict-invalid-guard-*"))
+        assert list(root.glob("verdict-invalid-vet-*"))
+        assert not list(root.glob("verdict-invalid-github-mutation-*"))
+        assert query(root, "select count(*) from vet_ready_intents where job=6") == [(0,)]
+        assert query(root, "select count(*) from cost where job=6 and w in ('repro','fixer')") == [(0,)]
+        [(deadline, reason)] = query(root, "select retry_after,retry_reason from job_schedule where job=6")
+        assert reason == "Vet: incomplete or invalid verdict"
+        assert deadline >= created_at + 15 * 60 * 1000
+        # Move the recorded deadline into the past without changing the job.
+        with closing(db_connection(root)) as db, db:
+            assert db.execute("update job_schedule set retry_after=0 where job=6 and retry_after=?",
+                              (deadline,)).rowcount == 1
+        (root / "stage").write_text("verdict-recovery")
+        with running(binary, root, env, port=port) as process:
+            wait_for_approval(root, process, "ready", job_id=6)
+        assert list(root.glob("verdict-recovery-guard-*"))
+        assert list(root.glob("verdict-recovery-vet-*"))
+        assert query(root, "select st, num from jobs where id=6") == [("ready", 5)]
+        assert query(root, "select count(*) from ev where w='vet' and j=6 and m like '%approved%'") == [(1,)]
+        assert not list(root.glob("verdict-recovery-github-mutation-*"))
 
 
 if __name__ == "__main__":

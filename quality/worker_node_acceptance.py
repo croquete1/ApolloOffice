@@ -6,14 +6,14 @@ import shlex
 import subprocess
 import tempfile
 
-from worker_evidence import decode, require
+from worker_docker import run_docker
+from worker_evidence import WORKER_TOOLS, decode, require
 
 ROOT = Path(__file__).resolve().parents[1]
 
 
 def docker_inspect(*args):
-    return subprocess.run(["docker", *args], text=True, check=True,
-                          capture_output=True, timeout=30).stdout.strip()
+    return run_docker(args, text=True, check=True, capture_output=True, timeout=30).stdout.strip()
 
 
 def shell_constant(path, name):
@@ -71,10 +71,10 @@ chmod 4755 /tmp/control
 test "$(find /tmp -type f -perm -4000)" = /tmp/control
 printf '%s\n' 'CVE-2026-76642: no mount, helper, SUID or SGID executable'
 '''
-    result = subprocess.run(
-        ["docker", "run", "--rm", "--name", probe_name, "--network", "none",
+    result = run_docker(
+        ["run", "--rm", "--name", probe_name, "--network", "none",
          "--read-only", "--security-opt", "no-new-privileges", "--cap-drop=ALL",
-         "--cap-add=DAC_OVERRIDE", "--tmpfs", "/tmp:nosuid,nodev,noexec,size=8m",
+         "--user", "0:0", "--cap-add=DAC_OVERRIDE", "--tmpfs", "/tmp:nosuid,nodev,noexec,size=8m",
          image_id, "/bin/sh", "-ec", script],
         text=True, capture_output=True, timeout=90,
     )
@@ -331,8 +331,8 @@ with tempfile.TemporaryDirectory() as temporary:
         raise RuntimeError("regular hard-link control failed")
 print("CVE-2026-82049: symlink escape blocked; regular hard link preserved")
 '''
-    result = subprocess.run(
-        ["docker", "run", "--rm", "--network", "none", "--user", "65534:65534",
+    result = run_docker(
+        ["run", "--rm", "--network", "none", "--user", "65534:65534",
          "-i", image_id, "python3", "-"],
         input=script, text=True, capture_output=True, timeout=90,
     )
@@ -366,7 +366,7 @@ def verify_worker_cli(image_id):
                                 capture_output=True, timeout=90, check=True)
         require(not data.exists() and not result.stderr, "unexpected worker inspection side effect")
     report = decode(result.stdout)
-    require(report["image_id"] == image_id and report["worker_tools"] == "2026.12.26.2"
+    require(report["image_id"] == image_id and report["worker_tools"] == WORKER_TOOLS
             and report["architecture"] == docker_inspect("image", "inspect", "-f", "{{.Architecture}}", image_id)
             and report["linux_kernel"] == docker_inspect("info", "--format", "{{.KernelVersion}}")
             and report["docker_server"] == docker_inspect("info", "--format", "{{.ServerVersion}}")
@@ -438,7 +438,7 @@ def run_acceptance():
 
     def execute(script):
         # bash consumes LF even when the Docker client runs on Windows.
-        return subprocess.run(["docker", "exec", "-i", name, "bash", "-s"],
+        return run_docker(["exec", "-i", name, "bash", "-s"],
                               input=script.encode("utf-8"), check=True, capture_output=True,
                               timeout=90).stdout.decode("utf-8")
 

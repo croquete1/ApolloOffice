@@ -47,7 +47,7 @@ fn recorded(j: &Job, source: &Snapshot) -> bool {
 
 // A local approval is a decision about a specific, previously verified
 // checkout. It cannot replace refresh() at the next remote boundary.
-pub(super) fn approval_bound(j: &Job, next: &Value) -> bool {
+pub(crate) fn approval_bound(j: &Job, next: &Value) -> bool {
     let Ok(source) = serde_json::from_value::<Snapshot>(next["private_source"].clone()) else {
         return false;
     };

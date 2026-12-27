@@ -1,5 +1,7 @@
+# syntax=docker/dockerfile:1@sha256:572cebbc2b15e6f84c077742952674889cb63cd5e9b80abdffcbe587b6f19183
 FROM rust:1.100.1-slim-trixie@sha256:bdf548b9314415469f081d13981d641e7720fb716ca288af2006993cdf8fd819 AS sdk
 RUN rustup component add rustfmt clippy && rustup target add wasm32-unknown-unknown
+RUN --network=none chmod -R go-w /usr/local/cargo
 FROM sdk AS xdosdk
 RUN apt-get -o APT::Update::Error-Mode=any update && apt-get upgrade -y --no-install-recommends && apt-get install -y --no-install-recommends libxdo-dev && apt-get download libxdo-dev libxdo3
 RUN --network=none <<'XDO'
@@ -22,7 +24,6 @@ FROM cgr.dev/chainguard/wolfi-base@sha256:0832f44406b8c9adac5783a829e2cae1daa7a7
 RUN apk upgrade --no-cache && apk add --no-cache build-base git bash coreutils grep sed findutils file patch pkgconf openssl openssl-dev clang-20 cmake curl ca-certificates procps xz unzip python-3.13 python-3.13-dev py3.13-pip alsa-lib-dev fontconfig-dev freetype-dev gtk-3-dev wayland-dev libx11-dev libxcursor-dev libxi-dev libxkbcommon-dev libxrandr-dev libudev-dev xvfb-run libxtst-dev mesa-dev mesa-gl mesa-egl mesa-libgallium vulkan-loader-dev bzip2 gnutar gzip diffutils util-linux libxinerama-dev expat-dev py3.13-pytest py3.13-pytest-bin wayland-protocols-dev su-exec xkeyboard-config xkbcomp
 ENV CARGO_HOME=/usr/local/cargo RUSTUP_HOME=/usr/local/rustup PATH=/usr/local/cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 COPY --from=sdk /usr/local/cargo/ /usr/local/cargo/
-COPY --from=sdk /usr/local/rustup/ /usr/local/rustup/
 COPY --from=xdosdk /xdo/ /opt/apollo-xdo/
 RUN --network=none <<'XDO_ABI'
 set -eu
@@ -32,12 +33,9 @@ printf '%s\n' '#include <xdo.h>' 'int main(void){ xdo_t *x=xdo_new(NULL); if (!x
 cc -Wall -Werror /tmp/test.c -o /tmp/probe -lxdo
 su-exec nobody xvfb-run -a /tmp/probe
 rm /tmp/test.c /tmp/probe
-rustc --version
-cargo fmt --version
-cargo clippy --version
-rustup target list --installed | grep -Fx wasm32-unknown-unknown
 XDO_ABI
 FROM worker AS backports
+COPY --from=sdk /usr/local/rustup/ /usr/local/rustup/
 RUN apk add --no-cache tcl-dev readline-dev autoconf meson ninja dbus-dev font-util-dev freetype-dev \
     libdrm-dev libepoxy-dev libfontenc-dev libpciaccess-dev libxau-dev libxcvt-dev libxdmcp-dev \
     libxext-dev libxfixes-dev libxfont-dev libxkbfile-dev libxshmfence-dev libxxf86vm-dev \
@@ -229,9 +227,92 @@ done
 readelf -d pnpm-built | grep -F 'Shared library: [libsqlite3.so.0]'
 test "$(./fnm-built --version)" = 'fnm 1.39.0'
 test "$(./pnpm-built --version)" = 12.31.0
+install -D -m 755 "$CARGO_TARGET_DIR/release/cargo-auditable" ./auditbin/cargo-auditable
 rm -rf /tmp/backport/build
 RUST_COMPILE
+# Ship a Cargo built from the same Rust release commit. The stock binary
+# embeds SQLite 3.53.2 and libcurl, independently of the APKs in the worker.
+FROM rusttools AS cargobuild
+USER root
+RUN apk add --no-cache curl-dev
+USER 65534:65534
+RUN <<'CARGO_SOURCES'
+set -eu
+fetch() {
+    curl --proto '=https' -fsS --connect-timeout 15 --max-time 180 --retry 3 --max-filesize 33554432 "$1" -o "$2"
+    echo "$3  $2" | sha256sum -c -
+}
+fetch https://codeload.github.com/rust-lang/cargo/tar.gz/3acc79c0c841844675bc53a605922dbfc441e750 cargo.tgz f2893d0562f9445fb2510f84ead290919f80b978e38432d91615b70f5033bf41
+CARGO_SOURCES
+COPY --chown=65534:65534 cargo.lock ./cargo.lock
+COPY --chown=65534:65534 cargo.patch ./cargo.patch
+RUN --network=none <<'CARGO_PREPARE'
+set -eu
+echo '710e883cce7c00369fa7f066ca5e448d442b8f7ae08305e5965b9f84e2409cdf  cargo.lock' | sha256sum -c -
+echo 'e29fb3d30efc1bb51a32c0207f89c77315cf661cdb693bd1d1676e96f941b125  cargo.patch' | sha256sum -c -
+mkdir stable
+tar --strip-components=1 --no-same-owner --no-same-permissions -xzf cargo.tgz -C stable
+echo '2b9db4db7db3ea508a28203eb0507520d6e21314301464b77ae5efed36d88bcf  stable/Cargo.lock' | sha256sum -c -
+# This is the git-commit-info format consumed by Cargo's own build script.
+printf '%s\n' 3acc79c0c841844675bc53a605922dbfc441e750 3acc79c0c 2026-11-05 > stable/git-commit-info
+patch --dry-run --fuzz=0 --forward --batch -p1 < cargo.patch
+patch --fuzz=0 --forward --batch -p1 < cargo.patch
+cp cargo.lock stable/Cargo.lock
+CARGO_PREPARE
+RUN cargo fetch --target "$(rustc --print host-tuple)" --manifest-path stable/Cargo.toml --locked
+RUN --network=none <<'CARGO_COMPILE'
+set -eu
+export PATH="$PWD/auditbin:$PATH" CARGO_TARGET_DIR=/tmp/backport/build
+export CFG_RELEASE_CHANNEL=stable CFG_RELEASE=1.100.1 CFG_VER_DESCRIPTION="Apollo Office worker"
+export LIBSQLITE3_SYS_USE_PKG_CONFIG=1 CARGO_PROFILE_RELEASE_DEBUG=0
+cd stable
+cargo test --frozen -p cargo -p cargo-util --lib -j 2
+cargo auditable build --frozen --release -p cargo --bin cargo -j 2
+cmp Cargo.lock ../cargo.lock
+install -m 755 "$CARGO_TARGET_DIR/release/cargo" ../cargo-built
+readelf -SW ../cargo-built | grep -F '.dep-v0 '
+readelf -d ../cargo-built > ../cargo.link
+grep -F 'Shared library: [libsqlite3.so.0]' ../cargo.link
+grep -F 'Shared library: [libcurl.so.4]' ../cargo.link
+cd ..
+rm -rf /tmp/backport/build
+CARGO_COMPILE
+
+# Only this merged toolchain is copied into the runtime. Never ship a
+# lower layer containing the superseded Cargo or writable rustup proxies.
+FROM sdk AS rustdist
+RUN --network=none --mount=type=bind,from=cargobuild,source=/tmp/backport,target=/verified <<'CARGO_INSTALL'
+set -eu
+dest=$(rustup which cargo)
+test "$dest" = "/usr/local/rustup/toolchains/1.100.1-$(rustc --print host-tuple)/bin/cargo"
+test -f "$dest"
+test ! -L "$dest"
+install -m 755 /verified/cargo-built "$dest"
+cmp "$dest" /verified/cargo-built
+licenses=/usr/local/rustup/apollo-licenses
+mkdir "$licenses"
+cp /verified/stable/LICENSE-* "$licenses/"
+set -- /verified/cargo/registry/src/*/faster-hex-2.2.0
+test "$#" = 1
+cp "$1/LICENSE" "$licenses/faster-hex"
+cp -R "$1/LICENSE-THIRD-PARTY" "$licenses/faster-hex-dependencies"
+chmod -R go-w /usr/local/rustup
+CARGO_INSTALL
+
 FROM worker AS tools
+COPY --from=rustdist /usr/local/rustup/ /usr/local/rustup/
+RUN --network=none <<'RUST_SDK'
+set -eu
+rustc --version
+cargo fmt --version
+cargo clippy --version
+rustup target list --installed | grep -Fx wasm32-unknown-unknown
+cargo -Vv > /tmp/cargo-version
+grep -Fx 'cargo 1.100.1 (3acc79c0c 2026-11-05) (Apollo Office worker)' /tmp/cargo-version
+grep -Fx 'commit-hash: 3acc79c0c841844675bc53a605922dbfc441e750' /tmp/cargo-version
+grep -E '^libcurl: .* system ssl:OpenSSL/' /tmp/cargo-version
+rm /tmp/cargo-version
+RUST_SDK
 RUN --mount=type=bind,from=nodebuild,source=/tmp/backport/node-v24.24.0/out/Release/node,target=/tmp/verified-node set -eux; \
     case "$(apk --print-arch)" in \
         x86_64|amd64) node_arch=x64; node_sha256=e18f625c59096773a08eabc889e41a9b44a265478ca3ad36441b66f8216dde17 ;; \
@@ -1480,8 +1561,7 @@ TCL
 grep -Fx 1 tcl-report
 printf '%s\n' verified > /tmp/xml-build/result
 SQLCVE
-FROM patched
-LABEL io.apollo-office.worker-tools="2026.12.26.2"
+FROM patched AS verified
 RUN --network=none --mount=type=bind,from=sqltests,source=/tmp/backport/verified,target=/tmp/sql set -eu; grep -Fx verified /tmp/sql
 RUN --network=none --mount=type=bind,from=audit,source=/tmp/xml-build/result,target=/tmp/verified set -eu; grep -Fx verified /tmp/verified
 RUN --network=none --mount=type=tmpfs,target=/tmp <<'XSMOKE'
@@ -1579,6 +1659,9 @@ chmod u-s,g-s /usr/libexec/Xorg.wrap
 find / -xdev -type f \( -perm -4000 -o -perm -2000 \) > /tmp/privileged
 test ! -s /tmp/privileged
 rm /tmp/privileged
+find /usr/local/cargo /usr/local/rustup -xdev \( -type f -o -type d \) \( ! -uid 0 -o -perm /022 \) > /tmp/writable-sdk
+test ! -s /tmp/writable-sdk
+rm /tmp/writable-sdk
 busybox --list > /tmp/applets
 if grep -Ex 'mount|umount|wget|ssh' /tmp/applets; then exit 1; fi
 rm /tmp/applets
@@ -1628,3 +1711,21 @@ cc -Wall -Werror sqlite.c -lsqlite3 -o shared
 sqlite3 :memory: "CREATE VIRTUAL TABLE t USING fts5(body); INSERT INTO t VALUES('alpha'); SELECT count(*) FROM t('alpha');" > count
 grep -Fx 1 count
 NATIVE
+
+# Ship only the verified files. Replaced libraries in the build layers must
+# not be retrievable from the distributed image or its saved archive.
+# The runtime provides /dev. Never ship device nodes from the build root.
+FROM scratch
+COPY --from=verified --exclude=dev/console --exclude=dev/null --exclude=dev/random \
+    --exclude=dev/urandom --exclude=dev/zero / /
+ENV PATH=/usr/local/cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+    SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt \
+    CARGO_HOME=/usr/local/cargo RUSTUP_HOME=/usr/local/rustup \
+    FNM_DIR=/opt/apollo-fnm APOLLO_OFFICE_FNM=1 \
+    CARGO_TERM_COLOR=never CARGO_INCREMENTAL=0 PIP_BREAK_SYSTEM_PACKAGES=1
+WORKDIR /work
+USER 65532:65532
+CMD ["/bin/sh", "-l"]
+LABEL io.apollo-office.worker-tools="2026.12.27.2" \
+      org.opencontainers.image.title="Apollo Office worker" \
+      org.opencontainers.image.source="https://github.com/croquete1/ApolloOffice"

@@ -636,6 +636,10 @@ impl Grant {
         if !self.current(db, Some(job.id)) || (!recovery && !self.source_current(job)) {
             return Err("Missing or stale job approval".into());
         }
+        if !recovery {
+            crate::db::followup::check(db, self, job)
+                .map_err(|_| "Private follow-up evidence unavailable or changed".to_owned())?;
+        }
         self.verify(db, Some(job.id)).await?;
         if recovery {
             crate::actions::recorded_job(db, self, job)?;

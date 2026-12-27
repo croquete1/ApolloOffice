@@ -4508,10 +4508,10 @@ async fn api(a: &Ax, m: &Method, p: &str, q: &str, b: Value) -> Response<Body> {
                                 "private workers require local Docker",
                             );
                         }
-                        if b["on"] != false && a.private_image.is_none() {
+                        if b["on"] != false && crate::sh::private::approved(a).is_err() {
                             return er(
                                 StatusCode::CONFLICT,
-                                "configure a pinned worker image before enabling local Docker",
+                                "a pinned worker with current signed approval is required",
                             );
                         }
                     }
@@ -5529,6 +5529,26 @@ mod t {
 
     async fn post_host(a: &Ax, body: Value) -> Response<Body> {
         api(a, &Method::POST, "/api/host", "", body).await
+    }
+
+    #[tokio::test]
+    async fn worker_approval_revocation_rejects_reactivation_before_writing() {
+        let ((mut a, _), _) = crate::coordination::tests::two_installations();
+        crate::sh::private::tests::configure(&mut a, "local", None);
+        a.private_image.as_ref().unwrap().revoke_fixture();
+        let off = json!({"op":"set","id":"local","dk":true,"on":false});
+        assert_eq!(post_host(&a, off).await.status(), StatusCode::OK);
+        let before = host_config(&a, "local");
+        assert_eq!(before["on_"], 0);
+        for body in [
+            json!({"op":"set","id":"local","dk":true,"on":true,"cpu":5}),
+            json!({"op":"add","id":"local","dk":true}),
+        ] {
+            assert_eq!(post_host(&a, body).await.status(), StatusCode::CONFLICT);
+            assert_eq!(host_config(&a, "local"), before);
+            assert!(!host_setup_pending(&a, "local"));
+            assert!(!a.net("local"));
+        }
     }
 
     #[tokio::test]

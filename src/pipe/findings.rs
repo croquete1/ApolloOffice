@@ -70,13 +70,27 @@ pub(super) fn evidence(parent: &Job, g: &Grant) -> Result<Value> {
     )
 }
 
+fn complete_report(data: &Value) -> bool {
+    let (Some(title), Some(body)) = (data["title"].as_str(), data["body"].as_str()) else {
+        return false;
+    };
+    data["hunt"]["title"] == data["title"]
+        && !title.trim().is_empty()
+        && !body.trim().is_empty()
+        && title.len() + 2 + body.len() <= crate::wk::GUARD_INPUT_LIMIT
+        && ["where", "proof"].iter().all(|field| {
+            data["hunt"][field]
+                .as_str()
+                .is_some_and(|s| !s.trim().is_empty() && s.len() <= crate::wk::GUARD_INPUT_LIMIT)
+        })
+}
+
 pub(super) fn stamp(parent: &Job, g: &Grant, data: &Value) -> Result<Value> {
     let mut child = data.clone();
     if !child.is_object()
         || child.get("hunt_origin").is_some()
         || child.get("at").is_some()
-        || child["hunt"]["title"] != child["title"]
-        || !child["title"].is_string()
+        || !complete_report(&child)
     {
         return Err(Error::InvalidQuery);
     }
@@ -115,6 +129,7 @@ fn recorded(db: &Db, g: &Grant, j: &Job) -> Result<()> {
         || j.kind != "fix"
         || j.num != 0
         || !j.hunt()
+        || !complete_report(&j.d)
         || ["api", "actions", "ext", "after", "source_comments"]
             .iter()
             .any(|key| j.d.get(*key).is_some())
@@ -135,6 +150,46 @@ pub(crate) fn verify(db: &Db, g: &Grant, j: &Job) -> std::result::Result<(), Str
             .map_err(|_| "Private Hunter receipt unavailable or changed".to_owned())?;
     }
     Ok(())
+}
+
+pub(crate) fn vet_candidates(db: &Db, g: &Grant, id: i64) -> Result<Vec<Value>> {
+    let rows = db.try_all(
+        "select id, d from jobs where repo=? and num=0 and kind='fix' and id<>?
+         and st not in ('drop','done') and (st<>'vet' or id<?) order by id desc",
+        crate::pa![g.full.clone(), id, id],
+    )?;
+    if !g.private() {
+        return Ok(rows);
+    }
+    // An unresolved active report cannot be silently ignored or used to
+    // disqualify another job. Only authenticated local receipts supply text.
+    for row in &rows {
+        let candidate = row["id"].as_i64().ok_or(Error::InvalidQuery)?;
+        let item = read(db, candidate)?;
+        if candidate == id
+            || item.repo != g.full
+            || item.kind != "fix"
+            || item.num != 0
+            || matches!(item.st.as_str(), "done" | "drop")
+            || (item.st == "vet" && candidate >= id)
+            || item.d != row["d"]
+            || !g.source_current(&item)
+            || !g.current(db, Some(candidate))
+        {
+            return Err(Error::InvalidQuery);
+        }
+        if item.d.get("hunt_origin").is_some() {
+            recorded(db, g, &item)?;
+        } else if item.d["actions"].is_object() {
+            crate::actions::recorded_job(db, g, &item).map_err(|_| Error::InvalidQuery)?;
+        } else {
+            crate::db::followup::recorded(db, g, &item)?;
+        }
+    }
+    if !g.current(db, Some(id)) {
+        return Err(Error::InvalidQuery);
+    }
+    Ok(rows)
 }
 
 pub(super) fn history(db: &Db, g: &Grant) -> Result<Vec<String>> {
@@ -242,6 +297,28 @@ mod tests {
         assert!(inventory[0].contains("Approved"));
         assert!(inventory[1].contains(&format!("#{historical}:")));
         assert!(!inventory.join(" ").contains("external"));
+        let next = db.jnew(
+            &g.full,
+            0,
+            "fix",
+            "next",
+            "",
+            "vet",
+            "",
+            json!({}),
+            None,
+            0.0,
+        );
+        let rows = vet_candidates(db, &g, next).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["id"], child);
+        assert_eq!(rows[0]["d"]["body"], "reproduce");
+        assert!(vet_candidates(db, &g, child).unwrap().is_empty());
+        db.run("update jobs set st='vet' where id=?", pa![historical]);
+        assert!(vet_candidates(db, &g, next).is_err());
+        db.run("update jobs set st='done' where id=?", pa![historical]);
+        assert!(vet_candidates(db, &stale, next).is_err());
+        assert_eq!(vet_candidates(db, &g, next).unwrap(), rows);
         item.d["body"] = json!("unverified");
         assert!(verify(db, &g, &item).is_err());
         db.run(
@@ -249,13 +326,16 @@ mod tests {
             pa![child],
         );
         assert!(history(db, &g).is_err());
+        assert!(vet_candidates(db, &g, next).is_err());
         db.run(
             "update jobs set d=json_set(d,'$.hunt.where','src/lib.rs') where id=?",
             pa![child],
         );
         assert!(history(db, &g).is_ok());
+        assert_eq!(vet_candidates(db, &g, next).unwrap(), rows);
         db.run("delete from repository_jobs where job=?", pa![id]);
         assert!(history(db, &g).is_err());
+        assert!(vet_candidates(db, &g, next).is_err());
         assert!(verify(db, &g, &db.jg(child).unwrap()).is_err());
     }
 
