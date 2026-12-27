@@ -88,10 +88,14 @@
   });
 
   const repos = async () => {
-    cfg = await get("/api/cfg");
+    const config = await get("/api/cfg");
     const diagnostics = await get("/api/failures").catch(() => null);
     show("Repos", "repos");
-    const rs = cfg.repos;
+    const rs = config.repos;
+    const privateRepo = config.private_installation === true;
+    const generations = new Map(rs.map((repo) => [repo.full, repo.merge_activation]));
+    const validGeneration = (value) => typeof value === "string" && /^[0-9a-f]{32}$/.test(value);
+    const detectLabel = privateRepo ? "Autorizar leitura e detetar testes" : "Detect test command";
     let op = new Set();
     try { op = new Set(JSON.parse(sessionStorage.getItem("ao.ro") || "[]")); } catch {}
     const chip = (c, t, ti) => `<span class="chip ${c}" title="${esc(ti || "")}">${t}</span>`;
@@ -122,6 +126,7 @@
         <div class="hint">Issues with one of these labels are never picked up. Labels like paused, blocked, on hold, epic or tracking are always skipped.</div>
         <label>Test command</label><input type="text" name="ci" value="${esc(r.ci)}" placeholder="e.g. cargo test, npm test, pytest">
         <div class="hint">Runs from the repository root. A fix is only submitted when this passes.</div>
+        ${privateRepo ? '<div class="hint">A deteção lê os ficheiros de configuração da revisão verificada uma vez. Pode rever a sugestão sem ativar o repositório.</div>' : ""}
         <label>Automatic merge</label>${tg("merge", r.merge ?? 1, "merge bug-fix PRs when GitHub checks pass")}
         <div class="hint">Only new Apollo Office bug-fix PRs qualify. Features and existing PRs stay untouched. Missing, pending or failed checks leave the PR open; GitHub branch rules and merge queues still apply.</div>
         <label>Setup command</label><input type="text" name="setup" value="${esc(r.setup)}" placeholder="optional, e.g. npm ci">
@@ -145,7 +150,7 @@
         <div class="hint">The AI note and the Co-Authored-By trailers are always added.</div>
         <label>Your rules</label><textarea name="rules" placeholder="optional, e.g. never touch the plugin API">${esc(r.rules)}</textarea>
       </div>
-      <div class="acts"><button class="pri" data-op="set" disabled>Saved</button><button type="button" data-op="detect">Detect test command</button><span class="sp"></span><button type="button" class="dng" data-op="del">Remove</button></div><div class="msg"></div></details></form>`).join("") || `<div class="empty">No repository yet.</div>`}</div>`;
+      <div class="acts"><button class="pri" data-op="set" disabled>Saved</button><button type="button" data-op="detect">${detectLabel}</button><span class="sp"></span><button type="button" class="dng" data-op="del">Remove</button></div><div class="msg" role="status"></div></details></form>`).join("") || `<div class="empty">No repository yet.</div>`}</div>`;
     if (!diagnostics || diagnostics.jobs?.length || diagnostics.blocked?.length) {
       const section = document.createElement("section");
       section.className = "sec";
@@ -202,9 +207,16 @@
       await repos();
       const n = $("am");
       n.className = "msg";
-      n.textContent = `Added ${r.full} paused. ` + (r.ci ? `Review the test command ${r.ci}${r.setup ? " (setup: " + r.setup + ")" : ""}.` : "Enter a test command.") + " Select active and save to enable this repository.";
+      n.textContent = privateRepo
+        ? `${r.full} ficou em pausa. Introduza o comando de testes ou autorize uma leitura para o detetar. Ative o repositório apenas depois de rever as definições.`
+        : `Added ${r.full} paused. ` + (r.ci ? `Review the test command ${r.ci}${r.setup ? " (setup: " + r.setup + ")" : ""}.` : "Enter a test command.") + " Select active and save to enable this repository.";
     };
     for (const f of B.querySelectorAll("form[data-r]")) {
+      let generation = generations.get(f.dataset.r);
+      let edits = 0;
+      const edited = () => { edits += 1; };
+      f.addEventListener("input", edited);
+      f.addEventListener("change", edited);
       f.onsubmit = (e) => e.preventDefault();
       f.onclick = async (e) => {
         const b = e.target.closest("button[data-op]");
@@ -217,11 +229,56 @@
           return repos();
         }
         if (op === "detect") {
-          busy(b, true, "Detecting…");
-          const r = await post({ op: "detect", full }, "/api/repo");
-          busy(b, false, "Detect test command");
-          if (r.ci) { f.ci.value = r.ci; if (r.setup && !f.setup.value) f.setup.value = r.setup; f.dispatchEvent(new Event("change")); m.textContent = "Detected. Save to keep it."; }
-          else m.textContent = "Nothing detected.";
+          const request = { op, full };
+          if (privateRepo) {
+            if (!validGeneration(generation)) {
+              m.textContent = "Reabra a lista para confirmar o repositório.";
+              return;
+            }
+            request.access = "read_once";
+            request.generation = generation;
+          }
+          const version = edits;
+          busy(b, true, privateRepo ? "A verificar…" : "Detecting…");
+          try {
+            const r = await post(request, "/api/repo");
+            if (!f.isConnected || cur !== "repos" || dr.hidden) return;
+            if (privateRepo && !r.error && r.identity_only === true) {
+              if (!validGeneration(r.generation) || r.generation === generation) {
+                m.textContent = "Reabra a lista para confirmar o repositório.";
+                return;
+              }
+              generation = r.generation;
+              m.textContent = "Identidade registada. Autorize outra vez para ler a configuração.";
+              return;
+            }
+            if (edits !== version) {
+              m.textContent = "O formulário mudou. Mantivemos as suas alterações.";
+              return;
+            }
+            if (r.error) {
+              m.textContent = r.error;
+              return;
+            }
+            if (privateRepo && (typeof r.source_sha !== "string" || !/^[0-9a-f]{40}$/.test(r.source_sha))) {
+              m.textContent = "Não foi possível confirmar a revisão.";
+              return;
+            }
+            if (r.ci) {
+              f.ci.value = r.ci;
+              if (r.setup && !f.setup.value) f.setup.value = r.setup;
+              f.dispatchEvent(new Event("change"));
+              m.textContent = privateRepo
+                ? `Sugestão da revisão ${r.source_sha.slice(0, 12)}. Reveja os comandos antes de guardar.`
+                : "Detected. Save to keep it.";
+            } else {
+              m.textContent = privateRepo ? "Não foi detetado um comando de testes." : "Nothing detected.";
+            }
+          } catch {
+            m.textContent = "Falha na consulta. Verifique a ligação antes de tentar novamente.";
+          } finally {
+            busy(b, false, detectLabel);
+          }
           return;
         }
         busy(b, true, "Saving…");

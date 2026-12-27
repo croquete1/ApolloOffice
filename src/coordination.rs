@@ -381,6 +381,12 @@ impl Coordinator {
         &self.instance
     }
 
+    pub(crate) fn bound_to(&self, c: &rusqlite::Connection) -> bool {
+        identifier(&self.instance, 32)
+            && ledger::observed_identity(c)
+                .is_ok_and(|value| value.as_deref() == Some(self.instance()))
+    }
+
     fn transport<'a>(&self, db: &'a Db) -> Transport<'a> {
         Transport {
             api: self.api.clone(),

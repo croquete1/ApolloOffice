@@ -16,6 +16,8 @@ def configuration(private: bool) -> dict:
         providers.append({"id": "ollama", "nm": "Legacy", "ms": [], "dbase": ""})
     return {
         "private_installation": private, "asset": "test", "data": "private",
+        "repos": [{"full": "owner/project", "on_": 0, "ci": "", "setup": "",
+                   "merge_activation": "c" * 32}],
         "api": {"on": False, "port": 8000, "inbound_reports": not private},
         "prov": providers, "upd": {"configured": False}, "hook": {"on": True, "t0": 1},
         "set": {"md": {}, "wh": {}, "hunters": 0, "tokday": 0, "ntfy": "", "discord": ""},
@@ -41,6 +43,52 @@ window.addEventListener("load", async () => {
     });
     try {
         check(frame.innerWidth === WIDTH, "viewport");
+    const repoReady = new Promise(resolve => {
+      const observer = new MutationObserver(() => {
+        const repo = doc.querySelector("form[data-r='owner/project']");
+        if (repo) {
+          observer.disconnect();
+          resolve(repo);
+        }
+      });
+      observer.observe(byId("drB"), { childList: true, subtree: true });
+    });
+    byId("bRepos").click();
+    const repo = await repoReady;
+    repo.querySelector("details").open = true;
+    const detect = repo.querySelector('button[data-op="detect"]');
+    const ci = repo.elements.namedItem("ci");
+    const setup = repo.elements.namedItem("setup");
+    const status = repo.querySelector(".msg");
+    const active = repo.elements.namedItem("on_");
+    check(detect.textContent.includes("Autorizar leitura") && !active.checked, "read-only action");
+    const suggest = async (edit) => {
+      const done = new Promise(resolve => {
+        const observer = new MutationObserver(() => {
+          if (!detect.disabled) {
+            observer.disconnect();
+            resolve();
+          }
+        });
+        observer.observe(detect, { attributes: true, attributeFilter: ["disabled"] });
+      });
+      detect.click();
+      check(detect.disabled, "busy");
+      if (edit) {
+        ci.value = "unsaved";
+        ci.dispatchEvent(new frame.Event("input", {bubbles: true}));
+      }
+      await done;
+    };
+    await suggest(false);
+    check(status.textContent.includes("Identidade") && !ci.value, "identity only");
+    await suggest(false);
+    check(status.textContent === "source unavailable" && !ci.value && !setup.value, "refusal");
+    await suggest(true);
+    check(ci.value === "unsaved" && !setup.value, "edits during detection");
+    await suggest(false);
+    check(ci.value === "npm test" && setup.value === "npm ci" && !active.checked, "paused suggestion");
+    check(status.textContent.includes("aaaaaaaaaaaa") && !repo.querySelector('[data-op="set"]').disabled, "review");
         const first = nextForm();
         byId("bSet").click();
         await first;
@@ -92,6 +140,7 @@ def run_settings(browser: str, ui: Path, state: dict, width: int) -> None:
     configured = 0
     posted = []
     approvals = []
+    suggestions = []
 
     class Service(SimpleHTTPRequestHandler):
         def __init__(self, *args, **kwargs):
@@ -127,6 +176,8 @@ def run_settings(browser: str, ui: Path, state: dict, width: int) -> None:
                     "df": "diff --git a/a b/a\nold mode 100644\nnew mode 100755\n@@ -0,0 +1 @@\n+<i>text</i>\n",
                     "ev": [],
                 })
+            if path == "/api/failures":
+                return self.send_value({"blocked": [], "jobs": []})
             if path == "/api/cfg":
                 configured += 1
                 return self.send_value(configuration(private=not posted))
@@ -136,11 +187,18 @@ def run_settings(browser: str, ui: Path, state: dict, width: int) -> None:
 
         def do_POST(self):
             size = int(self.headers.get("Content-Length", 0))
-            if (self.path not in ("/api/set", "/api/act") or not 1 <= size <= 4096
+            if (self.path not in ("/api/set", "/api/act", "/api/repo") or not 1 <= size <= 4096
                     or self.headers.get("X-AO") != "1" or self.headers.get("Origin") != origin
                     or self.headers.get_content_type() != "application/json"):
                 posted.append({"unexpected": True})
                 return self.send_error(400)
+            if self.path == "/api/repo":
+                suggestions.append(json.loads(self.rfile.read(size)))
+                if len(suggestions) == 1:
+                    return self.send_value({"identity_only": True, "generation": "d" * 32})
+                if len(suggestions) == 2:
+                    return self.send_value({"error": "source unavailable"}, 403)
+                return self.send_value({"ci": "npm test", "setup": "npm ci", "source_sha": "a" * 40})
             if self.path == "/api/act":
                 approvals.append(json.loads(self.rfile.read(size)))
                 return self.send_value({"error": "stale preview"}, 409)
@@ -165,7 +223,11 @@ def run_settings(browser: str, ui: Path, state: dict, width: int) -> None:
     if b'data-settings="passed"' not in result.stdout:
         raise AssertionError(f"settings {width}: {result.stdout[:300]!r}")
     blocked = {"ntfy", "discord", "auto", "cckc", "octx", "ollama", "test", "prov", "key"}
-    if (configured != 2 or len(posted) != 1 or posted[0].get("hunters") != 2
+    expected = [{"op": "detect", "full": "owner/project", "access": "read_once",
+                 "generation": generation * 32} for generation in ("c", "d", "d", "d")]
+    if suggestions != expected:
+        raise AssertionError(f"unexpected repository traffic at {width}px")
+    if (configured != 3 or len(posted) != 1 or posted[0].get("hunters") != 2
             or blocked.intersection(posted[0])):
         raise AssertionError(f"unexpected settings traffic at {width}px")
     if approvals != [{"a": "approve", "id": 71, "revision": "b" * 64,

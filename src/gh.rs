@@ -2735,80 +2735,123 @@ fn isolated_python_setup(setup: &str, version: &str) -> String {
     setup.replacen("python3 -m venv .venv", &prefix, 1)
 }
 
-pub async fn detect(r: &str) -> (String, String) {
-    let fs = files(r, "").await;
-    let mut names: Vec<String> = fs
-        .iter()
-        .filter_map(|f| f["name"].as_str().map(String::from))
-        .collect();
-    if names.iter().any(|x| x == "pyproject.toml")
-        && names.iter().any(|x| x == "tool")
-        && files(r, "tool")
+pub(crate) trait Project {
+    const REQUIRE_COMPLETE: bool;
+    async fn names(&mut self, directory: &str) -> crate::github_http::Result<Vec<String>>;
+    async fn text(&mut self, path: &str) -> crate::github_http::Result<Option<String>>;
+}
+
+struct Contents<'a>(&'a str);
+
+impl Project for Contents<'_> {
+    const REQUIRE_COMPLETE: bool = false;
+
+    async fn names(&mut self, directory: &str) -> crate::github_http::Result<Vec<String>> {
+        Ok(files(self.0, directory)
             .await
+            .into_iter()
+            .filter_map(|f| f["name"].as_str().map(String::from))
+            .collect())
+    }
+
+    async fn text(&mut self, path: &str) -> crate::github_http::Result<Option<String>> {
+        Ok(file(self.0, path).await)
+    }
+}
+
+pub async fn detect(r: &str) -> (String, String) {
+    suggest(&mut Contents(r)).await.unwrap_or_default()
+}
+
+async fn workflow_version<P: Project>(
+    project: &mut P,
+) -> crate::github_http::Result<Option<String>> {
+    const MAX_WORKFLOWS: usize = 4;
+    let mut files = project.names(".github/workflows").await?;
+    files.retain(|name| name.ends_with(".yml") || name.ends_with(".yaml"));
+    let safe = |name: &String| {
+        name.bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
+    };
+    if P::REQUIRE_COMPLETE && (files.len() > MAX_WORKFLOWS || !files.iter().all(safe)) {
+        return Err(crate::github_http::Error::Invalid);
+    }
+    files.retain(safe);
+    files.sort();
+    let mut versions = std::collections::BTreeSet::new();
+    for name in files.into_iter().take(MAX_WORKFLOWS) {
+        if let Some(text) = project.text(&format!(".github/workflows/{name}")).await? {
+            if let Some(v) = workflow_python_version(&text) {
+                versions.insert(v);
+            }
+        }
+    }
+    Ok(if versions.len() == 1 {
+        versions.into_iter().next()
+    } else {
+        None
+    })
+}
+
+pub(crate) async fn suggest<P: Project>(
+    project: &mut P,
+) -> crate::github_http::Result<(String, String)> {
+    let mut names = project.names("").await?;
+    let has = |name: &str| names.iter().any(|entry| entry == name);
+    if has("Cargo.toml") {
+        let xtask = has("xtask")
+            || has(".cargo")
+                && project
+                    .text(".cargo/config.toml")
+                    .await?
+                    .is_some_and(|text| text.contains("xtask"));
+        return Ok(pick_ci(&names, None, None, xtask));
+    }
+    let package = if has("package.json") {
+        project.text("package.json").await?
+    } else {
+        None
+    };
+    let (ci, mut setup) = pick_ci(&names, package.as_deref(), None, false);
+    if setup.starts_with("python3 -m venv .venv")
+        && has("pyproject.toml")
+        && !has("requirements-dev.txt")
+        && has("tool")
+        && project
+            .names("tool")
+            .await?
             .iter()
-            .any(|f| f["name"] == "requirements-test.txt")
+            .any(|entry| entry == "requirements-test.txt")
     {
         names.push("tool/requirements-test.txt".into());
+        setup = pick_ci(&names, package.as_deref(), None, false).1;
     }
-    let pkg = if names.iter().any(|x| x == "package.json") {
-        file(r, "package.json").await
-    } else {
-        None
-    };
-    let mk = if names.iter().any(|x| x == "Makefile") {
-        file(r, "Makefile").await
-    } else {
-        None
-    };
-    let xt = names.iter().any(|x| x == "xtask")
-        || names.iter().any(|x| x == ".cargo")
-            && file(r, ".cargo/config.toml")
-                .await
-                .map(|c| c.contains("xtask"))
-                .unwrap_or(false);
-    let (ci, mut setup) = pick_ci(&names, pkg.as_deref(), mk.as_deref(), xt);
+    if ci.is_empty() && names.iter().any(|entry| entry == "Makefile") {
+        let makefile = project.text("Makefile").await?;
+        return Ok(pick_ci(
+            &names,
+            package.as_deref(),
+            makefile.as_deref(),
+            false,
+        ));
+    }
     if setup.starts_with("python3 -m venv .venv") {
-        let mut version = if names.iter().any(|n| n == ".python-version") {
-            file(r, ".python-version")
-                .await
+        let mut version = if names.iter().any(|entry| entry == ".python-version") {
+            project
+                .text(".python-version")
+                .await?
                 .and_then(|s| python_version(&s))
         } else {
             None
         };
-        if version.is_none() && names.iter().any(|n| n == ".github") {
-            let mut workflows = files(r, ".github/workflows").await;
-            workflows.sort_by_key(|f| f["name"].as_str().unwrap_or("").to_string());
-            let mut versions = std::collections::BTreeSet::new();
-            for f in workflows
-                .into_iter()
-                .filter(|f| {
-                    let n = f["name"].as_str().unwrap_or("");
-                    (n.ends_with(".yml") || n.ends_with(".yaml"))
-                        && n.bytes()
-                            .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
-                })
-                .take(4)
-            {
-                if let Some(text) = file(
-                    r,
-                    &format!(".github/workflows/{}", f["name"].as_str().unwrap()),
-                )
-                .await
-                {
-                    if let Some(v) = workflow_python_version(&text) {
-                        versions.insert(v);
-                    }
-                }
-            }
-            if versions.len() == 1 {
-                version = versions.into_iter().next();
-            }
+        if version.is_none() && names.iter().any(|entry| entry == ".github") {
+            version = workflow_version(project).await?;
         }
         if let Some(version) = version {
             setup = isolated_python_setup(&setup, &version);
         }
     }
-    (ci, setup)
+    Ok((ci, setup))
 }
 
 #[cfg(test)]

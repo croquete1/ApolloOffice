@@ -11,6 +11,7 @@ const TITLE: &str = "Correct the fixture";
 const NUMBER: i64 = 17;
 
 mod actions;
+mod detection;
 mod watcher;
 
 #[derive(Clone, Copy, PartialEq)]
@@ -40,11 +41,16 @@ struct Fixture {
     lose_read: bool,
     wrong_pr: bool,
     topic: Topic,
+    detection: Option<detection::Record>,
 }
 
 tokio::task_local! { static REMOTE_IO: RefCell<Fixture>; }
 
 fn git(repo: &Path, args: &[&str]) -> String {
+    git_output(repo, args).trim().into()
+}
+
+fn git_output(repo: &Path, args: &[&str]) -> String {
     let mut cmd = std::process::Command::new(crate::sh::tool("git"));
     for (name, _) in std::env::vars_os() {
         if name
@@ -77,7 +83,7 @@ fn git(repo: &Path, args: &[&str]) -> String {
         "fixture git {args:?}: {}",
         String::from_utf8_lossy(&out.stderr)
     );
-    String::from_utf8(out.stdout).unwrap().trim().into()
+    String::from_utf8(out.stdout).unwrap()
 }
 
 impl Fixture {
@@ -111,6 +117,7 @@ impl Fixture {
             lose_read: true,
             wrong_pr: false,
             topic: Topic::Owned,
+            detection: None,
         }
     }
 
@@ -145,6 +152,11 @@ impl Fixture {
     }
 
     fn get(&self, path: &str) -> Value {
+        if let Some(record) = &self.detection {
+            if let Some(response) = record.read(self, path) {
+                return response;
+            }
+        }
         assert!(
             !self.offline,
             "unexpected GitHub read during local recovery"
@@ -244,7 +256,12 @@ pub(crate) fn cli(args: &[&str], input: Option<&str>) -> Option<Result<String, (
         let mut f=cell.borrow_mut();
         assert!(!f.offline,"unexpected CLI during local recovery");
         match args {
-            ["auth","token","--hostname","github.com"] => Ok(hex::encode(rand::random::<[u8;32]>())),
+            ["auth","token","--hostname","github.com"] => {
+                if let Some(record) = &mut f.detection {
+                    record.auth_requests += 1;
+                }
+                Ok(hex::encode(rand::random::<[u8;32]>()))
+            }
             ["api","rate_limit","--jq",".rate.remaining"] => Ok("4200".into()),
             ["pr","view","17","-R",REPO,"--json","number,state,headRefOid"] =>
                 Ok(json!({"number":NUMBER,"state":"OPEN","headRefOid":f.pull()["head"]["sha"]}).to_string()),

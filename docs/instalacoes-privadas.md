@@ -215,6 +215,16 @@ A conta de operação precisa de leitura de conteúdos, metadados, [atividade do
 
 A atividade e os metadados devolvidos pelo GitHub não provam a autoria física de cada linha nem a ausência de alterações remotas entre observações. Proteger a conta, restringir escrita ao titular e impedir alterações externas nas regras de cada repositório. Verificar os limites de leitura e a reserva de quota nos dois equipamentos.
 
+### Sugerir comandos para um repositório privado
+
+Ao adicionar um repositório, o serviço consulta apenas a conta e os metadados desse repositório. Guarda os identificadores numéricos e deixa a execução em pausa, com os comandos em branco. Se o nome for reutilizado por outro repositório, a identidade original continua a impedir a substituição.
+
+Para obter uma sugestão sem ativar o repositório, abra a ficha no painel autenticado e escolha **Autorizar leitura e detetar testes**. A autorização abrange esse pedido e essa versão da ficha. Se uma ficha antiga ainda não tiver identificadores, a primeira confirmação fixa apenas a identidade e invalida o pedido original. Confirme de novo para ler a configuração. Se perder a resposta, reabra a lista. A sugestão mostra a revisão consultada. Reveja os comandos antes de guardar. Também pode introduzi-los manualmente.
+
+O serviço verifica a origem antes de ler ficheiros e depois da última leitura. Consulta o [commit](https://docs.github.com/en/rest/git/commits#get-a-commit-object), as [árvores](https://docs.github.com/en/rest/git/trees#get-a-tree) e os [ficheiros](https://docs.github.com/en/rest/git/blobs#get-a-blob) pelo identificador de cada objeto. Confere o endereço, o tamanho e os [identificadores Git](https://git-scm.com/book/en/v2/Git-Internals-Git-Objects) das árvores e dos ficheiros a partir dos dados recebidos. Não segue ligações simbólicas, submódulos ou endereços fornecidos no conteúdo. O identificador de objeto serve para conferir os bytes. A autenticação, a política de origem e as assinaturas de distribuição mantêm os controlos próprios.
+
+O pedido permite até 32 consultas de dados ao GitHub, 4096 entradas por árvore consultada, 1 MiB por ficheiro e 2 MiB de conteúdo no conjunto. Se a seleção de Python depender dos workflows, admite até quatro ficheiros YAML. Uma resposta parcial, uma origem alterada ou uma permissão revogada impede a sugestão. A deteção não guarda os comandos, não ativa o repositório nem inicia trabalhos.
+
 ## Worker privado por autorização
 
 Cada instalação usa o motor Docker local em modo Linux. A admissão exige o ID integral da imagem e uma [aprovação de segurança assinada](worker-security.md#aprovação-do-worker-antes-de-qualquer-trabalho-privado). Para migrar antes de dispor da aprovação, drene a fila, desative a máquina local e retire **ambas** as variáveis do worker com o serviço parado. O painel pode então arrancar para manutenção. O serviço recusa uma configuração incompleta. Os modos nativo, partilhado e SSH ficam bloqueados para trabalhos privados, incluindo os de repositórios de confiança. Nenhuma credencial de GitHub, do fornecedor ou da VPN deve ser montada no worker.

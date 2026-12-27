@@ -5,7 +5,7 @@ use crate::github_http::{Api, Error, Page, Result};
 use crate::repository::Grant;
 use serde_json::Value;
 
-pub(super) fn oid(v: &Value) -> Result<&str> {
+pub(crate) fn oid(v: &Value) -> Result<&str> {
     v.as_str()
         .filter(|s| {
             crate::db::valid_git_sha(s)

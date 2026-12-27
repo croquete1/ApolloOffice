@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 mod activity;
+pub(crate) use activity::oid;
 
 pub(crate) fn positive(v: &Value) -> Result<i64> {
     v.as_i64().filter(|n| *n > 0).ok_or(Error::Invalid)
@@ -277,22 +278,35 @@ impl<T: Api + Send> Api for Bound<'_, T> {
         data: Option<Value>,
         page: Page,
     ) -> Result<Value> {
-        if method != reqwest::Method::GET
-            || data.is_some()
-            || !self.grant.current(self.db, self.job)
-        {
+        if method != reqwest::Method::GET || data.is_some() {
             return Err(Error::Revoked);
         }
-        crate::actions::quota_ready(self.db)?;
-        let result = self.api.get_page(path, page).await;
-        if let Err(Error::Quota(until)) = result {
-            crate::actions::pause(self.db, until)?;
-        }
-        if !self.grant.current(self.db, self.job) {
-            return Err(Error::Revoked);
-        }
-        result
+        guarded_read(&mut self.api, self.db, path, page, || {
+            self.grant.current(self.db, self.job)
+        })
+        .await
     }
+}
+
+pub(crate) async fn guarded_read(
+    api: &mut (impl Api + Send),
+    db: &crate::db::Db,
+    path: &str,
+    page: Page,
+    current: impl Fn() -> bool + Send,
+) -> Result<Value> {
+    if !current() {
+        return Err(Error::Revoked);
+    }
+    crate::actions::quota_ready(db)?;
+    let result = api.get_page(path, page).await;
+    if let Err(Error::Quota(until)) = result {
+        crate::actions::pause(db, until)?;
+    }
+    if !current() {
+        return Err(Error::Revoked);
+    }
+    result
 }
 
 async fn operator<'a>(

@@ -7,6 +7,8 @@ use rusqlite::{
 };
 use serde_json::{json, Value};
 
+pub(crate) mod detection;
+
 pub(crate) fn valid_name(full: &str) -> bool {
     full.split_once('/').is_some_and(|(owner, name)| {
         (1..=39).contains(&owner.len())

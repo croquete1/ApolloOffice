@@ -42,6 +42,8 @@ Reconciliar a PR com a main e confirmar o resultado do CI. Reproduzir a análise
 
 O [controlo da origem](instalacoes-privadas.md#origem-do-código) vincula o checkout privado a SHAs verificados e recusa transferências incompletas. Vincular a autorização individual aos identificadores do proprietário e do repositório. Verificar a origem antes de ler conteúdo, iniciar trabalhos ou produzir efeitos externos. Revalidar após esperas e antes da publicação. Preservar recibos de operações anteriores para evitar duplicações.
 
+A [deteção de comandos](instalacoes-privadas.md#sugerir-comandos-para-um-repositório-privado) exige consentimento para a leitura, mesmo em pausa. Testar registo sem conteúdo, repetição após perda de resposta, origem externa, revogação a meio da consulta e sugestão válida sem alteração da fila.
+
 Antes de receber credenciais, cada [executável da conta de serviço](instalacoes-privadas.md#executáveis-da-conta-de-serviço) tem de passar a verificação do ficheiro e do caminho. Testar a recusa antes do arranque e a retoma depois de corrigir as permissões em Windows e Linux. Verificar a proveniência e as dependências no equipamento de destino.
 
 **Aprovação.** Demonstrar que um trabalho autorizado termina e que um fork, comentário externo, transferência de propriedade, restauro sem autorização ou revogação durante a espera não inicia novos trabalhos nem publicações. Verificar também a ausência de credenciais nos workers e de acesso entre repositórios.

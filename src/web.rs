@@ -455,6 +455,10 @@ fn add_inactive_repo(
     repo: &str,
     ci: &str,
     setup: &str,
+    pin: Option<(
+        &crate::coordination::Coordinator,
+        &crate::gh::OwnedRepository,
+    )>,
 ) -> rusqlite::Result<()> {
     let mut conn = db.0.lock().unwrap();
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -463,6 +467,19 @@ fn add_inactive_repo(
          where not exists(select 1 from rp where full=?1 collate nocase)",
         rusqlite::params![repo, ci, setup, now()],
     )?;
+    if let Some((profile, remote)) = pin {
+        if remote.full != repo || !ci.is_empty() || !setup.is_empty() {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
+        crate::repository::detection::pin_paused(&tx, profile, remote)
+            .map_err(|_| rusqlite::Error::InvalidQuery)?;
+    } else if tx.query_row(
+        "select exists(select 1 from private_installation)",
+        [],
+        |r| r.get::<_, bool>(0),
+    )? {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
     if inserted != 1
         || !tx.query_row(
             "select on_=0 and mode='ask' and ci=?2 and setup=?3 from rp where full=?1",
@@ -4127,6 +4144,16 @@ pub(crate) async fn api_for_test(a: &Ax, path: &str) -> StatusCode {
     api(a, &Method::GET, path, "", Value::Null).await.status()
 }
 
+#[cfg(test)]
+pub(crate) async fn repository_for_test(a: &Ax, body: Value) -> (StatusCode, Value) {
+    let response = api(a, &Method::POST, "/api/repo", "", body).await;
+    let status = response.status();
+    let raw = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    (status, serde_json::from_slice(&raw).unwrap())
+}
+
 fn cost_response(a: &Ax) -> Response<Body> {
     match try_costs(a) {
         Ok(value) => js(value),
@@ -4379,12 +4406,23 @@ async fn api(a: &Ax, m: &Method, p: &str, q: &str, b: Value) -> Response<Body> {
             };
             match op {
                 "add" => {
-                    let Ok(identity) = crate::gh::verify_owned_repository(&r).await else {
-                        return er(StatusCode::FORBIDDEN, "repository ownership not confirmed");
+                    let (identity, c, s) = if let Some(profile) = &a.coordinator {
+                        let Ok(remote) =
+                            crate::repository::detection::identity(&a.db, profile, &r).await
+                        else {
+                            return er(StatusCode::FORBIDDEN, "repository ownership not confirmed");
+                        };
+                        (remote, String::new(), String::new())
+                    } else {
+                        let Ok(remote) = crate::gh::verify_owned_repository(&r).await else {
+                            return er(StatusCode::FORBIDDEN, "repository ownership not confirmed");
+                        };
+                        let (c, s) = crate::gh::detect(&remote.full).await;
+                        (remote, c, s)
                     };
-                    let r = identity.full;
-                    let (c, s) = crate::gh::detect(&r).await;
-                    if add_inactive_repo(&a.db, &r, &c, &s).is_err() {
+                    let r = &identity.full;
+                    let pin = a.coordinator.as_ref().map(|profile| (profile, &identity));
+                    if add_inactive_repo(&a.db, r, &c, &s, pin).is_err() {
                         return er(StatusCode::CONFLICT, "repository was not added");
                     }
                     a.sw.notify_one();
@@ -4454,6 +4492,17 @@ async fn api(a: &Ax, m: &Method, p: &str, q: &str, b: Value) -> Response<Body> {
                     cfg_response(a)
                 }
                 "detect" => {
+                    if let Some(profile) = &a.coordinator {
+                        return match crate::repository::detection::preview(&a.db, profile, &r, &b)
+                            .await
+                        {
+                            Ok(suggestion) => js(suggestion),
+                            Err(_) => er(
+                                StatusCode::FORBIDDEN,
+                                "Repository or source not confirmed. Reload before trying again.",
+                            ),
+                        };
+                    }
                     let Ok(identity) = crate::gh::verify_owned_repository(&r).await else {
                         return er(StatusCode::FORBIDDEN, "repository ownership not confirmed");
                     };
@@ -9110,7 +9159,7 @@ mod t {
         assert!(Grant::read(&db, "o/r", Some(2)).is_ok());
         assert_eq!(db.n("select count(*) from jobs where st='ready'", pa![]), 2);
         remove_repository(&db, "o/r").unwrap();
-        add_inactive_repo(&db, "o/r", "true", "").unwrap();
+        add_inactive_repo(&db, "o/r", "true", "", None).unwrap();
         let substitute = fixture_activation(&db, "o/r", 11, 33);
         assert!(save_repo_settings(&db, "o/r", &activate, Some(&substitute)).is_err());
         drop(db);
@@ -9121,7 +9170,7 @@ mod t {
     fn repository_grant_and_revocation_require_atomic_readback() {
         let db = crate::db::Db::mem();
         crate::repository::secure_start(&db).unwrap();
-        add_inactive_repo(&db, "o/r", "true", "").unwrap();
+        add_inactive_repo(&db, "o/r", "true", "", None).unwrap();
         let proof = fixture_activation(&db, "o/r", 11, 22);
         let settings = json!({"on_":1,"ci":"changed"});
         for trigger in [
@@ -9150,7 +9199,7 @@ mod t {
     #[test]
     fn repository_settings_reject_silent_activation_changes() {
         let db = crate::db::Db::mem();
-        add_inactive_repo(&db, "o/r", "true", "").unwrap();
+        add_inactive_repo(&db, "o/r", "true", "", None).unwrap();
         db.0.lock().unwrap().execute_batch("create trigger activate after update of ci on rp begin update rp set on_=1 where full=new.full; end;").unwrap();
         assert!(save_repo_settings(&db, "o/r", &json!({"ci":"false"}), None).is_err());
         assert_eq!(
@@ -9169,10 +9218,10 @@ mod t {
     #[test]
     fn repository_addition_requires_inactive_readback() {
         let db = crate::db::Db::mem();
-        add_inactive_repo(&db, "owner/one", "true", "").unwrap();
-        assert!(add_inactive_repo(&db, "Owner/One", "false", "").is_err());
+        add_inactive_repo(&db, "owner/one", "true", "", None).unwrap();
+        assert!(add_inactive_repo(&db, "Owner/One", "false", "", None).is_err());
         db.0.lock().unwrap().execute_batch("create trigger activate after insert on rp begin update rp set on_=1 where full=new.full; end;").unwrap();
-        assert!(add_inactive_repo(&db, "owner/two", "true", "").is_err());
+        assert!(add_inactive_repo(&db, "owner/two", "true", "", None).is_err());
         assert_eq!(db.n("select count(*) from rp", pa![]), 1);
         assert_eq!(
             db.n("select count(*) from rp where on_=0 and ci='true'", pa![]),
