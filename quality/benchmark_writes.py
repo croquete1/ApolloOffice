@@ -19,6 +19,7 @@ import tempfile
 import time
 
 from benchmark_queue import seed, seed_cost_history
+from sqlite_integrity import require_integrity
 
 HISTORY = 30_000
 WAITING = 100
@@ -61,8 +62,13 @@ def write_job(db, number, stamp, day):
 
 def verify(path, count):
     with closing(sqlite3.connect(path)) as db:
-        if db.execute("pragma quick_check").fetchall() != [("ok",)]:
-            raise RuntimeError("SQLite integrity check failed")
+        db.execute("pragma trusted_schema=off")
+        db.execute("pragma query_only=on")
+        db.execute("begin")
+        try:
+            require_integrity(db)
+        except ValueError as error:
+            raise RuntimeError("SQLite integrity check failed") from error
         totals = db.execute(
             "select count(*),count(distinct j.id) from jobs j join cost x on x.job=j.id "
             "and x.repo=j.repo join prs p on p.repo=j.repo and p.num=j.pr "

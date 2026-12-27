@@ -8,6 +8,7 @@ import sys
 
 from operational_files import regular_file
 from operational_phases import snapshot_identity
+from sqlite_integrity import require_integrity
 
 
 def copy_exact(reader, writer, remaining):
@@ -57,8 +58,8 @@ def prepare(source, directory):
         if conn.execute("pragma journal_mode=delete").fetchone() != ("delete",):
             raise ValueError("copy could not be converted to rollback journal")
         conn.execute("pragma query_only=on")
-        if conn.execute("pragma quick_check").fetchall() != [("ok",)]:
-            raise ValueError("invalid SQLite copy")
+        conn.execute("begin")
+        require_integrity(conn)
         conn.execute("select id,job,st,t,origin from job_phase_log limit 0")
     converted = snapshot_identity(pending)
     if not os.path.samestat(created, pending.lstat()):

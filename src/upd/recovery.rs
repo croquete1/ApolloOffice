@@ -31,6 +31,38 @@ struct Verified {
     previous: Option<proof::Proof>,
 }
 
+// The snapshot and the live database must agree on more than page layout.
+// quick_check skips index consistency and integrity_check omits foreign keys.
+pub(super) fn verified_schema(tx: &rusqlite::Transaction<'_>) -> io::Result<i64> {
+    let integrity = tx.query_one("pragma main.integrity_check(1)", [], |row| {
+        row.get::<_, String>(0)
+    });
+    if !matches!(integrity.as_deref(), Ok("ok")) {
+        return Err(io::Error::other("database integrity check failed"));
+    }
+    let references = tx
+        .prepare("pragma main.foreign_key_check")
+        .and_then(|mut check| {
+            // An unknown PRAGMA can silently return no rows.
+            if check.column_count() != 4 {
+                return Err(rusqlite::Error::InvalidQuery);
+            }
+            check.exists([])
+        });
+    if !matches!(references, Ok(false)) {
+        return Err(io::Error::other("database relationship check failed"));
+    }
+    tx.query_one("pragma main.user_version", [], |row| row.get(0))
+        .map_err(|_| io::Error::other("database schema unavailable"))
+}
+
+pub(super) fn snapshot_schema(c: &mut rusqlite::Connection) -> io::Result<i64> {
+    let tx = c.transaction().map_err(io::Error::other)?;
+    let schema = verified_schema(&tx)?;
+    tx.commit().map_err(io::Error::other)?;
+    Ok(schema)
+}
+
 fn inspect(dir: &Path, format: u64, previous: Option<&proof::Proof>) -> io::Result<Receipt> {
     storage::directory(dir)?;
     let database = dir.join("office.db");
@@ -45,16 +77,8 @@ fn inspect(dir: &Path, format: u64, previous: Option<&proof::Proof>) -> io::Resu
     }
     let db_hash = recovery_hash(&database)?;
     let executable_hash = recovery_hash(&executable)?;
-    let c = crate::db::security::open(&database, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-    let integrity: String = c
-        .query_row("pragma quick_check", [], |row| row.get(0))
-        .map_err(io::Error::other)?;
-    let version: i64 = c
-        .pragma_query_value(None, "user_version", |row| row.get(0))
-        .map_err(io::Error::other)?;
-    if integrity != "ok" {
-        return Err(io::Error::other("recovery database integrity failed"));
-    }
+    let mut c = crate::db::security::open(&database, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let version = snapshot_schema(&mut c)?;
     Ok(Receipt {
         format,
         asset: asset(),

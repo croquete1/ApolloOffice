@@ -35,6 +35,25 @@ class SnapshotTests(unittest.TestCase):
     def verify_phase(self):
         return phase_report(self.path, {"from_ms": 100, "to_ms_exclusive": 200})
 
+    def test_missing_parent_prevents_standalone_and_bundled_phase_evidence(self):
+        with closing(sqlite3.connect(self.path)) as conn:
+            conn.executescript("""
+                pragma foreign_keys=off;
+                create table evidence(id integer primary key references job_phase_log(id));
+                insert into evidence values (9);
+            """)
+            self.assertEqual(conn.execute("pragma integrity_check").fetchall(), [("ok",)])
+        before = self.path.read_bytes()
+        with self.assertRaisesRegex(ValueError, "relationship"):
+            self.verify_phase()
+        result = self.cli()
+        self.assertEqual(result.returncode, 2)
+        self.assertFalse(result.stdout)
+        self.assertEqual(self.path.read_bytes(), before)
+        with closing(sqlite3.connect(self.path)) as conn, conn:
+            conn.execute("update evidence set id=1")
+        self.assertEqual(json.loads(self.cli().stdout), self.verify_phase()["summary"])
+
     def test_invalid_window_fails_before_reading_input(self):
         with patch.object(phases, "snapshot_identity") as inspect:
             with self.assertRaisesRegex(ValueError, "invalid phase window"):

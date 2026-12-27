@@ -26,6 +26,7 @@ import time
 from operational_json import loads
 from check_release_identity import WINDOWS, LINUX
 from scripts.private_release import digest, validate
+from sqlite_integrity import require_integrity
 
 ASSET = WINDOWS if sys.platform == "win32" else LINUX
 OTHER = LINUX if ASSET == WINDOWS else WINDOWS
@@ -223,6 +224,7 @@ def check_queue(db):
     receipt = db.execute("select repo_id, run, attempt, payload, job from actions_failures").fetchall()
     require(receipt == [(101, 202, 2, '{"fixture":true}', 51)], "run receipt lost or duplicated")
     require(db.execute("pragma quick_check").fetchall() == [("ok",)], "database validation failed")
+    require_integrity(db)
 
 
 def signed_startup(binary, root, env, package, version, commit, automatic):
@@ -504,10 +506,81 @@ def worker_recovery(binary, root, env, port, old, record):
                 "worker failure did not restore the queue")
 
 
+def check_export_integrity(binary, root, env, record, snapshot):
+    """Use disposable copies whose receipts deliberately match their contents."""
+    data = root / "data"
+    before = checksum(data / "office.db")
+    for mode, error in (("index", b"database integrity check failed"),
+                        ("reference", b"database relationship check failed")):
+        source = root / ("probe-" + mode)
+        destination = root / ("recovered-" + mode)
+        export_pair(binary, root, env, record, snapshot, source)
+        database = source / "office.db"
+        receipt = source / "recovery.json"
+
+        def fixture_record():
+            # Only these synthetic fixtures get new test pins. Keep the
+            # independent receipt of the actual update unchanged.
+            body = loads(receipt.read_bytes())
+            body["database_sha256"] = checksum(database)
+            receipt.write_bytes(json.dumps(body, separators=(",", ":")).encode())
+            if "recovery_sha256" in record:
+                return {**record, "recovery_sha256": checksum(receipt)}
+            return record
+
+        with closing(sqlite3.connect(database)) as db, db:
+            if mode == "index":
+                # Simulate the collation used by an earlier writer.
+                db.create_collation("NOCASE", lambda a, b: (a < b) - (a > b))
+                db.execute("create table fixture_values(v text)")
+                db.execute("insert into fixture_values values('alpha'),('beta'),('gamma')")
+                db.execute("create index fixture_idx on fixture_values(v collate nocase)")
+            else:
+                db.execute("pragma foreign_keys=off")
+                db.execute("create table fixture_link(id integer primary key references jobs(id))")
+                db.execute("insert into fixture_link values (91)")
+        with closing(sqlite3.connect(database)) as db:
+            require(db.execute("pragma quick_check").fetchall() == [("ok",)], "unrelated fixture damage")
+            valid = db.execute("pragma integrity_check").fetchall() == [("ok",)]
+            links = db.execute("pragma foreign_key_check").fetchall()
+            if mode == "index":
+                require(not valid and not links, "inactive collation fixture")
+            else:
+                require(valid and len(links) == 1 and links[0][0] == "fixture_link",
+                        "inactive relationship fixture")
+
+        test = fixture_record()
+        original = (checksum(database), checksum(receipt))
+        command = [binary, "--data", root / "unused", "recover-update", "--backup", source,
+                   "--destination", destination]
+        if "recovery_sha256" in test:
+            command.extend(["--receipt-sha256", test["recovery_sha256"]])
+        result = subprocess.run(command, env=env, cwd=root, capture_output=True,
+                                input=b"", timeout=40)
+        require(result.returncode != 0, "accepted inconsistent recovery " + mode)
+        require(result.returncode == 1 and not result.stdout and error in result.stderr,
+                "recovery failed at the wrong gate " + mode)
+        require(b"fixture_" not in result.stderr and not destination.exists()
+                and not (root / "unused").exists() and checksum(data / "office.db") == before
+                and original == (checksum(database), checksum(receipt)), "recovery refusal changed state")
+
+        with closing(sqlite3.connect(database)) as db, db:
+            if mode == "index":
+                db.execute("reindex fixture_idx")
+            else:
+                db.execute("update fixture_link set id=51 where id=91")
+        export_pair(binary, root, env, fixture_record(), source, destination)
+        with closing(sqlite3.connect((destination / "office.db").as_uri() + "?mode=ro", uri=True)) as db:
+            check_queue(db)
+    require(checksum(data / "office.db") == before, "export modified active database")
+    print(ASSET, "index and foreign key refusal, preservation and recovery passed", flush=True)
+
+
 def recovery(binary, root, env, port, old, record):
     data = root / "data"
     snapshot = data / record["recovery"]
     require(snapshot in list(data.glob("update-backup-*")), "missing retained recovery pair")
+    check_export_integrity(binary, root, env, record, snapshot)
     export_pair(binary, root, env, record, snapshot, root / "export")
     require((root / "export" / "installed-release.json").is_file(), "missing signed recovery evidence")
     if "recovery_sha256" in record:

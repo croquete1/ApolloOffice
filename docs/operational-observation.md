@@ -97,10 +97,12 @@ nem nomes adicionais ligados ao mesmo ficheiro. Mantenha a pasta de destino
 privada e sem outros escritores. A publicação requer suporte a ligações físicas,
 recusa um destino ocupado e sincroniza o diretório em POSIX. Após o código de
 saída 0, use `--phase-snapshot ./apollo-phase-copy/snapshot.sqlite`.
-O comando nunca abre a origem através de SQLite; copia para um diretório novo,
-converte apenas a cópia para journal_mode=DELETE e valida quick_check e as
-colunas necessárias. Reservar espaço para uma cópia adicional. Em erro,
-descartar o diretório incompleto; não reutilizar nem abrir `.snapshot.pending`.
+O comando copia a origem para um diretório novo sem a abrir através de SQLite.
+Converte a cópia para `journal_mode=DELETE` e valida as colunas, os índices
+e as relações por `integrity_check` e `foreign_key_check`. A leitura isolada
+e a verificação do relatório repetem os dois controlos na transação do resumo.
+Reserve espaço para uma cópia adicional. Em caso de erro, descarte a pasta
+incompleta. Não reutilize nem abra `.snapshot.pending`.
 Não utilizar o DB live como origem, mesmo se não existirem sidecars. A
 verificação de identidade não constitui isolamento contra um escritor concorrente.
 O verificador só calcula durações de intervalos fechados quando há cobertura

@@ -803,28 +803,23 @@ fn backup_update_database(a: &Ax) -> std::io::Result<PathBuf> {
         recovery::PREFIX,
         hex::encode(rand::random::<[u8; 16]>())
     ));
-    create_recovery_dir(&dir)?;
     let path = dir.join("office.db");
     let name = path
         .to_str()
         .ok_or_else(|| std::io::Error::other("backup path is not UTF-8"))?;
-    let c =
+    let mut c =
         a.db.0
             .lock()
             .map_err(|_| std::io::Error::other("database lock unavailable"))?;
-    let version: i64 = c
-        .pragma_query_value(None, "user_version", |r| r.get(0))
-        .map_err(std::io::Error::other)?;
+    // VACUUM rebuilds indexes. Validate the original first, while install()
+    // holds the writer slot, then validate the exact copy independently.
+    let version = recovery::snapshot_schema(&mut c)?;
+    create_recovery_dir(&dir)?;
     c.execute("VACUUM INTO ?1", [name])
         .map_err(std::io::Error::other)?;
-    let check = crate::db::security::open(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-    let integrity: String = check
-        .query_row("pragma quick_check", [], |r| r.get(0))
-        .map_err(std::io::Error::other)?;
-    let copied_version: i64 = check
-        .pragma_query_value(None, "user_version", |r| r.get(0))
-        .map_err(std::io::Error::other)?;
-    if integrity != "ok" || copied_version != version {
+    drop(c);
+    let mut check = crate::db::security::open(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    if recovery::snapshot_schema(&mut check)? != version {
         return Err(std::io::Error::other("database backup validation failed"));
     }
     drop(check);
@@ -1100,27 +1095,6 @@ pub fn confirm_install(a: &Ax) -> std::io::Result<()> {
     }
     let signed = proof::candidate(&a.dd, &a.me, &pending, true)?;
     let (receipt, _) = pending.verified_recovery(&a.dd, signed.is_some())?;
-    let snapshot_schema = receipt.schema;
-    {
-        let c =
-            a.db.0
-                .lock()
-                .map_err(|_| std::io::Error::other("database lock unavailable"))?;
-        let integrity: String = c
-            .query_row("pragma quick_check", [], |r| r.get(0))
-            .map_err(std::io::Error::other)?;
-        let schema: i64 = c
-            .pragma_query_value(None, "user_version", |r| r.get(0))
-            .map_err(std::io::Error::other)?;
-        if integrity != "ok" {
-            return Err(std::io::Error::other("database integrity check failed"));
-        }
-        if schema < snapshot_schema {
-            return Err(std::io::Error::other(
-                "database schema is older than the pre-update snapshot",
-            ));
-        }
-    }
     let mut record = json!({
         "version": crate::app::V,
         "from": pending.from,
@@ -1128,8 +1102,23 @@ pub fn confirm_install(a: &Ax) -> std::io::Result<()> {
         "at": now()
     });
     pending.record_recovery(&mut record);
-    a.db.try_ks("upd_confirmed", &record)
-        .map_err(std::io::Error::other)?;
+    {
+        let mut c =
+            a.db.0
+                .lock()
+                .map_err(|_| std::io::Error::other("database lock unavailable"))?;
+        let tx = c
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(std::io::Error::other)?;
+        if recovery::verified_schema(&tx)? < receipt.schema {
+            return Err(std::io::Error::other(
+                "database schema is older than the pre-update snapshot",
+            ));
+        }
+        crate::db::Db::try_ks_on(&tx, "upd_confirmed", &record).map_err(std::io::Error::other)?;
+        tx.commit().map_err(std::io::Error::other)?;
+    }
+    crate::app::chg();
     if a.db.kg("upd_confirmed") != record {
         return Err(std::io::Error::other("health confirmation readback failed"));
     }
@@ -1510,6 +1499,7 @@ mod t {
     use ed25519_dalek::{Signer, SigningKey};
 
     mod recovery_binding;
+    mod recovery_integrity;
 
     #[test]
     fn update_writer_reservation_allows_snapshot_but_rejects_other_writers() {

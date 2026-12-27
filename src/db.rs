@@ -2823,9 +2823,20 @@ impl Db {
     }
 
     pub fn try_ks(&self, k: &str, v: &Value) -> rusqlite::Result<()> {
-        let value = v.to_string();
         let mut c = self.0.lock().unwrap();
         let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        Self::try_ks_on(&tx, k, v)?;
+        tx.commit()?;
+        crate::app::chg();
+        Ok(())
+    }
+
+    pub(crate) fn try_ks_on(
+        tx: &rusqlite::Transaction<'_>,
+        k: &str,
+        v: &Value,
+    ) -> rusqlite::Result<()> {
+        let value = v.to_string();
         let changed = tx.execute(
             "insert into kv(k,v) values(?,?) on conflict(k) do update set v=excluded.v",
             rusqlite::params![k, value],
@@ -2837,8 +2848,6 @@ impl Db {
         if stored != value {
             return Err(rusqlite::Error::InvalidQuery);
         }
-        tx.commit()?;
-        crate::app::chg();
         Ok(())
     }
 

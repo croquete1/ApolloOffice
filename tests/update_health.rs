@@ -185,7 +185,7 @@ fn failed_dirs(data: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
-fn assert_rolled_back(install: &Install, output: std::process::Output, failed_db: &[u8]) {
+fn assert_relaunched(install: &Install, output: &std::process::Output) -> PathBuf {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "{stderr}");
     assert!(stderr.contains("rolled back in place"), "{stderr}");
@@ -204,10 +204,67 @@ fn assert_rolled_back(install: &Install, output: std::process::Output, failed_db
     assert!(!install.data.join("update-pending.json").exists());
     let failed = failed_dirs(&install.data);
     assert_eq!(failed.len(), 1);
-    assert_eq!(
-        std::fs::read(failed[0].join("office.db")).unwrap(),
-        failed_db
+    failed[0].join("office.db")
+}
+
+fn assert_rolled_back(install: &Install, output: std::process::Output, failed_db: &[u8]) {
+    let path = assert_relaunched(install, &output);
+    assert_eq!(std::fs::read(path).unwrap(), failed_db);
+}
+
+#[test]
+fn database_with_a_broken_reference_rolls_back_before_health_confirmation() {
+    let install = installed("update-reference", 0);
+    let path = install.data.join("office.db");
+    std::fs::write(&path, &install.snapshot).unwrap();
+    let c = rusqlite::Connection::open(&path).unwrap();
+    // Simulate historical data from a different writer. The service will
+    // migrate a structurally valid DB with one unresolved reference.
+    c.execute_batch(
+        "pragma foreign_keys=off;
+      create table fixture_parent(id integer primary key);
+      create table fixture_link(id integer primary key references fixture_parent(id));
+      insert into fixture_link values (7);",
+    )
+    .unwrap();
+    let quick: String = c
+        .query_row("pragma quick_check", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(quick, "ok");
+    drop(c);
+    let mut child = run(&install);
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while child.try_wait().unwrap().is_none() {
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("update with inconsistent database did not roll back");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let output = child.wait_with_output().unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("update health confirmation failed: database relationship check failed"),
+        "{stderr}"
     );
+    assert!(!stderr.contains("confirmed healthy") && !stderr.contains("fixture_link"));
+    let failed = assert_relaunched(&install, &output);
+    let c =
+        rusqlite::Connection::open_with_flags(failed, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .unwrap();
+    let issue: String = c
+        .query_row("pragma foreign_key_check", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(issue, "fixture_link");
+    let records: i64 = c
+        .query_row(
+            "select count(*) from kv where k='upd_confirmed'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(records, 0);
 }
 
 #[test]
