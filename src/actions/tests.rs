@@ -238,6 +238,7 @@ async fn readback_rejects_lost_writes_and_quota_applies_to_the_entire_installati
         "create trigger corrupt after update of observed on actions_cursor begin update actions_cursor set sha=''; end",
         "create trigger corrupt after update of observed on actions_cursor begin delete from actions_failures; end",
         "create trigger corrupt after insert on actions_failures begin update rp set on_=0; end",
+        "create trigger corrupt after update of observed on actions_cursor begin insert into actions_quota values(1,4102444800000); end",
     ]{
         let (a,g)=setup();
         let scan=ledger::reserve(&a.db,&g,at).unwrap().unwrap();

@@ -48,6 +48,8 @@ Ao [gravar ou remover a ficha](instalacoes-privadas.md#alterar-ou-remover-uma-fi
 
 Na [transferência de definições](instalacoes-privadas.md#transferir-definições-entre-instalações), confirmar que os dois serviços conservam as suas sessões, políticas e autorizações. Verificar os limites do conjunto final, o restauro em pausa e a reversão integral após falha do SQLite. Ensaiar a operação em cada sentido sobre HTTPS.
 
+A [leitura privada das issues](instalacoes-privadas.md#consultar-uma-issue-privada) exige a mesma autorização durante a consulta, a conta aprovada em todos os comentários, o conjunto completo por ordem e a confirmação final da issue. Verificar a suspensão de quota e a substituição da reserva de Actions entre pedidos, antes de consultar outra página ou admitir um trabalho.
+
 Antes de receber credenciais, cada [executável da conta de serviço](instalacoes-privadas.md#executáveis-da-conta-de-serviço) tem de passar a verificação do ficheiro e do caminho. Testar a recusa antes do arranque e a retoma depois de corrigir as permissões em Windows e Linux. Verificar a proveniência e as dependências no equipamento de destino.
 
 **Aprovação.** Demonstrar que um trabalho autorizado termina e que um fork, comentário externo, transferência de propriedade, restauro sem autorização ou revogação durante a espera não inicia novos trabalhos nem publicações. Verificar também a ausência de credenciais nos workers e de acesso entre repositórios.

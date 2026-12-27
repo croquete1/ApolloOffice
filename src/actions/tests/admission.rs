@@ -48,6 +48,30 @@ async fn admission_keeps_the_exact_observation_and_confirmed_claim_through_exter
 }
 
 #[tokio::test]
+async fn no_failure_details_are_requested_after_a_concurrent_pause_or_lost_claim() {
+    for sql in [
+        "delete from coordination_state",
+        "update actions_failures set checked=checked+1",
+        "insert into actions_quota(slot,resume) values(1,4102444800000)",
+    ] {
+        let ((a, g), _) = crate::coordination::tests::two_installations();
+        observe(&a, &g, &[41]).await;
+        let mut credentials = 0;
+        let result = promote(&a, &g, || {
+            credentials += 1;
+            assert_eq!(claimed(&a), 1);
+            a.db.0.lock().unwrap().execute_batch(sql).unwrap();
+            // This transport panics on any request, including GET /user.
+            std::future::ready(Ok(Fixture::default()))
+        })
+        .await;
+        assert!(result.is_err(), "{sql}");
+        assert_eq!(credentials, 1);
+        assert_eq!(jobs(&a), 0);
+    }
+}
+
+#[tokio::test]
 async fn admission_rechecks_the_claim_and_failure_after_inserting_a_job() {
     let mut accepted = Vec::new();
     for change in [
@@ -55,6 +79,7 @@ async fn admission_rechecks_the_claim_and_failure_after_inserting_a_job() {
         "update actions_failures set batch='bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb'",
         "update actions_failures set checked=checked+1",
         "update actions_failures set activation=''",
+        "insert into actions_quota(slot,resume) values(1,4102444800000)",
     ] {
         let ((a, g), _) = crate::coordination::tests::two_installations();
         observe(&a, &g, &[41]).await;

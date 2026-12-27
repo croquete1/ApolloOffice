@@ -168,6 +168,7 @@ As falhas repetidas de Rustfmt são um problema de processo: aplicar formataçã
 - Separar registo de identidade, leitura de conteúdo e ativação. Se uma transição de metadados alterar o que um pedido pode fazer, invalidar o pedido inicial na mesma transação e testar a repetição após perda da resposta. Conferir os objetos esperados com um repositório Git de ensaio independente.
 - Gravar definições não prova recuperação do CI. Preservar bloqueios globais e por host, incluindo os de nomes semelhantes. Confirmar a sessão e a ligação após consultas demoradas e no momento de gravar uma decisão privada. Exercitar o pedido autenticado com perda de sessão e de túnel.
 - Em transferências de configuração, preservar os bytes no navegador e validar o ficheiro no servidor antes de escrever. Verificar os limites do conjunto após combinar as fichas, a conservação das decisões locais e a possibilidade de voltar a exportar. Testar uma operação ignorada e uma alteração indireta de uma linha anterior, com reversão integral.
+- Nas leituras paginadas com reserva, validar a instalação, o recibo e a quota antes e depois de cada pedido. Nos ensaios de reinício, datar a resposta incompleta dentro da vigência da reserva e testar a expiração separadamente. Contar os pedidos no transporte e conservar o último lote confirmado.
 
 ## Gestão de armazenamento local e manutenção do ambiente
 

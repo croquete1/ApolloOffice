@@ -215,6 +215,18 @@ A conta de operação precisa de leitura de conteúdos, metadados, [atividade do
 
 A atividade e os metadados devolvidos pelo GitHub não provam a autoria física de cada linha nem a ausência de alterações remotas entre observações. Proteger a conta, restringir escrita ao titular e impedir alterações externas nas regras de cada repositório. Verificar os limites de leitura e a reserva de quota nos dois equipamentos.
 
+### Consultar uma issue privada
+
+O serviço verifica a identidade da instalação, a autorização do repositório e do trabalho e a pausa de quota antes de pedir a credencial. Consulta a conta e o repositório com essa credencial. Antes e depois de cada leitura confirma a autorização e a quota. A recuperação de uma PR pode consultar o estado de uma PR fechada. Esta leitura não autoriza repetir a publicação.
+
+A [lista de comentários](https://docs.github.com/en/rest/issues/comments#list-issue-comments) é consultada mesmo quando a contagem é zero. Os identificadores têm de ser positivos e estritamente crescentes. Um comentário externo, repetido ou associado a outra issue suspende a leitura da conversa. As respostas do próprio Apollo contam para a completude e ficam fora do texto enviado à análise. A última consulta tem de devolver a mesma issue. Um resultado diferente exige nova observação. O GitHub não oferece uma transação que congele as páginas entre pedidos.
+
+Limites por consulta da conversa privada, incluindo respostas automáticas do Apollo
+
+- Até 100 páginas de 100 comentários, com a contagem exata indicada pela issue. Cada página tem de indicar as relações de paginação esperadas.
+- Até 8 MiB por resposta. Os corpos dos comentários e a última confirmação partilham o limite de 32 MiB. A operação tem 180 segundos após obter a credencial.
+- Ao exceder um limite, rever o caso manualmente. Não usar uma lista parcial nem retomar a partir de uma página isolada.
+
 ### Sugerir comandos para um repositório privado
 
 Ao adicionar um repositório, o serviço consulta apenas a conta e os metadados desse repositório. Guarda os identificadores numéricos e deixa a execução em pausa, com os comandos em branco. Se o nome for reutilizado por outro repositório, a identidade original continua a impedir a substituição.
@@ -301,6 +313,7 @@ Reveja manualmente a origem e o conteúdo dos pedidos pendentes. Se necessário,
 Ao repetir um pedido privado descartado, a fila conserva a identidade da máquina e do volume isolado. O serviço confirma a origem do pedido, elimina a autorização e a prova de origem da tentativa anterior e exige nova análise pelo Guard e pelo Vet antes de preparar o trabalho. A recuperação automática continua dependente de ativação explícita e dos limites de tentativas. Um registo incompleto, trabalho já aprovado ou publicado ou outro trabalho ativo para o mesmo pedido impede a repetição. Conserve o registo para reconciliação e confirme os efeitos no GitHub antes de qualquer intervenção. Não edite os recibos na base de dados.
 
 O Scout considera um repositório elegível por ciclo. O intervalo entre ciclos é de 30 segundos, com nova consulta por repositório após cinco minutos e reserva de dez minutos em caso de falha. Os limites do [GitHub](https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api) também podem suspender operações. A reserva de quota é local e não divide automaticamente o orçamento da conta entre máquinas.
+Entre os pedidos de Actions, o serviço volta a confirmar a autorização e a quota. Durante o inventário verifica também a reserva e o prazo. Na passagem à fila verifica a falha e a reserva partilhada. Ao rever um trabalho já criado exige o recibo da tentativa. Uma pausa durante a gravação impede o avanço do cursor ou a criação do trabalho.
 
 Apenas falhas concluídas de `push` no SHA atual da branch predefinida são elegíveis. O serviço verifica o commit, eventuais PRs associadas, atores e origem antes da admissão. Valida duas leituras do inventário, com um máximo de 400 execuções por leitura. O perfil privado usa até quatro páginas de 100. A observação avulsa usa até oito de 50. Recusa inventários truncados, contagens incoerentes ou mudança de alvo. O registo histórico de cada execução e tentativa é independente da observação atual. A falha produz uma descrição numérica para reprodução através do comando autorizado do projeto. Não são descarregados logs, artefactos ou instruções de um workflow. O estado do último inventário está disponível na sessão autenticada em `GET /api/actions?repo=proprietario/nome`.
 

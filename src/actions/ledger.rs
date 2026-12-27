@@ -123,13 +123,16 @@ pub(super) fn reserve(db: &Db, g: &Grant, at: i64) -> Result<Option<Scan>> {
 }
 
 pub(crate) fn quota_ready(db: &Db) -> Result<()> {
-    let c = db.0.lock().unwrap();
+    quota_ready_in(&db.0.lock().unwrap(), crate::db::now())
+}
+
+fn quota_ready_in(c: &Connection, at: i64) -> Result<()> {
     let until: i64 = c.query_row(
         "select coalesce((select resume from actions_quota where slot=1),0)",
         [],
         |r| r.get(0),
     )?;
-    if until > crate::db::now() {
+    if until > at {
         return Err(Error::Quota(until));
     }
     Ok(())
@@ -159,13 +162,8 @@ pub(super) fn record(
 ) -> Result<()> {
     let mut c = db.0.lock().unwrap();
     let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    if at < scan.observed
-        || at >= scan.not_before
-        || !g.current_in(&tx, None)?
-        || read(&tx, g)?.as_ref() != Some(scan)
-    {
-        return Err(Error::Revoked);
-    }
+    scan.check_reservation(&tx, g, at)?;
+    quota_ready_in(&tx, at)?;
     let mut expected = Vec::new();
     for f in failures {
         if !f.valid() || f.branch != head.branch || f.sha != head.sha {
@@ -230,6 +228,7 @@ pub(super) fn record(
     if actual != expected {
         return Err(Error::Storage);
     }
+    quota_ready_in(&tx, at)?;
     tx.commit()?;
     Ok(())
 }
@@ -267,6 +266,22 @@ pub(super) struct Candidate {
 }
 
 impl Scan {
+    pub(super) fn reserved(&self, db: &Db, g: &Grant, at: i64) -> Result<()> {
+        self.check_reservation(&db.0.lock().unwrap(), g, at)
+    }
+
+    fn check_reservation(&self, c: &Connection, g: &Grant, at: i64) -> Result<()> {
+        if at < self.observed
+            || at >= self.not_before
+            || !crate::coordination::identifier(&self.ticket, 32)
+            || !g.current_in(c, None)?
+            || read(c, g)?.as_ref() != Some(self)
+        {
+            return Err(Error::Revoked);
+        }
+        Ok(())
+    }
+
     fn eligible(&self, g: &Grant, at: i64) -> bool {
         self.ticket.is_empty()
             && self.activation == g.generation()
@@ -311,8 +326,16 @@ impl Candidate {
         Ok(())
     }
 
-    pub(super) fn pending(&self, db: &Db, g: &Grant, at: i64) -> Result<()> {
-        self.check(&db.0.lock().unwrap(), g, at, None)
+    pub(super) fn pending(
+        &self,
+        db: &Db,
+        g: &Grant,
+        claim: &crate::coordination::Claim,
+        at: i64,
+    ) -> Result<()> {
+        let c = db.0.lock().unwrap();
+        self.check(&c, g, at, None)?;
+        claim.check_action(&c, g, self.failure.run, self.failure.attempt)
     }
 }
 
@@ -492,6 +515,7 @@ pub(super) fn enqueue(
     let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let f = &item.failure;
     item.check(&tx, g, at, None)?;
+    quota_ready_in(&tx, at)?;
     claim.check_action(&tx, g, f.run, f.attempt)?;
     let active: i64 = tx.query_row(
         "select count(*) from jobs where st not in ('done','drop')
@@ -536,6 +560,7 @@ pub(super) fn enqueue(
     }
     item.check(&tx, g, at, Some(job))?;
     claim.check_action(&tx, g, f.run, f.attempt)?;
+    quota_ready_in(&tx, at)?;
     tx.commit()?;
     Ok(job)
 }

@@ -68,7 +68,7 @@ pub(crate) async fn preview(
         owner_id: OWNER,
         repository_id,
         generation: String::new(),
-        private_profile: true,
+        profile: super::Profile::Observation,
     };
     let base = origin::head(&mut reader, &identity).await?;
     let mut project = objects::Project::open(&mut reader, full, &base.sha).await?;

@@ -31,7 +31,7 @@ impl From<rusqlite::Error> for Error {
 pub(crate) type Result<T> = std::result::Result<T, Error>;
 
 mod pagination;
-pub(crate) use pagination::Page;
+pub(crate) use pagination::{Page, COMMENTS_PER_PAGE};
 
 pub(crate) trait Api {
     fn request(
@@ -68,6 +68,7 @@ pub(crate) trait Api {
 pub(crate) struct GitHub {
     client: Client,
     remaining: u32,
+    remaining_bytes: usize,
     #[cfg(test)]
     fixture_port: Option<std::num::NonZeroU16>,
 }
@@ -136,9 +137,14 @@ impl GitHub {
         Ok(Self {
             client,
             remaining: limit,
+            remaining_bytes: usize::MAX,
             #[cfg(test)]
             fixture_port: None,
         })
+    }
+
+    pub(crate) fn limit_bytes(&mut self, bytes: usize) {
+        self.remaining_bytes = self.remaining_bytes.min(bytes);
     }
 
     #[cfg(test)]
@@ -158,6 +164,7 @@ impl GitHub {
         Self {
             client,
             remaining: limit,
+            remaining_bytes: usize::MAX,
             fixture_port: Some(port),
         }
     }
@@ -229,6 +236,9 @@ impl Api for GitHub {
         if page != Page::Complete && (method != Method::GET || data.is_some()) {
             return Err(Error::Invalid);
         }
+        if self.remaining_bytes == 0 {
+            return Err(Error::Unavailable);
+        }
         self.remaining = self.remaining.checked_sub(1).ok_or(Error::Unavailable)?;
         let target = url(path)?;
         #[cfg(test)]
@@ -257,20 +267,22 @@ impl Api for GitHub {
             StatusCode::OK
         };
         let link = page.link(response.headers())?;
+        let body_limit = MAX_BODY.min(self.remaining_bytes);
         if response.status() != expected
             || response
                 .content_length()
-                .is_some_and(|n| n > MAX_BODY as u64)
+                .is_some_and(|n| n > body_limit as u64)
         {
             return Err(Error::Invalid);
         }
         let mut bytes = Vec::new();
         while let Some(part) = response.chunk().await.map_err(|_| Error::Unavailable)? {
-            if part.len() > MAX_BODY - bytes.len() {
+            if part.len() > body_limit - bytes.len() {
                 return Err(Error::Invalid);
             }
             bytes.extend_from_slice(&part);
         }
+        self.remaining_bytes -= bytes.len();
         let value = parse_body(&bytes)?;
         page.validate(path, link.as_ref(), &value)?;
         Ok(value)

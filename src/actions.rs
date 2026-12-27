@@ -173,13 +173,13 @@ fn active(a: &Ax) -> bool {
     a.actions_poll && !a.inbound_reports && !a.hold("scout") && !a.drain.load(Ordering::SeqCst)
 }
 
-struct Scoped<'a, T> {
-    app: &'a Ax,
-    grant: &'a Grant,
+struct Scoped<'a, T, F> {
+    db: &'a Db,
+    current: F,
     api: &'a mut T,
 }
 
-impl<T: Api + Send> Api for Scoped<'_, T> {
+impl<T: Api + Send, F: Fn() -> Result<()> + Send + Sync> Api for Scoped<'_, T, F> {
     async fn request(
         &mut self,
         method: reqwest::Method,
@@ -187,25 +187,35 @@ impl<T: Api + Send> Api for Scoped<'_, T> {
         data: Option<Value>,
         page: Page,
     ) -> Result<Value> {
-        if method != reqwest::Method::GET
-            || data.is_some()
-            || !active(self.app)
-            || !self.grant.current(&self.app.db, None)
-        {
+        if method != reqwest::Method::GET || data.is_some() {
             return Err(Error::Revoked);
         }
-        self.api.get_page(path, page).await
+        crate::origin::checked_read(self.api, self.db, path, page, &self.current).await
     }
 }
 
+fn polling(a: &Ax) -> Result<()> {
+    active(a).then_some(()).ok_or(Error::Revoked)
+}
+
 async fn sync(a: &Ax, g: &Grant, scan: &ledger::Scan, api: &mut (impl Api + Send)) -> Result<()> {
-    if !active(a) || !g.current(&a.db, None) {
-        return Err(Error::Revoked);
-    }
+    sync_with_clock(a, g, scan, api, now).await
+}
+
+async fn sync_with_clock(
+    a: &Ax,
+    g: &Grant,
+    scan: &ledger::Scan,
+    api: &mut (impl Api + Send),
+    clock: impl Fn() -> i64 + Send + Sync,
+) -> Result<()> {
     let (observed, failures) = inventory(
         &mut Scoped {
-            app: a,
-            grant: g,
+            db: &a.db,
+            current: || {
+                polling(a)?;
+                scan.reserved(&a.db, g, clock())
+            },
             api,
         },
         g,
@@ -215,7 +225,7 @@ async fn sync(a: &Ax, g: &Grant, scan: &ledger::Scan, api: &mut (impl Api + Send
     if !active(a) {
         return Err(Error::Revoked);
     }
-    ledger::record(&a.db, g, scan, &observed, &failures, now())?;
+    ledger::record(&a.db, g, scan, &observed, &failures, clock())?;
     crate::app::chg();
     Ok(())
 }
@@ -238,6 +248,9 @@ pub(crate) async fn once(a: &Ax) -> Result<()> {
     let Some(scan) = scan else {
         return Ok(());
     };
+    polling(a)?;
+    scan.reserved(&a.db, &grant, now())?;
+    quota_ready(&a.db)?;
     let mut transport = GitHub::operator(MAX_CALLS).await?;
     sync(a, &grant, &scan, &mut transport).await?;
     promote(a, &grant, || GitHub::operator(9)).await
@@ -332,7 +345,17 @@ pub(crate) async fn verify_job(
     let mut api = GitHub::operator(9)
         .await
         .map_err(|_| "Actions credential unavailable")?;
-    if let Err(reason) = verify_failure(&mut api, g, &f).await {
+    let mut scoped = Scoped {
+        db,
+        api: &mut api,
+        current: || {
+            if ledger::job_source(db, g, j)?.as_ref() != Some(&f) || !g.current(db, Some(j.id)) {
+                return Err(Error::Revoked);
+            }
+            Ok(())
+        },
+    };
+    if let Err(reason) = verify_failure(&mut scoped, g, &f).await {
         if let Error::Quota(until) = reason {
             ledger::pause(db, until).map_err(|_| "Actions quota storage unavailable")?;
         }
@@ -368,13 +391,16 @@ async fn promote<T: Api + Send, F: std::future::Future<Output = Result<T>>>(
             Err(Error::Conflict) => continue,
             Err(error) => return Err(error),
         };
-        item.pending(&a.db, g, now())?;
+        item.pending(&a.db, g, &claim, now())?;
         quota_ready(&a.db)?;
         let mut api = operator().await?;
         verify_failure(
             &mut Scoped {
-                app: a,
-                grant: g,
+                db: &a.db,
+                current: || {
+                    polling(a)?;
+                    item.pending(&a.db, g, &claim, now())
+                },
                 api: &mut api,
             },
             g,
@@ -384,7 +410,7 @@ async fn promote<T: Api + Send, F: std::future::Future<Output = Result<T>>>(
         if !active(a) {
             return Err(Error::Revoked);
         }
-        item.pending(&a.db, g, now())?;
+        item.pending(&a.db, g, &claim, now())?;
         c.recheck(&a.db, g, &claim).await?;
         let id = {
             let _guard = a.update_transition.lock().unwrap();

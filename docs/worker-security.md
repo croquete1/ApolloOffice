@@ -87,6 +87,21 @@ A [cobertura oficial do Trivy](https://trivy.dev/docs/latest/coverage/os/) inclu
 
 A consulta abrangeu os catálogos públicos configurados nas imagens. Não houve compilação nem varredura de uma imagem completa nestas bases. Reavaliar se surgirem pacotes cobertos que preservem os comandos, a ABI e os controlos independentes.
 
+### Ensaio gráfico em openSUSE em 27/12/2026
+
+As [imagens de base oficiais](https://en.opensuse.org/Portal%3AContainer/Base_Container) para `linux/amd64` foram fixadas por digest. O Zypper validou a assinatura dos catálogos públicos por HTTPS. Em ambas as bases, `rpmkeys -K` confirmou os pacotes individuais de Expat, SQLite, desenvolvimento de ICU e libstdc++, Xvfb, Xwayland, Weston e as duas bibliotecas de Weston. Na resolução sem pacotes recomendados, o conjunto com Git, Python, pkg-config, Xvfb, Xauth e xvfb-run não exigiu OpenSSH.
+
+| Base | Simulação de instalação desse conjunto | Xvfb e Xwayland no catálogo |
+| --- | --- | --- |
+| Tumbleweed 20261225 `sha256:5bae378f9e670e5ec9c16fd505a26dea5b77440ce27e6635c96583cb3ec406f4` | 153 pacotes adicionais | 21.1.26-1.1 e 26.1.0-1.1 |
+| Leap 16.1 `sha256:2fb965f79687b348146961f9d7c57ed711d114ae314bd1f09a1e81ba75092bb0` | 157 pacotes adicionais | 21.1.21-160100.3.1 e 24.1.9-160100.3.1 |
+
+Os históricos dos pacotes Xvfb referem a correção de CVE-2023-5574 na versão 21.1.9. O [aviso do projeto X.Org](https://openwall.com/lists/oss-security/2023/10/25/1) indica que essa versão não corrigiu o problema e identifica a configuração de vários ecrãs de protocolo do Xvfb. O [estado geral da SUSE](https://www.suse.com/security/cve/CVE-2023-5574.html) não prova a correção nestes binários. A resolução dos pacotes também não comprova a ausência das restantes altas. Por exemplo, as fichas SUSE de [CVE-2026-141595](https://www.suse.com/security/cve/CVE-2026-141595.html) e [CVE-2026-154165](https://www.suse.com/security/cve/CVE-2026-154165.html) indicavam tratamento pendente.
+
+Em Tumbleweed, um contentor de ensaio separado executou [Xwayland](https://manpages.opensuse.org/Tumbleweed/xwayland/Xwayland.1.en.html) e [Weston](https://wayland.pages.freedesktop.org/weston/toc/running-weston.html) 16.0.2 sem rede, sem capacidades Linux, com raiz só de leitura e UID 65532. Foi preciso fixar as dimensões também no compositor para obter 1024 × 768. O cliente sem autorização foi recusado. O programa C da receita confirmou XInput2, XRender, XTest, XRecord e XKB. O GLX usou o renderizador por software. O segundo programa C falhou com a ABI 4 do XDo da distribuição e passou ao carregar a biblioteca Debian de ABI 3 da imagem atual, de SHA-256 `24f78cafbd38a06bb68e179df88aaeebf7b0576c1c449f98e75148575b741242`. Ambos os programas foram compilados no worker. O protótipo final tem ID local `sha256:28b279ef3575c478176ede5484acbd741cb5c4efc080c18c98c4d1a4cd702148`.
+
+O protótipo não fornece os comandos `Xvfb` e `xvfb-run`. Houve avisos sobre o diretório do socket e o mapa de teclado. A [matriz do Trivy](https://trivy.dev/docs/latest/coverage/os/) lista Leap 42 e 15 e Tumbleweed. A [cobertura SUSE](https://trivy.dev/docs/latest/coverage/os/suse/) não inclui alertas sem correção. A alternativa exige compatibilidade comprovada dos comandos e uma fonte independente completa antes de considerar a troca. O ensaio não compilou nem validou um worker completo nestas bases. A receita de produção e os requisitos de autorização mantêm-se.
+
 ### Consulta anterior de 27/12/2026
 
 Analisei novamente a imagem local `sha256:7667aa9b6fffa7a52252f767ea621c4db87e15f27f6db231a765c17ae4d418eb` sem reconstrução. Configuração `sha256:966022e518c25645638eea6480620672d715ad7ae0c7ec0e2735146c501b514f` e arquivo Docker `sha256:d797b2f72e75c00785e019bb4cb7e449c5881e6dac7157236daba459572826ca`. A base do Trivy 0.77.0 de 26/12 às 19h10m49 UTC foi descarregada em 27/12 às 00h45m57 UTC. Zero alertas. A única diferença de versão no inventário APK face ao CI de 507e74d foi `libdav1d` (1.5.5-r0 local e 1.6.0-r0 no CI).

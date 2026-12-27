@@ -3,6 +3,7 @@ use super::*;
 use crate::web::repository_for_test as post;
 use axum::http::StatusCode;
 
+mod authorization;
 mod settings;
 
 #[derive(Default)]
@@ -10,6 +11,7 @@ pub(super) struct Record {
     pub(super) auth_requests: usize,
     reads: RefCell<Vec<String>>,
     objects: std::collections::BTreeMap<String, Value>,
+    change: Option<(&'static str, Ax, &'static str)>,
     revoke: Option<Ax>,
     logout: Option<Ax>,
     disconnect: Option<tokio::sync::watch::Sender<bool>>,
@@ -19,6 +21,11 @@ pub(super) struct Record {
 impl Record {
     pub(super) fn read(&self, fixture: &Fixture, path: &str) -> Option<Value> {
         self.reads.borrow_mut().push(path.into());
+        if let Some((after, app, sql)) = &self.change {
+            if path == *after && self.reads.borrow().iter().filter(|p| *p == after).count() == 1 {
+                app.db.0.lock().unwrap().execute_batch(sql).unwrap();
+            }
+        }
         if path == "repos/croquete1/r" {
             if let Some(app) = &self.logout {
                 crate::session::revoke_all(&app.db).unwrap();

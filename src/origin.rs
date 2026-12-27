@@ -5,7 +5,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 mod activity;
+mod issue;
 pub(crate) use activity::oid;
+pub(crate) use issue::{issue, thread};
 
 pub(crate) fn positive(v: &Value) -> Result<i64> {
     v.as_i64().filter(|n| *n > 0).ok_or(Error::Invalid)
@@ -138,7 +140,7 @@ async fn members(api: &mut impl Api, grant: &Grant, n: i64, detail: &Value) -> R
     Ok(())
 }
 
-pub(crate) async fn head(api: &mut impl Api, grant: &Grant) -> Result<Head> {
+async fn identity(api: &mut impl Api, grant: &Grant) -> Result<crate::gh::OwnedRepository> {
     let full = &grant.full;
     let user = api.get("user").await?;
     if !grant.owner(&user) {
@@ -149,7 +151,12 @@ pub(crate) async fn head(api: &mut impl Api, grant: &Grant) -> Result<Head> {
     if !grant.matches(&identity) {
         return Err(Error::Revoked);
     }
-    let branch = identity.default_branch;
+    Ok(identity)
+}
+
+pub(crate) async fn head(api: &mut impl Api, grant: &Grant) -> Result<Head> {
+    let full = &grant.full;
+    let branch = identity(api, grant).await?.default_branch;
     let encoded = branch_segment(&branch)?;
     let row = api.get(&format!("repos/{full}/branches/{encoded}")).await?;
     let sha = row["commit"]["sha"]
@@ -295,18 +302,31 @@ pub(crate) async fn guarded_read(
     page: Page,
     current: impl Fn() -> bool + Send,
 ) -> Result<Value> {
-    if !current() {
-        return Err(Error::Revoked);
-    }
-    crate::actions::quota_ready(db)?;
-    let result = api.get_page(path, page).await;
+    let result = checked_read(api, db, path, page, move || {
+        current().then_some(()).ok_or(Error::Revoked)
+    })
+    .await;
     if let Err(Error::Quota(until)) = result {
         crate::actions::pause(db, until)?;
     }
-    if !current() {
-        return Err(Error::Revoked);
-    }
     result
+}
+
+// Polling and job verification persist rate limits in their callers. Both
+// must recheck the same local authorization around each individual request.
+pub(crate) async fn checked_read(
+    api: &mut (impl Api + Send),
+    db: &crate::db::Db,
+    path: &str,
+    page: Page,
+    current: impl Fn() -> Result<()> + Send,
+) -> Result<Value> {
+    current()?;
+    crate::actions::quota_ready(db)?;
+    let value = api.get_page(path, page).await?;
+    current()?;
+    crate::actions::quota_ready(db)?;
+    Ok(value)
 }
 
 async fn operator<'a>(
@@ -330,6 +350,41 @@ async fn operator<'a>(
     })
 }
 
+pub(crate) async fn verified_identity(
+    db: &crate::db::Db,
+    grant: &Grant,
+    job: Option<i64>,
+) -> std::result::Result<crate::gh::OwnedRepository, String> {
+    let mut bound = operator(db, grant, job, 2).await?;
+    identity(&mut bound, grant)
+        .await
+        .map_err(|_| "Repository identity or approval changed".into())
+}
+
+// Recovery may observe a closed PR, without authorizing another publication.
+pub(crate) async fn recovery_pr(
+    db: &crate::db::Db,
+    grant: &Grant,
+    job: i64,
+    number: i64,
+) -> std::result::Result<(), String> {
+    if number <= 0 {
+        return Err("Invalid PR number".into());
+    }
+    let mut bound = operator(db, grant, Some(job), 3).await?;
+    identity(&mut bound, grant)
+        .await
+        .map_err(|_| "Recovery identity unavailable")?;
+    let row = bound
+        .get(&format!("repos/{}/pulls/{number}", grant.full))
+        .await
+        .map_err(|_| "Recovery PR unavailable")?;
+    if !grant.pull_request(&row, number) {
+        return Err("PR author or source is not the approved repository owner".into());
+    }
+    Ok(())
+}
+
 pub(crate) async fn verified(
     db: &crate::db::Db,
     grant: &Grant,
@@ -351,19 +406,10 @@ pub(crate) async fn published_topic(
     target: &Head,
 ) -> std::result::Result<(), String> {
     let mut bound = operator(db, grant, Some(job), 3).await?;
-    let user = bound
-        .get("user")
+    let owner = identity(&mut bound, grant)
         .await
-        .map_err(|_| "Publication actor unavailable")?;
-    let repo = bound
-        .get(&format!("repos/{}", grant.full))
-        .await
-        .map_err(|_| "Publication repository unavailable")?;
-    let owner = crate::gh::owned_repository(&grant.full, &user, &repo)?;
-    if !grant.matches(&owner)
-        || owner.default_branch == target.branch
-        || !crate::db::valid_git_sha(&target.sha)
-    {
+        .map_err(|_| "Publication identity unavailable")?;
+    if owner.default_branch == target.branch || !crate::db::valid_git_sha(&target.sha) {
         return Err("Publication target changed".into());
     }
     activity::topic(&mut bound, grant, target, false)

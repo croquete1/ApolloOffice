@@ -11,6 +11,12 @@ pub(crate) enum Page {
     // These consume only the history up to a checked SHA or branch creation.
     Activity(i64),
     Commits(i64),
+    IssueComments {
+        repository: i64,
+        issue: i64,
+        number: usize,
+        last: usize,
+    },
     Runs {
         repository: i64,
         number: usize,
@@ -66,6 +72,23 @@ impl Page {
                 }
                 Ok(())
             }
+            Self::IssueComments {
+                repository,
+                issue,
+                number,
+                last,
+            } => {
+                if issue <= 0
+                    || number == 0
+                    || last < 2
+                    || !path.ends_with(&format!("?per_page={COMMENTS_PER_PAGE}&page={number}"))
+                {
+                    return Err(Error::Invalid);
+                }
+                let route = format!("issues/{issue}/comments");
+                let links = relations(path, link, repository, &route, "page")?;
+                check_numbered(links, number, last)
+            }
             Self::Runs {
                 repository,
                 number,
@@ -82,13 +105,15 @@ impl Page {
                     return Err(Error::Invalid);
                 }
                 let links = relations(path, link, repository, "actions/runs", "page")?;
-                check_runs(links, number, total.div_ceil(size).max(1))
+                check_numbered(links, number, total.div_ceil(size).max(1))
             }
         }
     }
 }
 
-fn check_runs(links: BTreeMap<&str, String>, number: usize, last: usize) -> Result<()> {
+pub(crate) const COMMENTS_PER_PAGE: usize = 100;
+
+fn check_numbered(links: BTreeMap<&str, String>, number: usize, last: usize) -> Result<()> {
     if number > last
         || links.contains_key("prev") != (number > 1)
         || links.contains_key("next") != (number < last)

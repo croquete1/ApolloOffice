@@ -159,31 +159,49 @@ pub(crate) fn secure_start(db: &Db) -> Result<()> {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+enum Profile {
+    Standard,
+    Private(String),
+    Observation,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct Grant {
     pub full: String,
     pub owner_id: i64,
     pub repository_id: i64,
     generation: String,
-    private_profile: bool,
+    profile: Profile,
 }
 
 pub(crate) fn snapshot(c: &Connection, repo: &str, job: Option<i64>) -> Result<Option<Grant>> {
     if !valid_name(repo) || gh::reserved_repository(repo) {
         return Ok(None);
     }
-    c.query_row("select r.full,b.owner_id,b.repository_id,r.merge_activation,exists(select 1 from private_installation)
+    c.query_row("select r.full,b.owner_id,b.repository_id,r.merge_activation,
+            (select instance from private_installation where slot=1)
         from rp r join repository_bindings b on b.full=r.full
         where r.full=?1 and r.on_=1 and b.approved=1 and b.owner_id>0
           and b.repository_id>0 and b.repository_id<>?2
-          and (b.owner_id=?4 or not exists(select 1 from private_installation))
+          and ((b.owner_id=?4 and exists(select 1 from private_installation where slot=1))
+            or (not exists(select 1 from private_installation)
+              and not exists(select 1 from coordination_state)
+              and not exists(select 1 from coordination_completed)))
           and length(r.merge_activation)=32 and r.merge_activation not glob '*[^0-9a-f]*'
           and (select count(*) from rp where full=?1 collate nocase)=1
           and not exists(select 1 from repository_bindings where owner_id<>b.owner_id)
           and (?3 is null or exists(select 1 from repository_jobs a join jobs j on j.id=a.job
               where a.job=?3 and j.repo=r.full and a.owner_id=b.owner_id and a.repository_id=b.repository_id))",
-        params![repo,gh::COORDINATION_REPOSITORY_ID,job,crate::coordination::OWNER], |r|Ok(Grant{
-            full:r.get(0)?,owner_id:r.get(1)?,repository_id:r.get(2)?,generation:r.get(3)?,private_profile:r.get(4)?
-        })).optional()
+        params![repo,gh::COORDINATION_REPOSITORY_ID,job,crate::coordination::OWNER], |r|{
+            let profile = match r.get::<_,Option<String>>(4)? {
+                None => Profile::Standard,
+                Some(id) if registration::allowed_name(repo) && crate::coordination::identifier(&id,32) => Profile::Private(id),
+                Some(_) => return Err(Error::InvalidQuery),
+            };
+            Ok(Grant{
+                full:r.get(0)?,owner_id:r.get(1)?,repository_id:r.get(2)?,generation:r.get(3)?,profile,
+            })
+        }).optional()
 }
 
 pub(crate) struct Activation {
@@ -330,14 +348,14 @@ impl Grant {
                     owner_id: r.get(0)?,
                     repository_id: r.get(1)?,
                     generation: String::new(),
-                    private_profile: true,
+                    profile: Profile::Observation,
                 })
             },
         )
     }
 
     pub(crate) fn private(&self) -> bool {
-        self.private_profile
+        self.profile != Profile::Standard
     }
 
     pub(crate) fn generation(&self) -> &str {
@@ -595,7 +613,11 @@ impl Grant {
         }
     }
 
-    async fn check_issue(&self, number: i64) -> std::result::Result<Value, String> {
+    async fn check_issue(&self, db: &Db, job: &Job) -> std::result::Result<Value, String> {
+        let number = job.num;
+        if self.private() {
+            return crate::origin::issue(db, self, job.id, number).await;
+        }
         let row = crate::sh::ghj(
             &["api", &format!("repos/{}/issues/{number}", self.full)],
             60,
@@ -643,14 +665,20 @@ impl Grant {
             crate::db::followup::check(db, self, job)
                 .map_err(|_| "Private follow-up evidence unavailable or changed".to_owned())?;
         }
-        self.verify(db, Some(job.id)).await?;
+        let number = job.pr.or_else(|| job.d["after"].as_i64());
+        let issue = job.kind == "fix" && job.num > 0;
+        // Every private source, issue and recovery PR read starts with the
+        // same two identity calls on its own credential. Standalone recovery
+        // of a recorded report has no such read.
+        if !self.private() || (recovery && number.is_none() && !issue) {
+            self.verify(db, Some(job.id)).await?;
+        }
         if recovery {
             crate::actions::recorded_job(db, self, job)?;
         } else {
             crate::pipe::findings::verify(db, self, job)?;
             crate::actions::verify_job(db, self, job).await?;
         }
-        let number = job.pr.or_else(|| job.d["after"].as_i64());
         let source = if self.private() && !recovery {
             let verified = crate::origin::verified(db, self, Some(job.id), number).await?;
             Some(crate::pipe::source::validate(job, verified)?)
@@ -658,13 +686,15 @@ impl Grant {
             None
         };
         if let Some(number) = number {
-            if recovery || !self.private() {
+            if !self.private() {
                 self.observe_pr(number).await?;
-            } else if job.kind == "fix" && job.num > 0 && !job.own() {
-                self.check_issue(job.num).await?;
+            } else if recovery {
+                crate::origin::recovery_pr(db, self, job.id, number).await?;
+            } else if issue && !job.own() {
+                self.check_issue(db, job).await?;
             }
-        } else if job.kind == "fix" && job.num > 0 {
-            self.check_issue(job.num).await?;
+        } else if issue {
+            self.check_issue(db, job).await?;
         } else if job.kind != "hunt"
             && !(job.kind == "fix" && job.num == 0 && (job.hunt() || job.valid_external_report()))
         {
@@ -700,17 +730,23 @@ impl Grant {
         if self.full != job.repo || !self.current(db, Some(job.id)) {
             return Err("Issue admission expired".into());
         }
-        let row = self.check_issue(job.num).await?;
-        let target = format!("repos/{}/issues/{}", self.full, job.num);
-        let comments = crate::sh::apip_unique(&format!("{target}/comments?per_page=100")).await?;
-        if row["comments"].as_u64() != Some(comments.len() as u64)
-            || !self.current(db, Some(job.id))
-        {
+        let (row, comments) = if self.private() {
+            crate::origin::thread(db, self, job.id, job.num).await?
+        } else {
+            let row = self.check_issue(db, job).await?;
+            let target = format!("repos/{}/issues/{}", self.full, job.num);
+            let items = crate::sh::apip_unique(&format!("{target}/comments?per_page=100")).await?;
+            if row["comments"].as_u64() != Some(items.len() as u64) {
+                return Err("Incomplete issue comment inventory".into());
+            }
+            (row, items)
+        };
+        if !self.current(db, Some(job.id)) {
             return Err("Incomplete issue comment inventory or approval revoked".into());
         }
         let mut allowed = Vec::new();
         for item in comments {
-            if !self.comment(&item, job.num, true)? {
+            if !self.private() && !self.comment(&item, job.num, true)? {
                 continue;
             }
             allowed.push(
@@ -777,6 +813,9 @@ impl Grant {
         db: &Db,
         job: Option<i64>,
     ) -> std::result::Result<OwnedRepository, String> {
+        if self.private() {
+            return crate::origin::verified_identity(db, self, job).await;
+        }
         let id = gh::verify_owned_repository(&self.full).await?;
         if !self.matches(&id) || !self.current(db, job) {
             return Err("Repository identity or approval changed".into());

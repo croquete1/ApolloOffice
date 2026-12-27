@@ -40,7 +40,7 @@ const MAXO: usize = 400_000;
 const WORKER_CONFIGURE_TIMEOUT_SECONDS: u64 = 2 * 60 * 60;
 // GitHub observations must be complete, but an unbounded response must not
 // exhaust the daemon before JSON or inventory validation can reject it.
-const MAX_GH_STDOUT: usize = 32 * 1024 * 1024;
+pub(crate) const MAX_GH_STDOUT: usize = 32 * 1024 * 1024;
 
 pub fn which(n: &str) -> Option<PathBuf> {
     let ex: Vec<String> = if cfg!(windows) {

@@ -114,11 +114,20 @@ async fn https_inventory_preserves_last_batch_across_reopen_and_resumes_once() {
         (index == 5).then(|| link(2, "next"))
     })
     .await;
+    // The failed observation is dated in the past so that we can reopen
+    // and resume without waiting for a real ten-minute backoff.
+    let observed_at = at + POLL_GAP_MS;
     assert_eq!(
-        sync(&a, &grant, &ticket, &mut broken.api).await,
+        sync_with_clock(&a, &grant, &ticket, &mut broken.api, || observed_at).await,
         Err(Error::Invalid)
     );
     broken.assert_reads(6);
+    let mut expired = Script::start(responses(2), |_, _| None).await;
+    assert_eq!(
+        sync(&a, &grant, &ticket, &mut expired.api).await,
+        Err(Error::Revoked)
+    );
+    expired.assert_reads(0);
     drop(a);
 
     let a = app(Db::open(&path).unwrap());
