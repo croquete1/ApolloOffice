@@ -108,6 +108,7 @@ async fn dispatch_guard_requires_the_same_remote_intent_after_target_io() {
         "owner",
         "repository",
         "public",
+        "collaborator",
         "quota",
         "ok",
     ] {
@@ -136,6 +137,13 @@ async fn dispatch_guard_requires_the_same_remote_intent_after_target_io() {
                         "owner" => state.wrong_owner = true,
                         "repository" => state.wrong_repository = true,
                         "public" => state.public = true,
+                        "collaborator" => {
+                            let mut rows = policy::owner_only();
+                            rows.as_array_mut()
+                                .unwrap()
+                                .push(json!({"id":7,"login":"outside"}));
+                            state.collaborators = Some(rows);
+                        }
                         "quota" => state.quota = Some(until),
                         "ok" => (),
                         _ => unreachable!(),

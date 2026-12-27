@@ -1,8 +1,8 @@
 //! An operation has a stable resource key and a distinct payload fingerprint.
 //! Reconciliation may close only that exact intent, even after revocation.
 use super::{
-    acquire, digest, ledger, remote, Api, Effect, Entry, Error, Grant, Phase, Result, Stage, Task,
-    OWNER,
+    acquire_or_reserve, digest, ledger, remote, Api, Effect, Entry, Error, Grant, Phase, Result,
+    Stage, Task, OWNER,
 };
 use crate::app::Ax;
 use crate::db::Db;
@@ -123,9 +123,15 @@ impl Operation {
         db: &Db,
         instance: &str,
     ) -> Result<Effect> {
-        let prior = acquire(api, db, &self.grant, &self.task, instance).await?;
-        let next = prior.next(Phase::Intent, &self.fingerprint)?;
-        let entry = remote::publish(api, db, &self.grant, Some(&prior), next, true).await?;
+        let entry = acquire_or_reserve(
+            api,
+            db,
+            &self.grant,
+            &self.task,
+            instance,
+            Some(&self.fingerprint),
+        )
+        .await?;
         Ok(Effect {
             entry,
             grant: self.grant.clone(),

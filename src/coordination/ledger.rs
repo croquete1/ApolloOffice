@@ -162,10 +162,47 @@ pub(super) fn write(
 ) -> Result<()> {
     let mut c = db.0.lock().unwrap();
     let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    transition(&tx, grant, old, new, active)?;
+    tx.commit()?;
+    Ok(())
+}
+
+/// The confirmed initial claim and the reservation of its first operation
+/// share the same verified remote tip. Never expose an intermediate receipt.
+pub(super) fn reserve_first(
+    db: &Db,
+    grant: &Grant,
+    observed: &Entry,
+    operation: &str,
+) -> Result<Entry> {
+    if observed.stage != Stage::Publishing
+        || observed.record.phase != Phase::Owned
+        || observed.record.seq != 0
+    {
+        return Err(Error::Invalid);
+    }
+    let mut confirmed = observed.clone();
+    confirmed.stage = Stage::Confirmed;
+    let intent = confirmed.next(Phase::Intent, operation)?;
+    let mut c = db.0.lock().unwrap();
+    let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    transition(&tx, grant, Some(observed), &confirmed, true)?;
+    transition(&tx, grant, Some(&confirmed), &intent, true)?;
+    tx.commit()?;
+    Ok(intent)
+}
+
+fn transition(
+    tx: &Transaction<'_>,
+    grant: &Grant,
+    old: Option<&Entry>,
+    new: &Entry,
+    active: bool,
+) -> Result<()> {
     let task = &new.record.task;
     let raw = new.raw()?;
     let changed = if let Some(prev) = old {
-        check(&tx, grant, prev, active)?;
+        check(tx, grant, prev, active)?;
         if !prev.allows(new) {
             return Err(Error::Invalid);
         }
@@ -177,8 +214,8 @@ pub(super) fn write(
         if new.stage != Stage::Creating
             || new.record.phase != Phase::Owned
             || !active
-            || !grant.current_in(&tx, None)?
-            || instance(&tx)?.as_ref() != Some(&new.record.instance)
+            || !grant.current_in(tx, None)?
+            || instance(tx)?.as_ref() != Some(&new.record.instance)
         {
             return Err(Error::Revoked);
         }
@@ -199,12 +236,10 @@ pub(super) fn write(
             {
                 return Err(Error::Storage);
             }
-        } else if completed(&tx, task, operation)?.is_some() {
+        } else if completed(tx, task, operation)?.is_some() {
             // A later operation on the same ref must not erase the first receipt.
             return Err(Error::Conflict);
         }
     }
-    check(&tx, grant, new, active)?;
-    tx.commit()?;
-    Ok(())
+    check(tx, grant, new, active)
 }

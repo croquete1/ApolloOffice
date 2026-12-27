@@ -1,4 +1,4 @@
-"""Opt-in protocol acceptance on disposable refs in the dedicated control repository.
+"""Read-only owner checks or opt-in acceptance on disposable control refs.
 
 Use only the owner's authenticated gh session. No service data, production
 claim, workflow, tag or default branch can be a target. This checks the API
@@ -7,6 +7,7 @@ contract independently of the daemon and does not attest two installations.
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
+from http.client import HTTPException
 import json
 import os
 from pathlib import Path
@@ -18,12 +19,15 @@ from threading import Barrier
 from urllib.error import HTTPError
 from urllib.request import build_opener, HTTPRedirectHandler, ProxyHandler, Request
 
+from worker_evidence import decode
+
 
 REPOSITORY = "croquete1/ApolloOffice-coordination"
 API = "https://api.github.com/repos/" + REPOSITORY
 BASE = "9ddeedddcaf585d2f83cc4e3c3f034d2b2ab27a3"
 TREE = "6336234105541323438bbdd2c9fab080fd50742d"
 OWNER = 16_768_315
+REPOSITORY_ID = 1_512_018_827
 MAX = 1024 * 1024
 OID = re.compile("[0-9a-f]{40}")
 
@@ -38,12 +42,23 @@ class Direct(HTTPRedirectHandler):
         return None
 
 
-def unique(pairs):
-    result = {}
-    for key, value in pairs:
-        require(key not in result, "duplicate JSON key")
-        result[key] = value
-    return result
+def response_data(res, url):
+    headers = res.headers
+    require(res.geturl() == url and not headers.get_all("Link"), "unexpected response or pagination")
+    media = headers.get_all("Content-Type", [])
+    require(len(media) == 1 and media[0].partition(";")[0].strip().lower() in
+            ("application/json", "application/vnd.github+json"), "unexpected response format")
+    lengths = headers.get_all("Content-Length", [])
+    encodings = headers.get_all("Transfer-Encoding", [])
+    require(not headers.get_all("Content-Encoding")
+            and ((len(lengths) == 1 and not encodings) or (not lengths and encodings == ["chunked"])),
+            "ambiguous response framing")
+    if lengths:
+        require(re.fullmatch(r"[1-9][0-9]{0,6}", lengths[0]) and int(lengths[0]) <= MAX,
+                "invalid response size")
+    data = res.read(MAX + 1)
+    require(len(data) <= MAX and (not lengths or len(data) == int(lengths[0])), "unexpected response size")
+    return decode(data.decode("utf-8"))
 
 
 def git_env():
@@ -69,9 +84,7 @@ def request(method, path, body=None):
                 return exc.code, {}
             raise RuntimeError(f"GitHub status {exc.code}") from None
     with res:
-        data = res.read(MAX + 1)
-        require(len(data) <= MAX and res.geturl() == url, "unexpected response")
-        return res.status, json.loads(data.decode("utf-8"), object_pairs_hook=unique)
+        return res.status, response_data(res, url)
 
 
 def read(path):
@@ -91,17 +104,52 @@ def ref(name):
     return obj["sha"]
 
 
+def owner(account):
+    return (isinstance(account, dict) and type(account.get("id")) is int and account["id"] == OWNER
+            and account.get("login") == "croquete1" and account.get("type") == "User"
+            and account.get("url") == "https://api.github.com/users/croquete1")
+
+
 def source():
     user = read("user")
+    require(owner(user), "unexpected control account")
     repo = read("")
-    require(user["id"] == repo["owner"]["id"] == OWNER and user["login"] == "croquete1"
-            and repo["id"] == 1512018827 and repo["full_name"] == REPOSITORY and repo["private"] is True
+    require(owner(repo["owner"]) and repo["url"] == API and type(repo["id"]) is int
+            and repo["id"] == REPOSITORY_ID and repo["full_name"] == REPOSITORY and repo["private"] is True
             and repo["visibility"] == "private" and repo["default_branch"] == "main"
             and repo["fork"] is False and repo["archived"] is False and repo["disabled"] is False
             and repo["permissions"]["push"] is True, "unexpected control repository")
     require(ref("main") == BASE and read("/actions/permissions")["enabled"] is False, "control policy changed")
     root = read("/git/commits/" + BASE)
-    require(root["sha"] == BASE and root["parents"] == [] and root["tree"]["sha"] == TREE, "unexpected root")
+    require(root["sha"] == BASE and root["parents"] == [] and root["tree"]["sha"] == TREE
+            and root["url"] == API + "/git/commits/" + BASE and root["tree"]["url"] == API + "/git/trees/" + TREE,
+            "unexpected root")
+    return repo
+
+
+def inventory(path):
+    code, rows = request("GET", path)
+    require(code == 200 and isinstance(rows, list), "required inventory unavailable")
+    return rows
+
+
+def policy():
+    require(source()["permissions"]["admin"] is True, "owner permissions required")
+    collaborators = inventory("/collaborators?affiliation=all&per_page=100")
+    require(len(collaborators) == 1 and owner(collaborators[0])
+            and collaborators[0]["permissions"]["admin"] is True
+            and collaborators[0]["permissions"]["push"] is True, "unexpected control collaborator")
+    for path in ("/invitations", "/keys", "/hooks"):
+        require(not inventory(path + "?per_page=100"), "additional access or integration requires review")
+    require(source()["permissions"]["admin"] is True, "owner permissions changed")
+    return {
+        "format": "apollo-office.coordination-policy/v1", "scope": "operator_observation_only",
+        "observed_at": datetime.now(timezone.utc).isoformat(), "repository_id": REPOSITORY_ID,
+        "owner_id": OWNER, "base": BASE, "tree": TREE, "actions_enabled": False,
+        "other_collaborators": 0, "pending_invitations": 0, "deploy_keys": 0, "webhooks": 0,
+        "review_required": ["rules_and_ref_updates", "installed_apps", "separate_scoped_credentials"],
+        "production_authorized": False,
+    }
 
 
 def check_commit(row, sha, message, parent):
@@ -172,23 +220,25 @@ def exercise():
     nonce = secrets.token_hex(16)
     names = [f"apollo-acceptance/{nonce}/{n}" for n in ("same", "a", "b")]
     print("Private acceptance namespace", nonce, flush=True)
-    source()
+    policy()
     require(all(ref(name) is None for name in names), "namespace already exists")
     owned = set()
     result = {"observed_at": datetime.now(timezone.utc).isoformat(), "base": BASE, "nonce": nonce}
     try:
         for label, scope, parent in [("create", names[:1] * 2, None),
                                      ("independent", names[1:], None)]:
+            policy()
             candidates = [candidate(parent or BASE) for _ in scope]
             owned.update(candidates)
-            source()
+            policy()
             result[label] = race(scope, parent, candidates)
             print(label, result[label], flush=True)
         parent = ref(names[0])
         require(parent in owned, "unexpected update parent")
+        policy()
         candidates = [candidate(parent) for _ in range(2)]
         owned.update(candidates)
-        source()
+        policy()
         result["advance"] = race(names[:1] * 2, parent, candidates)
         print("advance", result["advance"], flush=True)
     finally:
@@ -204,8 +254,21 @@ def exercise():
     print(json.dumps(result, sort_keys=True))
 
 
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--check-policy", action="store_true", help="inspect only, without modifying GitHub")
+    mode.add_argument("--exercise-private-refs", action="store_true", help="write and remove disposable refs")
+    args = parser.parse_args(argv)
+    if args.check_policy:
+        try:
+            observation = policy()
+        except (OSError, ValueError, LookupError, TypeError, RuntimeError, HTTPException, subprocess.SubprocessError):
+            raise SystemExit("Control repository policy unavailable or refused") from None
+        print(json.dumps(observation, sort_keys=True))
+    else:
+        exercise()
+
+
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--exercise-private-refs", action="store_true", required=True)
-    parser.parse_args()
-    exercise()
+    main()

@@ -17,6 +17,7 @@ const LOST_RESPONSE: i32 = 76;
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 enum Stage {
     Race,
+    Access,
     LoseResponse,
     OtherOnline,
     Moved,
@@ -44,6 +45,7 @@ enum Query {
 enum Reply {
     Start { first: bool, stage: Stage },
     Http { status: u16, payload: Value },
+    Partial(Value),
     Crash,
     Done,
 }
@@ -70,6 +72,8 @@ fn tasks(stage: Stage, first: bool) -> &'static [i64] {
     match (stage, first) {
         (Stage::Race, true) => &[41, 42],
         (Stage::Race, false) => &[41, 43],
+        (Stage::Access, true) => &[44],
+        (Stage::Access, false) => &[45],
         (Stage::LoseResponse | Stage::Moved | Stage::Stale | Stage::Recover, true) => &[44],
         (Stage::OtherOnline, false) => &[44, 45],
         (Stage::Replay, _) => &[41, 42, 43, 44, 45],
@@ -124,7 +128,15 @@ async fn participant() {
     }
     let change = (stage == Stage::Moved).then_some(move_claim as fn());
     for &run in tasks(stage, first) {
-        if crate::actions::tests::poll_in_process(&a, &g, run, change).await {
+        if stage == Stage::Access {
+            use crate::github_http::Error;
+            let reason = if first {
+                Error::Invalid
+            } else {
+                Error::Revoked
+            };
+            crate::actions::tests::access_denied_in_process(&a, &g, run, reason).await;
+        } else if crate::actions::tests::poll_in_process(&a, &g, run, change).await {
             granted.push(run);
         }
     }

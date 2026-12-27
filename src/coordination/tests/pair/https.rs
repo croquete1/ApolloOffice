@@ -88,15 +88,21 @@ async fn handle(
     let answer = tokio::task::spawn_blocking(move || exchange(request))
         .await
         .unwrap();
-    let Reply::Http { status, payload } = answer else {
-        assert!(matches!(answer, Reply::Crash));
-        // A confirmed change to the simulated remote exists. The client
-        // has not received a status or body and cannot clean up the WAL.
-        std::io::stdout().flush().unwrap();
-        std::process::exit(super::LOST_RESPONSE)
+    let (builder, payload) = match answer {
+        Reply::Http { status, payload } => (Response::builder().status(status), payload),
+        Reply::Partial(payload) => (Response::builder().status(200).header(
+            header::LINK,
+            r#"<https://api.github.com/repos/croquete1/ApolloOffice-coordination/collaborators?page=2>; rel="next""#,
+        ), payload),
+        Reply::Crash => {
+            // A confirmed change to the simulated remote exists. The client
+            // has not received a status or body and cannot clean up the WAL.
+            std::io::stdout().flush().unwrap();
+            std::process::exit(super::LOST_RESPONSE)
+        }
+        _ => panic!("unexpected HTTP reply"),
     };
-    Ok(Response::builder()
-        .status(status)
+    Ok(builder
         .header("x-ratelimit-remaining", "4000")
         .header(header::CONTENT_TYPE, "application/json")
         .body(Body::from(payload.to_string()))

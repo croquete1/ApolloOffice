@@ -361,7 +361,7 @@ impl Api for Transport<'_> {
     ) -> Result<serde_json::Value> {
         crate::actions::quota_ready(self.db)?;
         let result = match &mut self.api {
-            Backend::GitHub(client) => client.call(method, path, data).await,
+            Backend::GitHub(client) => client.unpaged(method, path, data).await,
             #[cfg(test)]
             Backend::Fixture(client) => client.call(method, path, data).await,
         };
@@ -448,13 +448,27 @@ async fn acquire(
     task: &Task,
     instance: &str,
 ) -> Result<Entry> {
+    acquire_or_reserve(api, db, grant, task, instance, None).await
+}
+
+async fn acquire_or_reserve(
+    api: &mut (impl Api + Send),
+    db: &Db,
+    grant: &Grant,
+    task: &Task,
+    instance: &str,
+    intent: Option<&str>,
+) -> Result<Entry> {
     if grant.owner_id != OWNER || !grant.current(db, None) || !identifier(instance, 32) {
         return Err(Error::Revoked);
     }
     let previous = ledger::load(&db.0.lock().unwrap(), &task.0)?;
     let Some(entry) = previous else {
         let first = Entry::initial(grant, task, instance);
-        return remote::publish(api, db, grant, None, first, true).await;
+        return match intent {
+            Some(operation) => remote::publish_first_intent(api, db, grant, first, operation).await,
+            None => remote::publish(api, db, grant, None, first, true).await,
+        };
     };
     if entry.record.instance != instance || entry.stage == Stage::Creating {
         return Err(Error::Revoked);
@@ -465,6 +479,10 @@ async fn acquire(
     let confirmed = remote::confirm(db, grant, entry, true)?;
     if confirmed.record.phase == Phase::Intent {
         return Err(Error::Conflict);
+    }
+    if let Some(operation) = intent {
+        let next = confirmed.next(Phase::Intent, operation)?;
+        return remote::publish(api, db, grant, Some(&confirmed), next, true).await;
     }
     Ok(confirmed)
 }

@@ -141,6 +141,7 @@ impl Peer {
         let mut completed = None;
         let mut crash = false;
         let mut requests = 0;
+        let mut access_checked = false;
         let mut run_verified = false;
         let mut moved = false;
         loop {
@@ -188,7 +189,24 @@ impl Peer {
                         result = Ok(super::super::reference(name, &"f".repeat(40)));
                         moved = true;
                     }
-                    if stage == Stage::LoseResponse
+                    if stage == Stage::Access && path.ends_with("/collaborators") {
+                        assert_eq!(method, Method::GET);
+                        assert!(!access_checked);
+                        access_checked = true;
+                        let mut rows = result.unwrap();
+                        assert_eq!(rows, super::super::policy::owner_only());
+                        if self.first {
+                            Reply::Partial(rows)
+                        } else {
+                            rows.as_array_mut()
+                                .unwrap()
+                                .push(serde_json::json!({"id":7,"login":"outside"}));
+                            Reply::Http {
+                                status: 200,
+                                payload: rows,
+                            }
+                        }
+                    } else if stage == Stage::LoseResponse
                         && method == Method::POST
                         && path.ends_with("/git/refs")
                     {
@@ -226,6 +244,7 @@ impl Peer {
             input.flush().await.unwrap();
         }
         let status = child.wait().await.unwrap();
+        assert_eq!(access_checked, stage == Stage::Access);
         assert_eq!(moved, stage == Stage::Moved);
         assert_eq!(crash, stage == Stage::LoseResponse);
         if crash {
@@ -273,6 +292,16 @@ async fn scenario(linux_peer: bool) {
     assert_eq!(all, [41, 42, 43]);
     counts(&git, 4, 3);
     println!("Associated one common failure and two independent failures across two queues");
+
+    let (partial, extra) = tokio::join!(
+        left.run(git.clone(), Stage::Access, false),
+        right.run(git.clone(), Stage::Access, linux_peer)
+    );
+    assert!(partial.granted.is_empty() && extra.granted.is_empty());
+    assert_eq!(partial.jobs, a.jobs);
+    assert_eq!(extra.jobs, b.jobs);
+    counts(&git, 4, 3);
+    println!("Refused partial HTTPS collaborator list and additional account before any write");
 
     let stale = left.stale_copy();
     left.run(git.clone(), Stage::LoseResponse, false).await;

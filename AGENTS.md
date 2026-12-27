@@ -160,6 +160,7 @@ As falhas repetidas de Rustfmt são um problema de processo: aplicar formataçã
 - Ao testar uma decisão privada em duas transações, interromper um processo com WAL aberto entre a gravação e a confirmação. Na retoma, impedir I/O remoto e contar invocações e custos. Conservar uma decisão ambígua para reconciliação e confirmar que continua a ser possível selecionar outro trabalho.
 - Uma verificação de inventário só pode carregar uma chave local mediante pedido explícito e depois de verificar a instalação assinada. Testar a opção isolada, a opção combinada e o comportamento anterior sem chaves. Verificar os comprovativos após consultas ao motor e recusar resultados parciais perante retirada ou alteração incompatível.
 - Em comparações offline, confrontar os bytes dos relatórios com os originais sob custódia independente. Verificar assinaturas sobre os bytes originais e validade na observação e na conferência. Um identificador de ensaio comum ajuda a distinguir recolhas e não autentica a máquina. Não converter dados declarados pelo operador em objetos de autorização do serviço.
+- Em protocolos com um orçamento fixo de pedidos, medir a primeira reserva de ponta a ponta e a recuperação. Só partilhar uma leitura da referência entre duas transições consecutivas quando as duas pertencem à mesma transação local, com validação exata, sem I/O remoto intermédio. Testar a falha na segunda escrita, reabrir a base e provar que a primeira operação remota não se repetiu.
 
 ## Gestão de armazenamento local e manutenção do ambiente
 

@@ -196,6 +196,27 @@ fn parse_body(bytes: &[u8]) -> Result<Value> {
 
 impl Api for GitHub {
     async fn call(&mut self, method: Method, path: &str, data: Option<Value>) -> Result<Value> {
+        self.send_request(method, path, data, false).await
+    }
+}
+
+impl GitHub {
+    pub(crate) async fn unpaged(
+        &mut self,
+        method: Method,
+        path: &str,
+        data: Option<Value>,
+    ) -> Result<Value> {
+        self.send_request(method, path, data, true).await
+    }
+
+    async fn send_request(
+        &mut self,
+        method: Method,
+        path: &str,
+        data: Option<Value>,
+        require_single_page: bool,
+    ) -> Result<Value> {
         self.remaining = self.remaining.checked_sub(1).ok_or(Error::Unavailable)?;
         let target = url(path)?;
         #[cfg(test)]
@@ -222,7 +243,8 @@ impl Api for GitHub {
         } else {
             StatusCode::OK
         };
-        if response.status() != expected
+        if (require_single_page && response.headers().contains_key(header::LINK))
+            || response.status() != expected
             || response
                 .content_length()
                 .is_some_and(|n| n > MAX_BODY as u64)

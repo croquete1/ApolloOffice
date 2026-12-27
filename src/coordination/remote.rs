@@ -33,6 +33,21 @@ async fn tip(api: &mut impl Api, branch: &str) -> Result<String> {
     reference(branch, &row)
 }
 
+async fn sole_collaborator(api: &mut impl Api) -> Result<bool> {
+    // The default affiliation is all. Transport rejects any pagination,
+    // including a short first page that still has a Link header.
+    let rows = api.get(&format!("repos/{CONTROL}/collaborators")).await?;
+    let Some([owner]) = rows.as_array().map(Vec::as_slice) else {
+        return Ok(false);
+    };
+    Ok(owner["id"] == OWNER
+        && owner["login"] == "croquete1"
+        && owner["type"] == "User"
+        && owner["url"] == "https://api.github.com/users/croquete1"
+        && owner["permissions"]["admin"] == true
+        && owner["permissions"]["push"] == true)
+}
+
 pub(super) async fn repository(api: &mut impl Api) -> Result<()> {
     let owner = api.get("user").await?;
     if owner["id"] != OWNER || owner["login"] != "croquete1" {
@@ -50,6 +65,7 @@ pub(super) async fn repository(api: &mut impl Api) -> Result<()> {
         || repo["private"] != true
         || repo["visibility"] != "private"
         || repo["permissions"]["push"] != true
+        || !sole_collaborator(api).await?
         || tip(api, "main").await? != ROOT
     {
         return Err(Error::Revoked);
@@ -109,7 +125,7 @@ pub(super) async fn verify_unsent_history(
     previous: &Entry,
     latest: &Entry,
 ) -> Result<()> {
-    // Reserve room for the three repository reads, both stored objects and
+    // Four repository reads, steps - 1 parents, both stored objects and
     // the final tip. Longer histories require reconciliation outside this call.
     let steps = latest
         .record
@@ -169,7 +185,34 @@ pub(super) async fn publish(
     db: &Db,
     g: &Grant,
     previous: Option<&Entry>,
-    mut entry: Entry,
+    entry: Entry,
+    active: bool,
+) -> Result<Entry> {
+    let observed = publish_observed(api, db, g, previous, entry, active).await?;
+    confirm(db, g, observed, active)
+}
+
+pub(super) async fn publish_first_intent(
+    api: &mut impl Api,
+    db: &Db,
+    g: &Grant,
+    first: Entry,
+    operation: &str,
+) -> Result<Entry> {
+    let observed = publish_observed(api, db, g, None, first, true).await?;
+    // The full readback is also the precondition of the next intent. No
+    // intervening async work or separate confirmation commit is allowed.
+    let intent = ledger::reserve_first(db, g, &observed, operation)?;
+    let result = send_prepared(api, db, g, intent, true).await?;
+    confirm(db, g, result, true)
+}
+
+async fn publish_observed(
+    api: &mut impl Api,
+    db: &Db,
+    g: &Grant,
+    previous: Option<&Entry>,
+    entry: Entry,
     active: bool,
 ) -> Result<Entry> {
     entry.raw()?;
@@ -185,6 +228,19 @@ pub(super) async fn publish(
         }
     }
     ledger::write(db, g, previous, &entry, active)?;
+    send_prepared(api, db, g, entry, active).await
+}
+
+async fn send_prepared(
+    api: &mut impl Api,
+    db: &Db,
+    g: &Grant,
+    mut entry: Entry,
+    active: bool,
+) -> Result<Entry> {
+    ledger::check(&db.0.lock().unwrap(), g, &entry, active)?;
+    let name = branch(&entry);
+    let advance = entry.record.seq > 0;
     let author = json!({"name":"Apollo Office","email":"coordination@apollo.invalid"});
     let created = api
         .call(
@@ -206,11 +262,11 @@ pub(super) async fn publish(
         .await?;
     commit(&entry, &observed)?;
     repository(api).await?;
-    if previous.is_some() && tip(api, &name).await? != entry.parent {
+    if advance && tip(api, &name).await? != entry.parent {
         return Err(Error::Conflict);
     }
     ledger::check(&db.0.lock().unwrap(), g, &entry, active)?;
-    let result = if previous.is_some() {
+    let result = if advance {
         api.call(
             Method::PATCH,
             &format!("repos/{CONTROL}/git/refs/heads/{name}"),
@@ -234,5 +290,5 @@ pub(super) async fn publish(
     // A lost response can be reconciled, but never by replaying the write.
     repository(api).await?;
     verify(api, &entry).await?;
-    confirm(db, g, entry, active)
+    Ok(entry)
 }

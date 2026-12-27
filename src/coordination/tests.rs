@@ -7,6 +7,7 @@ use tokio::sync::Barrier;
 
 mod dispatch;
 mod pair;
+mod policy;
 
 pub(crate) use dispatch::{
     assert_moved_without_writes, assert_not_sent, conflict_after_intent, move_after_intent,
@@ -25,6 +26,9 @@ struct Git {
     public: bool,
     wrong_owner: bool,
     wrong_repository: bool,
+    collaborators: Option<Value>,
+    collaborator_reads: usize,
+    revoke_on_read: Option<usize>,
     lost_response: bool,
     fail_lookup: bool,
     corrupt_parent: bool,
@@ -86,6 +90,17 @@ impl Api for Fixture {
                     "private":!state.public,"visibility":"private","fork":false,"permissions":{"push":true},
                     "default_branch":"main","disabled":false,"archived":false}),
                 );
+            }
+            if route == "/collaborators" {
+                assert!(data.is_none());
+                state.collaborator_reads += 1;
+                if state.revoke_on_read == Some(state.collaborator_reads) {
+                    return Ok(json!([]));
+                }
+                return Ok(state
+                    .collaborators
+                    .clone()
+                    .unwrap_or_else(policy::owner_only));
             }
             let sha = route.strip_prefix("/git/commits/").unwrap();
             return state.objects.get(sha).cloned().ok_or(Error::Missing);

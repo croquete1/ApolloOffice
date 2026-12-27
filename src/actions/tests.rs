@@ -455,6 +455,20 @@ async fn only_the_current_failure_can_be_enqueued_and_the_receipt_is_atomic() {
 // The process fixture substitutes only the operator's GitHub replies. Its
 // coordinator uses the private HTTPS client and an independent SQLite file.
 pub(crate) async fn poll_in_process(a: &Ax, g: &Grant, run: i64, move_claim: Option<fn()>) -> bool {
+    poll_with_expectation(a, g, run, move_claim, None).await
+}
+
+pub(crate) async fn access_denied_in_process(a: &Ax, g: &Grant, run: i64, expected: Error) {
+    assert!(!poll_with_expectation(a, g, run, None, Some(expected)).await);
+}
+
+async fn poll_with_expectation(
+    a: &Ax,
+    g: &Grant,
+    run: i64,
+    move_claim: Option<fn()>,
+    denial: Option<Error>,
+) -> bool {
     let before = a.db.try_n("select count(*) from jobs", vec![]).unwrap();
     a.db.run("update actions_cursor set not_before=0", vec![]);
     let scan = ledger::reserve(&a.db, g, now()).unwrap().unwrap();
@@ -470,9 +484,9 @@ pub(crate) async fn poll_in_process(a: &Ax, g: &Grant, run: i64, move_claim: Opt
     })
     .await;
     let after = a.db.try_n("select count(*) from jobs", vec![]).unwrap();
-    if move_claim.is_some() {
-        assert_eq!(calls, 1);
-        assert_eq!(result, Err(Error::Conflict));
+    if let Some(expected) = denial.or_else(|| move_claim.map(|_| Error::Conflict)) {
+        assert_eq!(calls, i64::from(move_claim.is_some()));
+        assert_eq!(result, Err(expected));
         assert_eq!(before, after);
         assert_eq!(
             a.db.try_n(
