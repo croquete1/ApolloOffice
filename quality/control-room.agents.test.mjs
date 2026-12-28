@@ -95,3 +95,16 @@ test("stale observations stop claiming that workers are active",()=>{
   assert.equal(h.elements.aoMetricWorkers.textContent,"—");
   assert.equal(h.app.classList.contains("ao-data-stale"),true);
 });
+
+test("recent commands skip malformed entries without reordering telemetry", () => {
+  const start = file.indexOf("  const lastCommands =");
+  const end = file.indexOf("  const updateAgents =", start);
+  assert.ok(start >= 0 && end > start);
+  const recent = runInNewContext(file.slice(start, end) + "\nlastCommands", {
+    safeArray: (v) => Array.isArray(v) ? v : []
+  });
+  const worker = {cmds: Object.freeze([[1,"a"], [2,"b"], [3,"c"], null, [4,"d"], [5,"e"], [6,7]])};
+  assert.deepEqual(Array.from(recent(worker), entry => entry[0]), [5,4,3,2]);
+  assert.deepEqual(Array.from(recent(worker, 1), entry => entry[0]), [5]);
+  assert.equal(recent({}).length, 0);
+});

@@ -265,8 +265,17 @@
     paused:"Em pausa", unknown:"Sem dados"
   };
   const resultText = {ok:"Último resultado: OK",sad:"Último resultado: problema",err:"Último resultado: erro"};
-  const lastCommands = (worker) => safeArray(worker.cmds).filter((entry) =>
-    Array.isArray(entry) && entry.length >= 2 && typeof entry[1] === "string").slice(-4).reverse();
+  const lastCommands = (worker, limit = 4) => {
+    const commands = safeArray(worker.cmds);
+    const recent = [];
+    for (let i = commands.length - 1; i >= 0 && recent.length < limit; i--) {
+      const entry = commands[i];
+      if (Array.isArray(entry) && entry.length >= 2 && typeof entry[1] === "string") {
+        recent.push(entry);
+      }
+    }
+    return recent;
+  };
   const updateAgents = (s) => {
     let working = 0;
     for (const role of roles) {
@@ -287,7 +296,7 @@
       }
       if (state === "work" && activeJob != null) el.dataset.lastJob = String(activeJob);
       else if (state !== "work") delete el.dataset.lastJob;
-      const latestCommand = lastCommands(w)[0];
+      const latestCommand = lastCommands(w, 1)[0];
       if (latestCommand) {
         const commandKey = String(latestCommand[0]) + ":" + latestCommand[1];
         if (el.dataset.lastCommand && el.dataset.lastCommand !== commandKey && state === "work" && animationsOn &&
