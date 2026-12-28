@@ -431,6 +431,9 @@
     prSub.hidden = reviewPRs.length === 0;
     if (!prSub.hidden) prSub.textContent = formatNum(reviewPRs.length) + " em revisão";
     byId("aoMetricDone").textContent = formatNum(s.delivery?.merged_fixes);
+    const signature = JSON.stringify([selectedRepo, taskFilterText, q, prs, prs.map(stageFor), safeArray(s.ev).slice(0, 8), s.pr_steward]);
+    if (signature === lastListSignature) return;
+    lastListSignature = signature;
     const activeStages = ["hunt", "repro", "fix", "ci", "review", "gate", "submit"];
     const activeTasks = [], approvals = [], otherOpenTasks = [];
     for (const job of q) {
@@ -438,9 +441,6 @@
       else if (job.st === "approve") approvals.push(job);
       else if (job.st !== "done" && job.st !== "drop") otherOpenTasks.push(job);
     }
-    const signature = JSON.stringify([selectedRepo, taskFilterText, q, prs, prs.map(stageFor), safeArray(s.ev).slice(0, 8), s.pr_steward]);
-    if (signature === lastListSignature) return;
-    lastListSignature = signature;
     // A backend update should not unexpectedly reset keyboard navigation.
     // Capture only a focused work item, never an unrelated control.
     const active = document.activeElement;
