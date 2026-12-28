@@ -385,6 +385,77 @@ def watch_local(number, minutes):
         time.sleep(min(60, remaining))
 
 
+def batch_review():
+    """Triagem partilhada pelo GitHub. Não atribui trabalho nem aprova PRs."""
+    def inventory():
+        return {p["number"]: (snapshot(p), p["base"]["ref"], p["draft"],
+                              sorted(a["login"] for a in p["assignees"]))
+                for p in rows("pulls?state=open")}
+
+    initial = inventory()
+
+    def inspect(number):
+        version, branch, draft, owners = initial[number]
+        files = list(rows(f"pulls/{number}/files"))
+        if len(files) >= 3000 and api(f"pulls/{number}")[0]["changed_files"] != len(files):
+            raise ValueError(f"Lista incompleta na PR #{number}")
+        paths = {f[key] for f in files for key in ("filename", "previous_filename") if key in f}
+        tests = sorted(f["filename"] for f in files if f.get("additions", 0) > 0
+                       and any(token in ("/" + f["filename"].lower())
+                               for token in ("/tests/", "/test/", "/test_", ".test.", ".spec.", "_test.")))
+        progress = local_progress(local_statuses(version[0]), time.time())
+        states = {p["state"] for p in progress.values()}
+        failed = bool(states & {"failure", "error"})
+        delayed = any(p["check_runner"] for p in progress.values())
+        priority = 0 if failed else 1 if delayed else 2 if states != {"success"} else 3
+        return dict(pr=number, head=version[0], base=branch, draft=draft, owners=owners,
+                    local=progress, priority=priority, test_files_with_additions=tests,
+                    overlaps={}), paths
+
+    index = {}
+    reports = {}
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        for report_row, paths in pool.map(inspect, sorted(initial)):
+            number = report_row["pr"]
+            reports[number] = report_row
+            for path in sorted(paths):
+                peers = index.setdefault((report_row["base"], path), [])
+                for peer in peers:
+                    reports[peer]["overlaps"].setdefault(number, []).append(path)
+                    report_row["overlaps"].setdefault(peer, []).append(path)
+                peers.append(number)
+    if initial != inventory():
+        raise ValueError("A lista de PRs mudou. Repetir a triagem.")
+    return sorted(reports.values(), key=lambda row: (row["priority"], row["pr"]))
+
+
+class BatchTests(unittest.TestCase):
+    def test_shared_inventory(self):
+        from unittest.mock import patch
+        prs = [dict(number=n, head=dict(sha=str(n)), base=dict(sha="b", ref="main"),
+                    state="open", draft=False, assignees=[dict(login="Ana")]) for n in (1, 2)]
+        fixtures = {"pulls?state=open": prs,
+                    "pulls/1/files": [dict(filename="new", previous_filename="old")],
+                    "pulls/2/files": [dict(filename="old"), dict(filename="a.test.js", additions=1)]}
+        with patch(__name__ + ".rows", side_effect=fixtures.__getitem__) as calls, \
+                patch(__name__ + ".local_statuses", side_effect=lambda sha: {
+                    "ci-local/linux": dict(state="failure" if sha == "2" else "success")}):
+            first, second = batch_review()
+            self.assertEqual(calls.call_count, 4)
+            self.assertEqual(first["pr"], 2)
+            self.assertEqual(first["owners"], ["Ana"])
+            self.assertEqual(first["test_files_with_additions"], ["a.test.js"])
+            self.assertEqual(first["overlaps"], {1: ["old"]})
+            self.assertEqual(second["overlaps"], {2: ["old"]})
+
+    def test_changed_inventory(self):
+        from unittest.mock import patch
+        with patch(__name__ + ".rows", side_effect=[[], [dict(number=1, head=dict(sha="a"),
+                   base=dict(sha="b", ref="main"), state="open", draft=False, assignees=[])]]):
+            with self.assertRaises(ValueError):
+                batch_review()
+
+
 class WatchTests(unittest.TestCase):
     def test_queue(self):
         item = dict(state="pending", updated_at="1970-01-01T00:00:00Z", description="Em fila")
@@ -608,6 +679,8 @@ if __name__ == "__main__":
     parser.add_argument("--agent")
     parser.add_argument("--note")
     parser.add_argument("--release", action="store_true")
+    parser.add_argument("--review-open", action="store_true",
+                        help="Triagem das PRs abertas por falha, demora, pendência e sucesso local.")
     args = parser.parse_args()
     if args.self_test:
         unittest.main(argv=[sys.argv[0]])
@@ -616,6 +689,11 @@ if __name__ == "__main__":
     if not args.resume and (args.agent is not None or args.release or args.note is not None):
         parser.error("Indica --resume.")
     try:
+        if args.review_open:
+            if args.pr is not None or args.resume or args.ci_only or args.baseline or args.watch_local is not None:
+                parser.error("Usar --review-open isoladamente.")
+            print(json.dumps(batch_review(), indent=2))
+            sys.exit(0)
         if args.resume and args.pr is None:
             args.pr = active_pr()
         if not args.pr or args.pr < 1:
