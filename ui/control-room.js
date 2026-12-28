@@ -402,7 +402,7 @@
   const eventRowHTML = (e) =>
     '<div class="ao-event"><img class="ao-event-mark" src="/assets/icons/complete.svg" alt="" aria-hidden="true"><time datetime="' + escapeHTML(isoDate(e.t)) + '">' + datum(e.t) + '</time><span class="ao-event-agent">' + escapeHTML(names[e.w] || e.w || "Sistema") +
     '</span><span class="ao-event-message" title="' + escapeHTML(e.m) + '">' + escapeHTML(e.m) + '</span></div>';
-  const filtered = (items) => safeArray(items).filter((x) => !selectedRepo || x.repo === selectedRepo);
+  const inSelectedRepo = (item) => !selectedRepo || item.repo === selectedRepo;
   /**
    * Render the limited task, pull-request and activity previews.
    * Preserves keyboard focus on an equivalent row after live updates.
@@ -411,7 +411,8 @@
   const renderLists = (s) => {
     const matchesTask = (job) => !taskFilterText || [job.title, job.repo, job.num, job.kind, job.why, stageLabels[job.st] || job.st]
       .filter(Boolean).join(" ").toLocaleLowerCase("pt-PT").includes(taskFilterText);
-    const q = filtered(s.q).filter(matchesTask), prs = filtered(s.pr);
+    const q = safeArray(s.q).filter((job) => inSelectedRepo(job) && matchesTask(job));
+    const prs = safeArray(s.pr).filter(inSelectedRepo);
     const totals = countTotals(s);
     const openPRs = prs.filter((x) => x.st === "open");
     const stages = indexPRStages(safeArray(s.q));
