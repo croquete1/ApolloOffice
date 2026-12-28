@@ -14,6 +14,7 @@ type Outcome<T> = std::result::Result<T, String>;
 mod checks;
 mod inputs;
 mod threads;
+pub(crate) mod update;
 pub(crate) use threads::ThreadScan;
 
 // Two source checks and policy observations. Each can read three feeds

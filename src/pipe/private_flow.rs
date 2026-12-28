@@ -335,6 +335,10 @@ pub(crate) fn cli(args: &[&str], input: Option<&str>) -> Option<Result<String, (
             }
             ["api","rate_limit","--jq",".rate.remaining"] => Ok("4200".into()),
             ["api","graphql","-f",query,"-F","owner=croquete1","-F","name=r","-F","number=17"] if query.contains("reviewThreads") => Ok(f.get("threads/17").to_string()),
+            ["api","-X","PUT",path,"-f",sha] => {
+                let data=json!({"expected_head_sha":sha.strip_prefix("expected_head_sha=").unwrap()});
+                Ok(f.detection.as_mut().expect("unexpected PUT").integrate(path, &data, true).to_string())
+            }
             ["api","-X","PUT",path,"-f","merge_method=squash","-f",sha] => {
                 let data=json!({"merge_method":"squash","sha":sha.strip_prefix("sha=").unwrap()});
                 Ok(f.detection.as_mut().expect("unexpected PUT").integrate(path, &data, true).to_string())

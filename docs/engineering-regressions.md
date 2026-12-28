@@ -149,6 +149,8 @@ As falhas repetidas de Rustfmt são um problema de processo: aplicar formataçã
 - Ao confirmar um squash, distinguir a comparação do HEAD no pedido da validação posterior da base pelo pai único do commit. Conservar a exclusão por base entre instalações, vincular a intenção à identidade e prova originais e impedir que uma reserva nova seja aceite como histórica após perder campos.
 - Ao usar verificações do GitHub para decidir uma integração, cruzar os conjuntos com as execuções da mesma aplicação e do mesmo commit. Conferir as identidades entre as duas leituras e a PR devolvida em cada página das discussões. Testar a perda de um resultado com contagens internamente coerentes e a substituição da PR no último pedido, mantendo o HEAD.
 
+- Em pedidos assíncronos, limitar o código de aceitação ao endpoint respetivo e separar receção de conclusão. Reconciliar pela identidade original e pelos commits observados, incluindo pedidos cuja PR saiu da listagem, e testar a troca do alvo antes e depois da confirmação partilhada.
+
 ## Armazenamento
 
 - Antes de iniciar e ao concluir cada lote, verificar o espaço livre nas unidades utilizadas, identificar os principais consumidores e registar o espaço inicial, final e recuperado. Auditar o crescimento anormal e coordenar CPU, RAM, disco, builds e sessões com os restantes agentes; não iniciar trabalhos pesados concorrentes sem capacidade suficiente. Se o ambiente local não estiver acessível, registar a limitação e não alegar limpeza executada.

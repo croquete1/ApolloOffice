@@ -185,7 +185,12 @@ fn number(headers: &header::HeaderMap, key: &str) -> Result<Option<u64>> {
     s.parse().map(Some).map_err(|_| Error::Invalid)
 }
 
-fn response_status(status: StatusCode, headers: &header::HeaderMap, now: i64) -> Result<()> {
+fn response_status(
+    status: StatusCode,
+    expected: StatusCode,
+    headers: &header::HeaderMap,
+    now: i64,
+) -> Result<()> {
     let remaining = number(headers, "x-ratelimit-remaining")?;
     let retry = number(headers, "retry-after")?;
     if remaining.is_some_and(|n| n <= QUOTA_RESERVE)
@@ -213,7 +218,12 @@ fn response_status(status: StatusCode, headers: &header::HeaderMap, now: i64) ->
         return Err(Error::Quota(until));
     }
     match status {
-        StatusCode::OK | StatusCode::CREATED if remaining.is_some() => Ok(()),
+        StatusCode::OK | StatusCode::CREATED | StatusCode::ACCEPTED if status != expected => {
+            Err(Error::Invalid)
+        }
+        StatusCode::OK | StatusCode::CREATED | StatusCode::ACCEPTED if remaining.is_some() => {
+            Ok(())
+        }
         StatusCode::NOT_FOUND => Err(Error::Missing),
         StatusCode::CONFLICT | StatusCode::UNPROCESSABLE_ENTITY => Err(Error::Conflict),
         _ => Err(Error::Unavailable),
@@ -248,6 +258,40 @@ impl Api for GitHub {
 }
 
 impl GitHub {
+    // This asynchronous endpoint acknowledges delivery only. A 202 is
+    // never a sufficient response to another read or mutation.
+    pub(crate) async fn update_branch(
+        &mut self,
+        repo: &str,
+        number: i64,
+        head: &str,
+    ) -> Result<()> {
+        if !crate::repository::valid_name(repo) || number <= 0 || !crate::db::valid_git_sha(head) {
+            return Err(Error::Invalid);
+        }
+        let pull = format!("repos/{repo}/pulls/{number}");
+        let path = format!("{pull}/update-branch");
+        let body = self
+            .exchange(
+                Method::PUT,
+                &path,
+                Some(serde_json::json!({"expected_head_sha":head})),
+                Page::Complete,
+                url(&path)?,
+                StatusCode::ACCEPTED,
+            )
+            .await?;
+        if !body["message"]
+            .as_str()
+            .is_some_and(|s| !s.trim().is_empty())
+            || (body["url"] != format!("https://github.com/{pull}")
+                && body["url"] != format!("https://api.github.com/{pull}"))
+        {
+            return Err(Error::Invalid);
+        }
+        Ok(())
+    }
+
     // Only the fixed read queries below are exposed. Callers supply typed
     // variables, never a document, operation name or destination.
     pub(crate) async fn review_permissions(
@@ -439,13 +483,17 @@ impl GitHub {
         if response.url() != &target {
             return Err(Error::Invalid);
         }
-        response_status(response.status(), response.headers(), crate::db::now())?;
+        response_status(
+            response.status(),
+            expected,
+            response.headers(),
+            crate::db::now(),
+        )?;
         let link = page.link(response.headers())?;
         let body_limit = MAX_BODY.min(self.remaining_bytes);
-        if response.status() != expected
-            || response
-                .content_length()
-                .is_some_and(|n| n > body_limit as u64)
+        if response
+            .content_length()
+            .is_some_and(|n| n > body_limit as u64)
         {
             return Err(Error::Invalid);
         }
@@ -485,19 +533,33 @@ mod tests {
         assert_eq!(parse_body(br#"{"id":1,"id":2}"#), Err(Error::Invalid));
         assert_eq!(parse_body(&[255]), Err(Error::Invalid));
         let mut headers = header::HeaderMap::new();
-        assert!(response_status(StatusCode::OK, &headers, 1000).is_err());
+        assert!(response_status(StatusCode::OK, StatusCode::OK, &headers, 1000).is_err());
         headers.insert("x-ratelimit-remaining", "30".parse().unwrap());
-        assert_eq!(response_status(StatusCode::OK, &headers, 1000), Ok(()));
-        assert!(response_status(StatusCode::MOVED_PERMANENTLY, &headers, 1000).is_err());
+        assert_eq!(
+            response_status(StatusCode::OK, StatusCode::OK, &headers, 1000),
+            Ok(())
+        );
+        assert!(response_status(
+            StatusCode::MOVED_PERMANENTLY,
+            StatusCode::OK,
+            &headers,
+            1000
+        )
+        .is_err());
         headers.insert("retry-after", "70".parse().unwrap());
         headers.insert("x-ratelimit-reset", "101".parse().unwrap());
         assert_eq!(
-            response_status(StatusCode::TOO_MANY_REQUESTS, &headers, 1000),
+            response_status(
+                StatusCode::TOO_MANY_REQUESTS,
+                StatusCode::OK,
+                &headers,
+                1000
+            ),
             Err(Error::Quota(101000))
         );
         headers.append("x-ratelimit-remaining", "0".parse().unwrap());
         assert_eq!(
-            response_status(StatusCode::OK, &headers, 1000),
+            response_status(StatusCode::OK, StatusCode::OK, &headers, 1000),
             Err(Error::Invalid)
         );
     }

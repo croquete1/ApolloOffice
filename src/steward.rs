@@ -2271,7 +2271,12 @@ pub(crate) async fn recover_retired(a: &Ax) -> rusqlite::Result<()> {
                   and state in ('uncertain','comment_uncertain'))
               or exists(select 1 from kv where k glob 'steward:merge_attempt:*'
                   and substr(k,1,length('steward:merge_attempt:' || b.full || '#')) =
-                      'steward:merge_attempt:' || b.full || '#'))
+                      'steward:merge_attempt:' || b.full || '#')
+              or exists(select 1 from kv where k glob 'steward:update:*'
+                  and substr(k,1,length('steward:update:' || b.full || '#')) =
+                      'steward:update:' || b.full || '#'
+                  and case when json_valid(v) then json_extract(v,'$.status')
+                      in ('attempted','uncertain','accepted') else 0 end))
           order by b.full",
         pa![],
     )?;

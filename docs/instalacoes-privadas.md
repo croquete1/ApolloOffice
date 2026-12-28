@@ -379,6 +379,16 @@ O [PUT de squash](https://docs.github.com/en/rest/pulls/pulls#merge-a-pull-reque
 
 Após uma resposta perdida, o Steward pode confirmar a operação anterior, inclusive depois de retirar a ficha. Nunca repete o PUT. Para recuperar, manter o vínculo numérico original, a intenção partilhada e a reserva local. Restaurar o acesso do titular apenas nos termos autorizados. Se faltar uma prova, conferir o estado no GitHub e conservar os registos. As reservas anteriores continuam legíveis com a respetiva intenção original. Não editar nem converter manualmente o formato 2. Concluir as operações das duas instalações antes de regressar a uma versão anterior.
 
+### Atualizar a branch de uma PR privada
+
+Se o histórico da branch da PR e o da base divergirem, o [Steward](../src/steward_merge.rs) só pode pedir a atualização em modo local com as duas opções de integração ativas, uma base explicitamente desprotegida e uma PR do titular. Confirmada a divergência, volta a verificar a identidade, a árvore, os ficheiros, as revisões e o CI após obter a intenção partilhada. A atualização não concede autorização de integração.
+
+O [pedido ao GitHub](https://docs.github.com/en/rest/pulls/pulls#update-a-pull-request-branch) fixa o HEAD pelo campo `expected_head_sha`. A base pode mudar entretanto. O estado `accepted` indica que o GitHub devolveu HTTP 202 para a PR certa. O campo `uncertain` sinaliza que a entrega ficou por esclarecer. Se a escrita do resultado falhar, pode ainda constar `attempted`. Nenhum destes estados permite repetir o pedido.
+
+Para [confirmar a atualização](../src/origin/merge/update.rs), o serviço confere a autoria, a atividade da branch e dois históricos de commits até ao novo HEAD. Ambos os commits reservados têm de ser antepassados do novo HEAD. Volta a ler a PR antes e depois de confirmar a intenção. O estado `observed` só indica que a branch contém os dois commits. O novo HEAD tem de passar pelos controlos de revisão e CI.
+
+Mesmo quando a PR sai da listagem ou o titular retira a autorização, conserve o recibo e o vínculo original para consulta. A remoção parcial dos campos do formato 2 interrompe a recuperação. Os recibos anteriores só permitem confirmar uma intenção do formato anterior. Conclua as operações pendentes nas duas instalações antes de recuar de versão.
+
 ### Fechar uma PR substituída
 
 O fecho continua desativado por defeito. Com a opção `steward_close` ativa, o [Steward](../src/steward_close/selection.rs) considera apenas PRs do titular que resolvam uma única issue. Exige uma só substituta integrada na base autorizada e confirma que essa integração fechou a issue. Uma menção ao número da issue é insuficiente.

@@ -3883,6 +3883,17 @@ fn branch_update_matches_pr(update: &Value, head: &Value, base: &Value) -> bool 
     }
 }
 
+fn branch_update_report(mut record: Value) -> Value {
+    if let Some(fields) = record.as_object_mut() {
+        fields.retain(|key, value| match key.as_str() {
+            "status" | "head" | "base" | "observed_head" | "error" | "message" => value.is_string(),
+            "at" | "observed_at" => value.as_i64().is_some_and(|t| t >= 0),
+            _ => false,
+        });
+    }
+    record
+}
+
 fn steward_report(a: &Ax, repo: &str) -> Value {
     let mut report = a.db.kg(&format!("steward:{repo}"));
     if !report.is_object() {
@@ -3927,9 +3938,9 @@ fn steward_report(a: &Ax, repo: &str) -> Value {
             let matches =
                 |record: &Value| branch_update_matches_pr(record, &pr["head_sha"], &pr["base_sha"]);
             pr["branch_update"] = if matches(&update) {
-                update
+                branch_update_report(update)
             } else if matches(&blocked) {
-                blocked
+                branch_update_report(blocked)
             } else {
                 Value::Null
             };
@@ -8628,6 +8639,19 @@ mod t {
             steward_report(&a, repo)["prs"][0]["branch_update"],
             observed
         );
+        let mut private = observed.clone();
+        private["v"] = json!(2);
+        private["number"] = json!(42);
+        private["target"] = json!({"pull":{"node":"PR_internal"}});
+        private["nonce"] = json!("internal");
+        private["merge_activation"] = json!("epoch");
+        private["error"] = json!({"nested":"hidden"});
+        a.db.ks(&key, &private);
+        assert_eq!(
+            steward_report(&a, repo)["prs"][0]["branch_update"],
+            observed
+        );
+        assert_eq!(a.db.kg(&key), private);
         a.db.ks(
             &key,
             &json!({"status":"observed","head":old,"base":base,"observed_head":old}),

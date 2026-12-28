@@ -1,5 +1,9 @@
 # Registo de aprendizagem de engenharia
 
+**KB-BRANCH-UPDATE · #689** — No [ensaio do Steward](../src/pipe/private_flow/detection/merges/updates.rs), a suspensão da quota após a reserva ainda deixava sair um PUT pela CLI nos dois sistemas. O [cliente da instalação](../src/origin/merge/update.rs) passa a repetir a decisão final dentro da intenção partilhada e a conferir a quota e a reserva antes e depois do pedido. A alteração de proteção da branch durante a consulta exige que a fixture também forneça as regras reais dessa modalidade.
+
+O [HTTP 202](https://docs.github.com/en/rest/pulls/pulls#update-a-pull-request-branch) só confirma a receção do pedido. Para o mesmo objeto e branch, comparar o novo HEAD com os dois commits reservados, exigir o destino exato e voltar a ler a PR antes e depois do recibo partilhado. Em recuperação, comparar os bytes capturados antes das leituras, incluindo espaços. A perda de resposta ou uma escrita ignorada não devem originar outro PUT.
+
 **KB-SQUASH-INPUTS · #689** — No [ensaio do Steward](../src/pipe/private_flow/detection/merges.rs), devolver discussões resolvidas de outra PR na última consulta ainda produzia um PUT simulado. Em Windows e Linux, o controlo positivo contava 17 leituras de política pela CLI. Após vincular as consultas ao cliente autorizado, o mesmo caso inválido contou zero PUT e o controlo válido contou um, sem leituras de política pela CLI. O acesso às credenciais do operador é uma operação separada.
 
 Os [ensaios HTTPS](../src/origin/tests/merge/inputs.rs) percorreram 101 entradas por lista e confirmaram o último pedido observado antes de cada recusa. Uma resposta com contagem interna coerente ainda pode omitir uma execução observada antes. Conservar a identidade dos conjuntos, aplicações, execuções e estados entre leituras, além de validar as ligações e contagens de cada página. A consulta de leitura da PR no GitHub confirmou o formato e as identidades, sem executar uma integração.

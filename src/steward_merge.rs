@@ -1,14 +1,19 @@
 //! Merge conservador e opt-in. Por omissão nunca integra nada.
 //! Cada operação é revalidada contra o GitHub no HEAD exato e sem bypass.
 use crate::app::Ax;
-use crate::coordination::{Dispatch, Operation};
-use crate::origin::merge;
+use crate::coordination::Dispatch;
+use crate::origin::merge::{
+    self,
+    update::{self, comparison_proves_ancestry},
+};
+
 use crate::pa;
 use crate::sh::{apip_counted, apip_unique, ghj};
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
 
 mod inputs;
+mod updates;
 
 fn allowed_file(path: &str) -> bool {
     if path.is_empty() {
@@ -627,6 +632,7 @@ fn reserved_operation_allows(
 
 // Both update paths reserve the exact attempt before remote I/O. A storage
 // error, duplicate reservation or revoked policy never authorizes a PUT.
+#[cfg(test)]
 fn reserve_branch_update(
     dispatch: Dispatch<'_>,
     repo: &str,
@@ -636,11 +642,48 @@ fn reserve_branch_update(
     target: (&str, &str),
     at: i64,
 ) -> rusqlite::Result<bool> {
-    use rusqlite::OptionalExtension;
     let (head, base) = target;
-    if !valid_merge_activation(activation) || !valid_sha(head) || !valid_sha(base) {
+    let scope = update::Scope {
+        number,
+        head,
+        base,
+        target: None,
+    };
+    reserve_update(dispatch, repo, scope, activation, local, at).map(|ticket| ticket.is_some())
+}
+
+fn reserve_update(
+    dispatch: Dispatch<'_>,
+    repo: &str,
+    scope: update::Scope<'_>,
+    activation: &str,
+    local: bool,
+    at: i64,
+) -> rusqlite::Result<Option<Value>> {
+    use rusqlite::OptionalExtension;
+    let update::Scope {
+        number,
+        head,
+        base,
+        target,
+    } = scope;
+    if number <= 0
+        || at < 0
+        || !valid_merge_activation(activation)
+        || !valid_sha(head)
+        || !valid_sha(base)
+        || target.is_some_and(|binding| !local || !binding.valid(base))
+    {
         return Err(rusqlite::Error::InvalidQuery);
     }
+    let mut record = branch_update_reservation(activation, (head, base), at);
+    if let Some(target) = target {
+        record["v"] = json!(2);
+        record["number"] = json!(number);
+        record["nonce"] = json!(format!("{:032x}", rand::random::<u128>()));
+        record["target"] = json!(target);
+    }
+
     let mut c = dispatch.db.0.lock().unwrap();
     let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let policy = "select exists(select 1 from rp where full=?1 and on_=1 and auto_merge=1 and merge_activation=?2
@@ -658,25 +701,22 @@ fn reserve_branch_update(
         rusqlite::params![repo, activation, local as i64, number],
         |row| row.get(0),
     )?;
-    let current = || {
-        dispatch.current_in(&tx, repo, |grant| {
-            Operation::pull(grant, number, &["update-branch", head, base])
-        })
-    };
+    let current = || dispatch.current_in(&tx, repo, |grant| scope.operation(grant));
+
     if !authorized || !current() {
-        return Ok(false);
+        return Ok(None);
     }
     let key = format!("steward:update:{repo}#{number}");
     let previous: Option<String> = tx
         .query_row("select v from kv where k=?", [&key], |row| row.get(0))
         .optional()?;
     if let Some(previous) = previous {
-        let previous = decode_branch_update(&previous)?;
+        let (previous, _) = decode_branch_update(&previous, number)?;
         if update_retry_deferred(&previous, head, base, at) {
-            return Ok(false);
+            return Ok(None);
         }
     }
-    let data = branch_update_reservation(activation, target, at).to_string();
+    let data = record.to_string();
     let changed = tx.execute(
         "insert into kv(k,v) values(?,?) on conflict(k) do update set v=excluded.v",
         rusqlite::params![key, data],
@@ -695,7 +735,7 @@ fn reserve_branch_update(
         return Err(rusqlite::Error::InvalidQuery);
     }
     tx.commit()?;
-    Ok(true)
+    Ok(Some(record))
 }
 
 fn branch_update_reservation(activation: &str, target: (&str, &str), at: i64) -> Value {
@@ -730,7 +770,14 @@ fn replace_branch_update_record(
     reservation: &Value,
     outcome: &Value,
 ) -> rusqlite::Result<bool> {
-    replace_branch_update_record_with_error(db, repo, number, reservation, outcome, None)
+    replace_branch_update_record_with_error(
+        db,
+        repo,
+        number,
+        &reservation.to_string(),
+        outcome,
+        None,
+    )
 }
 
 // Snapshot only the diagnostic produced by this PR's reconciliation. Do not
@@ -795,20 +842,14 @@ fn replace_branch_update_record_with_error(
     db: &crate::db::Db,
     repo: &str,
     number: i64,
-    reservation: &Value,
+    previous: &str,
     outcome: &Value,
     diagnostic: Option<&str>,
 ) -> rusqlite::Result<bool> {
     let mut c = db.0.lock().unwrap();
     let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let key = format!("steward:update:{repo}#{number}");
-    let previous = reservation.to_string();
-    let eligible: bool = tx.query_row(
-        "select exists(select 1 from kv where k=? and v=?)",
-        rusqlite::params![key, previous],
-        |row| row.get(0),
-    )?;
-    if !eligible {
+    if !updates::current(&tx, repo, number, previous)? {
         return Ok(false);
     }
     let data = outcome.to_string();
@@ -843,8 +884,10 @@ async fn request_branch_update(
     latest: &Value,
     target: &str,
     activation: &str,
-    local: bool,
+    recheck: Option<&Evidence<'_>>,
+    mut inputs: inputs::Reads<'_>,
 ) -> Result<(), String> {
+    let local = recheck.is_some();
     let repo = &grant.full;
     let number = latest["number"].as_i64().ok_or("Missing update PR")?;
     let head = latest["head"]["sha"]
@@ -863,22 +906,44 @@ async fn request_branch_update(
     if !valid_sha(target) || !grant.pull_request(latest, number) {
         return Err("Invalid branch update identity".into());
     }
+    if grant.private() != inputs.private.is_some()
+        || grant.private() != a.coordinator.is_some()
+        || (grant.private()
+            && (!local
+                || !owned_update_target(latest, repo, base, owner)
+                || latest["base"]["sha"] != target))
+    {
+        return Err("Missing private branch update authorization".into());
+    }
+    let binding = inputs
+        .private
+        .as_ref()
+        .map(merge::Candidate::update_target)
+        .transpose()?;
+    let scope = update::Scope {
+        number,
+        head,
+        base: target,
+        target: binding.as_ref(),
+    };
     crate::coordination::ensure_pull(a, grant, number, Some(branch)).await?;
-    let shared =
-        crate::coordination::Operation::pull(grant, number, &["update-branch", head, target])?;
+    let shared = scope.operation(grant)?;
     let prepared = shared
         .admit(
             a,
             async {
-                if a.coordinator.is_some() {
-                    if grant.verify(&a.db, None).await?.default_branch != base {
-                        return Ok(false);
-                    }
-                    let current = grant.check_pr(&a.db, number).await?;
-                    let tip = ghj(&["api", &format!("repos/{repo}/branches/{base}")], 40).await?;
-                    if !same_update_target(latest, &current, repo, base, owner)
-                        || tip["commit"]["sha"] != target
-                        || tip["name"] != base
+                if let Some(binding) = scope.target {
+                    let proof = recheck.ok_or("Missing update policy")?;
+                    if !update_policy_allows(a, repo, number, true, activation)?
+                        || proof.expected.mode != MergeMode::Local
+                        || inputs.ancestry(target, head).await?["status"] != "diverged"
+                        || !proof.recheck(a, grant, &mut inputs).await?
+                        || inputs
+                            .private
+                            .as_ref()
+                            .ok_or("Missing private client")?
+                            .update_target()?
+                            != *binding
                     {
                         return Ok(false);
                     }
@@ -886,34 +951,64 @@ async fn request_branch_update(
                 Ok(true)
             },
             |dispatch| {
-                let at = crate::db::now();
                 if !grant.current(&a.db, None)
-                    || !update_policy_allows(a, repo, number, local, activation)?
-                    || !reserve_branch_update(
-                        dispatch,
-                        repo,
-                        number,
-                        activation,
-                        local,
-                        (head, target),
-                        at,
-                    )
-                    .map_err(|error| format!("branch update reservation unavailable: {error}"))?
                     || !update_policy_allows(a, repo, number, local, activation)?
                 {
                     return Ok(None);
                 }
-                Ok(Some(branch_update_reservation(
-                    activation,
-                    (head, target),
-                    at,
-                )))
+                let effect = dispatch.snapshot();
+                let ticket =
+                    reserve_update(dispatch, repo, scope, activation, local, crate::db::now())
+                        .map_err(|error| {
+                            format!("branch update reservation unavailable: {error}")
+                        })?;
+                Ok(ticket.map(|record| (effect, record)))
             },
         )
         .await?;
-    if let Some(reservation) = prepared {
-        submit_reserved_branch_update(a, grant, number, local, &reservation).await?;
+    let Some((effect, reservation)) = prepared else {
+        return Ok(());
+    };
+    let response = match (inputs.private, scope.target, effect.as_ref()) {
+        (Some(client), Some(_), Some(effect)) => {
+            client
+                .update_branch(a, scope, effect, |tx| {
+                    reservation_current_in(
+                        tx,
+                        repo,
+                        number,
+                        local,
+                        activation,
+                        RemoteReservation::Branch(&reservation),
+                    )
+                })
+                .await
+        }
+        (None, None, None) if !grant.private() && a.coordinator.is_none() => {
+            submit_reserved_branch_update(a, grant, number, local, &reservation).await
+        }
+        _ => return Err("Missing shared branch update authorization".into()),
+    };
+
+    let error = response.as_ref().err().map(String::as_str);
+    if !record_branch_update_outcome(&a.db, repo, number, &reservation, error)
+        .map_err(|error| format!("branch update outcome unavailable: {error}"))?
+    {
+        return Err("branch update reservation replaced before outcome recording".into());
     }
+    a.say(
+        "watcher",
+        &format!(
+            "{repo}#{number}: {}",
+            if error.is_some() {
+                "resultado da atualização incerto; aguarda nova observação do GitHub"
+            } else {
+                "pedido de atualização aceite; aguarda novo HEAD e validação"
+            }
+        ),
+        None,
+    );
+    a.steward_wake.notify_one();
     Ok(())
 }
 
@@ -943,7 +1038,7 @@ async fn submit_reserved_branch_update(
     let head = reservation["head"]
         .as_str()
         .ok_or("missing reserved HEAD")?;
-    let response = ghj(
+    ghj(
         &[
             "api",
             "-X",
@@ -954,42 +1049,8 @@ async fn submit_reserved_branch_update(
         ],
         90,
     )
-    .await;
-    let error = response.as_ref().err().map(String::as_str);
-    if !record_branch_update_outcome(&a.db, repo, number, reservation, error)
-        .map_err(|error| format!("branch update outcome unavailable: {error}"))?
-    {
-        return Err("branch update reservation replaced before outcome recording".into());
-    }
-    a.say(
-        "watcher",
-        &format!(
-            "{repo}#{number}: {}",
-            if error.is_some() {
-                "resultado da atualização incerto; aguarda nova observação do GitHub"
-            } else {
-                "pedido de atualização aceite; aguarda novo HEAD e validação"
-            }
-        ),
-        None,
-    );
-    a.steward_wake.notify_one();
-    Ok(())
-}
-
-// Require the comparison to identify the requested base and prove ancestry.
-fn comparison_proves_ancestry(comparison: &Value, base: &str, head: &str) -> bool {
-    valid_sha(base)
-        && valid_sha(head)
-        && comparison["base_commit"]["sha"] == base
-        && comparison["merge_base_commit"]["sha"] == base
-        && comparison["behind_by"].as_u64() == Some(0)
-        && if base == head {
-            comparison["status"] == "identical" && comparison["ahead_by"].as_u64() == Some(0)
-        } else {
-            comparison["status"] == "ahead"
-                && comparison["ahead_by"].as_u64().is_some_and(|n| n > 0)
-        }
+    .await
+    .map(|_| ())
 }
 
 // Only an observed descendant containing BOTH reserved commits is evidence
@@ -1024,7 +1085,10 @@ fn observed_branch_update(
 
 // Legacy records predate the policy epoch and used updated/error/blocked.
 // Do not treat structurally corrupt records as absence or an expired attempt.
-fn decode_branch_update(raw: &str) -> rusqlite::Result<Value> {
+fn decode_branch_update(
+    raw: &str,
+    number: i64,
+) -> rusqlite::Result<(Value, Option<update::Binding>)> {
     let record = crate::codex_usage::unique_json(raw).map_err(|_| rusqlite::Error::InvalidQuery)?;
     let status = record["status"]
         .as_str()
@@ -1052,7 +1116,8 @@ fn decode_branch_update(raw: &str) -> rusqlite::Result<Value> {
     {
         return Err(rusqlite::Error::InvalidQuery);
     }
-    Ok(record)
+    let target = updates::binding(&record, number)?;
+    Ok((record, target))
 }
 
 fn load_branch_update(
@@ -1060,6 +1125,16 @@ fn load_branch_update(
     repo: &str,
     number: i64,
 ) -> rusqlite::Result<Option<Value>> {
+    read_branch_update(db, repo, number)?
+        .map(|raw| decode_branch_update(&raw, number).map(|(value, _)| value))
+        .transpose()
+}
+
+fn read_branch_update(
+    db: &crate::db::Db,
+    repo: &str,
+    number: i64,
+) -> rusqlite::Result<Option<String>> {
     use rusqlite::OptionalExtension;
     let c = db.0.lock().unwrap();
     let raw: Option<String> = c
@@ -1069,7 +1144,7 @@ fn load_branch_update(
             |row| row.get(0),
         )
         .optional()?;
-    raw.map(|value| decode_branch_update(&value)).transpose()
+    Ok(raw)
 }
 
 // A pending branch update and a final merge cannot both own the same PR.
@@ -1086,11 +1161,15 @@ pub(crate) fn pending_branch_update(
     let Some(raw) = raw else {
         return Ok(false);
     };
-    let record = decode_branch_update(&raw)?;
-    Ok(matches!(
+    let (record, _) = decode_branch_update(&raw, number)?;
+    Ok(unsettled(&record))
+}
+
+fn unsettled(record: &Value) -> bool {
+    matches!(
         record["status"].as_str(),
         Some("attempted" | "accepted" | "uncertain")
-    ))
+    )
 }
 
 // Capture the complete PR target, not only the HEAD returned before I/O.
@@ -1133,16 +1212,15 @@ where
     F: FnMut(String) -> Fut,
     Fut: std::future::Future<Output = Result<Value, String>>,
 {
-    let Some(previous) = load_branch_update(db, repo, number)
+    let Some(raw) = read_branch_update(db, repo, number)
         .map_err(|error| format!("branch update reconciliation unavailable: {error}"))?
     else {
         return Ok(false);
     };
-    let previous = &previous;
-    if !matches!(
-        previous["status"].as_str(),
-        Some("attempted" | "accepted" | "uncertain")
-    ) {
+    let (record, binding) =
+        decode_branch_update(&raw, number).map_err(|_| "Invalid branch update receipt")?;
+    let previous = &record;
+    if !unsettled(previous) {
         return Ok(false);
     }
     let old = previous["head"]
@@ -1155,48 +1233,66 @@ where
         .ok_or("invalid reserved base")?;
     let diagnostic = diagnostic_snapshot(db, repo, number, &["reconciliation"])
         .map_err(|error| format!("branch update diagnostic unavailable: {error}"))?;
-    let detail = read(format!("repos/{repo}/pulls/{number}")).await?;
-    let Some(target) = reconciliation_target(&detail, repo, number) else {
-        return Ok(false);
-    };
-    let new_head = target.0;
-    if new_head == old {
-        return Ok(false);
-    }
-    let old_comparison = read(format!("repos/{repo}/compare/{old}...{new_head}")).await?;
-    let base_comparison = read(format!("repos/{repo}/compare/{base}...{new_head}")).await?;
-    // Comparing immutable commits proves ancestry, not that the PR still
-    // points to them. Re-read the target before persisting an observation.
-    let latest = read(format!("repos/{repo}/pulls/{number}")).await?;
-    if reconciliation_target(&latest, repo, number) != Some(target) {
-        return Ok(false);
-    }
+    let (new_head, old_comparison, base_comparison) =
+        if let Some(a) = app.filter(|a| a.coordinator.is_some()) {
+            if !std::ptr::eq(db, &a.db) {
+                return Err("Mismatched branch update database".into());
+            }
+            let grant = crate::repository::Grant::for_receipt(db, repo)
+                .map_err(|_| "Branch update binding missing")?;
+            let scope = update::Scope {
+                number,
+                head: old,
+                base,
+                target: binding.as_ref(),
+            };
+            let operation = scope.operation(&grant)?;
+            let pending = |c: &rusqlite::Connection| updates::current(c, repo, number, &raw);
+            let receipt = operation.receipt(a, &pending)?;
+            let Some(proof) = update::recover(&receipt, scope).await? else {
+                return Ok(false);
+            };
+            proof
+        } else {
+            if binding.is_some()
+                || !crate::coordination::dispatch_current_in(&db.0.lock().unwrap(), None)
+            {
+                return Err("Missing private branch update coordinator".into());
+            }
+            let detail = read(format!("repos/{repo}/pulls/{number}")).await?;
+            let Some(target) = reconciliation_target(&detail, repo, number) else {
+                return Ok(false);
+            };
+            let new_head = target.0;
+            if new_head == old {
+                return Ok(false);
+            }
+            let old_comparison = read(format!("repos/{repo}/compare/{old}...{new_head}")).await?;
+            let base_comparison = read(format!("repos/{repo}/compare/{base}...{new_head}")).await?;
+            // Comparing immutable commits proves ancestry, not that the PR still
+            // points to them. Re-read the target before persisting an observation.
+            let latest = read(format!("repos/{repo}/pulls/{number}")).await?;
+            if reconciliation_target(&latest, repo, number) != Some(target) {
+                return Ok(false);
+            }
+            (new_head.to_owned(), old_comparison, base_comparison)
+        };
+
     let Some(observed) = observed_branch_update(
         previous,
-        new_head,
+        &new_head,
         &old_comparison,
         &base_comparison,
         crate::db::now(),
     ) else {
         return Ok(false);
     };
-    if let Some(a) = app.filter(|a| a.coordinator.is_some()) {
-        let grant = crate::repository::Grant::for_receipt(db, repo)
-            .map_err(|_| "Branch update binding missing")?;
-        crate::coordination::Operation::pull(&grant, number, &["update-branch", old, base])?
-            .observed(a)
-            .await?;
-        // Confirm freshness again after publishing the coordination receipt.
-        let latest = read(format!("repos/{repo}/pulls/{number}")).await?;
-        if reconciliation_target(&latest, repo, number) != Some(target) {
-            return Ok(false);
-        }
-    }
+
     replace_branch_update_record_with_error(
         db,
         repo,
         number,
-        previous,
+        &raw,
         &observed,
         diagnostic.as_deref(),
     )
@@ -1233,10 +1329,7 @@ fn same_update_target(before: &Value, after: &Value, repo: &str, base: &str, log
 fn update_retry_deferred(previous: &Value, head: &str, base: &str, now: i64) -> bool {
     // An unresolved remote effect is not an expiring cooldown. Preserve its
     // receipt even if the requested target or authorization epoch changes.
-    if matches!(
-        previous["status"].as_str(),
-        Some("attempted" | "accepted" | "uncertain")
-    ) {
+    if unsettled(previous) {
         return true;
     }
     previous["head"] == head
@@ -2043,6 +2136,97 @@ fn record_blocked_target(a: &Ax, repo: &str, number: i64, head: &str, current_ba
     );
 }
 
+struct Evidence<'a> {
+    expected: &'a ExpectedMerge<'a>,
+    files: &'a Value,
+    tree: &'a str,
+    changed: u64,
+    local_enabled: bool,
+}
+
+impl Evidence<'_> {
+    async fn recheck(
+        &self,
+        a: &Ax,
+        grant: &crate::repository::Grant,
+        inputs: &mut inputs::Reads<'_>,
+    ) -> Result<bool, String> {
+        let Self {
+            expected,
+            files,
+            tree,
+            changed,
+            local_enabled,
+        } = *self;
+        let ExpectedMerge {
+            number,
+            repo,
+            base,
+            base_sha: _,
+            head,
+            mode,
+            ..
+        } = *expected;
+        if a.coordinator.is_some() {
+            let current = match &mut inputs.private {
+                Some(client) => client.default_branch().await?,
+                None => grant.verify(&a.db, None).await?.default_branch,
+            };
+            if current != base {
+                return Ok(false);
+            }
+        }
+
+        // Reconfirmar a configuração e os SHAs imediatamente antes de um ato mutável.
+        if a.hold("watcher") || !merge_policy_enabled(&a.db, repo, mode)? {
+            return Ok(false);
+        }
+        // Reject changed or incomplete file evidence before the final remote gates.
+        let current_files = inputs.files().await?;
+
+        if !safe_file_inventory(&current_files, changed) || &current_files != files {
+            return Ok(false);
+        }
+        // Ler novamente revisões, threads, checks, base e PR antes do PUT.
+        // Uma resposta incompleta ou erro da API aborta o merge.
+        let read: Result<FinalReads, String> = async {
+            let reviews = inputs.reviews().await?;
+            let threads_resolved = inputs.threads_resolved().await?;
+            let (checks, statuses) = inputs.checks(head).await?;
+            let branch = inputs.branch(base).await?;
+            let (mode, protection) = inputs.mode(base, &branch, local_enabled).await?;
+            let current_commit = inputs.commit(head).await?;
+
+            if commit_tree_for_head(&current_commit, head) != Some(tree) {
+                return Err("PR commit tree unavailable or inconsistent before merge".into());
+            }
+            let pr = inputs.pull(40).await?;
+
+            if !grant.pull_request(&pr, number) {
+                return Err("PR actor or repository changed before merge".into());
+            }
+            if !grant.current(&a.db, None) {
+                return Err("Repository approval changed before merge".into());
+            }
+            if pr["changed_files"].as_u64() != Some(changed) {
+                return Err("PR file count changed before merge".into());
+            }
+            Ok(FinalReads {
+                pr,
+                branch,
+                mode,
+                protection,
+                reviews,
+                threads_resolved,
+                checks,
+                statuses,
+            })
+        }
+        .await;
+        final_gate(read, expected)
+    }
+}
+
 async fn try_one(a: &Ax, repo: &str, listed: &Value, assessed: &Value) -> Result<bool, String> {
     let policy =
         a.db.try_all(
@@ -2140,7 +2324,8 @@ async fn try_one(a: &Ax, repo: &str, listed: &Value, assessed: &Value) -> Result
             {
                 return Ok(false);
             }
-            request_branch_update(a, &grant, &latest, current_base, activation, false).await?;
+            request_branch_update(a, &grant, &latest, current_base, activation, None, inputs)
+                .await?;
         } else {
             record_blocked_target(a, repo, number, &head, current_base);
             a.say("watcher", &format!("{repo}#{number} ficou bloqueada após a mudança da base. Verificar a origem e as permissões."), None);
@@ -2204,6 +2389,13 @@ async fn try_one(a: &Ax, repo: &str, listed: &Value, assessed: &Value) -> Result
     let Some(tree) = commit_tree_for_head(&commit, &head) else {
         return Ok(false);
     };
+    let proof = Evidence {
+        expected: &expected,
+        files: &files,
+        tree,
+        changed,
+        local_enabled,
+    };
     if mode == MergeMode::Local {
         // A árvore testada tem de já conter a main atual como ancestral.
         // Caso contrário, o update-branch cria um commit normal (sem force-push),
@@ -2220,18 +2412,36 @@ async fn try_one(a: &Ax, repo: &str, listed: &Value, assessed: &Value) -> Result
                     return Ok(false);
                 }
                 let login = inputs.login(a).await?;
-                let latest = inputs.pull(40).await?;
-                let fresh_base = inputs.branch(base).await?;
+                let latest = if inputs.private.is_some() {
+                    // The private path repeats all checks inside shared admission.
+                    if !owned_update_target(&detail, repo, base, &login) {
+                        return Ok(false);
+                    }
+                    detail.clone()
+                } else {
+                    let latest = inputs.pull(40).await?;
+                    let fresh_base = inputs.branch(base).await?;
 
-                if !grant.pull_request(&latest, number)
-                    || !grant.current(&a.db, None)
-                    || !same_update_target(&detail, &latest, repo, base, &login)
-                    || fresh_base["commit"]["sha"] != base_sha
-                    || !update_policy_allows(a, repo, number, true, activation)?
-                {
-                    return Ok(false);
-                }
-                request_branch_update(a, &grant, &latest, base_sha, activation, true).await?;
+                    if !grant.pull_request(&latest, number)
+                        || !grant.current(&a.db, None)
+                        || !same_update_target(&detail, &latest, repo, base, &login)
+                        || fresh_base["commit"]["sha"] != base_sha
+                        || !update_policy_allows(a, repo, number, true, activation)?
+                    {
+                        return Ok(false);
+                    }
+                    latest
+                };
+                request_branch_update(
+                    a,
+                    &grant,
+                    &latest,
+                    base_sha,
+                    activation,
+                    Some(&proof),
+                    inputs,
+                )
+                .await?;
             }
             return Ok(false);
         }
@@ -2252,109 +2462,44 @@ async fn try_one(a: &Ax, repo: &str, listed: &Value, assessed: &Value) -> Result
         .transpose()?;
     let shared = expected.scope().operation(&grant, target.as_ref())?;
     let admitted = shared
-        .admit(
-            a,
-            async {
-                if a.coordinator.is_some() {
-                    let current = match &mut inputs.private {
-                        Some(client) => client.default_branch().await?,
-                        None => grant.verify(&a.db, None).await?.default_branch,
-                    };
-                    if current != base {
-                        return Ok(false);
-                    }
-                }
-
-                // Reconfirmar a configuração e os SHAs imediatamente antes de um ato mutável.
-                if a.hold("watcher") || !merge_policy_enabled(&a.db, repo, mode)? {
-                    return Ok(false);
-                }
-                // Reject changed or incomplete file evidence before the final remote gates.
-                let current_files = inputs.files().await?;
-
-                if !safe_file_inventory(&current_files, changed) || current_files != files {
-                    return Ok(false);
-                }
-                // Ler novamente revisões, threads, checks, base e PR antes do PUT.
-                // Uma resposta incompleta ou erro da API aborta o merge.
-                let read: Result<FinalReads, String> = async {
-                    let reviews = inputs.reviews().await?;
-                    let threads_resolved = inputs.threads_resolved().await?;
-                    let (checks, statuses) = inputs.checks(&head).await?;
-                    let branch = inputs.branch(base).await?;
-                    let (mode, protection) = inputs.mode(base, &branch, local_enabled).await?;
-                    let current_commit = inputs.commit(&head).await?;
-
-                    if commit_tree_for_head(&current_commit, &head) != Some(tree) {
-                        return Err(
-                            "PR commit tree unavailable or inconsistent before merge".into()
-                        );
-                    }
-                    let pr = inputs.pull(40).await?;
-
-                    if !grant.pull_request(&pr, number) {
-                        return Err("PR actor or repository changed before merge".into());
-                    }
-                    if !grant.current(&a.db, None) {
-                        return Err("Repository approval changed before merge".into());
-                    }
-                    if pr["changed_files"].as_u64() != Some(changed) {
-                        return Err("PR file count changed before merge".into());
-                    }
-                    Ok(FinalReads {
-                        pr,
-                        branch,
-                        mode,
-                        protection,
-                        reviews,
-                        threads_resolved,
-                        checks,
-                        statuses,
-                    })
-                }
-                .await;
-                final_gate(read, &expected)
-            },
-            |dispatch| {
-                // O modo local NÃO garante atomicidade face a outros processos:
-                // a API de merge só tem compare-and-swap para o HEAD da PR.
-                // A base é reconfirmada imediatamente antes da escrita.
-                if a.hold("watcher") || !merge_policy_enabled(&a.db, repo, mode)? {
-                    return Ok(None);
-                }
-                if mode == MergeMode::Local
-                    && !current_local_proof(&a.db, repo, number, activation, &head, base_sha, tree)
-                        .map_err(|error| format!("final local merge proof unavailable: {error}"))?
-                {
-                    return Ok(None);
-                }
-                if !update_policy_allows(a, repo, number, mode == MergeMode::Local, activation)? {
-                    return Ok(None);
-                }
-                let effect = dispatch.snapshot();
-                let Some(reservation) =
-                    reserve_merge_attempt(dispatch, &expected, activation, target.as_ref())
-                        .map_err(|error| format!("Merge attempt reservation failed: {error}"))?
-                else {
-                    return Ok(None);
-                };
-                let authorization = reserved_operation_allows(
-                    a,
-                    repo,
-                    number,
-                    mode == MergeMode::Local,
-                    activation,
-                    RemoteReservation::Merge(&reservation),
-                );
-                if !grant.current(&a.db, None) || !matches!(&authorization, Ok(true)) {
-                    release_unsent_merge_attempt(&a.db, &expected, &reservation).map_err(
-                        |error| format!("Unsent merge reservation release failed: {error}"),
-                    )?;
-                    return authorization.map(|_| None);
-                }
-                Ok(Some((effect, reservation)))
-            },
-        )
+        .admit(a, proof.recheck(a, &grant, &mut inputs), |dispatch| {
+            // O modo local NÃO garante atomicidade face a outros processos:
+            // a API de merge só tem compare-and-swap para o HEAD da PR.
+            // A base é reconfirmada imediatamente antes da escrita.
+            if a.hold("watcher") || !merge_policy_enabled(&a.db, repo, mode)? {
+                return Ok(None);
+            }
+            if mode == MergeMode::Local
+                && !current_local_proof(&a.db, repo, number, activation, &head, base_sha, tree)
+                    .map_err(|error| format!("final local merge proof unavailable: {error}"))?
+            {
+                return Ok(None);
+            }
+            if !update_policy_allows(a, repo, number, mode == MergeMode::Local, activation)? {
+                return Ok(None);
+            }
+            let effect = dispatch.snapshot();
+            let Some(reservation) =
+                reserve_merge_attempt(dispatch, &expected, activation, target.as_ref())
+                    .map_err(|error| format!("Merge attempt reservation failed: {error}"))?
+            else {
+                return Ok(None);
+            };
+            let authorization = reserved_operation_allows(
+                a,
+                repo,
+                number,
+                mode == MergeMode::Local,
+                activation,
+                RemoteReservation::Merge(&reservation),
+            );
+            if !grant.current(&a.db, None) || !matches!(&authorization, Ok(true)) {
+                release_unsent_merge_attempt(&a.db, &expected, &reservation)
+                    .map_err(|error| format!("Unsent merge reservation release failed: {error}"))?;
+                return authorization.map(|_| None);
+            }
+            Ok(Some((effect, reservation)))
+        })
         .await?;
     let Some((effect, reservation)) = admitted else {
         return Ok(false);
@@ -2485,6 +2630,21 @@ pub async fn run(
             return;
         }
     }
+    let recovered = if a.coordinator.is_some() {
+        match updates::reconcile(a, repo).await {
+            Ok(numbers) => numbers,
+            Err((number, error)) => {
+                crate::steward::record_diagnostic(
+                    a,
+                    &format!("steward:merge_error:{repo}"),
+                    &json!({"pr":number,"phase":"reconciliation","at":crate::db::now(),"reason":crate::sh::head(&error,500)}),
+                );
+                return;
+            }
+        }
+    } else {
+        BTreeSet::new()
+    };
     if !active {
         return;
     }
@@ -2494,13 +2654,18 @@ pub async fn run(
         }
         // Observing a previous branch update does not authorize a new effect.
         if let Some(number) = pr["number"].as_i64().filter(|n| *n > 0) {
-            if let Err(error) = reconcile_branch_update(a, repo, number).await {
-                crate::steward::record_diagnostic(
-                    a,
-                    &format!("steward:merge_error:{repo}"),
-                    &json!({"pr":number,"phase":"reconciliation","at":crate::db::now(),"reason":crate::sh::head(&error, 500)}),
-                );
+            if recovered.contains(&number) {
                 continue;
+            }
+            if a.coordinator.is_none() {
+                if let Err(error) = reconcile_branch_update(a, repo, number).await {
+                    crate::steward::record_diagnostic(
+                        a,
+                        &format!("steward:merge_error:{repo}"),
+                        &json!({"pr":number,"phase":"reconciliation","at":crate::db::now(),"reason":crate::sh::head(&error, 500)}),
+                    );
+                    continue;
+                }
             }
             if plan_blocked_prs.contains(&number) {
                 continue;
@@ -2538,6 +2703,7 @@ pub async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::coordination::Operation;
 
     #[test]
     fn merge_policy_read_distinguishes_denial_from_database_failure() {

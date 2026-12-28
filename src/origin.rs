@@ -341,11 +341,11 @@ pub(crate) async fn guarded_read(
     guarded_request(db, current, || api.get_page(path, page)).await
 }
 
-async fn guarded_request<F: std::future::Future<Output = Result<Value>> + Send>(
+async fn guarded_request<T, F: std::future::Future<Output = Result<T>> + Send>(
     db: &crate::db::Db,
     current: impl Fn() -> bool + Send,
     send: impl FnOnce() -> F + Send,
-) -> Result<Value> {
+) -> Result<T> {
     let result = checked_request(
         db,
         move || current().then_some(()).ok_or(Error::Revoked),
@@ -370,11 +370,11 @@ pub(crate) async fn checked_read(
     checked_request(db, current, || api.get_page(path, page)).await
 }
 
-async fn checked_request<F: std::future::Future<Output = Result<Value>> + Send>(
+async fn checked_request<T, F: std::future::Future<Output = Result<T>> + Send>(
     db: &crate::db::Db,
     current: impl Fn() -> Result<()> + Send,
     send: impl FnOnce() -> F + Send,
-) -> Result<Value> {
+) -> Result<T> {
     current()?;
     crate::actions::quota_ready(db)?;
     let value = send().await?;

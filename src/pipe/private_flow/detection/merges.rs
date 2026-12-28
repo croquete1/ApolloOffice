@@ -1,6 +1,8 @@
 //! Exercise the real private Steward with a transport scoped to this future.
 use super::*;
 
+mod updates;
+
 const PULL: &str = "repos/croquete1/r/pulls/17";
 const ATTEMPT: &str = "steward:merge_attempt:croquete1/r#17";
 const RECEIPT: &str = "steward:merged:croquete1/r#17";
@@ -19,6 +21,9 @@ impl Record {
     ) -> Value {
         self.puts += 1;
         self.cli_puts += usize::from(cli);
+        if path.ends_with("/update-branch") {
+            return self.update_request(path, data);
+        }
         let a = self.merge_app.as_ref().unwrap();
         assert_eq!(path, "repos/croquete1/r/pulls/17/merge");
         let attempt = a.db.kg(ATTEMPT);
@@ -692,38 +697,53 @@ async fn private_merge_stops_on_a_pending_filtered_or_external_review() {
     }
 }
 
+fn strict_protection() -> Value {
+    let url = format!("https://api.github.com/{RULES}");
+    json!({"url":url,"required_status_checks":{
+        "url":format!("{url}/required_status_checks"),"strict":true,
+        "contexts":["test (windows-latest)"],"checks":[{"context":"test (windows-latest)","app_id":100}]
+    }})
+}
+
 #[tokio::test]
 async fn private_merge_does_not_replace_protection_with_local_permission() {
     for condition in ["missing", "wrong-branch", "not-strict", "owner-only"] {
         let (a, _guard, remote) = app();
-        REMOTE_IO.scope(remote,async{
-            let mut pair=plan(&a);
-            pair.0["reviewDecision"]=json!("APPROVED");
-            pair.1["state"]=json!("revisao_final_necessaria");
-            record(|r| {
-                r.objects.get_mut(BRANCH).unwrap()["protected"]=json!(true);
-                r.objects.get_mut("threads/17").unwrap()["data"]["repository"]["pullRequest"]["reviewDecision"]=json!("APPROVED");
-            });
-            let url=format!("https://api.github.com/{RULES}");
-            let mut rules=json!({"url":url,"required_status_checks":{
-                "url":format!("{url}/required_status_checks"),"strict":true,
-                "contexts":["test (windows-latest)"],"checks":[{"context":"test (windows-latest)","app_id":100}]
-            }});
-            match condition {
-                "missing"=>rules=Value::Null,
-                "wrong-branch"=>rules["url"]=json!("https://api.github.com/repos/croquete1/r/branches/dev/protection"),
-                "not-strict"=>rules["required_status_checks"]["strict"]=json!(false),
-                "owner-only"=>{},
-                _=>unreachable!(),
-            }
-            object(RULES,rules);
-            run(&a,&pair).await;
-            let calls=history();
-            assert!(calls.iter().any(|p|p==RULES));
-            assert_eq!(calls.iter().any(|p|p=="threads/17"),condition=="owner-only","{condition}: {calls:?}");
-            assert_eq!(record(|r|(r.puts,r.cli_reads)),(0,0));
-            assert!(a.db.kg(ATTEMPT).is_null());
-        }).await;
+        REMOTE_IO
+            .scope(remote, async {
+                let mut pair = plan(&a);
+                pair.0["reviewDecision"] = json!("APPROVED");
+                pair.1["state"] = json!("revisao_final_necessaria");
+                record(|r| {
+                    r.objects.get_mut(BRANCH).unwrap()["protected"] = json!(true);
+                    r.objects.get_mut("threads/17").unwrap()["data"]["repository"]["pullRequest"]
+                        ["reviewDecision"] = json!("APPROVED");
+                });
+                let mut rules = strict_protection();
+                match condition {
+                    "missing" => rules = Value::Null,
+                    "wrong-branch" => {
+                        rules["url"] = json!(
+                            "https://api.github.com/repos/croquete1/r/branches/dev/protection"
+                        )
+                    }
+                    "not-strict" => rules["required_status_checks"]["strict"] = json!(false),
+                    "owner-only" => {}
+                    _ => unreachable!(),
+                }
+                object(RULES, rules);
+                run(&a, &pair).await;
+                let calls = history();
+                assert!(calls.iter().any(|p| p == RULES));
+                assert_eq!(
+                    calls.iter().any(|p| p == "threads/17"),
+                    condition == "owner-only",
+                    "{condition}: {calls:?}"
+                );
+                assert_eq!(record(|r| (r.puts, r.cli_reads)), (0, 0));
+                assert!(a.db.kg(ATTEMPT).is_null());
+            })
+            .await;
     }
 }
 
