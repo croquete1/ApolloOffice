@@ -299,8 +299,10 @@
         el.dataset.lastCommand = commandKey;
       }
       const row = agentList.querySelector('[data-role="' + role + '"]');
+      const job = (row || el) && w.job != null
+        ? safeArray(s.q).find((item) => String(item.id) === String(w.job))
+        : null;
       if (row) {
-        const job = w.job != null ? safeArray(s.q).find((item) => String(item.id) === String(w.job)) : null;
         const activity = row.querySelector(".ao-agent-activity");
         const model = row.querySelector(".ao-agent-model");
         const stateNode = row.querySelector(".ao-agent-status");
@@ -324,7 +326,7 @@
       const result = Object.hasOwn(resultText, w.mood) ? w.mood : "";
       el.dataset.mood = result;
       el.querySelector(".ao-result-mark").textContent = result === "ok" ? "✓" : result === "err" ? "!" : result === "sad" ? "!" : "";
-      const stage = w.job != null ? safeArray(s.q).find((job) => String(job.id) === String(w.job))?.st : null;
+      const stage = w.job != null ? job?.st : null;
       const stateLabel = statusText[state];
       // Live state → the role's work verb when really working, else the generic state.
       el.querySelector(".ao-station-state").textContent = state === "work" ? (workVerb[role] || stateLabel) : stateLabel;
