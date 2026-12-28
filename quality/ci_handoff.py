@@ -6,6 +6,9 @@ Modo rápido omite revisões e sobreposições (null). missing indica ausência 
 python3 quality/ci_handoff.py PR --baseline anterior.json > atual.json
 Variação positiva indica mais tempo. Sem pares comparáveis, changes fica vazio.
 python3 quality/ci_handoff.py --self-test
+python3 quality/ci_handoff.py --resume [PR] [--agent SESSAO] [--note TEXTO] [--release]
+Retoma por branch ao invocar. Reservas de 1 hora entre worktrees do mesmo clone.
+Notas locais sem segredos. Consultar a fonte oficial antes de executar a próxima tarefa.
 
 Conferir a matriz Windows/Linux e a prova de aceitação por SHA.
 O relatório é informativo. Não substitui revisão, aprovação ou CI obrigatório.
@@ -14,6 +17,9 @@ Os tempos são por tarefa da última tentativa, não o tempo total do pipeline.
 
 from concurrent.futures import ThreadPoolExecutor
 import argparse
+import contextlib
+import sqlite3
+import time
 import json
 import subprocess
 import sys
@@ -72,13 +78,17 @@ def snapshot(pr):
 def local_statuses(sha):
     # A API devolve primeiro os estados mais recentes de cada contexto.
     latest = {}
+    history = {}
     for item in rows(f"commits/{sha}/statuses"):
         context = item["context"].casefold()
+        history.setdefault(context, []).append(item)
         latest.setdefault(context, dict(state=item["state"], url=item.get("target_url"),
                                         description=item.get("description"),
                                         updated_at=item.get("updated_at")))
     for platform in ("linux", "windows"):
         latest.setdefault("ci-local/" + platform, dict(state="missing", url=None, description=None, updated_at=None))
+    for context, events in history.items():
+        latest[context]["elapsed_seconds"] = local_elapsed(events)
     return latest
 
 
@@ -107,13 +117,14 @@ def report(number, ci_only=False):
     if state != "open":
         raise ValueError("A PR já não está aberta.")
     overlaps = reviews = None
+    names = set()
     if not ci_only:
         files = list(rows(path + "/files"))
         if len(files) != pr["changed_files"]:
             raise ValueError("Lista de ficheiros incompleta.")
         names = {f[k] for f in files for k in ("filename", "previous_filename") if k in f}
         overlaps = find_overlaps(number, pr["base"]["ref"], names)
-        reviews = [dict(login=(r["user"] or {}).get("login"), state=r["state"],
+        reviews = [dict(kind=(r["user"] or {}).get("type"), login=(r["user"] or {}).get("login"), state=r["state"],
                         current=r["commit_id"] == sha, url=r["html_url"])
                    for r in rows(path + "/reviews")]
     statuses = local_statuses(sha)
@@ -131,7 +142,8 @@ def report(number, ci_only=False):
     if (snapshot(final) != snapshot(pr) or final["draft"] != pr["draft"]
             or final["base"]["ref"] != pr["base"]["ref"]):
         raise ValueError("A base, o HEAD ou o estado mudou. Repete a consulta.")
-    return dict(repo=REPO, pr=number, url=pr["html_url"], branch=pr["head"]["ref"],
+    return dict(repo=REPO, pr=number, paths=sorted(names), author=(pr.get("user") or {}).get("login"),
+                url=pr["html_url"], branch=pr["head"]["ref"],
                 head=sha, base=base, draft=pr["draft"], overlaps=overlaps,
                 statuses=statuses, reviews=reviews, actions=runs, guidance="Conferir a matriz Windows/Linux e a prova de aceitação por SHA.")
 
@@ -164,6 +176,217 @@ def compare(before, after):
                             delta_percent=round(100 * (b-a) / a, 2)))
     return sorted(changes, key=lambda x: (-x["delta_seconds"], x["job"], x["workflow"],
                                           x["event"], x["labels"]))
+
+
+ROADMAP = "docs/operational-roadmap.md"
+
+
+def local_elapsed(entries):
+    # Nunca usar o tempo em fila ou misturar tentativas.
+    if not entries or entries[0]["state"] != "success":
+        return None
+    end = entries[0].get("created_at")
+    for event in entries[1:]:
+        description = (event.get("description") or "").casefold()
+        if event["state"] != "pending" or "em fila" in description or "rascunho" in description:
+            break
+        if "em execucao" in description or "em execução" in description:
+            start = event.get("created_at")
+            if start and end:
+                seconds = (datetime.fromisoformat(end.replace("Z", "+00:00")) -
+                           datetime.fromisoformat(start.replace("Z", "+00:00"))).total_seconds()
+                return seconds if seconds >= 0 else None
+    return None
+
+
+def inspect_diff(data):
+    if git("rev-parse", "HEAD") != data["head"]:
+        return "checkout_desatualizado"
+    try:
+        git("diff", "--no-ext-diff", "--check", data["base"] + "..." + data["head"])
+    except subprocess.CalledProcessError as error:
+        return "verificar_diff" if error.returncode == 2 else "base_indisponivel"
+    return "sem_erros_de_espacos"
+
+
+def git(*args):
+    return subprocess.run(["git", *args], check=True, capture_output=True,
+                          encoding="utf-8", timeout=60).stdout.strip()
+
+
+def active_pr():
+    branch = git("branch", "--show-current")
+    if not branch:
+        raise ValueError("HEAD destacado. Indica a PR.")
+    candidates = [p["number"] for p in rows("pulls?state=open")
+                  if p["head"]["ref"] == branch and
+                  (p["head"]["repo"] or {}).get("full_name") == REPO]
+    if len(candidates) != 1:
+        raise ValueError("Sem PR única nesta branch. Consulta o roadmap e indica a PR.")
+    return candidates[0]
+
+
+def review_snapshot(data):
+    # Auditoria mecânica. Nenhum resultado equivale a uma aprovação.
+    reviews = {}
+    author = data.get("author")
+    for item in data["reviews"]:
+        login = item["login"]
+        if (not author or not login or login.casefold() == author.casefold()
+                or login.endswith("[bot]") or item.get("kind") != "User"):
+            continue
+        if item["state"] in ("APPROVED", "CHANGES_REQUESTED", "DISMISSED"):
+            reviews[login.casefold()] = item
+    failures = {name for name, info in data["statuses"].items()
+                if info["state"] in ("failure", "error")}
+    pending = {name for name, info in data["statuses"].items()
+               if info["state"] not in ("failure", "error", "success")}
+    slow = []
+    for run in data["actions"]:
+        key = f'{run["workflow"]}/{run["event"]}'
+        if run["status"] != "completed":
+            pending.add(key)
+        elif run["result"] not in ("success", "skipped", "neutral"):
+            failures.add(key)
+        for job in run["jobs"]:
+            if job["result"] == "failure":
+                failures.add(key + "/" + job["name"])
+            if job["seconds"] is not None:
+                slow.append((job["seconds"], key, job["name"]))
+    return dict(failures=sorted(failures), pending=sorted(pending),
+                reviewers=sorted(k for k, v in reviews.items()
+                                 if v["current"] and v["state"] == "APPROVED"),
+                changes_requested=sorted(k for k, v in reviews.items()
+                                         if v["state"] == "CHANGES_REQUESTED"),
+                longest=sorted(slow, reverse=True)[:5])
+
+
+def remember(db, data, owner=None, release=False, note=None, now=None):
+    now = int(time.time()) if now is None else now
+    key = (REPO, data["pr"])
+    head = data["head"]
+    audit = review_snapshot(data)
+    if owner is not None and not owner.strip():
+        raise ValueError("Identificador de sessão vazio.")
+    if (release or note is not None) and not owner:
+        raise ValueError("Indica --agent para registar uma nota ou libertar a reserva.")
+    if note is not None and (not note.strip() or len(note) > 500):
+        raise ValueError("Nota inválida. Usa entre 1 e 500 caracteres.")
+    with db:
+        db.execute("BEGIN IMMEDIATE")
+        db.execute("""CREATE TABLE IF NOT EXISTS checkpoints(
+            repo TEXT, pr INTEGER, head TEXT, base TEXT, observed INTEGER,
+            payload TEXT, PRIMARY KEY(repo,pr,head,base))""")
+        db.execute("""CREATE TABLE IF NOT EXISTS leases(
+            repo TEXT, pr INTEGER, owner TEXT, expires INTEGER, paths TEXT,
+            PRIMARY KEY(repo,pr))""")
+        db.execute("""CREATE TABLE IF NOT EXISTS lessons(
+            repo TEXT, pr INTEGER, head TEXT, reason TEXT, note TEXT,
+            PRIMARY KEY(repo,pr,head,reason))""")
+        db.execute("DELETE FROM leases WHERE expires <= ?", (now,))
+        if release:
+            if not db.execute("DELETE FROM leases WHERE repo=? AND pr=? AND owner=?",
+                              (*key, owner)).rowcount:
+                raise ValueError("A sessão não tem esta reserva.")
+        paths = set(data["paths"])
+        conflicts = []
+        for n, agent, expiry, reserved in db.execute(
+                "SELECT pr,owner,expires,paths FROM leases WHERE repo=?", (REPO,)):
+            common = sorted(paths.intersection(json.loads(reserved)))
+            if (n == key[1] or common) and (agent != owner or n != key[1]):
+                conflicts.append(dict(pr=n, agent=agent, expires=expiry, paths=common))
+        if owner and not release:
+            if conflicts:
+                raise ValueError(f"Reserva local em conflito: {conflicts}")
+            db.execute("INSERT OR REPLACE INTO leases VALUES(?,?,?,?,?)",
+                       (*key, owner, now + 3600, json.dumps(sorted(paths))))
+        prior = db.execute("""SELECT payload FROM checkpoints WHERE repo=? AND pr=?
+            AND head<>? AND base=? ORDER BY observed DESC,rowid DESC LIMIT 1""",
+                           (*key, head, data["base"])).fetchone()
+        changes = compare(json.loads(prior[0]), data) if prior else []
+        alerts = [c for c in changes if c["delta_percent"] >= 10 and c["delta_seconds"] >= 2]
+        reasons = audit["failures"] + ["tempo/" + str(c["workflow"]) + "/" + c["job"]
+                                       for c in alerts]
+        for reason in reasons:
+            db.execute("INSERT OR IGNORE INTO lessons VALUES(?,?,?,?,NULL)",
+                       (*key, head, reason))
+        if note is not None:
+            db.execute("INSERT OR REPLACE INTO lessons VALUES(?,?,?,?,?)",
+                       (*key, head, "nota", note))
+        history = db.execute("""SELECT reason,count(DISTINCT head) FROM lessons
+            WHERE repo=? AND pr=? AND reason<>'nota' GROUP BY reason ORDER BY 2 DESC,1""",
+                             key).fetchall()
+        notes = db.execute("""SELECT head,note FROM lessons WHERE repo=? AND pr=?
+            AND note IS NOT NULL ORDER BY rowid DESC LIMIT 5""", key).fetchall()
+        compact = {k: data[k] for k in ("repo", "pr", "base", "head", "actions", "statuses")}
+        db.execute("INSERT OR REPLACE INTO checkpoints VALUES(?,?,?,?,?,?)",
+                   (*key, head, data["base"], now, json.dumps(compact)))
+        db.execute("""DELETE FROM checkpoints WHERE rowid IN (SELECT rowid FROM checkpoints
+            WHERE repo=? AND pr=? ORDER BY observed DESC,rowid DESC LIMIT -1 OFFSET 20)""", key)
+    checks = [
+        (conflicts or data["overlaps"], "Coordenar ficheiros em comum antes de editar"),
+        (audit["failures"], "Reproduzir a falha e acrescentar uma regressão"),
+        (audit["changes_requested"], "Resolver pedidos de alteração"),
+        (data["draft"], "Verificar critérios para sair de rascunho"),
+        (audit["pending"], "Aguardar CI do SHA atual"),
+        (alerts, "Repetir medições e investigar a regressão"),
+        (not audit["reviewers"], "Obter revisão independente do SHA atual"),
+    ]
+    return dict(audit=audit, conflicts=conflicts, notes=notes, failures_by_head=history,
+                changes=changes, alerts=alerts, roadmap=ROADMAP,
+                next_step=next((msg for condition, msg in checks if condition),
+                               "Validar critérios e aprovações do projeto"))
+
+
+class ResumeTests(unittest.TestCase):
+    def setUp(self):
+        self.db = sqlite3.connect(":memory:")
+        self.addCleanup(self.db.close)
+        self.data = dict(repo=REPO, pr=7, head="abc", base="base", paths=["a"],
+                         actions=[], author="dev", reviews=[], overlaps={}, draft=False,
+                         statuses={"ci-local/linux": dict(state="failure")})
+
+    def test_persistence(self):
+        remember(self.db, self.data, "dev", note="Repetir teste", now=1)
+        result = remember(self.db, self.data, now=2)
+        self.assertEqual(result["failures_by_head"], [("ci-local/linux", 1)])
+        self.assertEqual(result["notes"][0][1], "Repetir teste")
+        self.data["head"] = "def"
+        self.assertEqual(remember(self.db, self.data, now=3)["failures_by_head"][0][1], 2)
+
+    def test_conflict(self):
+        remember(self.db, self.data, "one", now=0)
+        with self.assertRaises(ValueError):
+            remember(self.db, dict(self.data, pr=8), "two", now=10)
+        with self.assertRaises(ValueError):
+            remember(self.db, self.data, "two", release=True, now=10)
+        remember(self.db, self.data, "two", now=3601)
+        remember(self.db, self.data, "two", release=True, now=3602)
+
+    def test_review(self):
+        item = dict(login="dev", state="APPROVED", current=True, kind="User")
+        self.data["reviews"] = [item, dict(item, login="bot", kind="Bot"),
+                                dict(item, login="old", current=False), dict(item, login="Ana")]
+        self.assertEqual(review_snapshot(self.data)["reviewers"], ["ana"])
+        self.data["reviews"].append(dict(item, login="Ana", state="DISMISSED"))
+        self.assertFalse(review_snapshot(self.data)["reviewers"])
+
+    def test_duration(self):
+        end = dict(state="success", created_at="2026-01-01T10:01:00Z")
+        start = dict(state="pending", created_at="2026-01-01T10:00:00Z", description="Em execucao")
+        self.assertEqual(local_elapsed([end, start]), 60)
+        self.assertIsNone(local_elapsed([end, dict(start, description="Em fila"), start]))
+
+    def test_regression(self):
+        job = dict(name="build", labels=["linux"], result="success", seconds=20)
+        run = dict(workflow=1, event="push", result="success", status="completed",
+                   attempt=1, jobs=[job])
+        self.data["actions"] = [run]
+        remember(self.db, self.data)
+        job["seconds"] = 25
+        self.data["head"] = "new"
+        self.assertEqual(remember(self.db, self.data)["alerts"][0]["delta_percent"], 25)
+        self.assertFalse(remember(self.db, dict(self.data, base="other"))["changes"])
 
 
 class Tests(unittest.TestCase):
@@ -303,17 +526,35 @@ if __name__ == "__main__":
     parser.add_argument("--self-test", action="store_true")
     parser.add_argument("--baseline", type=Path)
     parser.add_argument("--ci-only", action="store_true")
+    parser.add_argument("--resume", action="store_true")
+    parser.add_argument("--agent")
+    parser.add_argument("--note")
+    parser.add_argument("--release", action="store_true")
     args = parser.parse_args()
     if args.self_test:
         unittest.main(argv=[sys.argv[0]])
-    if not args.pr or args.pr < 1:
-        parser.error("Indica o número da PR.")
+    if args.resume and args.ci_only:
+        parser.error("--resume exige relatório completo.")
+    if not args.resume and (args.agent is not None or args.release or args.note is not None):
+        parser.error("Indica --resume.")
     try:
+        if args.resume and args.pr is None:
+            args.pr = active_pr()
+        if not args.pr or args.pr < 1:
+            parser.error("Indica o número da PR.")
         result = report(args.pr, ci_only=args.ci_only)
         if args.baseline:
             previous = json.loads(args.baseline.read_text(encoding="utf-8-sig"))
             result["changes"] = compare(previous, result)
             result["previous_head"] = previous["head"]
+        if args.resume:
+            folder = Path(git("rev-parse", "--path-format=absolute", "--git-common-dir"))
+            check = inspect_diff(result)
+            if args.agent and check == "checkout_desatualizado" and (not args.release or args.note):
+                raise ValueError("Atualiza o HEAD antes de reservar ou anotar.")
+            with contextlib.closing(sqlite3.connect(folder / "ci_handoff.sqlite3", timeout=10)) as db:
+                result["continuity"] = remember(db, result, args.agent, args.release, args.note)
+            result["continuity"]["diff_check"] = check
         print(json.dumps(result, indent=2))
-    except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError, IndexError) as exc:
+    except (sqlite3.Error, OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError, IndexError) as exc:
         sys.exit(f"Relatório indisponível. Verifica gh, permissões e dados. {exc}")
