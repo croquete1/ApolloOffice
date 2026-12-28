@@ -2,6 +2,8 @@ use crate::app::{Ax, R, X};
 use serde_json::{json, Value};
 use std::time::Duration;
 
+pub(crate) mod transport;
+
 pub struct Pv {
     pub id: &'static str,
     pub nm: &'static str,
@@ -192,6 +194,14 @@ pub fn base(a: &Ax, id: &str) -> String {
     }
 }
 
+pub(crate) fn endpoint(a: &Ax, p: &Pv) -> String {
+    if a.coordinator.is_some() || crate::routing::enabled(a) {
+        p.base.to_owned()
+    } else {
+        base(a, p.id)
+    }
+}
+
 pub fn name(md: &str) -> String {
     let (p, m) = parse(md);
     match p {
@@ -224,30 +234,61 @@ pub fn mail(md: &str) -> &'static str {
         "nvidia" => "noreply@nvidia.com",
         "mistral" => "noreply@mistral.ai",
         "groq" => "noreply@groq.com",
+        "opencode" => "noreply@opencode.invalid",
         _ => "noreply@ollama.com",
     }
 }
 
+pub(crate) fn disclosure(model: &str) -> String {
+    format!("Co-Authored-By: {} <{}>", name(model), mail(model))
+}
+
+// Model disclosures are descriptive. They cannot establish GitHub authorship.
+pub(crate) fn known_authorship(message: &str) -> bool {
+    static DISCLOSURES: std::sync::LazyLock<std::collections::BTreeSet<String>> =
+        std::sync::LazyLock::new(|| {
+            PV.iter()
+                .filter(|pv| pv.id != "ollama")
+                .flat_map(|pv| pv.ms.iter().map(|m| disclosure(&format!("{}:{m}", pv.id))))
+                .chain(["codex:", "cc:sonnet", "cc:opus", "cc:haiku"].map(disclosure))
+                .collect()
+        });
+    !message.contains('\0')
+        && message.split(['\n', '\r']).all(|line| {
+            !line
+                .trim_start()
+                .get(.."co-authored-by".len())
+                .is_some_and(|field| field.eq_ignore_ascii_case("co-authored-by"))
+                || DISCLOSURES.contains(line)
+        })
+}
+
 pub fn status(a: &Ax) -> Value {
+    let private = a.coordinator.is_some();
+    let catalogue = private.then(|| crate::routing::policy::catalogue(a));
     PV.iter()
-        .map(|p| json!({"id": p.id, "nm": p.nm, "key": p.key, "has": !p.key || crate::vault::has(a, p.id), "tok": p.id == "cc" && crate::vault::has(a, "cc"), "base": base(a, p.id), "dbase": p.base, "ms": p.ms, "cli": p.fmt == "cli"}))
+        .filter(|p| !private || p.id != "ollama")
+        .map(|p| {
+            let (base,models) = if let Some(list)=&catalogue {
+                (p.base.to_string(),json!(list.get(p.id).cloned().unwrap_or_default()))
+            } else {
+                (base(a,p.id),json!(p.ms))
+            };
+            json!({"id": p.id, "nm": p.nm, "key": p.key, "has": !p.key || crate::vault::has(a, p.id), "tok": p.id == "cc" && crate::vault::has(a, "cc"), "base": base, "dbase": p.base, "ms": models, "cli": p.fmt == "cli"})
+        })
         .collect()
 }
 
 async fn hget(a: &Ax, u: &str, h: Vec<(&str, String)>) -> Result<Value, String> {
-    let mut q = a.hc.get(u).timeout(Duration::from_secs(20));
-    for (k, v) in h {
-        if !v.is_empty() {
-            q = q.header(k, v);
-        }
-    }
-    let r = q.send().await.map_err(|e| e.to_string())?;
-    let st = r.status().as_u16();
-    let t = r.text().await.unwrap_or_default();
-    if st >= 400 {
-        return Err(format!("HTTP {st}: {}", crate::sh::head(&t, 200)));
-    }
-    serde_json::from_str(&t).map_err(|e| e.to_string())
+    let request = a.hc.get(u).timeout(Duration::from_secs(20));
+    let response = transport::headers(request, &h)
+        .map_err(|_| "invalid provider request".to_owned())?
+        .send()
+        .await
+        .map_err(|_| "provider unavailable".to_owned())?;
+    transport::document(response, transport::CATALOGUE)
+        .await
+        .map_err(|e| e.to_string())
 }
 
 pub fn hdr(a: &Ax, id: &str) -> Result<Vec<(&'static str, String)>, String> {
@@ -280,6 +321,9 @@ pub async fn models(a: &Ax, id: &str) -> Result<Vec<String>, String> {
     let Some(p) = pv(id) else {
         return Err("unknown provider".into());
     };
+    if a.coordinator.is_some() {
+        return Ok(crate::routing::policy::models(a, id));
+    }
     if id == "opencode" {
         return Ok(p.ms.iter().map(|m| m.to_string()).collect());
     }
@@ -351,16 +395,7 @@ pub async fn models(a: &Ax, id: &str) -> Result<Vec<String>, String> {
 
 pub async fn test(a: &Ax, md: &str) -> R<String> {
     let t0 = std::time::Instant::now();
-    let o = crate::ai::Ask {
-        t: 180,
-        ..crate::ai::Ask::new(
-            "test",
-            md.to_string(),
-            "Answer with exactly one word.".into(),
-            "Say: ready".into(),
-        )
-    };
-    let (t, _) = crate::ai::ask1(a, o).await?;
+    let t = crate::ai::probe_model(a, md).await?;
     if t.trim().is_empty() {
         return Err(X::E("empty answer".into()));
     }
@@ -413,3 +448,6 @@ mod ui_sync_tests {
         assert_eq!(ids, pv);
     }
 }
+
+#[cfg(test)]
+mod transport_tests;

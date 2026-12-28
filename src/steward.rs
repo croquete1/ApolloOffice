@@ -4,10 +4,22 @@
 use crate::app::{sl, Ax};
 use crate::db::now;
 use crate::pa;
+use crate::repository::Grant;
 use crate::sh::ghj;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
+
+// Preserve types and absence for the worker's policy check. A malformed
+// recorded value must not become an optional empty command during admission.
+pub(crate) fn carry_checks(source: &Value, mut data: Value) -> Value {
+    for name in ["test_cmd", "tests"] {
+        if let Some(value) = source.get(name) {
+            data[name] = value.clone();
+        }
+    }
+    data
+}
 
 // Use the paginated REST inventory as the completeness authority. The CLI
 // batch is only an enrichment optimization, never proof that all PRs were read.
@@ -66,7 +78,8 @@ fn append_inventory(inventory: &mut Inventory, rows: &[Value]) -> Result<(), Str
     Ok(())
 }
 
-async fn inventory(repo: &str) -> Result<Inventory, String> {
+async fn inventory(grant: &Grant) -> Result<Inventory, String> {
+    let repo = grant.full.as_str();
     let mut all = Inventory::new();
     let mut page = 1_u64;
     loop {
@@ -77,6 +90,13 @@ async fn inventory(repo: &str) -> Result<Inventory, String> {
         let rows = data.as_array().ok_or("Invalid paginated PR inventory")?;
         if rows.len() > 100 {
             return Err("Invalid PR page size".into());
+        }
+        if rows
+            .iter()
+            .any(|row| !grant.pull_request(row, row["number"].as_i64().unwrap_or(0)))
+        {
+            // A partial plan could conceal overlap with a foreign PR.
+            return Err("PR inventory includes an unapproved author or source".into());
         }
         append_inventory(&mut all, rows)?;
         if rows.len() < 100 {
@@ -101,8 +121,9 @@ fn detail_matches(row: &Value, number: i64, identity: &PrIdentity) -> bool {
         && row["files"].is_array()
 }
 
-async fn complete_open_prs(repo: &str) -> Result<Vec<Value>, String> {
-    let before = inventory(repo).await?;
+async fn complete_open_prs(grant: &Grant) -> Result<Vec<Value>, String> {
+    let repo = grant.full.as_str();
+    let before = inventory(grant).await?;
     let mut details = BTreeMap::new();
     if !before.is_empty() {
         let limit = before.len().min(DETAIL_BATCH).to_string();
@@ -161,7 +182,7 @@ async fn complete_open_prs(repo: &str) -> Result<Vec<Value>, String> {
             details.insert(*number, row);
         }
     }
-    if inventory(repo).await? != before {
+    if inventory(grant).await? != before {
         return Err("PR inventory changed while scanning; retry before taking actions".into());
     }
     Ok(details.into_values().collect())
@@ -932,13 +953,14 @@ async fn base_branch_observation(
     observation
 }
 
-async fn stable_inventory(repo: &str) -> Result<Option<Inventory>, ()> {
-    let first = inventory(repo).await.map_err(|_| ())?;
-    let second = inventory(repo).await.map_err(|_| ())?;
+async fn stable_inventory(grant: &Grant) -> Result<Option<Inventory>, ()> {
+    let first = inventory(grant).await.map_err(|_| ())?;
+    let second = inventory(grant).await.map_err(|_| ())?;
     Ok((first == second).then_some(second))
 }
 
-async fn revalidate_change_plan(repo: &str, plan: &mut Value, prs: &[Value]) -> BTreeSet<i64> {
+async fn revalidate_change_plan(grant: &Grant, plan: &mut Value, prs: &[Value]) -> BTreeSet<i64> {
+    let repo = grant.full.as_str();
     let has_groups = plan["suggested_groups"]
         .as_array()
         .is_some_and(|groups| !groups.is_empty());
@@ -949,7 +971,7 @@ async fn revalidate_change_plan(repo: &str, plan: &mut Value, prs: &[Value]) -> 
         return BTreeSet::new();
     }
     let expected_inventory = detailed_inventory(prs);
-    let current_inventory = inventory(repo).await;
+    let current_inventory = inventory(grant).await;
     let mut branch_observations = BTreeMap::<String, Result<Option<String>, ()>>::new();
 
     if let Some(groups) = plan["suggested_groups"].as_array_mut() {
@@ -1050,7 +1072,7 @@ async fn revalidate_change_plan(repo: &str, plan: &mut Value, prs: &[Value]) -> 
 
     // Branch lookups are remote I/O. Require two matching complete PR
     // inventories afterward, then recheck branch tips before verifying plans.
-    let final_inventory = stable_inventory(repo).await;
+    let final_inventory = stable_inventory(grant).await;
     let mut final_branch_observations = BTreeMap::<String, Result<Option<String>, ()>>::new();
     let mut blocked = BTreeSet::new();
     if let Some(groups) = plan["suggested_groups"].as_array_mut() {
@@ -1276,7 +1298,7 @@ async fn decide_comment_review(
 // Keep the remote evidence refresh and the transactional admission together.
 // Watcher supplies observations; Steward owns the final review admission.
 struct CommentReviewEvidence<'a> {
-    pub(crate) repo: &'a str,
+    pub(crate) grant: &'a Grant,
     pub(crate) number: i64,
     pub(crate) updated: &'a str,
     pub(crate) login: &'a str,
@@ -1286,9 +1308,10 @@ struct CommentReviewEvidence<'a> {
 }
 
 impl CommentReviewEvidence<'_> {
-    async fn recheck(&self) -> crate::app::R<()> {
+    async fn recheck(&self, db: &crate::db::Db) -> crate::app::R<()> {
         crate::wk::recheck_review_evidence(
-            self.repo,
+            db,
+            self.grant,
             self.number,
             self.login,
             self.original,
@@ -1315,11 +1338,11 @@ async fn prepare_comment_review(
     received_ids: &[String],
 ) -> crate::app::R<ReviewPreparation> {
     use crate::app::X;
-    let repo = evidence.repo;
+    let repo = evidence.grant.full.as_str();
     let number = evidence.number;
     let updated = evidence.updated;
     if has_pending {
-        evidence.recheck().await?;
+        evidence.recheck(&a.db).await?;
         let retired =
             a.db.reconcile_review_receipts_for_base(repo, number, updated, target, received_ids)
                 .map_err(|e| X::E(e.to_string()))?;
@@ -1351,14 +1374,14 @@ async fn prepare_comment_review(
 
 async fn acknowledge_comment_review(
     a: &Ax,
-    evidence: CommentReviewEvidence<'_>,
+    evidence: &CommentReviewEvidence<'_>,
     target: (&str, &str),
     batch: (&[String], Option<&crate::db::ReviewAttempt>),
     reply: &Value,
 ) -> crate::app::R<()> {
-    evidence.recheck().await?;
+    evidence.recheck(&a.db).await?;
     a.db.ack_review_for_base(
-        evidence.repo,
+        &evidence.grant.full,
         evidence.number,
         evidence.updated,
         target,
@@ -1370,14 +1393,14 @@ async fn acknowledge_comment_review(
 
 async fn admit_comment_review(
     a: &Ax,
-    evidence: CommentReviewEvidence<'_>,
+    evidence: &CommentReviewEvidence<'_>,
     ids: &[String],
     request: &Value,
     attempt: &crate::db::ReviewAttempt,
 ) -> crate::app::R<bool> {
-    evidence.recheck().await?;
+    evidence.recheck(&a.db).await?;
     a.db.queue_review_with_attempt(
-        evidence.repo,
+        &evidence.grant.full,
         evidence.number,
         evidence.updated,
         ids,
@@ -1396,13 +1419,13 @@ async fn process_open_review(
     v: Value,
     me: &str,
     has_pending: bool,
-    up: String,
-    source_head: String,
+    grant: &Grant,
 ) -> crate::app::R<()> {
     use crate::ai::wrap;
     use crate::app::X;
     use crate::wk::{
-        comments, defer_oversized_comments, errm, guard_repo, pending_checked, pushers,
+        comment_request, comments, defer_oversized_comments, errm, guard_comments, pending_checked,
+        wrapped_comments,
     };
 
     let r = p["repo"]
@@ -1422,7 +1445,16 @@ async fn process_open_review(
     );
     let hrn = v["headRefName"].as_str().unwrap_or("").to_string();
     let first = !p["d"]["seen"].as_bool().unwrap_or(false);
-    let cs = match comments(&r, n, me).await {
+    if r != grant.full {
+        return Err(X::Defer("Review approval changed".into()));
+    }
+    let source_head = v["headRefOid"]
+        .as_str()
+        .ok_or_else(|| X::E("missing review HEAD".into()))?;
+    let up = v["updatedAt"]
+        .as_str()
+        .ok_or_else(|| X::E("missing review timestamp".into()))?;
+    let input = match comments(&a.db, grant, n, me, &v).await {
         Ok(x) => x,
         Err(e) => {
             a.say(
@@ -1433,24 +1465,8 @@ async fn process_open_review(
             return Ok(());
         }
     };
-    let cr: Vec<String> = if v["reviewDecision"] == "CHANGES_REQUESTED" {
-        match pushers(&r, n).await {
-            Ok(ids) => ids,
-            Err(error) => {
-                a.say(
-                    "watcher",
-                    &format!(
-                        "{tag}: reviewer permissions unavailable: {}",
-                        crate::sh::head(&error, 160)
-                    ),
-                    None,
-                );
-                return Ok(());
-            }
-        }
-    } else {
-        vec![]
-    };
+    let cs = input.comments;
+    let cr = input.authorized;
     let observed_comments = cs.clone();
     let mut nw = Vec::new();
     for c in cs {
@@ -1470,14 +1486,26 @@ async fn process_open_review(
         .iter()
         .filter_map(|c| c["id"].as_str().map(String::from))
         .collect();
+    if a.coordinator.is_some() && (!received_ids.is_empty() || has_pending) {
+        if !grant.current(&a.db, None) {
+            return Err(X::Defer("Review approval changed".into()));
+        }
+        crate::coordination::ensure_pull(a, grant, n, None)
+            .await
+            .map_err(X::Defer)?;
+        let current = grant.check_pr(&a.db, n).await.map_err(X::Defer)?;
+        if !grant.same_pr(&current, &v) || !grant.current(&a.db, None) {
+            return Err(X::Defer("PR changed during coordination".into()));
+        }
+    }
     let source_base = v["baseRefOid"]
         .as_str()
         .ok_or_else(|| X::E("open PR base SHA unavailable".into()))?;
-    let target = (source_head.as_str(), source_base);
+    let target = (source_head, source_base);
     let evidence = CommentReviewEvidence {
-        repo: &r,
+        grant,
         number: n,
-        updated: &up,
+        updated: up,
         login: me,
         original: &v,
         comments: &observed_comments,
@@ -1548,25 +1576,11 @@ async fn process_open_review(
             &format!("{tag}: {} new comment(s)", nw.len()),
             None,
         );
-        let g = guard_repo(
-            a,
-            nw.iter()
-                .map(|c| {
-                    (
-                        c["id"].as_str().unwrap_or("").to_string(),
-                        c["t"].as_str().unwrap_or("").to_string(),
-                    )
-                })
-                .collect(),
-            "watcher",
-            &r,
-        )
-        .await?;
-        for c in nw.iter().filter(|c| {
-            g[c["id"].as_str().unwrap_or("")]["inj"]
-                .as_bool()
-                .unwrap_or(false)
-        }) {
+        let g = guard_comments(a, &nw, &r).await?;
+        for c in nw
+            .iter()
+            .filter(|c| g[c["id"].as_str().unwrap_or("")]["inj"] == true)
+        {
             a.note(
                 "Guard: suspicious comment",
                 &format!(
@@ -1582,11 +1596,7 @@ async fn process_open_review(
         }
         let okc: Vec<&Value> = nw
             .iter()
-            .filter(|c| {
-                !g[c["id"].as_str().unwrap_or("")]["inj"]
-                    .as_bool()
-                    .unwrap_or(false)
-            })
+            .filter(|c| g[c["id"].as_str().unwrap_or("")]["inj"] == false)
             .collect();
         if !okc.is_empty() {
             let mc: Vec<&Value> = okc
@@ -1634,25 +1644,13 @@ async fn process_open_review(
                 .unwrap_or_default();
             let pr = format!(
                 "PR {tag}: {}\n\n{}\n\n{}\n\n{}",
-                v["title"].as_str().unwrap_or(""),
+                wrap("title", v["title"].as_str().unwrap_or("")),
                 wrap(
                     "description",
-                    &crate::sh::head(pv["body"].as_str().unwrap_or(""), 4000)
+                    &crate::sh::clip(pv["body"].as_str().unwrap_or(""), 4000)
                 ),
-                wrap("files", &crate::sh::head(&fl, 2000)),
-                src.iter()
-                    .map(|c| wrap(
-                        c["id"].as_str().unwrap_or(""),
-                        &format!(
-                            "{} by {} ({})\n\n{}",
-                            c["k"].as_str().unwrap_or(""),
-                            c["by"].as_str().unwrap_or(""),
-                            c["as"].as_str().unwrap_or(""),
-                            crate::sh::head(c["t"].as_str().unwrap_or(""), 4000)
-                        )
-                    ))
-                    .collect::<Vec<_>>()
-                    .join("\n\n")
+                wrap("files", &crate::sh::clip(&fl, 2000)),
+                wrapped_comments(src)
             );
             let decision = decide_comment_review(a, &r, pr, ma, me).await?;
             let by = okc
@@ -1663,19 +1661,14 @@ async fn process_open_review(
             let act = decision.action_requested;
             outbound = decision.reply;
             if let Some(ch) = decision.change {
-                let data = json!({"change": ch, "comment": crate::sh::head(&mc.iter().map(|c| format!("{}: {}", c["by"].as_str().unwrap_or(""), c["t"].as_str().unwrap_or(""))).collect::<Vec<_>>().join("\n\n"), 6000), "branch": hrn, "head": hd, "test_cmd": p["d"]["test_cmd"],"source_head":source_head});
+                let data = carry_checks(
+                    &p["d"],
+                    json!({"change": ch, "comment": comment_request(mc)?, "branch": hrn, "head": hd, "source_head":source_head}),
+                );
                 let request = json!({"title":v["title"],"url":v["url"],"change":ch,"data":data,"reply":outbound});
                 if !admit_comment_review(
                     a,
-                    CommentReviewEvidence {
-                        repo: &r,
-                        number: n,
-                        updated: &up,
-                        login: me,
-                        original: &v,
-                        comments: &observed_comments,
-                        authorized_review_ids: &cr,
-                    },
+                    &evidence,
                     &ack_ids,
                     &request,
                     attempt
@@ -1743,15 +1736,7 @@ async fn process_open_review(
     if !batch_acked {
         acknowledge_comment_review(
             a,
-            CommentReviewEvidence {
-                repo: &r,
-                number: n,
-                updated: &up,
-                login: me,
-                original: &v,
-                comments: &observed_comments,
-                authorized_review_ids: &cr,
-            },
+            &evidence,
             target,
             (&ack_ids, attempt.as_ref()),
             &outbound,
@@ -1817,9 +1802,9 @@ fn conflict_request(listed: &Value, fresh: &Value, saved: &Value, login: &str) -
     let url = fresh["url"].as_str().filter(|s| !s.trim().is_empty())?;
     Some(json!({
         "title":title,"url":url,"why":format!("merge conflict with {base}"),
-        "data":{"branch":branch,"head":format!("{login}/{source}"),"test_cmd":saved["d"]["test_cmd"],
-                "steward_rebase_base_ref":base,"steward_rebase_base_sha":base_sha,
-                "steward_rebase_activation":activation}
+        "data":carry_checks(&saved["d"],json!({"branch":branch,"head":format!("{login}/{source}"),
+            "steward_rebase_base_ref":base,"steward_rebase_base_sha":base_sha,
+            "steward_rebase_activation":activation}))
     }))
 }
 
@@ -1855,6 +1840,10 @@ async fn route_tracked_rebases(a: &Ax, repo: &str, listed: &[Value]) -> Result<(
               "number,state,mergeable,title,url,isDraft,headRefOid,baseRefOid,baseRefName,updatedAt,headRepositoryOwner,headRepository,headRefName"],
             60,
         ).await?;
+        let (grant, origin) = Grant::tracked_pr(&a.db, repo, number).await?;
+        if !grant.same_pr(&origin, &fresh) {
+            return Err("Rebase target changed during conflict review".into());
+        }
         let Some(request) = conflict_request(pr, &fresh, saved, login) else {
             continue;
         };
@@ -2026,9 +2015,18 @@ fn persist_scan_error(db: &crate::db::Db, repo: &str, error: &str) -> rusqlite::
 }
 
 pub async fn scan(a: &Ax, repo: &str) -> Result<(), String> {
-    let data = complete_open_prs(repo).await?;
+    let grant = Grant::authorized(&a.db, repo, None).await?;
+    let closure = crate::steward_close::reconcile(a, &grant).await;
+    let data = complete_open_prs(&grant).await?;
+    grant.verify(&a.db, None).await?;
     let list = data.as_slice();
     let report = assess(list);
+    if let Err(error) = closure {
+        // Preserve read-only recovery for unrelated merge and update receipts.
+        // An unresolved closure cannot authorize fresh routing on this scan.
+        crate::steward_merge::run(a, repo, list, &report, false, &BTreeSet::new()).await;
+        return Err(error);
+    }
     let mut plan = change_plan(list);
     let policy = scan_policy(&a.db, repo)?;
     let key = format!("steward:{repo}");
@@ -2051,7 +2049,7 @@ pub async fn scan(a: &Ax, repo: &str) -> Result<(), String> {
             ),
         )
         .map_err(|error| format!("Steward report persistence failed: {error}"))?;
-        let blocked = revalidate_change_plan(repo, &mut plan, list).await;
+        let blocked = revalidate_change_plan(&grant, &mut plan, list).await;
         if blocked.is_empty() {
             // Drop recovery can queue work. Do not let a known-stale plan
             // reach its first effect; revalidate again after this I/O below.
@@ -2065,7 +2063,7 @@ pub async fn scan(a: &Ax, repo: &str) -> Result<(), String> {
     // identity again before plan members reach any later effect route.
     let blocked_plan_prs = match preflight_blocked_plan_prs {
         Some(blocked) => blocked,
-        None if has_plan => revalidate_change_plan(repo, &mut plan, list).await,
+        None if has_plan => revalidate_change_plan(&grant, &mut plan, list).await,
         None => BTreeSet::new(),
     };
     let summary = scan_summary(&report, &plan, blocked_plan_prs.len());
@@ -2094,6 +2092,7 @@ pub async fn scan(a: &Ax, repo: &str) -> Result<(), String> {
         crate::drop_recovery::scan(a, repo, list).await;
     }
     // Independently confirm tracked conflict work before any repair or merge.
+    grant.verify(&a.db, None).await?;
     route_tracked_rebases(a, repo, &actionable_list).await?;
     if policy.repair_enabled {
         crate::steward_repair::run(a, repo, &actionable_list, &actionable_report).await;
@@ -2168,12 +2167,17 @@ async fn review_observed_pr(a: &Ax, p: Value, me: &str) -> crate::app::R<()> {
     else {
         return Ok(());
     };
+    let (grant, origin) = Grant::tracked_pr(&a.db, repo, number)
+        .await
+        .map_err(X::Defer)?;
     let fresh = ghj(
         &["pr", "view", &number.to_string(), "-R", repo, "--json",
           "number,state,mergedAt,updatedAt,title,url,headRefName,headRepositoryOwner,headRepository,baseRefName,baseRefOid,reviewDecision,headRefOid"],
         60,
     ).await.map_err(X::E)?;
-    if fresh["number"] != number
+    if !grant.current(&a.db, None)
+        || !grant.same_pr(&origin, &fresh)
+        || fresh["number"] != number
         || fresh["state"] != "OPEN"
         || !fresh["mergedAt"].is_null()
         || fresh["headRefOid"] != head
@@ -2186,8 +2190,7 @@ async fn review_observed_pr(a: &Ax, p: Value, me: &str) -> crate::app::R<()> {
     if a.hold("watcher") || a.drain.load(std::sync::atomic::Ordering::SeqCst) {
         return Ok(());
     }
-    let (updated, head) = (updated.to_string(), head.to_string());
-    process_open_review(a, p, fresh, me, has_pending, updated, head).await
+    process_open_review(a, p, fresh, me, has_pending, &grant).await
 }
 
 async fn review_observations(a: &Ax) -> crate::app::R<()> {
@@ -2255,9 +2258,63 @@ fn active_repos(db: &crate::db::Db) -> rusqlite::Result<Vec<String>> {
         .collect())
 }
 
+// A withdrawn repository cannot enter scan(). Only its outstanding
+// operations can obtain a read-only Grant, under their original identity.
+pub(crate) async fn recover_retired(a: &Ax) -> rusqlite::Result<()> {
+    if a.coordinator.is_none() {
+        return Ok(());
+    }
+    let retired = a.db.try_all(
+        "select b.full from repository_bindings b
+          where (b.approved=0 or not exists(select 1 from rp where full=b.full and on_=1))
+            and (exists(select 1 from steward_closures where repo=b.full
+                  and state in ('uncertain','comment_uncertain'))
+              or exists(select 1 from kv where k glob 'steward:merge_attempt:*'
+                  and substr(k,1,length('steward:merge_attempt:' || b.full || '#')) =
+                      'steward:merge_attempt:' || b.full || '#')
+              or exists(select 1 from kv where k glob 'steward:update:*'
+                  and substr(k,1,length('steward:update:' || b.full || '#')) =
+                      'steward:update:' || b.full || '#'
+                  and case when json_valid(v) then json_extract(v,'$.status')
+                      in ('attempted','uncertain','accepted') else 0 end))
+          order by b.full",
+        pa![],
+    )?;
+    for row in retired {
+        if a.hold("watcher") || a.drain.load(std::sync::atomic::Ordering::SeqCst) {
+            break;
+        }
+        let repo = row["full"].as_str().ok_or(rusqlite::Error::InvalidQuery)?;
+        let grant = Grant::for_receipt(&a.db, repo)?;
+        if let Err(error) = crate::steward_close::reconcile(a, &grant).await {
+            record_diagnostic(
+                a,
+                &format!("steward:close_error:{repo}"),
+                &json!({"at":now(),"error":crate::sh::head(&error,500)}),
+            );
+        }
+        Box::pin(crate::steward_merge::run(
+            a,
+            repo,
+            &[],
+            &[],
+            false,
+            &BTreeSet::new(),
+        ))
+        .await;
+    }
+    Ok(())
+}
+
 pub async fn run(a: Ax) {
     loop {
         if !a.hold("watcher") && !a.drain.load(std::sync::atomic::Ordering::Relaxed) {
+            if let Err(error) = recover_retired(&a).await {
+                eprintln!(
+                    "Steward receipt inventory unavailable: {:?}",
+                    error.sqlite_error_code()
+                );
+            }
             let repos = match active_repos(&a.db) {
                 Ok(repos) => repos,
                 Err(error) => {
@@ -2891,10 +2948,16 @@ mod tests {
             ["steward_activation"]
             .clone();
         let saved = json!({"st":"open","upd":updated,"steward_activation":token,
-            "d":{"watcher_head":head,"watcher_base_sha":base,"test_cmd":"cargo test","default_branch":"main","base":"main"}});
+            "d":{"watcher_head":head,"watcher_base_sha":base,"test_cmd":"cargo test","tests":["sum"],"default_branch":"main","base":"main"}});
         let request = conflict_request(&listed, &fresh, &saved, "owner").unwrap();
         assert_eq!(request["data"]["head"], "owner/fork");
         assert_eq!(request["data"]["test_cmd"], "cargo test");
+        assert_eq!(request["data"]["tests"], json!(["sum"]));
+        assert_eq!(
+            carry_checks(&json!({"test_cmd":false,"tests":[null]}), json!({})),
+            json!({"test_cmd":false,"tests":[null]})
+        );
+        assert_eq!(carry_checks(&json!({}), json!({})), json!({}));
         assert_eq!(request["data"]["steward_rebase_base_ref"], "main");
         assert_eq!(request["data"]["steward_rebase_base_sha"], base);
         let mut other_listed = listed.clone();

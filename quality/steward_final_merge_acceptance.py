@@ -153,7 +153,7 @@ def github():
     # Exercise the final REST read, after the independent check/review/branch
     # gates, not the initial discovery or the earlier inventory comparison.
     if args == ["api", "repos/o/r/pulls/1"] and stage in (
-            "late-head", "late-base", "late-revocation"):
+            "late-head", "late-base", "late-actor", "late-origin", "late-revocation"):
         record("detail")
         detail = fixture["rest"]
         # Other readers may fetch PR detail before the Steward final gate.
@@ -168,6 +168,10 @@ def github():
                 detail["head"]["sha"] = "f" * 40
             elif stage == "late-base":
                 detail["base"]["sha"] = "d" * 40
+            elif stage == "late-actor":
+                detail["user"]["id"] = 901
+            elif stage == "late-origin":
+                detail["head"]["repo"]["id"] = 902
             else:
                 revoke_fixture_merge_policy(root, record)
                 return out(detail)
@@ -180,7 +184,9 @@ def github():
         record("recovery-issue")
         if (root / "plan-base-tip-advanced").exists():
             record("recovery-issue-after-plan-tip")
-        return out({"number": 10003, "state": "open"})
+        return out({"number": 10003, "state": "open", "user": {"login": "o", "id": 1},
+                    "html_url": "https://github.com/o/r/issues/10003",
+                    "repository_url": "https://api.github.com/repos/o/r"})
     if (args == ["api", "repos/o/r/issues/10004"]
             and fixture.get("drop_recovery_case") in ("related-pr-race", "inventory-failure")):
         # This sentinel request can only happen after scan_with consumed the
@@ -215,6 +221,7 @@ def github():
             rows = [fixture["rest"]]
             if case == "related-pr-race":
                 rows.append({
+                    **fixture["rest"],
                     "number": 3,
                     "state": "open",
                     "title": "PR created during issue lookup",
@@ -459,9 +466,9 @@ def scenario(source_binary, lost=False, revoke=False, failure=None, negative_gro
                "APOLLO_OFFICE_OPENCODE": "/bin/false"}
         timestamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         rest = {"number": 1, "state": "open", "draft": False, "updated_at": timestamp,
-                "head": {"sha": HEAD, "ref": "fix", "repo": {"full_name": "o/r"}},
-                "base": {"sha": BASE, "ref": "main", "repo": {"full_name": "o/r"}},
-                "user": {"login": "tester"}, "mergeable": True, "mergeable_state": "clean",
+                "head": {"sha": HEAD, "ref": "fix", "repo": {"id": 2, "owner": {"login": "o", "id": 1}, "full_name": "o/r"}},
+                "base": {"sha": BASE, "ref": "main", "repo": {"id": 2, "owner": {"login": "o", "id": 1}, "full_name": "o/r"}},
+                "user": {"login": "o", "id": 1}, "mergeable": True, "mergeable_state": "clean",
                 "changed_files": 1}
         detail = {"number": 1, "title": "Fixture", "body": "", "url": "https://github.com/o/r/pull/1",
                   "isDraft": False, "headRefOid": HEAD, "baseRefName": "main", "baseRefOid": BASE,
@@ -486,9 +493,9 @@ def scenario(source_binary, lost=False, revoke=False, failure=None, negative_gro
             peer_sha = "d" * 40
             peer_rest = {
                 "number": 2, "state": "open", "draft": False, "updated_at": timestamp,
-                "head": {"sha": peer_sha, "ref": "peer", "repo": {"full_name": "o/r"}},
-                "base": {"sha": BASE, "ref": "main", "repo": {"full_name": "o/r"}},
-                "user": {"login": "another-author"}, "mergeable": False,
+                "head": {"sha": peer_sha, "ref": "peer", "repo": {"id": 2, "owner": {"login": "o", "id": 1}, "full_name": "o/r"}},
+                "base": {"sha": BASE, "ref": "main", "repo": {"id": 2, "owner": {"login": "o", "id": 1}, "full_name": "o/r"}},
+                "user": {"login": "o", "id": 1}, "mergeable": False,
                 "mergeable_state": "blocked", "changed_files": 1,
             }
             peer_detail = {
@@ -534,7 +541,7 @@ def scenario(source_binary, lost=False, revoke=False, failure=None, negative_gro
                     "baseRefName": "main",
                     "updatedAt": timestamp,
                     "isDraft": False,
-                    "headRepositoryOwner": {"login": "tester"},
+                    "headRepositoryOwner": {"login": "o"},
                     "headRepository": {"name": "r"},
                     "headRefName": "fix",
                     "title": "Fixture conflict",
@@ -546,10 +553,10 @@ def scenario(source_binary, lost=False, revoke=False, failure=None, negative_gro
                     "number": 3, "state": "open", "draft": False,
                     "updated_at": timestamp,
                     "head": {"sha": "e" * 40, "ref": "new-change",
-                             "repo": {"full_name": "o/r"}},
+                             "repo": {"id": 2, "owner": {"login": "o", "id": 1}, "full_name": "o/r"}},
                     "base": {"sha": BASE, "ref": "main",
-                             "repo": {"full_name": "o/r"}},
-                    "user": {"login": "third-author"}, "mergeable": False,
+                             "repo": {"id": 2, "owner": {"login": "o", "id": 1}, "full_name": "o/r"}},
+                    "user": {"login": "o", "id": 1}, "mergeable": False,
                     "mergeable_state": "blocked", "changed_files": 1,
                 }
         if drop_recovery_case:
@@ -595,6 +602,7 @@ def scenario(source_binary, lost=False, revoke=False, failure=None, negative_gro
                 "values('o/r',1,0,0,?,0)",
                 (int(not cause_plan_only),),
             )
+            db.execute("insert into repository_bindings(full,owner_id,repository_id,approved) values('o/r',1,2,1)")
             db.execute("insert into prs(repo,num,st,upd,d) values('o/r',1,'open',?,?)", (timestamp, "{}"))
             if tracked_rebase_route:
                 tracked_snapshot = {
@@ -1183,9 +1191,11 @@ def scenario(source_binary, lost=False, revoke=False, failure=None, negative_gro
                 print(f"F03 final merge: {stage} rejected before reservation and PUT",
                       flush=True)
         if negative_group == "identity":
-            for stage in ("late-head", "late-base", "late-revocation"):
+            for stage in ("late-head", "late-base", "late-actor", "late-origin", "late-revocation"):
                 (root / "stage").write_text(stage)
-                with closing(db_connection(root)) as db:
+                with closing(db_connection(root)) as db, db:
+                    if stage in ("late-actor", "late-origin"):
+                        db.execute("delete from kv where k='steward:merge_error:o/r'")
                     before_policy = db.execute(
                         "select auto_merge,merge_activation from rp where full='o/r'"
                     ).fetchone()
@@ -1199,7 +1209,10 @@ def scenario(source_binary, lost=False, revoke=False, failure=None, negative_gro
                              and len(list(root.glob(f"{stage}-threads-*"))) >= 2
                              and len(list(root.glob(f"{stage}-branch-*"))) >= 2
                              and len(list(root.glob(f"{stage}-protection-*"))) >= 2
-                             and bool(list(root.glob(f"{stage}-final-identity-gate-*"))),
+                             and bool(list(root.glob(f"{stage}-final-identity-gate-*")))
+                             and (stage not in ("late-actor", "late-origin")
+                                  or (read_value(root, "steward:merge_error:o/r") or {}).get("reason")
+                                  == "PR actor or repository changed before merge"),
                              stage)
                 assert not list(root.glob(f"{stage}-mutation-*"))
                 assert not (root / "merged").exists()

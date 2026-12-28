@@ -21,12 +21,28 @@ struct Fixture {
     origin: String,
 }
 
-fn pr(number: i64) -> Value {
+const REPOS: &[&str] = &[
+    "scout-single",
+    "scout-batch",
+    "scout-failure",
+    "scout-drift",
+    "guard",
+    "guard-independent",
+    "guard-failure",
+    "guard-drift",
+    "guard-fork",
+    "guard-transfer",
+];
+
+fn pr(repo: &str, number: i64) -> Value {
+    let owner = json!({"login":"fixture","id":1});
+    let id = REPOS.iter().position(|name| *name == repo).unwrap() + 2;
+    let identity = json!({"owner":owner,"id":id,"full_name":format!("fixture/{repo}")});
     json!({
         "number":number,"state":"open","title":"Fixture",
         "body":if number == 42 { "Fixes #7" } else { "Fixes #8" },
-        "merged_at":null,"user":{"login":"fixture"},
-        "head":{"sha":"a".repeat(40)},"base":{"sha":"b".repeat(40)},
+        "merged_at":null,"user":owner,
+        "head":{"sha":"a".repeat(40),"repo":identity},"base":{"sha":"b".repeat(40),"repo":identity},
         "updated_at":"2026-01-01T00:00:00Z","changed_files":2
     })
 }
@@ -93,7 +109,10 @@ async fn serve(
             (json!([{"event":"commented"}]), true)
         }
         ["", "repos", "fixture", _, "pulls"] => {
-            let mut row = pr(if second { 43 } else { 42 });
+            let mut row = pr(repo, if second { 43 } else { 42 });
+            if repo == "guard-fork" && second {
+                row["head"]["repo"]["id"] = json!(999);
+            }
             // The final inventory may differ even though all pages were read
             // successfully. Drift must invalidate the observation, not renew it.
             if (repo == "scout-drift" && request_number >= 9)
@@ -107,7 +126,11 @@ async fn serve(
             let Ok(number) = number.parse::<i64>() else {
                 return StatusCode::NOT_FOUND.into_response();
             };
-            (pr(number), false)
+            let mut row = pr(repo, number);
+            if repo == "guard-transfer" {
+                row["user"]["id"] = json!(999);
+            }
+            (row, false)
         }
         ["", "repos", "fixture", _, "pulls", number, "files"] => {
             if repo == "guard-failure" && *number == "42" && second {
@@ -190,12 +213,33 @@ async fn fixture_counts_unexpected_requests() {
 #[ignore = "spawned only by real_cli_counts_http_requests"]
 async fn child() {
     assert_eq!(std::env::var("APOLLO_HTTP_FIXTURE").as_deref(), Ok("1"));
+    let grant = |repo: &str| {
+        let db = crate::db::Db::mem();
+        let value = pr(repo.trim_start_matches("fixture/"), 42);
+        db.run(
+            "insert into rp(full,on_) values(?,1)",
+            crate::pa![repo.to_owned()],
+        );
+        db.run(
+            "insert into repository_bindings(full,owner_id,repository_id,approved) values(?,1,?,1)",
+            crate::pa![
+                repo.to_owned(),
+                value["head"]["repo"]["id"].as_i64().unwrap()
+            ],
+        );
+        Grant::read(&db, repo, None).unwrap()
+    };
     let numbers = [7, 8, 9];
     let mut individual = BTreeMap::new();
     for number in numbers {
-        individual.insert(number, refs("fixture/scout-single", number).await.unwrap());
+        individual.insert(
+            number,
+            refs(&grant("fixture/scout-single"), number).await.unwrap(),
+        );
     }
-    let batch = refs_batch("fixture/scout-batch", &numbers).await.unwrap();
+    let batch = refs_batch(&grant("fixture/scout-batch"), &numbers)
+        .await
+        .unwrap();
     for number in numbers {
         let old = &individual[&number];
         let new = batch[&number].as_ref().unwrap();
@@ -208,20 +252,25 @@ async fn child() {
     assert_eq!(batch[&8].as_ref().unwrap()[0].n, 43);
     assert!(batch[&9].as_ref().unwrap().is_empty());
 
-    let partial = refs_batch("fixture/scout-failure", &numbers).await.unwrap();
+    let partial = refs_batch(&grant("fixture/scout-failure"), &numbers)
+        .await
+        .unwrap();
     assert!(partial[&7].is_ok());
     assert!(partial[&8].is_err());
     assert!(partial[&9].is_ok());
-    let drift = refs_batch("fixture/scout-drift", &numbers).await;
+    let drift = refs_batch(&grant("fixture/scout-drift"), &numbers).await;
     assert!(matches!(drift, Err(ref reason) if reason.contains("inventory changed")));
 
     let make_app = || {
-        App::new(
-            crate::db::Db::mem(),
-            std::env::temp_dir(),
-            47307,
-            "apollo-office".into(),
-        )
+        let db = crate::db::Db::mem();
+        for repo in REPOS {
+            db.run(
+                "insert into rp(full,on_) values(?,1)",
+                crate::pa![format!("fixture/{repo}")],
+            );
+        }
+        crate::test_support::bind_scheduler_fixtures(&db);
+        App::new(db, std::env::temp_dir(), 47307, "apollo-office".into())
     };
     let app = make_app();
     // Two independent cold caches are a control for the shared-cache path.
@@ -276,6 +325,10 @@ async fn child() {
     assert_eq!(hit[0]["number"], 43);
     assert_eq!(miss.len(), 1);
     assert_eq!(cg(&app, key, OVERLAP_CACHE_MS), Some(original));
+    for repo in ["fixture/guard-fork", "fixture/guard-transfer"] {
+        assert!(twins(&app, repo, "src/a.rs").await.is_err(), "{repo}");
+        assert!(cg(&app, &format!("overlap_inventory:{repo}"), OVERLAP_CACHE_MS).is_none());
+    }
 }
 
 #[tokio::test]
@@ -375,6 +428,8 @@ os.execv(os.environ["APOLLO_FIXTURE_REAL_GH"], [os.environ["APOLLO_FIXTURE_REAL_
             ("guard-drift".into(), 20),
             ("guard-failure".into(), 9),
             ("guard-independent".into(), 24),
+            ("guard-fork".into(), 2),
+            ("guard-transfer".into(), 4),
             ("scout-batch".into(), 10),
             ("scout-drift".into(), 10),
             ("scout-failure".into(), 10),
@@ -397,6 +452,9 @@ os.execv(os.environ["APOLLO_FIXTURE_REAL_GH"], [os.environ["APOLLO_FIXTURE_REAL_
             ("guard-independent:detail".into(), 8),
             ("guard-independent:files".into(), 8),
             ("guard-independent:inventory".into(), 8),
+            ("guard-fork:inventory".into(), 2),
+            ("guard-transfer:inventory".into(), 2),
+            ("guard-transfer:detail".into(), 2),
             ("scout-batch:inventory".into(), 4),
             ("scout-batch:timeline".into(), 6),
             ("scout-drift:inventory".into(), 4),

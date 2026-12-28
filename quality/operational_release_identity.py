@@ -20,13 +20,14 @@ from scripts.release_manifest import EXPECTED_ASSETS, verify_trusted_signature
 
 LINUX_ASSETS = ("apollo-office-linux-x64", "apollo-office-linux-arm64")
 from scripts.fork_release_manifest import FORK_ASSETS, commit_claim
+from scripts.private_release import LINUX, validate as validate_private
 
 
 def bounded_read(path, limit):
-    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
     with os.fdopen(fd, "rb") as stream:
         info = os.fstat(stream.fileno())
-        if not stat.S_ISREG(info.st_mode) or not 0 < info.st_size <= limit:
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or not 0 < info.st_size <= limit:
             raise ValueError("invalid metadata file")
         raw = stream.read(limit + 1)
     if not 0 < len(raw) <= limit:
@@ -45,7 +46,12 @@ def trusted_reference(directory, key, asset, version, expected_commit=None):
         (snapshot / "latest.json").write_bytes(raw)
         (snapshot / "latest.json.sig").write_bytes(signature)
         verify_trusted_signature(snapshot, key)
-    manifest = loads(raw)
+    manifest = loads(raw.decode("utf-8"))
+    if isinstance(manifest, dict) and "format" in manifest:
+        validate_private(manifest, version, expected_commit)
+        if asset != LINUX:
+            raise ValueError("unexpected private release asset")
+        return manifest["files"][asset], manifest["source_commit"]
     if (not isinstance(manifest, dict) or set(manifest) not in ({"v", "files"}, {"v", "files", "source_commit"})
             or manifest["v"] != version or not isinstance(manifest["files"], dict)
             or frozenset(manifest["files"]) not in (EXPECTED_ASSETS, FORK_ASSETS)

@@ -1,0 +1,5 @@
+src/worker.Dockerfile text eol=lf
+src/worker/*.lock text eol=lf
+src/worker/*.patch text eol=lf
+src/sh/private/toolchain.py text eol=lf
+src/mcp/private_files.py text eol=lf

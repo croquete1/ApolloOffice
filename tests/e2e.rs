@@ -190,8 +190,8 @@ fn daemon_diagnostic(root: &Path) -> String {
     }
 }
 
-fn assert_daemon_running(server: &mut K, root: &Path) {
-    if let Some(status) = server.0.try_wait().unwrap() {
+fn assert_daemon_running(server: &mut FixtureDaemon, root: &Path) {
+    if let Some(status) = server.child.try_wait().unwrap() {
         panic!(
             "Apollo Office exited before expected progress ({status}); {}",
             daemon_diagnostic(root)
@@ -199,29 +199,351 @@ fn assert_daemon_running(server: &mut K, root: &Path) {
     }
 }
 
-struct K(Child);
-impl Drop for K {
+#[cfg(target_os = "linux")]
+#[path = "e2e/linux_job.rs"]
+mod linux_job;
+#[cfg(windows)]
+#[path = "e2e/windows_job.rs"]
+mod windows_job;
+
+struct FixtureDaemon {
+    child: Child,
+    #[cfg(windows)]
+    job: windows_job::Job,
+    #[cfg(target_os = "linux")]
+    job: linux_job::Job,
+}
+
+impl FixtureDaemon {
+    fn spawn(
+        root: &Path,
+        program: &str,
+        setup: impl FnOnce(&mut Command),
+    ) -> std::io::Result<Self> {
+        #[cfg(target_os = "linux")]
+        let mut command = linux_job::command(root, program);
+        #[cfg(not(target_os = "linux"))]
+        let mut command = fixture_command(root, program);
+        setup(&mut command);
+        #[cfg(windows)]
+        let (job, child) = windows_job::Job::spawn(&mut command)?;
+        #[cfg(target_os = "linux")]
+        let (job, child) = linux_job::Job::spawn(&mut command)?;
+        #[cfg(not(any(windows, target_os = "linux")))]
+        let child = command.spawn()?;
+        Ok(Self {
+            child,
+            #[cfg(any(windows, target_os = "linux"))]
+            job,
+        })
+    }
+
+    fn kill_daemon(&mut self) -> std::io::Result<()> {
+        #[cfg(target_os = "linux")]
+        return self.job.kill_daemon();
+        #[cfg(not(target_os = "linux"))]
+        {
+            self.child.kill()?;
+            if self.child.wait()?.success() {
+                return Err(std::io::Error::other("expected an abrupt daemon stop"));
+            }
+            Ok(())
+        }
+    }
+
+    fn stop(&mut self, _drain_limit: Duration) -> std::io::Result<()> {
+        self.kill_daemon()?;
+        #[cfg(windows)]
+        self.job.drain(_drain_limit)?;
+        #[cfg(target_os = "linux")]
+        self.job.drain(&mut self.child, _drain_limit)?;
+        Ok(())
+    }
+}
+
+// The detached escalation still runs for a full interval after EOF. Keep
+// its deadline separate from the five-second fixture shutdown budget.
+#[cfg(any(windows, target_os = "linux"))]
+const STOP_BUDGET: Duration = Duration::from_secs(5);
+#[cfg(any(windows, target_os = "linux"))]
+const HELPER_DRAIN: Duration =
+    Duration::from_secs(watchdog::ESCALATION_SECS).saturating_add(STOP_BUDGET);
+#[cfg(not(any(windows, target_os = "linux")))]
+const HELPER_DRAIN: Duration = Duration::ZERO;
+
+impl Drop for FixtureDaemon {
     fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
+        if let Err(error) = self.stop(HELPER_DRAIN) {
+            if std::thread::panicking() {
+                eprintln!("E2E shutdown failed during unwind: {error}");
+            } else {
+                panic!("E2E shutdown failed: {error}");
+            }
+        }
+    }
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+#[path = "../src/sh/watchdog.rs"]
+mod watchdog;
+
+#[cfg(windows)]
+const FIXTURE_PYTHON: &str = "python";
+#[cfg(target_os = "linux")]
+const FIXTURE_PYTHON: &str = "python3";
+
+#[cfg(any(windows, target_os = "linux"))]
+#[test]
+fn fixture_waits_for_the_transport_watchdog_after_an_abrupt_stop() {
+    // Drop the transport owner only after its real supervised shell starts.
+    // The second-stage timer must still be free to run after EOF.
+    let (root, _cleanup) = FixtureRoot::create();
+    prepare_fixture_environment(&root);
+    let command = watchdog::shell(
+        format_args!("trap '' TERM; echo ready > active; exec sleep 30"),
+        30,
+    );
+    let script = format!(
+        "_ao_has_gnu_timeout() {{ [[ $(timeout --version) == *coreutils* ]]; }}\n_ao_has_gnu_timeout || exit 2\n{command}"
+    );
+    std::fs::write(root.join("job.sh"), script).unwrap();
+    let transport = r#"
+from pathlib import Path
+import subprocess, sys
+p = subprocess.Popen([sys.argv[1], "-s"], stdin=subprocess.PIPE)
+p.stdin.write(Path("job.sh").read_bytes())
+p.stdin.flush()
+sys.exit(p.wait())
+"#;
+    #[cfg(windows)]
+    let bash = r"C:\Program Files\Git\bin\bash.exe";
+    #[cfg(target_os = "linux")]
+    let bash = "/bin/bash";
+    let mut daemon = FixtureDaemon::spawn(&root, FIXTURE_PYTHON, |command| {
+        command
+            .args(["-I", "-c", transport, bash])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+    })
+    .unwrap();
+    let started = Instant::now();
+    while !root.join("active").try_exists().unwrap() {
+        assert!(daemon.child.try_wait().unwrap().is_none());
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "watchdog did not start"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let disconnected = Instant::now();
+    daemon.stop(HELPER_DRAIN).unwrap();
+    assert!(disconnected.elapsed() >= Duration::from_secs(watchdog::ESCALATION_SECS));
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+fn verify_finished_calls(root: &Path) {
+    use std::collections::BTreeSet;
+    use std::ffi::OsStr;
+    let records = |directory: &str, extension: Option<&str>| {
+        let mut ids = BTreeSet::new();
+        for entry in std::fs::read_dir(root.join(directory)).unwrap() {
+            let entry = entry.unwrap();
+            let path = entry.path();
+            assert!(entry.file_type().unwrap().is_file());
+            assert_eq!(path.extension(), extension.map(OsStr::new));
+            assert!(ids.insert(path.file_stem().unwrap().to_owned()));
+        }
+        assert!(!ids.is_empty());
+        ids
+    };
+    assert_eq!(records("calls", Some("json")), records("finished", None));
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+#[test]
+fn fixture_waits_for_descendants_before_removing_their_files() {
+    // The test service launches a helper which retains an open record until
+    // we release it. Killing its parent alone cannot prove quiescence.
+    let (root, _cleanup) = FixtureRoot::create();
+    prepare_fixture_environment(&root);
+    let helper = r#"
+from pathlib import Path
+import time
+with Path('record').open('x') as record:
+    Path('started').touch()
+    deadline = time.monotonic() + 15
+    while not Path('release').is_file():
+        if time.monotonic() >= deadline:
+            raise TimeoutError('missing release')
+        time.sleep(0.01)
+    record.write('complete')
+Path('finished').touch()
+"#;
+    let mut daemon = FixtureDaemon::spawn(&root, FIXTURE_PYTHON, |command| {
+        command.args([
+            "-I", "-c",
+            "import subprocess, sys; subprocess.run([sys.executable, '-I', '-c', sys.argv[1]], check=True, start_new_session=sys.platform=='linux')",
+            helper,
+        ]);
+    }).unwrap();
+    let wait = |name| {
+        let start = Instant::now();
+        while !root.join(name).try_exists().unwrap() {
+            assert!(start.elapsed() < Duration::from_secs(10), "missing {name}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    wait("started");
+    let early = daemon.stop(Duration::ZERO);
+    let active = !root.join("finished").try_exists().unwrap();
+    std::fs::write(root.join("release"), "").unwrap();
+    daemon.stop(Duration::from_secs(5)).unwrap();
+    let completed = root.join("finished").try_exists().unwrap();
+    wait("finished");
+    assert!(active);
+    assert_eq!(early.unwrap_err().kind(), std::io::ErrorKind::TimedOut);
+    assert!(completed);
+    assert_eq!(
+        std::fs::read_to_string(root.join("record")).unwrap(),
+        "complete"
+    );
+}
+
+struct FixtureRoot(PathBuf);
+
+impl FixtureRoot {
+    fn reserve(nonce: u64) -> std::io::Result<(PathBuf, Self)> {
+        let parent = Path::new(env!("CARGO_TARGET_TMPDIR"));
+        std::fs::create_dir_all(parent)?;
+        let root = parent.join(format!("e2e-{}-{nonce:016x}", std::process::id()));
+        // A reused PID is not evidence that an existing directory belongs to us.
+        std::fs::create_dir(&root)?;
+        Ok((root.clone(), Self(root)))
+    }
+
+    fn create() -> (PathBuf, Self) {
+        Self::reserve(rand::random()).expect("reserve an exclusive E2E directory")
+    }
+}
+
+fn remove_after_close(
+    mut remove: impl FnMut() -> std::io::Result<()>,
+    delays_ms: &[u64],
+) -> std::io::Result<()> {
+    let mut result = remove();
+    for &delay in delays_ms {
+        if !matches!(&result, Err(error) if error.kind() == std::io::ErrorKind::DirectoryNotEmpty) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(delay));
+        result = remove();
+    }
+    result
+}
+
+#[test]
+fn fixture_cleanup_bounds_nonempty_retries_and_preserves_other_errors() {
+    use std::io::ErrorKind;
+
+    let (root, _cleanup) = FixtureRoot::create();
+    let dir = root.join("child");
+    std::fs::create_dir(&dir).unwrap();
+    let marker = dir.join("sentinel");
+    std::fs::write(&marker, "retained").unwrap();
+    let mut calls = 0;
+    let err = remove_after_close(
+        || {
+            calls += 1;
+            std::fs::remove_dir(&dir)
+        },
+        &[0, 0],
+    )
+    .unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::DirectoryNotEmpty);
+    assert_eq!(calls, 3);
+
+    calls = 0;
+    let err = remove_after_close(
+        || {
+            calls += 1;
+            Err(ErrorKind::PermissionDenied.into())
+        },
+        &[0, 0],
+    )
+    .unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::PermissionDenied);
+    assert_eq!(calls, 1);
+    assert_eq!(std::fs::read_to_string(&marker).unwrap(), "retained");
+
+    calls = 0;
+    remove_after_close(
+        || {
+            calls += 1;
+            if calls == 2 {
+                std::fs::remove_file(&marker)?;
+            }
+            std::fs::remove_dir(&dir)
+        },
+        &[0, 0],
+    )
+    .unwrap();
+    assert_eq!(calls, 2);
+    assert!(!dir.try_exists().unwrap());
+}
+
+impl Drop for FixtureRoot {
+    fn drop(&mut self) {
+        // Windows may defer a directory deletion until the last handle closes.
+        let delays: &[u64] = if cfg!(windows) {
+            &[10, 20, 40, 80, 160]
+        } else {
+            &[]
+        };
+        if let Err(error) = remove_after_close(|| std::fs::remove_dir_all(&self.0), delays) {
+            if std::thread::panicking() {
+                eprintln!("E2E cleanup failed during unwind: {error}");
+            } else {
+                panic!("E2E cleanup failed: {error}");
+            }
+        }
     }
 }
 
 #[test]
+fn fixture_directory_preserves_collisions_and_cleans_on_exit_and_unwind() {
+    let nonce = rand::random();
+    let (root, guard) = FixtureRoot::reserve(nonce).unwrap();
+    let marker = root.join("sentinel");
+    std::fs::write(&marker, "retained").unwrap();
+    assert!(
+        matches!(FixtureRoot::reserve(nonce), Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists)
+    );
+    assert_eq!(std::fs::read_to_string(marker).unwrap(), "retained");
+
+    let (other, second) = FixtureRoot::create();
+    assert_ne!(root, other);
+    let stopped = std::panic::catch_unwind(move || {
+        let _owned = second;
+        panic!("simulated early test exit");
+    });
+    assert!(stopped.is_err());
+    assert!(!other.try_exists().unwrap());
+    assert!(root.is_dir());
+    drop(guard);
+    assert!(!root.try_exists().unwrap());
+}
+
+#[test]
 fn daemon_diagnostic_is_bounded_and_reports_missing_log() {
-    let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!(
-        "e2e-diagnostic-{}-{}",
-        std::process::id(),
-        rand::random::<u64>()
-    ));
-    std::fs::create_dir_all(&root).unwrap();
+    let (root, _cleanup) = FixtureRoot::create();
     let missing = daemon_diagnostic(&root);
     let mut raw = b"startup failure: port occupied\n".to_vec();
     raw.resize(8192, b'x');
     raw.extend_from_slice(b"outside-bound");
     std::fs::write(root.join("daemon.stderr"), raw).unwrap();
     let diagnostic = daemon_diagnostic(&root);
-    std::fs::remove_dir_all(&root).unwrap();
+
     assert!(missing.contains("stderr unavailable"));
     assert!(diagnostic.contains("truncated=true"));
     assert!(diagnostic.contains("startup failure: port occupied"));
@@ -230,12 +552,7 @@ fn daemon_diagnostic_is_bounded_and_reports_missing_log() {
 
 #[test]
 fn daemon_diagnostic_preserves_both_generations() {
-    let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!(
-        "e2e-restart-diagnostic-{}-{}",
-        std::process::id(),
-        rand::random::<u64>()
-    ));
-    std::fs::create_dir_all(&root).unwrap();
+    let (root, _cleanup) = FixtureRoot::create();
     let mut initial = b"before interrupted publication\n".to_vec();
     initial.resize(8192, b'x');
     initial.extend_from_slice(b"initial-outside-bound");
@@ -245,7 +562,7 @@ fn daemon_diagnostic_preserves_both_generations() {
     std::fs::write(root.join("daemon.stderr"), initial).unwrap();
     std::fs::write(root.join("daemon.restart.stderr"), restart).unwrap();
     let diagnostic = daemon_diagnostic(&root);
-    std::fs::remove_dir_all(&root).unwrap();
+
     assert!(diagnostic.contains("before interrupted publication"));
     assert!(diagnostic.contains("after restart"));
     assert_eq!(diagnostic.matches("truncated=true").count(), 2);
@@ -265,11 +582,7 @@ fn fixture_environment_uses_private_git_and_provider_configuration() {
     // Re-enter this exact test in a child with deliberately poisoned ambient
     // values. No process-global environment mutation in parallel libtest cases.
     if std::env::var("APOLLO_E2E_ENV_CHILD").as_deref() != Ok("1") {
-        let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!(
-            "e2e-env-parent-{}-{}",
-            std::process::id(),
-            rand::random::<u64>()
-        ));
+        let (root, _cleanup) = FixtureRoot::create();
         prepare_fixture_environment(&root);
         let exe = std::env::current_exe().unwrap();
         let output = fixture_command(&root, exe.to_str().unwrap())
@@ -282,12 +595,16 @@ fn fixture_environment_uses_private_git_and_provider_configuration() {
             .env("GH_TOKEN", "synthetic-token")
             .env("ANTHROPIC_API_KEY", "synthetic-key")
             .env("APOLLO_OFFICE_UPDATE_URL", "https://invalid.example")
+            .env("APOLLO_OFFICE_UPDATE_DIR", "synthetic-dir")
+            .env("APOLLO_OFFICE_UPDATE_PUBKEY", "synthetic-public")
+            .env("APOLLO_OFFICE_BUILD_COMMIT", "synthetic-commit")
+            .env("APOLLO_SIGNING_KEY_FILE", "synthetic-file")
             .env("GIT_CONFIG_COUNT", "1")
             .env("GIT_CONFIG_KEY_0", "user.email")
             .env("GIT_CONFIG_VALUE_0", "ambient@example.invalid")
             .output()
             .unwrap();
-        std::fs::remove_dir_all(&root).unwrap();
+
         assert!(
             output.status.success()
                 && String::from_utf8_lossy(&output.stdout).contains("1 passed; 0 failed"),
@@ -299,11 +616,7 @@ fn fixture_environment_uses_private_git_and_provider_configuration() {
     }
     assert_eq!(std::env::var("GH_TOKEN").as_deref(), Ok("synthetic-token"));
     assert_eq!(std::env::var("GIT_CONFIG_COUNT").as_deref(), Ok("1"));
-    let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!(
-        "e2e-env-{}-{}",
-        std::process::id(),
-        rand::random::<u64>()
-    ));
+    let (root, _cleanup) = FixtureRoot::create();
     prepare_fixture_environment(&root);
     {
         let output = fixture_command(&root, "git")
@@ -345,6 +658,9 @@ fn fixture_environment_uses_private_git_and_provider_configuration() {
             "GIT_CONFIG_COUNT",
             "GIT_ASKPASS",
             "APOLLO_OFFICE_UPDATE_URL",
+            "APOLLO_OFFICE_UPDATE_DIR",
+            "APOLLO_OFFICE_BUILD_COMMIT",
+            "APOLLO_SIGNING_KEY_FILE",
             "APOLLO_OFFICE_UPDATE_PUBKEY",
             "APOLLO_OFFICE_REMOTE",
             "APOLLO_E2E_ENV_CHILD",
@@ -362,7 +678,6 @@ fn fixture_environment_uses_private_git_and_provider_configuration() {
         }
         assert!(!root.join("disabled-codex").exists());
     }
-    std::fs::remove_dir_all(&root).unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -401,10 +716,8 @@ async fn full_run(pv: bool) {
     } else {
         total
     };
-    let t =
-        PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("e2e-{}-{pv}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&t);
-    std::fs::create_dir_all(&t).unwrap();
+    // Drop the daemon and its open handles before removing the fixture tree.
+    let (t, _cleanup) = FixtureRoot::create();
     prepare_fixture_environment(&t);
     let rm = t.join("remotes");
     let fk = t.join("ghd");
@@ -428,7 +741,13 @@ async fn full_run(pv: bool) {
             seed.display().to_string().replace('\\', "/")
         ),
     );
-    std::fs::write(fk.join("issues.json"), json!([{"number": 1, "title": "add subtracts instead of adding", "body": "`add 2 3` prints -1, expected 5.", "author": {"login": "someone"}, "updatedAt": "2026-01-01T00:00:00Z", "labels": [], "assignees": [], "url": "https://github.com/o/r/issues/1"}]).to_string()).unwrap();
+    let owned = json!({"number": 1, "title": "add subtracts instead of adding", "body": "`add 2 3` prints -1, expected 5.", "author": {"login": "o","id":1}, "updatedAt": "2026-01-01T00:00:00Z", "labels": [], "assignees": [], "url": "https://github.com/o/r/issues/1"});
+    let mut external = owned.clone();
+    external["number"] = json!(2);
+    external["url"] = json!("https://github.com/o/r/issues/2");
+    external["author"] = json!({"login":"outside","id":99});
+    external["body"] = json!("UNAUTHORIZED_EXTERNAL_ISSUE");
+    std::fs::write(fk.join("issues.json"), json!([owned, external]).to_string()).unwrap();
     let td = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests");
     let gw = wrap(&t, "gh", &td.join("fake-gh.py"));
     let cw = wrap(&t, "claude", &td.join("fake-claude.py"));
@@ -451,7 +770,10 @@ async fn full_run(pv: bool) {
         ("FAKE_GH_DIR", fk.display().to_string()),
         ("FAKE_GH_PRIVATE", if pv { "1".into() } else { "0".into() }),
         ("APOLLO_OFFICE_GIT", gitw.display().to_string()),
-        ("FAKE_GH_FORK", if pv { "0".into() } else { "1".into() }),
+        (
+            "FAKE_GH_PUSH_FAULT",
+            if pv { "0".into() } else { "1".into() },
+        ),
         (
             "FAKE_GH_FAIL_RECEIPT_ONCE",
             if pv { "1".into() } else { "0".into() },
@@ -463,19 +785,20 @@ async fn full_run(pv: bool) {
     ];
     let spawn_server = |log_name: &str| {
         let log = std::fs::File::create(t.join(log_name)).unwrap();
-        K(fixture_command(&t, exe)
-            .args([
-                "--data",
-                &data.display().to_string(),
-                "--port",
-                &port.to_string(),
-                "--quiet",
-            ])
-            .envs(envs.iter().cloned())
-            .stdout(Stdio::null())
-            .stderr(Stdio::from(log))
-            .spawn()
-            .unwrap())
+        FixtureDaemon::spawn(&t, exe, |command| {
+            command
+                .args([
+                    "--data",
+                    &data.display().to_string(),
+                    "--port",
+                    &port.to_string(),
+                    "--quiet",
+                ])
+                .envs(envs.iter().cloned())
+                .stdout(Stdio::null())
+                .stderr(Stdio::from(log));
+        })
+        .unwrap()
     };
     let mut server = spawn_server("daemon.stderr");
     let phase = e2e_timing(case, "fixture_setup", phase);
@@ -611,13 +934,43 @@ async fn full_run(pv: bool) {
     )
     .await;
     assert_eq!(h["ok"], true, "{h}");
-    let a = post("/api/repo", json!({"op": "add", "full": "o/r"})).await;
+    let denied = post("/api/repo", json!({"op":"add","full":"tester/r"})).await;
+    assert_eq!(
+        denied["error"], "repository ownership not confirmed",
+        "{denied}"
+    );
+    let registration = rusqlite::Connection::open(data.join("office.db")).unwrap();
+    assert_eq!(
+        registration
+            .query_row("select count(*) from rp", [], |row| row.get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+    let a = post("/api/repo", json!({"op":"add","full":"o/r"})).await;
     assert_eq!(a["full"], "o/r", "{a}");
-    post(
-        "/api/repo",
-        json!({"op": "set", "full": "o/r", "ci": "bash t/run.sh", "hunt": false}),
-    )
-    .await;
+    assert_eq!(
+        registration
+            .query_row("select on_ from rp where full='o/r'", [], |row| row
+                .get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+    let settings = json!({"op":"set","full":"o/r","ci":"bash t/run.sh","hunt":false,"on_":true});
+    std::fs::write(fk.join("foreign-owner"), "").unwrap();
+    let rejected = post("/api/repo", settings.clone()).await;
+    assert_eq!(rejected["error"], "repository ownership not confirmed");
+    assert_eq!(
+        registration
+            .query_row("select count(*) from repository_bindings", [], |row| row
+                .get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+    std::fs::remove_file(fk.join("foreign-owner")).unwrap();
+    let saved = post("/api/repo", settings).await;
+    assert!(saved.get("error").is_none(), "{saved}");
+    assert_eq!(registration.query_row("select count(*) from repository_bindings where full='o/r' and owner_id=1 and repository_id=2 and approved=1",[], |row|row.get::<_,i64>(0)).unwrap(),1);
+    drop(registration);
     let phase = e2e_timing(case, "registration", phase);
     drop(startup_guard);
     let t0 = Instant::now();
@@ -708,12 +1061,12 @@ async fn full_run(pv: bool) {
         assert!(before["published_sha"].is_null());
         let intent = before["fix_push_intent"].clone();
         assert_eq!(intent["publication"]["job"], jid);
-        assert_eq!(intent["publication"]["head"], "tester/r");
+        assert_eq!(intent["publication"]["head"], "o/r");
         let branch = intent["publication"]["branch"].as_str().unwrap();
         let head = fixture_command(&t, "git")
             .args([
                 "--git-dir",
-                &rm.join("tester/r.git").display().to_string(),
+                &rm.join("o/r.git").display().to_string(),
                 "rev-parse",
                 &format!("refs/heads/{branch}"),
             ])
@@ -729,8 +1082,7 @@ async fn full_run(pv: bool) {
         // Child::kill is SIGKILL on Unix and TerminateProcess on Windows.
         // No graceful shutdown or persisted result may precede the restart.
         let restart_guard = E2E_STARTUP.lock().await;
-        server.0.kill().unwrap();
-        assert!(!server.0.wait().unwrap().success());
+        server.kill_daemon().unwrap();
         let (state, after) = read_job();
         assert_eq!(state, "submit");
         assert_eq!(after["fix_push_intent"], intent);
@@ -786,6 +1138,7 @@ async fn full_run(pv: bool) {
     let ps: Value =
         serde_json::from_str(&std::fs::read_to_string(fk.join("prs.json")).unwrap()).unwrap();
     assert_eq!(ps.as_array().unwrap().len(), 1);
+    assert!(!fk.join("external-input").exists());
     let calls: Vec<Vec<String>> = std::fs::read_dir(fk.join("calls"))
         .unwrap()
         .map(|entry| entry.unwrap().path())
@@ -841,10 +1194,10 @@ async fn full_run(pv: bool) {
                     "repos/o/r/forks".into(),
                 ]))
                 .count(),
-            1,
-            "fork creation must not be replayed"
+            0,
+            "foreign fork creation must never be attempted"
         );
-        assert!(fk.join("fork-receipt-fault.json").is_file());
+        assert!(!fk.join("fork-receipt-fault.json").is_file());
         assert_eq!(
             std::fs::read_dir(fk.join("push-dispatches"))
                 .unwrap()
@@ -878,7 +1231,30 @@ async fn full_run(pv: bool) {
             .unwrap();
         assert_eq!(jobs, 1, "restart must not queue a duplicate fix");
     }
-    assert_eq!(ps[0]["head_repo"], if pv { "o/r" } else { "tester/r" });
+    assert_eq!(ps[0]["head_repo"], "o/r");
+    let db = rusqlite::Connection::open_with_flags(
+        data.join("office.db"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    assert_eq!(
+        db.query_row("select count(*) from jobs where num=2", [], |row| row
+            .get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        db.query_row(
+            "select count(*) from github_issues where num=2",
+            [],
+            |row| row.get::<_, i64>(0)
+        )
+        .unwrap(),
+        0
+    );
+    assert!(!calls.iter().any(|args| args
+        .iter()
+        .any(|arg| arg.contains("/issues/2/") || arg.contains("repos/tester/r/contents"))));
     assert_eq!(ps[0]["base"], "main");
     assert_eq!(ps[0]["title"], "Make add sum its arguments");
     let submitted_body = ps[0]["body"].as_str().unwrap();
@@ -890,21 +1266,11 @@ async fn full_run(pv: bool) {
     );
     let br = ps[0]["head"].as_str().unwrap().to_string();
     assert!(br.starts_with("fix/1-"), "{br}");
-    let published = rm.join(if pv { "o/r.git" } else { "tester/r.git" });
-    if !pv {
-        let source_branch = fixture_command(&t, "git")
-            .args([
-                "--git-dir",
-                &rm.join("o/r.git").display().to_string(),
-                "show-ref",
-                "--verify",
-                "--quiet",
-                &format!("refs/heads/{br}"),
-            ])
-            .status()
-            .unwrap();
-        assert_eq!(source_branch.code(), Some(1), "source must not be pushed");
-    }
+    let published = rm.join("o/r.git");
+    assert!(
+        !rm.join("tester/r.git").exists(),
+        "no fork or foreign checkout"
+    );
     let o = fixture_command(&t, "git")
         .args([
             "--git-dir",
@@ -941,6 +1307,9 @@ async fn full_run(pv: bool) {
     assert!(String::from_utf8_lossy(&o.stdout).contains("$1 + $2"));
     let s = get("/api/state").await;
     assert_eq!(s["pr"][0]["num"], 100);
+    drop(server);
+    #[cfg(any(windows, target_os = "linux"))]
+    verify_finished_calls(&fk);
     e2e_timing(case, "verification", phase);
     e2e_timing(case, "total", total);
 }

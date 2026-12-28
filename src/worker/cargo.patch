@@ -1,0 +1,626 @@
+--- a/stable/Cargo.toml
++++ b/stable/Cargo.toml
+@@ -54,2 +54,2 @@
+-git2 = { version = "0.21.0", features = ["https", "ssh"] }
+-git2-curl = "0.22.0"
++git2 = { version = "0.22.0", features = ["https", "ssh"] }
++git2-curl = "0.23.0"
+@@ -57,2 +57,2 @@
+-gix = { version = "0.85.0", default-features = false, features = ["sha1", "progress-tree", "parallel", "dirwalk", "status"] }
+-gix-transport = "0.57.0"
++gix = { version = "0.91.0", default-features = false, features = ["sha1", "progress-tree", "parallel", "dirwalk", "status"] }
++gix-transport = "0.63.0"
+@@ -68 +68 @@
+-im-rc = "15.1.0"
++imbl = "7.1.0"
+@@ -74 +74 @@
+-libgit2-sys = "0.18.5"
++libgit2-sys = "0.19.0"
+@@ -90 +90 @@
+-rusqlite = { version = "0.40.0", features = ["bundled"] }
++rusqlite = { version = "0.44.0", features = ["modern_sqlite"] }
+@@ -193 +193 @@
+-im-rc.workspace = true
++imbl.workspace = true
+@@ -298,0 +299 @@
++
+--- a/stable/crates/cargo-test-support/src/git.rs
++++ b/stable/crates/cargo-test-support/src/git.rs
+@@ -157 +157 @@
+-        t!(set_search_path(ConfigLevel::ProgramData, &path));
++        // libgit2 2.0 removed the ProgramData configuration level.
+--- a/stable/crates/cargo-test-support/src/lib.rs
++++ b/stable/crates/cargo-test-support/src/lib.rs
+@@ -354 +354,7 @@
+-                filetime::set_file_times(&file.path, ftime, ftime).unwrap();
++                std::fs::set_times(
++                    &file.path,
++                    std::fs::FileTimes::new()
++                        .set_accessed(ftime.into())
++                        .set_modified(ftime.into()),
++                )
++                .unwrap();
+--- a/stable/crates/cargo-test-support/src/paths.rs
++++ b/stable/crates/cargo-test-support/src/paths.rs
+@@ -264 +264 @@
+-            let mtime = FileTime::from_last_modification_time(&stat);
++            let mtime = FileTime::from(t!(stat.modified()));
+@@ -272 +272,6 @@
+-                filetime::set_file_times(path, newtime, newtime)
++                std::fs::set_times(
++                    path,
++                    std::fs::FileTimes::new()
++                        .set_accessed(newtime.into())
++                        .set_modified(newtime.into()),
++                )
+--- a/stable/crates/cargo-util/src/paths.rs
++++ b/stable/crates/cargo-util/src/paths.rs
+@@ -296 +296 @@
+-    Ok(FileTime::from_last_modification_time(&meta))
++    Ok(FileTime::from(meta.modified()?))
+@@ -304 +304 @@
+-        return Ok(FileTime::from_last_modification_time(&meta));
++        return Ok(FileTime::from(meta.modified()?));
+@@ -337 +337 @@
+-                let sym_mtime = FileTime::from_last_modification_time(&sym_meta);
++                let sym_mtime = FileTime::from(sym_meta.modified().ok()?);
+@@ -341 +341,4 @@
+-                        let target_mtime = FileTime::from_last_modification_time(&target_meta);
++                        let target_mtime = target_meta
++                            .modified()
++                            .map(FileTime::from)
++                            .unwrap_or(sym_mtime);
+@@ -371 +374 @@
+-                Some(FileTime::from_last_modification_time(&meta))
++                meta.modified().ok().map(FileTime::from)
+@@ -376 +379 @@
+-        .unwrap_or_else(|| FileTime::from_last_modification_time(&meta));
++        .unwrap_or(FileTime::from(meta.modified()?));
+@@ -709 +712,4 @@
+-    match filetime::set_file_times(path, time, time) {
++    let times = std::fs::FileTimes::new()
++        .set_accessed(time.into())
++        .set_modified(time.into());
++    match std::fs::set_times(path, times) {
+--- a/stable/src/ops/cargo_package/vcs.rs
++++ b/stable/src/ops/cargo_package/vcs.rs
+@@ -291,9 +291,12 @@
+-            relative_package_root.map(|rela_pkg_root| {
+-                // Use `:(top)` magic signature to make the pathspec relative to
+-                // the repo root, not the current working directory.
+-                let mut pathspec = BString::from(":(top)");
+-                let prefix =
+-                    gix::path::to_unix_separators_on_windows(gix::path::into_bstr(rela_pkg_root));
+-                pathspec.push_str(prefix.as_ref());
+-                pathspec
+-            }), /* pathspec patterns */
++            relative_package_root
++                .map(|rela_pkg_root| -> gix::Result<_> {
++                    // Use `:(top)` magic signature to make the pathspec relative to
++                    // the repo root, not the current working directory.
++                    let mut pathspec = BString::from(":(top)");
++                    let prefix = gix::path::to_unix_separators_on_windows(gix::path::into_bstr(
++                        rela_pkg_root,
++                    )?);
++                    pathspec.push_str(prefix.as_ref());
++                    Ok(pathspec)
++                })
++                .transpose()?, /* pathspec patterns */
+@@ -316 +319 @@
+-        let rel_path = gix::path::from_bstr(status.location());
++        let rel_path = gix::path::from_bstr(status.location())?;
+@@ -419 +422,2 @@
+-                .map(|p| gix::path::into_bstr(p).into_owned()),
++                .map(|p| gix::path::into_bstr(p).map(|p| p.into_owned()))
++                .collect::<gix::Result<Vec<_>>>()?,
+@@ -437 +441 @@
+-        let rel_path = gix::path::from_bstr(status.location());
++        let rel_path = gix::path::from_bstr(status.location())?;
+--- a/stable/src/resolver/context.rs
++++ b/stable/src/resolver/context.rs
+@@ -6,0 +7,4 @@
++use imbl::shared_ptr::RcK;
++
++type PersistentMap<K, V> = imbl::GenericHashMap<K, V, rustc_hash::FxBuildHasher, RcK>;
++type PersistentSet<K> = imbl::GenericHashSet<K, rustc_hash::FxBuildHasher, RcK>;
+@@ -23 +27 @@
+-    pub resolve_features: im_rc::HashMap<PackageId, FeaturesSet, rustc_hash::FxBuildHasher>,
++    pub resolve_features: PersistentMap<PackageId, FeaturesSet>,
+@@ -25 +29 @@
+-    pub links: im_rc::HashMap<InternedString, PackageId, rustc_hash::FxBuildHasher>,
++    pub links: PersistentMap<InternedString, PackageId>,
+@@ -29 +33 @@
+-    pub parents: Graph<PackageId, im_rc::HashSet<Dependency, rustc_hash::FxBuildHasher>>,
++    pub parents: Graph<PackageId, PersistentSet<Dependency>>,
+@@ -43,2 +47 @@
+-pub type Activations =
+-    im_rc::HashMap<ActivationsKey, (Summary, ContextAge), rustc_hash::FxBuildHasher>;
++pub type Activations = PersistentMap<ActivationsKey, (Summary, ContextAge)>;
+@@ -50,2 +53,2 @@
+-            resolve_features: im_rc::HashMap::default(),
+-            links: im_rc::HashMap::default(),
++            resolve_features: PersistentMap::default(),
++            links: PersistentMap::default(),
+@@ -53 +56 @@
+-            activations: im_rc::HashMap::default(),
++            activations: PersistentMap::default(),
+@@ -73 +76 @@
+-            im_rc::hashmap::Entry::Occupied(o) => {
++            imbl::hashmap::Entry::Occupied(o) => {
+@@ -80 +83 @@
+-            im_rc::hashmap::Entry::Vacant(v) => {
++            imbl::hashmap::Entry::Vacant(v) => {
+--- a/stable/src/resolver/types.rs
++++ b/stable/src/resolver/types.rs
+@@ -282 +282 @@
+-    data: im_rc::OrdSet<(DepsFrame, u32)>,
++    data: imbl::OrdSet<(DepsFrame, u32)>,
+@@ -289 +289 @@
+-            data: im_rc::OrdSet::new(),
++            data: imbl::OrdSet::new(),
+--- a/stable/src/sources/git/mod.rs
++++ b/stable/src/sources/git/mod.rs
+@@ -60 +60 @@
+-    pub type Error = gix::env::collate::fetch::Error<gix::refspec::parse::Error>;
++    pub type Error = gix::Error;
+--- a/stable/src/sources/git/oxide.rs
++++ b/stable/src/sources/git/oxide.rs
+@@ -181,0 +182,4 @@
++#[derive(Debug, thiserror::Error)]
++#[error("{0}")]
++pub(super) struct CredentialError(#[source] pub gix::Error);
++
+@@ -188,11 +192,8 @@
+-    let e = match &err {
+-        crate::sources::git::fetch::Error::PrepareFetch(
+-            gix::remote::fetch::prepare::Error::RefMap(gix::remote::ref_map::Error::Handshake(err)),
+-        ) => Some(err),
+-        _ => None,
+-    };
+-
+-    if let Some(e) = e {
+-        let auth_message = match e {
+-            gix::protocol::handshake::Error::Credentials(_) => {
+-                "\n* attempted to find username/password via \
++    let auth_message = if err.downcast_any_ref::<CredentialError>().is_some()
++        || err.is_unauthenticated()
++    {
++        if err
++            .downcast_any_ref::<gix::protocol::transport::client::AuthenticationRequired>()
++            .is_none()
++        {
++            "\n* attempted to find username/password via \
+@@ -200,4 +201,3 @@
+-                    .into()
+-            }
+-            gix::protocol::handshake::Error::InvalidCredentials { .. } => {
+-                "\n* attempted to find username/password via \
++                .into()
++        } else {
++            "\n* attempted to find username/password via \
+@@ -206,30 +206,15 @@
+-                    .into()
+-            }
+-            gix::protocol::handshake::Error::Transport(_) => {
+-                let msg = format!(
+-                    concat!(
+-                        "network failure seems to have happened\n",
+-                        "if a proxy or similar is necessary `net.git-fetch-with-cli` may help here\n",
+-                        "https://doc.rust-lang.org/cargo/reference/config.html#netgit-fetch-with-cli",
+-                        "{}"
+-                    ),
+-                    super::utils::note_github_pull_request(remote_url).unwrap_or_default()
+-                );
+-                return Err(anyhow::Error::from(err).context(msg));
+-            }
+-            _ => None,
+-        };
+-        if let Some(auth_message) = auth_message {
+-            let mut msg = "failed to authenticate when downloading \
+-                       repository"
+-                .to_string();
+-            if let Some(url) = last_url_for_authentication {
+-                msg.push_str(": ");
+-                msg.push_str(url.to_str_lossy().as_ref());
+-            }
+-            msg.push('\n');
+-            msg.push_str(auth_message);
+-            msg.push_str("\n\n");
+-            msg.push_str("if the git CLI succeeds then `net.git-fetch-with-cli` may help here\n");
+-            msg.push_str(
+-                "https://doc.rust-lang.org/cargo/reference/config.html#netgit-fetch-with-cli",
++                .into()
++        }
++    } else {
++        if err
++            .downcast_any_ref::<gix::protocol::transport::client::Error>()
++            .is_some()
++        {
++            let msg = format!(
++                concat!(
++                    "network failure seems to have happened\n",
++                    "if a proxy or similar is necessary `net.git-fetch-with-cli` may help here\n",
++                    "https://doc.rust-lang.org/cargo/reference/config.html#netgit-fetch-with-cli",
++                    "{}"
++                ),
++                super::utils::note_github_pull_request(remote_url).unwrap_or_default()
+@@ -238,0 +224,16 @@
++        None
++    };
++    if let Some(auth_message) = auth_message {
++        let mut msg = "failed to authenticate when downloading \
++                       repository"
++            .to_string();
++        if let Some(url) = last_url_for_authentication {
++            msg.push_str(": ");
++            msg.push_str(url.to_str_lossy().as_ref());
++        }
++        msg.push('\n');
++        msg.push_str(auth_message);
++        msg.push_str("\n\n");
++        msg.push_str("if the git CLI succeeds then `net.git-fetch-with-cli` may help here\n");
++        msg.push_str("https://doc.rust-lang.org/cargo/reference/config.html#netgit-fetch-with-cli");
++        return Err(anyhow::Error::from(err).context(msg));
+@@ -271 +272 @@
+-) -> Result<gix::Repository, gix::open::Error> {
++) -> gix::Result<gix::Repository> {
+@@ -276 +277 @@
+-        opts.with(gix::sec::Trust::Full)
++        opts.bail_if_untrusted(true)
+@@ -396,0 +398,42 @@
++
++#[cfg(test)]
++mod tests {
++    use super::{CredentialError, amend_authentication_hints};
++    use gix::error::ErrorExt;
++    use gix::protocol::transport::client::{AuthenticationRequired, Error};
++
++    #[test]
++    fn authentication_hints_preserve_causes_and_distinguish_network_errors() {
++        let missing = gix::error::unauthenticated("missing identity").raise();
++        let helper =
++            CredentialError(gix::error::message("Terminal prompts are disabled").raise()).raise();
++        let rejected = std::io::Error::new(
++            std::io::ErrorKind::PermissionDenied,
++            AuthenticationRequired::default(),
++        )
++        .raise();
++        let network = Error::Io(std::io::Error::from(std::io::ErrorKind::ConnectionReset)).raise();
++        for (err, hint) in [
++            (missing, "git's `credential.helper` support, but failed"),
++            (helper, "git's `credential.helper` support, but failed"),
++            (rejected, "credentials were incorrect"),
++            (network, "network failure seems to have happened"),
++        ] {
++            let err = amend_authentication_hints(
++                Err(err),
++                "https://example.com/repo",
++                Some("https://example.com/auth".into()),
++            )
++            .unwrap_err();
++            assert!(err.to_string().contains(hint));
++            assert!(err.downcast_ref::<gix::Error>().is_some());
++        }
++        let cancelled = CredentialError(
++            std::io::Error::from(std::io::ErrorKind::ConnectionReset)
++                .and_raise(gix::error::cancelled("cancelled")),
++        )
++        .raise();
++        assert!(cancelled.is_cancelled());
++        assert!(!cancelled.can_retry_lenient());
++    }
++}
+--- a/stable/src/sources/git/utils.rs
++++ b/stable/src/sources/git/utils.rs
+@@ -606 +606 @@
+-/// Converts an SCP-like URL to `ssh://` format.
++/// Converts an SCP-like URL to `ssh://` format for cache/SourceId identity.
+@@ -608 +608 @@
+-    let mut gix_url = gix::url::parse(gix::bstr::BStr::new(url.as_bytes())).ok()?;
++    let gix_url = gix::url::parse(gix::bstr::BStr::new(url.as_bytes())).ok()?;
+@@ -610,2 +610 @@
+-        gix_url.serialize_alternative_form = false;
+-        Some(gix_url.to_bstring().to_string())
++        Some(ssh_url_for_source_id(gix_url))
+@@ -614,0 +614,14 @@
++}
++
++/// Serializes an SSH URL as a WHATWG URL for [`SourceId`] and cache identity.
++///
++/// gix preserves relative SCP paths because `host:repo` and `ssh://host/repo`
++/// fetch different repositories. SourceId cannot represent SCP syntax, so make
++/// the path absolute here and retain the original URL for fetching. Tilde paths
++/// already have a lossless `ssh://` form and need no adjustment.
++pub(super) fn ssh_url_for_source_id(mut url: gix::Url) -> String {
++    url.serialize_alternative_form = false;
++    if !url.path.starts_with(b"/") && !url.path.starts_with(b"~") {
++        url.path.insert(0, b'/');
++    }
++    url.to_bstring().to_string()
+@@ -854,0 +868 @@
++            // Preserve a TLS error directly. Only suggest a different transport for network errors.
+@@ -856 +869,0 @@
+-            | ErrorClass::Ssl
+@@ -1125,7 +1138,4 @@
+-fn has_shallow_lock_file(err: &crate::sources::git::fetch::Error) -> bool {
+-    matches!(
+-        err,
+-        gix::env::collate::fetch::Error::Fetch(gix::remote::fetch::Error::Fetch(
+-            gix::protocol::fetch::Error::LockShallowFile(_)
+-        ))
+-    )
++fn has_shallow_lock_file(err: &crate::sources::git::fetch::Error, repo_path: &Path) -> bool {
++    err.downcast_any_ref::<std::io::Error>()
++        .is_some_and(|err| err.kind() == std::io::ErrorKind::AlreadyExists)
++        && repo_path.join("shallow.lock").is_file()
+@@ -1418 +1427,0 @@
+-                .map_err(crate::sources::git::fetch::Error::from)
+@@ -1432,2 +1441 @@
+-                        )
+-                        .map_err(crate::sources::git::fetch::Error::Other)?;
++                        )?;
+@@ -1448,0 +1457 @@
++                                .map_err(|err| gix::Error::from_error(oxide::CredentialError(err)))
+@@ -1469 +1478 @@
+-                    || has_shallow_lock_file(&err)
++                    || has_shallow_lock_file(&err, repo_path)
+@@ -1960,0 +1970,47 @@
++
++    #[test]
++    fn scp_to_ssh_produces_parseable_cache_urls() {
++        assert!(
++            "git@github.com:foo/bar.git".into_url().is_err(),
++            "SourceId needs a WHATWG URL, which cannot represent SCP syntax"
++        );
++        for (input, expected) in [
++            (
++                "git@github.com:foo/bar.git",
++                "ssh://git@github.com/foo/bar.git",
++            ),
++            (
++                "git@github.com:/foo/bar.git",
++                "ssh://git@github.com/foo/bar.git",
++            ),
++            ("git@github.com:~/bar.git", "ssh://git@github.com/~/bar.git"),
++            (
++                "git@github.com:~other/bar.git",
++                "ssh://git@github.com/~other/bar.git",
++            ),
++            ("host:foo/bar.git", "ssh://host/foo/bar.git"),
++        ] {
++            let url = scp_to_ssh(input).unwrap();
++            assert_eq!(
++                url, expected,
++                "conversion must preserve the pre-update cache URL"
++            );
++            let cache_url = url.as_str().into_url().unwrap();
++            let source_id = SourceId::for_git(&cache_url, GitReference::DefaultBranch).unwrap();
++            assert_eq!(source_id.url().as_str(), expected);
++        }
++        assert!(scp_to_ssh("https://github.com/foo/bar.git").is_none());
++    }
++
++    #[test]
++    fn shallow_lock_recovery_requires_existing_lock_and_matching_io_error() {
++        use gix::error::ErrorExt;
++
++        let dir = tempfile::TempDir::new().unwrap();
++        let locked = std::io::Error::from(std::io::ErrorKind::AlreadyExists).raise();
++        assert!(!has_shallow_lock_file(&locked, dir.path()));
++        std::fs::write(dir.path().join("shallow.lock"), []).unwrap();
++        assert!(has_shallow_lock_file(&locked, dir.path()));
++        let denied = std::io::Error::from(std::io::ErrorKind::PermissionDenied).raise();
++        assert!(!has_shallow_lock_file(&denied, dir.path()));
++    }
+--- a/stable/src/sources/path.rs
++++ b/stable/src/sources/path.rs
+@@ -686 +686 @@
+-        gix::path::to_unix_separators_on_windows(gix::path::into_bstr(repo_relative_path)),
++        gix::path::to_unix_separators_on_windows(gix::path::into_bstr(repo_relative_path)?),
+@@ -730 +730 @@
+-    ));
++    )?);
+@@ -732 +732 @@
+-        gix::path::to_unix_separators_on_windows(gix::path::into_bstr(repo_relative_pkg_path));
++        gix::path::to_unix_separators_on_windows(gix::path::into_bstr(repo_relative_pkg_path)?);
+@@ -802 +802 @@
+-        let file_path = root.join(gix::path::from_bstr(rela_path));
++        let file_path = root.join(gix::path::from_bstr(rela_path)?);
+--- a/stable/src/sources/registry/mod.rs
++++ b/stable/src/sources/registry/mod.rs
+@@ -1054 +1054,2 @@
+-        if let Err(e) = filetime::set_file_mtime(&path, mtime) {
++        let times = std::fs::FileTimes::new().set_modified(mtime.into());
++        if let Err(e) = std::fs::set_times(&path, times) {
+--- a/stable/src/util/graph.rs
++++ b/stable/src/util/graph.rs
+@@ -6 +6 @@
+-    nodes: im_rc::OrdMap<N, im_rc::OrdMap<N, E>>,
++    nodes: imbl::OrdMap<N, imbl::OrdMap<N, E>>,
+@@ -12 +12 @@
+-            nodes: im_rc::OrdMap::new(),
++            nodes: imbl::OrdMap::new(),
+@@ -17 +17 @@
+-        self.nodes.entry(node).or_insert_with(im_rc::OrdMap::new);
++        self.nodes.entry(node).or_insert_with(imbl::OrdMap::new);
+@@ -23 +23 @@
+-            .or_insert_with(im_rc::OrdMap::new)
++            .or_insert_with(imbl::OrdMap::new)
+--- a/stable/src/util/network/retry.rs
++++ b/stable/src/util/network/retry.rs
+@@ -233,2 +232,0 @@
+-    use gix::protocol::transport::IsSpuriousError;
+-
+@@ -236 +234 @@
+-        if err.is_spurious() {
++        if err.can_retry_lenient() {
+@@ -276,0 +275,17 @@
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::maybe_spurious;
++    use gix::error::ErrorExt;
++
++    #[test]
++    fn gitoxide_retry_classification_preserves_cancellation() {
++        let transient = std::io::Error::from(std::io::ErrorKind::ConnectionReset).raise();
++        assert!(maybe_spurious(&anyhow::Error::from(transient)));
++        let permanent = gix::error::validation("invalid refspec").raise();
++        assert!(!maybe_spurious(&anyhow::Error::from(permanent)));
++        let cancelled = std::io::Error::from(std::io::ErrorKind::ConnectionReset)
++            .and_raise(gix::error::cancelled("cancelled"));
++        assert!(!maybe_spurious(&anyhow::Error::from(cancelled)));
+--- a/stable/src/util/rustc.rs
++++ b/stable/src/util/rustc.rs
+@@ -336,2 +336,2 @@
+-        FileTime::from_creation_time(&meta).hash(hasher);
+-        FileTime::from_last_modification_time(&meta).hash(hasher);
++        meta.created().ok().map(FileTime::from).hash(hasher);
++        FileTime::from(meta.modified()?).hash(hasher);
+--- a/stable/src/util/sqlite.rs
++++ b/stable/src/util/sqlite.rs
+@@ -5 +5 @@
+-use rusqlite::types::{FromSql, FromSqlError, ToSql, ToSqlOutput};
++use rusqlite::types::{Assign, FromSql, FromSqlError, ToSql};
+@@ -15,2 +15,2 @@
+-    fn to_sql(&self) -> Result<ToSqlOutput<'_>, rusqlite::Error> {
+-        Ok(ToSqlOutput::from(self.as_str()))
++    fn to_sql(&self, value: Assign<'_>) -> rusqlite::Result<()> {
++        self.as_str().to_sql(value)
+--- a/stable/src/workspace/global_cache_tracker.rs
++++ b/stable/src/workspace/global_cache_tracker.rs
+@@ -324,2 +324,2 @@
+-    fn to_sql(&self) -> rusqlite::Result<rusqlite::types::ToSqlOutput<'_>> {
+-        Ok(rusqlite::types::ToSqlOutput::from(self.0))
++    fn to_sql(&self, value: rusqlite::types::Assign<'_>) -> rusqlite::Result<()> {
++        rusqlite::types::ToSql::to_sql(&self.0, value)
+--- a/stable/tests/testsuite/dep_info.rs
++++ b/stable/tests/testsuite/dep_info.rs
+@@ -163,2 +163,2 @@
+-        FileTime::from_last_modification_time(&metadata1),
+-        FileTime::from_last_modification_time(&metadata2),
++        FileTime::from(metadata1.modified().unwrap()),
++        FileTime::from(metadata2.modified().unwrap()),
+--- a/stable/tests/testsuite/freshness_checksum.rs
++++ b/stable/tests/testsuite/freshness_checksum.rs
+@@ -659 +659 @@
+-        filetime::FileTime::from_last_modification_time(&f.unwrap().metadata().unwrap())
++        filetime::FileTime::from(f.unwrap().metadata().unwrap().modified().unwrap())
+@@ -1179 +1179 @@
+-        let mtime = FileTime::from_last_modification_time(&metadata);
++        let mtime = FileTime::from(metadata.modified().unwrap());
+@@ -1196 +1196,4 @@
+-            if let Err(e) = filetime::set_file_times(entry.path(), trunc_atime, trunc_mtime) {
++            let times = std::fs::FileTimes::new()
++                .set_accessed(trunc_atime.into())
++                .set_modified(trunc_mtime.into());
++            if let Err(e) = std::fs::set_times(entry.path(), times) {
+--- a/stable/tests/testsuite/freshness_mtime.rs
++++ b/stable/tests/testsuite/freshness_mtime.rs
+@@ -411 +411 @@
+-        filetime::FileTime::from_last_modification_time(&f.unwrap().metadata().unwrap())
++        filetime::FileTime::from(f.unwrap().metadata().unwrap().modified().unwrap())
+@@ -886 +886 @@
+-        let mtime = FileTime::from_last_modification_time(&metadata);
++        let mtime = FileTime::from(metadata.modified().unwrap());
+@@ -903 +903,4 @@
+-            if let Err(e) = filetime::set_file_times(entry.path(), trunc_atime, trunc_mtime) {
++            let times = std::fs::FileTimes::new()
++                .set_accessed(trunc_atime.into())
++                .set_modified(trunc_mtime.into());
++            if let Err(e) = std::fs::set_times(entry.path(), times) {
+--- a/stable/tests/testsuite/git_auth.rs
++++ b/stable/tests/testsuite/git_auth.rs
+@@ -171,0 +172,32 @@
++#[cargo_test]
++fn http_auth_offered_gitoxide() {
++    let (addr, t, connections) = setup_failed_auth_test();
++    let p = project()
++        .file(
++            "Cargo.toml",
++            &format!(
++                r#"
++                    {}
++                    [dependencies]
++                    bar = {{ git = "http://{addr}/foo/bar" }}
++                "#,
++                basic_manifest("foo", "0.0.1")
++            ),
++        )
++        .file("src/main.rs", "")
++        .build();
++
++    p.cargo("check -Zgitoxide=fetch --config net.git-fetch-with-cli=false --config net.retry=0")
++        .masquerade_as_nightly_cargo(&["gitoxide"])
++        .with_status(101)
++        .with_stderr_contains("[..]failed to authenticate when downloading repository[..]")
++        .with_stderr_contains("[..]credentials were incorrect[..]")
++        .run();
++    assert_eq!(
++        connections.load(SeqCst),
++        2,
++        "expected an unauthenticated request, then one retry with credential.helper credentials after HTTP 401"
++    );
++    t.join().unwrap();
++}
++
+--- a/stable/tests/testsuite/git_shallow.rs
++++ b/stable/tests/testsuite/git_shallow.rs
+@@ -65 +65 @@
+-                assert!(repo.is_shallow());
++                assert!(repo.is_shallow().unwrap());
+@@ -69 +69 @@
+-                assert!(!repo.is_shallow());
++                assert!(!repo.is_shallow().unwrap());
+@@ -234 +234 @@
+-        db_clone.is_shallow(),
++        db_clone.is_shallow()?,
+@@ -296 +296 @@
+-    assert!(db_clone.is_shallow());
++    assert!(db_clone.is_shallow()?);
+@@ -326 +326 @@
+-        db_clone.is_shallow(),
++        db_clone.is_shallow()?,
+@@ -547 +547 @@
+-    assert!(db_clone.is_shallow());
++    assert!(db_clone.is_shallow()?);
+@@ -562 +562 @@
+-    assert!(dep_checkout.is_shallow());
++    assert!(dep_checkout.is_shallow()?);
+@@ -603 +603 @@
+-        !db_clone.is_shallow(),
++        !db_clone.is_shallow()?,
+@@ -621 +621 @@
+-            assert_eq!(dep_checkout.is_shallow(), depth == 1, "the first checkout is done with gitoxide and shallow, the second one is git2 non-shallow");
++            assert_eq!(dep_checkout.is_shallow()?, depth == 1, "the first checkout is done with gitoxide and shallow, the second one is git2 non-shallow");
+@@ -679 +679 @@
+-    assert!(repo.is_shallow());
++    assert!(repo.is_shallow()?);
+@@ -698 +698 @@
+-    assert!(repo.is_shallow());
++    assert!(repo.is_shallow()?);
+@@ -718 +718 @@
+-    assert!(repo.is_shallow());
++    assert!(repo.is_shallow()?);
+@@ -766 +766 @@
+-    assert!(!repo.is_shallow());
++    assert!(!repo.is_shallow()?);
+@@ -790 +790 @@
+-    assert!(shallow_repo.is_shallow());
++    assert!(shallow_repo.is_shallow()?);
+@@ -811 +811 @@
+-    assert!(shallow_repo.is_shallow());
++    assert!(shallow_repo.is_shallow()?);
+@@ -889,2 +889,2 @@
+-    assert!(repo.is_shallow());
+-    let shallow_lock = repo.shallow_file().with_extension("lock");
++    assert!(repo.is_shallow()?);
++    let shallow_lock = repo.shallow_file()?.with_extension("lock");
+@@ -894 +894 @@
+-    std::fs::remove_file(repo.shallow_file())?;
++    std::fs::remove_file(repo.shallow_file()?)?;
+@@ -906 +906 @@
+-    assert!(repo.is_shallow());
++    assert!(repo.is_shallow()?);

@@ -110,10 +110,10 @@ pub fn autostart(on: bool, me: &Path, dd: &Path, port: u16) -> Result<String, St
             std::fs::write(&p, x).map_err(|e| e.to_string())?;
             if !up(port) {
                 let u = unsafe { libc::getuid() };
-                let _ = std::process::Command::new("launchctl")
+                let _ = crate::sh::isolated_command("launchctl")
                     .args(["bootout", &format!("gui/{u}/{ml}")])
                     .output();
-                let r = std::process::Command::new("launchctl")
+                let r = crate::sh::isolated_command("launchctl")
                     .args(["bootstrap", &format!("gui/{u}")])
                     .arg(&p)
                     .output()
@@ -143,11 +143,11 @@ pub fn autostart(on: bool, me: &Path, dd: &Path, port: u16) -> Result<String, St
         if on {
             std::fs::create_dir_all(&d).map_err(|e| e.to_string())?;
             std::fs::write(&p, format!("[Unit]\nDescription=ApolloOffice\n\n[Service]\nExecStart={} {}\nRestart=on-failure\n\n[Install]\nWantedBy=default.target\n", sq(&exe), av.iter().map(|x| sq(x)).collect::<Vec<_>>().join(" "))).map_err(|e| e.to_string())?;
-            let _ = std::process::Command::new("systemctl")
+            let _ = crate::sh::isolated_command("systemctl")
                 .args(["--user", "daemon-reload"])
                 .status();
             let now = !up(port);
-            let _ = std::process::Command::new("systemctl")
+            let _ = crate::sh::isolated_command("systemctl")
                 .args(if now {
                     vec!["--user", "enable", "--now", &sn]
                 } else {
@@ -160,7 +160,7 @@ pub fn autostart(on: bool, me: &Path, dd: &Path, port: u16) -> Result<String, St
                 "Starts at login from now on (systemd --user).".into()
             });
         }
-        let _ = std::process::Command::new("systemctl")
+        let _ = crate::sh::isolated_command("systemctl")
             .args(["--user", "disable", &sn])
             .status();
         let _ = std::fs::remove_file(&p);

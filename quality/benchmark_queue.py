@@ -69,6 +69,15 @@ def expected_intake_skips():
     return expected_state_repositories()[:-1]
 
 
+def bind_fixture_repositories(db):
+    # The A/B baseline may predate schema 18. Current builds require explicit
+    # numeric identities even in the isolated, synthetic benchmark.
+    if db.execute("pragma user_version").fetchone()[0] >= 18:
+        db.execute("insert into repository_bindings(full,owner_id,repository_id,approved) "
+                   "select full,1,id+1,1 from rp where on_=1 and not exists "
+                   "(select 1 from repository_bindings where full=rp.full)")
+
+
 def seed_state_repositories(db, at):
     names = expected_state_repositories()
     db.executemany(
@@ -273,6 +282,7 @@ def seed(db, jobs, history, cost_rows, repos, day, at, *, admission_history=Fals
     db.executemany("insert into rp(full,on_,hunt,iss,auto_merge,ci,maxo,maxd,bud) "
                    "values(?,0,0,0,0,'true',0,0,100000.0)", [(name,) for name in names])
     seed_state_repositories(db, at)
+    bind_fixture_repositories(db)
     db.executemany("insert into jobs(id,repo,num,kind,st,title,d,t0,t1) "
                    "values(?,?,?,'fix',?,'Fixture','{}',?,?)",
                    ((i + 1, names[i % repos], i + 1,
@@ -867,6 +877,7 @@ def run_fixture(source, *, jobs, history, cost_rows, repos, samples, day, at,
             if include_cost:
                 seed_cost_history(db, jobs, history, repos, at)
             seed_dashboard(db, groups, at)
+            bind_fixture_repositories(db)
             fixture_controls(db, groups, active_intake=active_intake,
                              runtime_ready_hosts=runtime_ready_hosts)
             before_ledger = ledger_fingerprint(db, include_cost=include_cost,

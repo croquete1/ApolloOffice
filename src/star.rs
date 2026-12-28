@@ -30,6 +30,9 @@ fn observation(repo: &str, result: &serde_json::Value) -> Option<(bool, bool)> {
 }
 
 pub async fn check(a: &Ax) {
+    if a.coordinator.is_some() {
+        return;
+    }
     let r = repo();
     let Some((owner, name)) = r.split_once('/') else {
         return;
@@ -56,6 +59,9 @@ pub async fn check(a: &Ax) {
 }
 
 pub(crate) fn try_show(a: &Ax) -> rusqlite::Result<bool> {
+    if a.coordinator.is_some() {
+        return Ok(false);
+    }
     let s = a.db.try_kg("star")?.unwrap_or(Value::Null);
     let later = match a.db.try_kg("star_later")? {
         None => 0,
@@ -74,6 +80,9 @@ pub(crate) fn try_show(a: &Ax) -> rusqlite::Result<bool> {
 }
 
 pub async fn star(a: &Ax) -> Result<(), String> {
+    if a.coordinator.is_some() {
+        return Err("disabled in private installations".into());
+    }
     crate::sh::gh(
         &["api", "-X", "PUT", &format!("user/starred/{}", repo())],
         30,

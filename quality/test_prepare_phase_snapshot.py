@@ -102,6 +102,23 @@ class PrepareSnapshotTests(unittest.TestCase):
                 preparation.prepare(self.source, self.output)
         self.assertFalse((self.output / "snapshot.sqlite").exists())
 
+    def test_inconsistent_index_prevents_publication_until_repaired(self):
+        with closing(sqlite3.connect(self.source)) as conn:
+            conn.create_collation("NOCASE", lambda a, b: (a < b) - (a > b))
+            conn.execute("create index fixture on job_phase_log(st collate nocase)")
+        with closing(sqlite3.connect(self.source)) as conn:
+            self.assertEqual(conn.execute("pragma quick_check").fetchall(), [("ok",)])
+            self.assertNotEqual(conn.execute("pragma integrity_check").fetchall(), [("ok",)])
+        before = self.source.read_bytes()
+        with self.assertRaisesRegex(ValueError, "integrity"):
+            preparation.prepare(self.source, self.output)
+        self.assertEqual(self.source.read_bytes(), before)
+        self.assertFalse((self.output / "snapshot.sqlite").exists())
+        with closing(sqlite3.connect(self.source)) as conn:
+            conn.execute("reindex fixture")
+        self.output = self.root / "repaired"
+        self.assert_copy(self.source)
+
     def test_existing_rollback_backup(self):
         self.assert_copy(self.source)
 

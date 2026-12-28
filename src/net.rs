@@ -226,6 +226,7 @@ async fn ck(a: &Ax, k: &str) -> (bool, Option<serde_json::Value>) {
                 .is_ok_and(|output| valid_github_rate_response(&output)),
             None,
         ),
+        "an" if !probe_anthropic(a) => (false, None),
         "an" if crate::routing::enabled(a) => (true, None),
         "an" => (
             a.hc.get("https://api.anthropic.com/")
@@ -237,6 +238,13 @@ async fn ck(a: &Ax, k: &str) -> (bool, Option<serde_json::Value>) {
         ),
         h => match ho(a, h) {
             Some(x) => {
+                if a.coordinator.is_some() {
+                    if crate::sh::private::check_host(a, &x).await.is_err() {
+                        return (false, None);
+                    }
+                    let out = hraw(&x, &format!("{{ {HW}; }} 2>/dev/null"), 45).await;
+                    return (out.c == 0, (out.c == 0).then(|| hw(&out.o)));
+                }
                 let dkcheck = format!(
                     "docker inspect -f '{{{{.State.Status}}}}' {} | grep -qx running",
                     crate::sh::ct()
@@ -422,8 +430,15 @@ pub fn down(a: &Ax, k: &str) {
     l.o.net.insert(k.to_string(), false);
 }
 
+fn probe_anthropic(a: &Ax) -> bool {
+    a.coordinator.is_none() || crate::routing::policy::enabled(a, "anthropic")
+}
+
 fn all_keys(a: &Ax) -> Vec<String> {
-    let mut ks: Vec<String> = vec!["gh".into(), "an".into()];
+    let mut ks: Vec<String> = vec!["gh".into()];
+    if probe_anthropic(a) {
+        ks.push("an".into());
+    }
     ks.extend(
         hosts(a)
             .into_iter()

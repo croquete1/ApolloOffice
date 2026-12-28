@@ -122,34 +122,47 @@ See [Fork security and configuration](docs/fork-security.md) for safe updates an
 
 ### Worker com Node.js 24 (FixFlow)
 
-Este fork fixa Node.js **24.22.3** na definição da imagem Docker do ApolloOffice e verifica
+Este fork fixa Node.js **24.24.0** na definição da imagem Docker do ApolloOffice e verifica
 o arquivo através dos SHA-256 oficiais. Não depende do Node 20 do Debian.
 
-**Antes de instalar a versão corrigida**, selecione **Pause office** na aplicação
-antiga e confirme que todos os jobs ativos terminaram (`apollo-office status`
-deve indicar `0 running`). Desative temporariamente novos hunts do FixFlow.
-Só depois inicie a atualização assinada para 0.10.3. O serviço chama
-`ensure` no arranque e pode reconstruir o worker **antes** de voltar a gravar
-as definições de **Machines → This computer**.
+O npm 12.2.3 do worker inclui uma adaptação local para tar 8.1.12.
+A receita [worker.Dockerfile](src/worker.Dockerfile) é incorporada no executável.
+Verifica os hashes dos 12 ficheiros de origem antes de aplicar a migração a npm,
+pacote, node-gyp e libnpmdiff. Uma divergência exige revisão. A compilação testa
+empacotamento, instalação, comparação, integridade e transferências em loopback.
+Ao atualizar o npm, prefira uma versão oficial que suporte tar 8 e conserve
+os testes de compatibilidade. A alteração não atualiza instalações do host.
 
-A alteração à definição da imagem muda o seu identificador e desencadeia
-a reconstrução e recriação do contentor `apollo-office` no arranque.
-Depois de a aplicação regressar, confirme em **Machines → This computer** as
-definições do worker e grave-as novamente, se necessário. Os volumes nomeados
-`apollo-office-work` e `apollo-office-cargo` são preservados; as alterações
-feitas manualmente **dentro do contentor** não são preservadas.
+O worker substitui a dependência promzard do init-package-json por um leitor
+local com parâmetros fixos. Os modelos personalizados de npm init continuam a
+ser código JavaScript executável com os privilégios do utilizador. Utilize apenas
+modelos de confiança. A mudança é exclusiva do npm incorporado na imagem.
 
-Se a construção da nova imagem falhar, a aplicação deverá preservar o
-contentor anterior. Não reative os hunts enquanto a versão Node dentro
-do worker não for confirmada.
+O [worker atual](docs/worker-security.md) usa Wolfi com glibc. A imagem contém
+Xvfb, ferramentas de compilação e os componentes XDo provenientes de Debian,
+com inventário separado. O Trivy analisa a imagem completa e esses componentes.
+A análise independente dos avisos Wolfi continua obrigatória. Consulte as
+provas, limitações e condições de fecho antes de escolher uma imagem.
 
-Confirme com `docker exec apollo-office node -v` e
-`docker exec apollo-office npm -v` (adicione `sudo` se necessário):
-o contentor deve utilizar Node `v24.22.3` e o npm incluído no Node 24.
-**Não reconstrua com jobs ativos.**
+**Migração segura.** Suspenda as admissões, confirme que todos os trabalhos
+terminaram e verifique uma cópia do executável e dos dados. Só avance depois
+de cumprir os requisitos de assinatura e de recuperação. Em instalações
+privadas siga o [guia do worker local](docs/instalacoes-privadas.md#worker-privado-por-autorização).
+O serviço exige uma imagem fixada por ID, recusa a execução nativa e separa
+os volumes por autorização. Os comandos têm de funcionar sem acesso à rede.
+
+No modo anterior, a alteração da receita pode recriar o contentor partilhado
+`apollo-office` durante o arranque. Os volumes nomeados de trabalho e de
+Cargo são preservados. As alterações manuais dentro do contentor podem
+perder-se. Antes de reativar os trabalhos, confirme as definições em
+**Machines → This computer**, o Node.js v24.24.0 e o npm 12.2.3 no worker.
+Não reconstrua com trabalhos ativos.
 
 It prints a one-time login link. Open it and follow the setup: add a machine,
-add a repository, check its test command.
+add a repository you own, then check its test and setup commands. New and
+restored repositories start paused. Select **active** and save each repository
+individually. Activation requires a live GitHub ownership check. Existing
+entries are not reauthorized by importing a backup.
 
 ```sh
 apollo-office login-link      # new login link (10 minutes)
@@ -160,6 +173,12 @@ apollo-office status
 Options: `--port` (default 47300), `--data <folder>`.
 
 ## Report failed CI runs
+
+Incoming reports are disabled by default, including for existing installations.
+Keep this default for outbound-only deployments. The legacy integration below
+requires an explicit `APOLLO_OFFICE_INBOUND_REPORTS=1` in the daemon environment
+and a restart. This enables both POST endpoints, `/v1/report` and `/v1/hook`.
+The [private installation profile](docs/instalacoes-privadas.md) polls GitHub Actions on the default branch and rejects inbound reports. Use the following legacy workflow only outside that profile.
 
 Add a workflow that sends failed runs of your CI on the default branch to the
 office. The office has to be reachable from GitHub, for example through a

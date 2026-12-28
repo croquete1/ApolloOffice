@@ -1,0 +1,134 @@
+--- a/azul-94329fb93ca7cee167a7e58d067b634b764b7269/Cargo.toml
++++ b/azul-94329fb93ca7cee167a7e58d067b634b764b7269/Cargo.toml
+@@ -97,0 +98,3 @@
++[workspace.lints.rust]
++unsafe_code = "forbid"
++
+--- a/azul-94329fb93ca7cee167a7e58d067b634b764b7269/crates/signed_note/Cargo.toml
++++ b/azul-94329fb93ca7cee167a7e58d067b634b764b7269/crates/signed_note/Cargo.toml
+@@ -19,0 +20,3 @@
++[lints]
++workspace = true
++
+--- a/pnpm/Cargo.toml
++++ b/pnpm/Cargo.toml
+@@ -209 +209 @@
+-ed25519-dalek = { version = "2.2.0", default-features = false, features = ["std", "zeroize"] }
++ed25519-dalek = { version = "=3.0.0", default-features = false, features = ["alloc", "zeroize"] }
+@@ -303 +303 @@
+-signed_note = { version = "0.2.0" }
++signed_note = { path = "../azul-94329fb93ca7cee167a7e58d067b634b764b7269/crates/signed_note", version = "=0.4.0" }
+--- a/pnpm/pnpm/crates/transparency-log/src/checkpoint.rs
++++ b/pnpm/pnpm/crates/transparency-log/src/checkpoint.rs
+@@ -15 +15 @@
+-    Signer,
++    NoteSigner as Signer,
+@@ -134 +134 @@
+-        NoteError::VerificationError(signed_note::VerificationError::AmbiguousKey { name, id }) => {
++        NoteError::AmbiguousKey { name, id } => {
+--- a/pnpm/pnpm/crates/transparency-log/src/checkpoint/policy.rs
++++ b/pnpm/pnpm/crates/transparency-log/src/checkpoint/policy.rs
+@@ -20,2 +20,2 @@
+-    Signature,
+-    Verifier,
++    NoteSignature as Signature,
++    NoteVerifier as Verifier,
+@@ -80 +80 @@
+-        let signer = (signature.name(), signature.id());
++        let signer = (signature.name().as_str(), signature.id());
+@@ -255,0 +256,19 @@
++#[cfg(test)]
++#[test]
++fn signed_note_clock_requires_complete_fields_and_checked_milliseconds() {
++    let public = ed25519_dalek::SigningKey::from_bytes(&[1; 32]).verifying_key();
++    let verifier = |algorithm| {
++        NoteKeyVerifier(VerifierKey::new("log.example", algorithm, public).unwrap())
++    };
++    let log = verifier(KeyAlgorithm::Ed25519);
++    assert_eq!(log.extract_timestamp_millis(&[0; 64]).unwrap(), None);
++    assert!(log.extract_timestamp_millis(&[0; 63]).is_err());
++    let witness = verifier(KeyAlgorithm::CosignatureV1);
++    let mut stamp = [0; 72];
++    stamp[..8].copy_from_slice(&123_u64.to_be_bytes());
++    assert_eq!(witness.extract_timestamp_millis(&stamp).unwrap(), Some(123_000));
++    assert!(witness.extract_timestamp_millis(&stamp[..71]).is_err());
++    stamp[..8].copy_from_slice(&u64::MAX.to_be_bytes());
++    assert!(witness.extract_timestamp_millis(&stamp).is_err());
++}
++
+@@ -257,2 +276,2 @@
+-    fn name(&self) -> &str {
+-        self.0.name()
++    fn name(&self) -> &signed_note::KeyName {
++        self.0.note_name()
+@@ -264,0 +284,15 @@
++    fn extract_timestamp_millis(&self, sig: &[u8]) -> Result<Option<u64>, signed_note::NoteError> {
++        use signed_note::NoteError::Timestamp;
++        match self.0.algorithm() {
++            KeyAlgorithm::Ed25519 => {
++                ed25519_dalek::Signature::from_slice(sig).map_err(|_| Timestamp)?;
++                Ok(None)
++            }
++            KeyAlgorithm::CosignatureV1 => {
++                let (seconds, bytes) = split_cosignature(sig).ok_or(Timestamp)?;
++                ed25519_dalek::Signature::from_slice(bytes).map_err(|_| Timestamp)?;
++                seconds.checked_mul(1000).map(Some).ok_or(Timestamp)
++            }
++        }
++    }
++
+@@ -265,0 +300,3 @@
++        if self.extract_timestamp_millis(signature).is_err() {
++            return false;
++        }
+--- a/pnpm/pnpm/crates/transparency-log/src/checkpoint/tests.rs
++++ b/pnpm/pnpm/crates/transparency-log/src/checkpoint/tests.rs
+@@ -19 +19 @@
+-use signed_note::Signer;
++use signed_note::NoteSigner as _;
+@@ -270,2 +270,2 @@
+-    assert_eq!(log.name(), "log.example");
+-}
++    assert_eq!(log.name().as_str(), "log.example");
++}
+--- a/pnpm/pnpm/crates/transparency-log/src/keys.rs
++++ b/pnpm/pnpm/crates/transparency-log/src/keys.rs
+@@ -88 +88 @@
+-    name: String,
++    name: signed_note::KeyName,
+@@ -106,2 +106 @@
+-        let is_valid_name = signed_note::is_key_name_valid(name)
+-            && name.len() <= MAX_KEY_NAME_LENGTH
++        let is_valid_name = name.len() <= MAX_KEY_NAME_LENGTH
+@@ -114,2 +113,3 @@
+-        let key_id = signed_note::key_id(name, &encode_key(algorithm, &public_key));
+-        Ok(VerifierKey { name: name.to_owned(), key_id, algorithm, public_key })
++        let name = signed_note::KeyName::new(name.to_owned()).map_err(|_| KeyError::InvalidName)?;
++        let key_id = signed_note::compute_key_id(&name, &[algorithm.signature_type()], public_key.as_bytes());
++        Ok(VerifierKey { name, key_id, algorithm, public_key })
+@@ -120,0 +121,4 @@
++        self.name.as_str()
++    }
++
++    pub(crate) fn note_name(&self) -> &signed_note::KeyName {
+--- a/pnpm/pnpm/crates/transparency-log/src/keys/signer.rs
++++ b/pnpm/pnpm/crates/transparency-log/src/keys/signer.rs
+@@ -80,3 +80,3 @@
+-impl signed_note::Signer for NoteSigner {
+-    fn name(&self) -> &str {
+-        self.key.name()
++impl signed_note::NoteSigner for NoteSigner {
++    fn name(&self) -> &signed_note::KeyName {
++        self.key.note_name()
+@@ -139,3 +139,3 @@
+-impl signed_note::Signer for TimedCosigner<'_> {
+-    fn name(&self) -> &str {
+-        self.cosigner.key.name()
++impl signed_note::NoteSigner for TimedCosigner<'_> {
++    fn name(&self) -> &signed_note::KeyName {
++        self.cosigner.key.note_name()
+--- a/pnpm/pnpm/crates/transparency-log/src/keys/tests.rs
++++ b/pnpm/pnpm/crates/transparency-log/src/keys/tests.rs
+@@ -17 +17 @@
+-use signed_note::Signer as _;
++use signed_note::NoteSigner as _;

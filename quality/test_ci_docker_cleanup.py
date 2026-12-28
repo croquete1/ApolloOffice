@@ -12,13 +12,14 @@ from ci_docker_cleanup import (
 NAME = "apollo-ci-123-2"
 UNTRUSTED = NAME + "-u-0123456789ab"
 FIXTURE = NAME + "-build-failure"
+UTIL_LINUX = NAME + "-util-linux"
 TAG = "apollo-office-ci-failure:" + NAME + "-618-valid"
 
 
 class FakeDocker:
     def __init__(self):
         self.resources = {
-            "containers": {NAME, UNTRUSTED, FIXTURE, NAME + "0", NAME + "-u-not-owned", "production"},
+            "containers": {NAME, UNTRUSTED, FIXTURE, UTIL_LINUX, NAME + "0", NAME + "-u-not-owned", "production"},
             "volumes": {NAME + "-work", UNTRUSTED + "-npm", FIXTURE + "-cargo", "production-work"},
             "images": {TAG, LEGACY_IMAGE, "apollo-office-build:123456789a", TAG + "-foreign"},
         }
@@ -46,7 +47,7 @@ class FakeDocker:
 class CleanupTests(unittest.TestCase):
     def test_preflight_is_read_only_and_refuses_existing_worker_resources(self):
         for kind, resource in (
-            ("containers", NAME), ("containers", UNTRUSTED),
+            ("containers", NAME), ("containers", UNTRUSTED), ("containers", UTIL_LINUX),
             ("volumes", NAME + "-work"), ("images", LEGACY_IMAGE),
             ("images", "apollo-office-build:123456789a"), ("images", TAG),
         ):
@@ -108,7 +109,7 @@ class CleanupTests(unittest.TestCase):
             "images": {"apollo-office-build:123456789a", TAG + "-foreign"},
         })
         removals = [args[0] for args in fake.calls if args[0] == "rm" or args[:2] in (("volume", "rm"), ("image", "rm"))]
-        self.assertEqual(removals, ["rm"] * 3 + ["volume"] * 3 + ["image"] * 2)
+        self.assertEqual(removals, ["rm"] * 4 + ["volume"] * 3 + ["image"] * 2)
 
     def test_invalid_authorization_has_no_effect(self):
         for name, auth in ((NAME, "0"), ("production", "1"), (NAME + "-u-a", "1")):

@@ -51,6 +51,16 @@ class PairedWriteTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "incomplete or duplicated"):
             next(paired(self.paths, 1000, "2026-12-23", 2))
 
+    def test_missing_relation_prevents_publishing_write_timings(self):
+        with closing(sqlite3.connect(self.paths["after"])) as db:
+            db.executescript("""
+                pragma foreign_keys=off;
+                create table fixture(id integer primary key references jobs(id));
+                insert into fixture values (99);
+            """)
+        with self.assertRaisesRegex(RuntimeError, "integrity"):
+            next(paired(self.paths, 1000, "2026-12-23", 2))
+
     def test_refuses_non_wal_database(self):
         with closing(sqlite3.connect(self.paths["before"])) as db:
             db.execute("pragma journal_mode=delete")

@@ -1,0 +1,4 @@
+[env]
+# The Office database uses JSON, ordinary tables, triggers and WAL. The
+# daemon and the recovery utility do not load modules or use text indexes.
+LIBSQLITE3_FLAGS = { value = "-USQLITE_ENABLE_FTS5 -USQLITE_ENABLE_FTS3 -USQLITE_ENABLE_FTS3_PARENTHESIS -DSQLITE_OMIT_LOAD_EXTENSION -DSQLITE_TRUSTED_SCHEMA=0 -DSQLITE_DQS=0 -DSQLITE_DEFAULT_DEFENSIVE=1 -DSQLITE_SECURE_DELETE", force = true }

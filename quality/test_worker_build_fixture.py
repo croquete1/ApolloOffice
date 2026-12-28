@@ -17,7 +17,20 @@ class WorkerBuildFixtureTests(unittest.TestCase):
                                 ([618, 200], True)):
             with self.subTest(statuses=statuses, valid=valid):
                 dockerfile = fault_dockerfile('fixture-image', fragment, statuses, valid)
-                command = json.loads(dockerfile.split('\nRUN ', 1)[1])
+                lines = dockerfile.splitlines()
+                self.assertEqual(lines[:3], [
+                    'FROM fixture-image AS fnm-fixture',
+                    'RUN ["mkdir", "-m", "700", "/tmp/empty-fnm"]',
+                    'FROM fixture-image',
+                ])
+                self.assertEqual(len(lines), 4)
+                mounts, program_text = lines[3].split(' [', 1)
+                self.assertEqual(mounts.split(), [
+                    'RUN',
+                    '--mount=type=bind,from=fnm-fixture,source=/usr/local/bin/fnm,target=/tmp/fnm-reference,ro',
+                    '--mount=type=bind,from=fnm-fixture,source=/tmp/empty-fnm,target=/usr/local/bin,rw',
+                ])
+                command = json.loads('[' + program_text)
                 self.assertEqual(command[:2], ['python3', '-c'])
                 program = command[2]
                 tree = ast.parse(program)

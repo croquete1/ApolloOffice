@@ -9,6 +9,7 @@ import stat
 import sys
 
 from operational_files import identity, regular_file
+from sqlite_integrity import require_integrity
 
 DAY_MS = 86_400_000
 MAX_MS = 253_402_300_799_999
@@ -91,6 +92,7 @@ def summarize_snapshot(snapshot, start, end):
         conn.execute("pragma query_only=on")
         conn.execute("pragma trusted_schema=off")
         conn.execute("begin")
+        require_integrity(conn)
         result = summarize(conn, start, end)
         if snapshot_identity(snapshot) != before:
             raise ValueError("phase snapshot changed while reading")

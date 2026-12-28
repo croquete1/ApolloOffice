@@ -65,8 +65,9 @@ def rest_pr(pr):
         "html_url": pr["url"],
         "title": pr["title"],
         "body": pr["body"],
-        "head": {"repo": {"full_name": head_repo}, "ref": branch, "sha": sha},
-        "base": {"repo": {"full_name": R}, "ref": pr["base"]},
+        "user": {"login": "o", "id": 1},
+        "head": {"repo": {"id": 2, "owner": {"id": 1, "login": "o"}, "full_name": head_repo}, "ref": branch, "sha": sha},
+        "base": {"repo": {"id": 2, "owner": {"id": 1, "login": "o"}, "full_name": R}, "ref": pr["base"]},
     }
 
 if a[:2] == ["auth", "token"]:
@@ -88,15 +89,19 @@ if a[0] == "api":
     p = [x for x in a[1:] if not x.startswith("-") and x not in ("Accept: application/vnd.github+json", "default_branch_only=true", ".rate.remaining", ".login", "{s: .sha}")]
     p = p[0] if p else ""
     if p == "user":
+        login = "tester" if FORK else "o"
         if "--jq" in a:
-            print("tester")
+            print(login)
             sys.exit(0)
-        out({"login": "tester", "id": 1, "name": "Tester"})
+        out({"login": login, "id": 1, "name": "Tester"})
     if p == "rate_limit":
         print(5000)
         sys.exit(0)
+    if p == "repos/tester/r" and not FORK:
+        out({"id": 3, "owner": {"login": "tester", "id": 3}, "full_name": "tester/r", "private": False,
+             "default_branch": "main", "fork": True, "archived": False, "disabled": False})
     if p == f"repos/{R}":
-        out({"id": 2, "full_name": R, "default_branch": "main", "private": os.environ.get("FAKE_GH_PRIVATE") == "1", "fork": False, "archived": False, "disabled": False, "permissions": {"push": not FORK}})
+        out({"id": 2, "owner": {"login": "o", "id": 4 if FORK or os.path.isfile(os.path.join(D, "foreign-owner")) else 1}, "full_name": R, "default_branch": "main", "private": os.environ.get("FAKE_GH_PRIVATE") == "1", "fork": False, "archived": False, "disabled": False, "permissions": {"push": not FORK}})
     if p == f"repos/{FORK_REPO}" and FORK:
         if not os.path.isdir(os.path.join(REMOTES, FORK_REPO + ".git")):
             sys.stderr.write("gh: Not Found (HTTP 404)")
@@ -104,8 +109,16 @@ if a[0] == "api":
         out({"id": 3, "full_name": FORK_REPO, "fork": True,
              "owner": {"id": 1}, "parent": {"id": 2, "full_name": R},
              "permissions": {"push": True}, "archived": False, "disabled": False})
+    if p == f"repos/{R}/issues/1":
+        i = ld("issues.json", [])[0]
+        out({**i, "state": "open", "html_url": i["url"], "user": i["author"],
+             "repository_url": f"https://api.github.com/repos/{R}", "comments": 1})
+    if p == f"repos/{R}/issues/1/comments?per_page=100":
+        out([{"id": 101, "user": {"id": 42, "login": "outsider"}, "body": "UNAUTHORIZED_EXTERNAL_COMMENT",
+              "author_association": "COLLABORATOR", "issue_url": f"https://api.github.com/repos/{R}/issues/1"}])
     if p.startswith(f"repos/{R}/issues?"):
         out([{**i, "state": "open", "html_url": i["url"], "user": i.get("author"),
+              "repository_url": f"https://api.github.com/repos/{R}",
               "created_at": i.get("createdAt", i["updatedAt"]), "updated_at": i["updatedAt"]}
              for i in ld("issues.json", [])])
     if p.startswith(f"repos/{R}/pulls?state=all&"):
@@ -113,7 +126,7 @@ if a[0] == "api":
             sys.stderr.write("expected paginated related PR inventory")
             sys.exit(1)
         out([{**rest_pr(pr), "merged_at": pr.get("merged_at"),
-              "user": pr.get("user", {"login": "tester"})}
+              "user": pr.get("user", {"id": 1, "login": "o"})}
              for pr in ld("prs.json", [])])
     if p.startswith(f"repos/{R}/pulls?state=open&"):
         rows = [rest_pr(pr) for pr in ld("prs.json", []) if pr.get("state", "open") == "open"]

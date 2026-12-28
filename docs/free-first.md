@@ -7,6 +7,8 @@ Codex and Claude Code subscription clients. These clients must already be
 installed and signed in; a subscription is not an unlimited or free API account.
 No new subscription credentials are stored by this feature.
 
+On a [private installation](instalacoes-privadas.md#autorizar-modelos), first grant every provider and model in `APOLLO_OFFICE_PROVIDER_APPROVALS`. This applies to reviewers, quota checks and fallback routes too. Free API authors also require the per-account proof below, even outside free-first mode. Use absolute paths to separate protected files outside the office data directory. Each file has a 64 KiB limit and must contain unique JSON keys and at most 128 distinct provider and model pairs. Use a service-owned regular file with mode 0400 or 0600 on Linux or a protected NTFS ACL on Windows. The configured CLI is an absolute path to the approved executable. Prepare project dependencies offline for private workers.
+
 The default author sequence is NVIDIA Nemotron, Mistral Ministral, Codex CLI,
 then Claude Code. An explicitly selected OpenCode author precedes these routes.
 Each failed free attempt passes bounded concrete diagnostics to the next route.

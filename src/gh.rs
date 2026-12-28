@@ -1,5 +1,6 @@
 use crate::app::App;
 use crate::db::{now, CiMarkerRow};
+use crate::repository::Grant;
 use crate::sh::{apip, ghj};
 use serde_json::{json, Value};
 use std::sync::atomic::Ordering;
@@ -363,6 +364,14 @@ pub async fn me(a: &App) -> Result<Value, String> {
     me_with(a, || async { ghj(&["api", "user"], 60).await }).await
 }
 
+pub(crate) async fn authenticated_owner() -> bool {
+    ghj(&["api", "user"], 30).await.is_ok_and(|user| {
+        user["id"] == crate::coordination::OWNER
+            && user["type"] == "User"
+            && normalize_user_identity(&user).is_ok()
+    })
+}
+
 async fn me_with<F, Fut>(a: &App, fetch: F) -> Result<Value, String>
 where
     F: FnOnce() -> Fut,
@@ -429,6 +438,66 @@ fn normalize_repository_metadata(v: &Value) -> Result<Value, String> {
     )
 }
 
+// The coordination repository must never become an automation target, even after a rename.
+pub(crate) const COORDINATION_REPOSITORY_ID: i64 = 1_512_018_827;
+
+pub(crate) fn reserved_repository(repo: &str) -> bool {
+    repo.eq_ignore_ascii_case("croquete1/ApolloOffice-coordination")
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct OwnedRepository {
+    pub full: String,
+    pub owner_id: i64,
+    pub repository_id: i64,
+    pub default_branch: String,
+}
+
+pub(crate) fn owned_repository(
+    requested: &str,
+    user: &Value,
+    repo: &Value,
+) -> Result<OwnedRepository, String> {
+    let identity = normalize_user_identity(user)?;
+    let metadata = normalize_repository_metadata(repo)?;
+    let full = metadata["full"].as_str().ok_or("Missing repository")?;
+    let login = identity["login"].as_str().ok_or("Missing owner")?;
+    if !full.eq_ignore_ascii_case(requested)
+        || reserved_repository(full)
+        || !matches!(repo["id"].as_i64(), Some(id) if id > 0 && id != COORDINATION_REPOSITORY_ID)
+        || repo["owner"]["id"].as_i64() != user["id"].as_i64()
+        || !repo["owner"]["login"]
+            .as_str()
+            .is_some_and(|s| s.eq_ignore_ascii_case(login))
+        || !full
+            .split_once('/')
+            .is_some_and(|(owner, _)| owner.eq_ignore_ascii_case(login))
+        || metadata["arch"] != false
+        || repo["disabled"] != false
+    {
+        return Err("Repository not eligible".into());
+    }
+    Ok(OwnedRepository {
+        full: full.to_owned(),
+        owner_id: user["id"].as_i64().ok_or("Missing owner ID")?,
+        repository_id: repo["id"].as_i64().ok_or("Missing repository ID")?,
+        default_branch: metadata["main"]
+            .as_str()
+            .ok_or("Missing default branch")?
+            .to_owned(),
+    })
+}
+
+pub(crate) async fn verify_owned_repository(repo: &str) -> Result<OwnedRepository, String> {
+    if reserved_repository(repo) || !crate::repository::valid_name(repo) {
+        return Err("Reserved repository".into());
+    }
+    // Admission must not use the ten-minute display cache.
+    let user = ghj(&["api", "user"], 60).await?;
+    let response = ghj(&["api", &format!("repos/{repo}")], 60).await?;
+    owned_repository(repo, &user, &response)
+}
+
 pub async fn meta(a: &App, r: &str) -> Result<Value, String> {
     meta_with(a, r, |endpoint| async move {
         ghj(&["api", &endpoint], 60).await
@@ -443,7 +512,14 @@ where
 {
     let k = format!("meta:{r}");
     cached_metadata_with(a, &k, 600_000, || async {
-        normalize_repository_metadata(&fetch(format!("repos/{r}")).await?)
+        let metadata = normalize_repository_metadata(&fetch(format!("repos/{r}")).await?)?;
+        if !metadata["full"]
+            .as_str()
+            .is_some_and(|full| full.eq_ignore_ascii_case(r))
+        {
+            return Err("Repository identity changed".into());
+        }
+        Ok(metadata)
     })
     .await
 }
@@ -476,8 +552,11 @@ fn compare_inventory<T: PartialEq>(before: T, after: T, drift: &str) -> Result<T
 /// Return every issue changed since a validated cursor. Stable creation-order
 /// pagination avoids page shifts as issues are updated; two equal observations
 /// are still required before the caller may advance its local cursor.
-pub async fn issue_deltas_since(repo: &str, since: &str) -> Result<Vec<Value>, String> {
-    issue_deltas_since_with(repo, since, |endpoint| async move { apip(&endpoint).await }).await
+pub async fn issue_deltas_since(grant: &Grant, since: &str) -> Result<Vec<Value>, String> {
+    issue_deltas_since_with(&grant.full, since, |endpoint| async move {
+        grant.issue_inventory(apip(&endpoint).await?, true)
+    })
+    .await
 }
 
 async fn issue_deltas_since_with<F, Fut>(
@@ -575,12 +654,13 @@ fn normalize_issue_deltas(rows: Vec<Value>) -> Result<Vec<Value>, String> {
 
 /// Fetch the complete open issue listing, excluding pull requests returned by REST.
 /// A second inventory detects changes that could otherwise remove a live issue.
-pub async fn open_issues(repo: &str) -> Result<Vec<Value>, String> {
+pub async fn open_issues(grant: &Grant) -> Result<Vec<Value>, String> {
+    let repo = &grant.full;
     let endpoint =
         format!("repos/{repo}/issues?state=open&sort=created&direction=asc&per_page=100");
     stable_inventory_with(
         endpoint,
-        |endpoint| async move { apip(&endpoint).await },
+        |endpoint| async move { grant.issue_inventory(apip(&endpoint).await?, false) },
         normalize_open_issues,
         "Open issue inventory changed during scan; retry before reconciliation",
     )
@@ -597,11 +677,14 @@ fn reconcile_open_issues(before: Vec<Value>, after: Vec<Value>) -> Result<Vec<Va
 }
 
 /// Complete timestamp inventory for the Watcher's polling optimization.
-pub async fn open_pr_updates(repo: &str) -> Result<std::collections::HashMap<i64, String>, String> {
+pub async fn open_pr_updates(
+    grant: &Grant,
+) -> Result<std::collections::HashMap<i64, String>, String> {
+    let repo = &grant.full;
     let endpoint = format!("repos/{repo}/pulls?state=open&sort=created&direction=asc&per_page=100");
     stable_inventory_with(
         endpoint,
-        |endpoint| async move { apip(&endpoint).await },
+        |endpoint| async move { grant.pull_inventory(apip(&endpoint).await?) },
         normalize_open_pr_updates,
         "Open PR timestamp inventory changed during scan",
     )
@@ -643,8 +726,11 @@ fn reconcile_open_pr_updates(
 }
 
 /// Complete lightweight inventory for Hunter. Do not use capped CLI lists.
-pub async fn open_pr_summaries(repo: &str) -> Result<Vec<Value>, String> {
-    open_pr_summaries_with(repo, |endpoint| async move { apip(&endpoint).await }).await
+pub async fn open_pr_summaries(db: &crate::db::Db, grant: &Grant) -> Result<Vec<Value>, String> {
+    open_pr_summaries_with(&grant.full, |endpoint| async move {
+        grant.analysis_inventory(db, apip(&endpoint).await?).await
+    })
+    .await
 }
 
 pub(crate) async fn open_pr_summaries_with<F, Fut>(
@@ -822,6 +908,38 @@ mod issue_listing_tests {
         assert_eq!(cached, good);
     }
 
+    #[test]
+    fn repository_admission_requires_current_owner_and_excludes_coordinator() {
+        let user = json!({"login":"Owner","id":12});
+        let mut repo = repository_metadata();
+        repo["owner"] = user.clone();
+        repo["id"] = json!(34);
+        repo["disabled"] = json!(false);
+        assert_eq!(
+            owned_repository("owner/repo", &user, &repo).unwrap(),
+            OwnedRepository {
+                full: "Owner/Repo".into(),
+                owner_id: 12,
+                repository_id: 34,
+                default_branch: "release/stable".into(),
+            }
+        );
+        for (key, value) in [
+            ("id", json!(COORDINATION_REPOSITORY_ID)),
+            ("id", json!(null)),
+            ("owner", json!({"id":13,"login":"Owner"})),
+            ("owner", json!({"id":12,"login":"Other"})),
+            ("full_name", json!("Other/Repo")),
+            ("archived", json!(true)),
+            ("disabled", json!(true)),
+        ] {
+            let mut invalid = repo.clone();
+            invalid[key] = value;
+            assert!(owned_repository("Owner/Repo", &user, &invalid).is_err());
+        }
+        assert!(reserved_repository("CROQUETE1/apollooffice-coordination"));
+    }
+
     fn repository_metadata() -> Value {
         json!({"private": true, "fork": false, "archived": false,
             "default_branch": "release/stable", "full_name": "Owner/Repo",
@@ -893,6 +1011,18 @@ mod issue_listing_tests {
             .await
             .is_err());
         assert!(cg(&a, "meta:Owner/Repo", 600_000).is_none());
+        for other in ["Other/Repo", "Owner/Other"] {
+            let mut redirected = repository_metadata();
+            redirected["full_name"] = json!(other);
+            assert!(meta_with(&a, "Owner/Repo", |_| async { Ok(redirected) })
+                .await
+                .is_err());
+            assert!(cg(&a, "meta:Owner/Repo", 600_000).is_none());
+        }
+        let canonical = meta_with(&a, "owner/repo", |_| async { Ok(repository_metadata()) })
+            .await
+            .unwrap();
+        assert_eq!(canonical["full"], "Owner/Repo");
         let good = meta_with(&a, "Owner/Repo", |endpoint| async move {
             assert_eq!(endpoint, "repos/Owner/Repo");
             Ok(repository_metadata())
@@ -1335,6 +1465,7 @@ mod issue_listing_tests {
     }
 }
 
+#[derive(PartialEq, Eq)]
 pub struct Rf {
     pub n: i64,
     pub rp: String,
@@ -1425,13 +1556,21 @@ fn timeline_refs(rows: Vec<Value>) -> Result<Vec<Rf>, String> {
     Ok(out)
 }
 
-pub async fn refs(r: &str, n: i64) -> Result<Vec<Rf>, String> {
-    refs_with(
-        r,
-        n,
-        |endpoint| async move { observed_api(&endpoint).await },
-    )
-    .await
+async fn related_rows(grant: &Grant, endpoint: String) -> Result<Vec<Value>, String> {
+    let rows = observed_api(&endpoint).await?;
+    if endpoint.starts_with(&format!("repos/{}/pulls?", grant.full)) {
+        grant.pull_inventory(rows)
+    } else if endpoint.starts_with(&format!("repos/{}/issues/", grant.full))
+        && endpoint.ends_with("/timeline?per_page=100")
+    {
+        grant.timeline(rows)
+    } else {
+        Err("Unexpected related PR inventory request".into())
+    }
+}
+
+pub async fn refs(grant: &Grant, n: i64) -> Result<Vec<Rf>, String> {
+    refs_with(&grant.full, n, |endpoint| related_rows(grant, endpoint)).await
 }
 
 async fn refs_with<F, Fut>(repo: &str, number: i64, mut read: F) -> Result<Vec<Rf>, String>
@@ -1561,9 +1700,9 @@ where
     Ok(result)
 }
 
-pub(crate) async fn refs_batch(repo: &str, numbers: &[i64]) -> Result<IssueRefs, String> {
-    refs_batch_with(repo, numbers, |endpoint| async move {
-        observed_api(&endpoint).await
+pub(crate) async fn refs_batch(grant: &Grant, numbers: &[i64]) -> Result<IssueRefs, String> {
+    refs_batch_with(&grant.full, numbers, |endpoint| {
+        related_rows(grant, endpoint)
     })
     .await
 }
@@ -2081,10 +2220,21 @@ fn cached_overlap_paths(entry: &Value, identity: &Value, at: i64) -> Option<Vec<
     Some(paths.clone())
 }
 
-async fn fetch_overlap_paths(r: &str, p: &Value) -> Result<Vec<Value>, String> {
+async fn fetch_overlap_paths(a: &App, grant: &Grant, p: &Value) -> Result<Vec<Value>, String> {
+    let r = &grant.full;
     let number = p["number"].as_i64().ok_or("Invalid PR number")?;
     let endpoint = format!("repos/{r}/pulls/{number}");
-    let detail = observed_detail(&endpoint).await?;
+    let read = || async {
+        if grant.private() {
+            with_observation_slot(&GH_OBSERVATION_SLOTS, grant.check_pr(&a.db, number)).await
+        } else {
+            observed_detail(&endpoint).await
+        }
+    };
+    let detail = read().await?;
+    if !grant.pull_request(&detail, number) || !grant.current(&a.db, None) {
+        return Err("PR origin or approval changed before overlap scan".into());
+    }
     let count = detail["changed_files"]
         .as_u64()
         .ok_or("Missing PR file count")?;
@@ -2103,10 +2253,19 @@ async fn fetch_overlap_paths(r: &str, p: &Value) -> Result<Vec<Value>, String> {
     {
         return Err("PR changed before overlap scan".into());
     }
-    let rows = observed_api(&format!("{endpoint}/files?per_page=100")).await?;
+    let rows = if grant.private() {
+        with_observation_slot(
+            &GH_OBSERVATION_SLOTS,
+            crate::origin::files(&a.db, grant, &detail),
+        )
+        .await?
+    } else {
+        observed_api(&format!("{endpoint}/files?per_page=100")).await?
+    };
     let paths = overlap_paths(rows, count)?;
-    let after = observed_detail(&endpoint).await?;
-    if after["number"] != number
+    let after = read().await?;
+    if !grant.pull_request(&after, number)
+        || !grant.current(&a.db, None)
         || after["state"] != "open"
         || after["head"]["sha"] != head
         || after["base"]["sha"] != detail["base"]["sha"]
@@ -2298,12 +2457,19 @@ fn indexed_overlap_paths_preserve_suffix_and_boundary_semantics() {
 }
 
 pub async fn twins(a: &App, r: &str, w: &str) -> Result<(Vec<Value>, Vec<Value>), String> {
+    let grant = &Grant::read(&a.db, r, None)?;
     twins_with(
         a,
         r,
         w,
-        |endpoint| async move { observed_api(&endpoint).await },
-        |identity| async move { fetch_overlap_paths(r, &identity).await },
+        |endpoint| async move {
+            let rows = observed_api(&endpoint).await?;
+            if !grant.current(&a.db, None) {
+                return Err("Approval changed during overlap inventory".into());
+            }
+            grant.analysis_inventory(&a.db, rows).await
+        },
+        |identity| async move { fetch_overlap_paths(a, grant, &identity).await },
     )
     .await
 }
@@ -2323,7 +2489,17 @@ where
 {
     let fs = overlap_path_index(w);
     let endpoint = format!("repos/{r}/pulls?state=open&sort=created&direction=asc&per_page=100");
-    let key = format!("overlap_inventory:{r}");
+    let key = if a.coordinator.is_some() {
+        let grant = Grant::read(&a.db, r, None)?;
+        format!(
+            "private_overlap:{}:{}:{}",
+            grant.owner_id,
+            grant.repository_id,
+            grant.generation()
+        )
+    } else {
+        format!("overlap_inventory:{r}")
+    };
     // Coalesce cold file reads from simultaneous Guard requests for the
     // same repository. Each caller still independently brackets its result
     // with fresh complete inventories and validates cache identities.
@@ -2559,80 +2735,123 @@ fn isolated_python_setup(setup: &str, version: &str) -> String {
     setup.replacen("python3 -m venv .venv", &prefix, 1)
 }
 
-pub async fn detect(r: &str) -> (String, String) {
-    let fs = files(r, "").await;
-    let mut names: Vec<String> = fs
-        .iter()
-        .filter_map(|f| f["name"].as_str().map(String::from))
-        .collect();
-    if names.iter().any(|x| x == "pyproject.toml")
-        && names.iter().any(|x| x == "tool")
-        && files(r, "tool")
+pub(crate) trait Project {
+    const REQUIRE_COMPLETE: bool;
+    async fn names(&mut self, directory: &str) -> crate::github_http::Result<Vec<String>>;
+    async fn text(&mut self, path: &str) -> crate::github_http::Result<Option<String>>;
+}
+
+struct Contents<'a>(&'a str);
+
+impl Project for Contents<'_> {
+    const REQUIRE_COMPLETE: bool = false;
+
+    async fn names(&mut self, directory: &str) -> crate::github_http::Result<Vec<String>> {
+        Ok(files(self.0, directory)
             .await
+            .into_iter()
+            .filter_map(|f| f["name"].as_str().map(String::from))
+            .collect())
+    }
+
+    async fn text(&mut self, path: &str) -> crate::github_http::Result<Option<String>> {
+        Ok(file(self.0, path).await)
+    }
+}
+
+pub async fn detect(r: &str) -> (String, String) {
+    suggest(&mut Contents(r)).await.unwrap_or_default()
+}
+
+async fn workflow_version<P: Project>(
+    project: &mut P,
+) -> crate::github_http::Result<Option<String>> {
+    const MAX_WORKFLOWS: usize = 4;
+    let mut files = project.names(".github/workflows").await?;
+    files.retain(|name| name.ends_with(".yml") || name.ends_with(".yaml"));
+    let safe = |name: &String| {
+        name.bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
+    };
+    if P::REQUIRE_COMPLETE && (files.len() > MAX_WORKFLOWS || !files.iter().all(safe)) {
+        return Err(crate::github_http::Error::Invalid);
+    }
+    files.retain(safe);
+    files.sort();
+    let mut versions = std::collections::BTreeSet::new();
+    for name in files.into_iter().take(MAX_WORKFLOWS) {
+        if let Some(text) = project.text(&format!(".github/workflows/{name}")).await? {
+            if let Some(v) = workflow_python_version(&text) {
+                versions.insert(v);
+            }
+        }
+    }
+    Ok(if versions.len() == 1 {
+        versions.into_iter().next()
+    } else {
+        None
+    })
+}
+
+pub(crate) async fn suggest<P: Project>(
+    project: &mut P,
+) -> crate::github_http::Result<(String, String)> {
+    let mut names = project.names("").await?;
+    let has = |name: &str| names.iter().any(|entry| entry == name);
+    if has("Cargo.toml") {
+        let xtask = has("xtask")
+            || has(".cargo")
+                && project
+                    .text(".cargo/config.toml")
+                    .await?
+                    .is_some_and(|text| text.contains("xtask"));
+        return Ok(pick_ci(&names, None, None, xtask));
+    }
+    let package = if has("package.json") {
+        project.text("package.json").await?
+    } else {
+        None
+    };
+    let (ci, mut setup) = pick_ci(&names, package.as_deref(), None, false);
+    if setup.starts_with("python3 -m venv .venv")
+        && has("pyproject.toml")
+        && !has("requirements-dev.txt")
+        && has("tool")
+        && project
+            .names("tool")
+            .await?
             .iter()
-            .any(|f| f["name"] == "requirements-test.txt")
+            .any(|entry| entry == "requirements-test.txt")
     {
         names.push("tool/requirements-test.txt".into());
+        setup = pick_ci(&names, package.as_deref(), None, false).1;
     }
-    let pkg = if names.iter().any(|x| x == "package.json") {
-        file(r, "package.json").await
-    } else {
-        None
-    };
-    let mk = if names.iter().any(|x| x == "Makefile") {
-        file(r, "Makefile").await
-    } else {
-        None
-    };
-    let xt = names.iter().any(|x| x == "xtask")
-        || names.iter().any(|x| x == ".cargo")
-            && file(r, ".cargo/config.toml")
-                .await
-                .map(|c| c.contains("xtask"))
-                .unwrap_or(false);
-    let (ci, mut setup) = pick_ci(&names, pkg.as_deref(), mk.as_deref(), xt);
+    if ci.is_empty() && names.iter().any(|entry| entry == "Makefile") {
+        let makefile = project.text("Makefile").await?;
+        return Ok(pick_ci(
+            &names,
+            package.as_deref(),
+            makefile.as_deref(),
+            false,
+        ));
+    }
     if setup.starts_with("python3 -m venv .venv") {
-        let mut version = if names.iter().any(|n| n == ".python-version") {
-            file(r, ".python-version")
-                .await
+        let mut version = if names.iter().any(|entry| entry == ".python-version") {
+            project
+                .text(".python-version")
+                .await?
                 .and_then(|s| python_version(&s))
         } else {
             None
         };
-        if version.is_none() && names.iter().any(|n| n == ".github") {
-            let mut workflows = files(r, ".github/workflows").await;
-            workflows.sort_by_key(|f| f["name"].as_str().unwrap_or("").to_string());
-            let mut versions = std::collections::BTreeSet::new();
-            for f in workflows
-                .into_iter()
-                .filter(|f| {
-                    let n = f["name"].as_str().unwrap_or("");
-                    (n.ends_with(".yml") || n.ends_with(".yaml"))
-                        && n.bytes()
-                            .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
-                })
-                .take(4)
-            {
-                if let Some(text) = file(
-                    r,
-                    &format!(".github/workflows/{}", f["name"].as_str().unwrap()),
-                )
-                .await
-                {
-                    if let Some(v) = workflow_python_version(&text) {
-                        versions.insert(v);
-                    }
-                }
-            }
-            if versions.len() == 1 {
-                version = versions.into_iter().next();
-            }
+        if version.is_none() && names.iter().any(|entry| entry == ".github") {
+            version = workflow_version(project).await?;
         }
         if let Some(version) = version {
             setup = isolated_python_setup(&setup, &version);
         }
     }
-    (ci, setup)
+    Ok((ci, setup))
 }
 
 #[cfg(test)]

@@ -93,14 +93,18 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          cargo install cargo-audit --version 0.23.0 --locked
+          cargo install cargo-audit --version 0.23.0 --locked --features binary-scanning
           # Query the installed executable's top-level version, not the
           # cargo subcommand parser. Print it even when validation fails.
           audit_bin="$CARGO_HOME/bin/cargo-audit"
           audit_version="$("$audit_bin" --version)"
           printf '%s\n' "$audit_version"
           [[ "$audit_version" == 'cargo-audit 0.23.0' ]]
+          "$audit_bin" audit bin --help >/dev/null
           cargo audit --deny warnings
+          cargo audit --deny warnings --file src/worker/auditable.lock
+          cargo audit --deny warnings --file src/worker/cargo.lock
+          cargo audit --deny warnings --file src/worker/fnm.lock
       - name: Clippy
         if: runner.os == 'Linux'
         timeout-minutes: 20
@@ -109,9 +113,39 @@ jobs:
         timeout-minutes: 20
         run: cargo test --locked
       - name: Release build
-        if: runner.os == 'Linux'
         timeout-minutes: 30
-        run: cargo build --release --locked
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$(git rev-parse --verify HEAD)" == "$GITHUB_SHA" ]]
+          git diff --exit-code HEAD --
+          # A pull request exercises its synthetic merge commit. These are
+          # validation binaries only, never signed or published here.
+          export APOLLO_OFFICE_BUILD_COMMIT="$GITHUB_SHA"
+          cargo build --release --locked
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            python quality/check_release_identity.py target/release/apollo-office.exe "$GITHUB_SHA"
+          else
+            python3 quality/check_release_identity.py target/release/apollo-office "$GITHUB_SHA"
+          fi
+      - name: Embedded release resources
+        timeout-minutes: 20
+        shell: bash
+        run: |
+          set -euo pipefail
+          export APOLLO_OFFICE_BUILD_COMMIT="$GITHUB_SHA"
+          # A filter matching no tests also exits successfully. Require both inventories.
+          cargo test --release --locked --bin apollo-office release_embedded_ -- \
+            --test-threads=1 --format pretty --color never | awk '
+              { sub(/\r$/, ""); print }
+              $0 == "test ai::release_embedded_prompts_match_sources ... ok" { prompts++ }
+              $0 == "test web::release_embedded_ui_matches_sources ... ok" { ui++ }
+              END {
+                if (prompts != 1 || ui != 1) {
+                  print "Expected both embedded resource checks to pass exactly once" > "/dev/stderr"
+                  exit 1
+                }
+              }'
       - name: Process acceptance (seven isolated Linux suites)
         if: runner.os == 'Linux'
         timeout-minutes: 25
@@ -121,6 +155,24 @@ jobs:
         if: runner.os == 'Linux'
         timeout-minutes: 10
         run: python3 quality/browser_smoke.py --screenshot visual-reference/desktop-active.png --mobile-screenshot visual-reference/mobile-active.png
+      - name: Private dashboard TLS and tunnel loss in Firefox
+        if: runner.os == 'Linux'
+        timeout-minutes: 5
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! command -v certutil >/dev/null; then
+            sudo apt-get -o Acquire::Retries=2 update
+            sudo apt-get install -y --no-install-recommends libnss3-tools
+          fi
+          export APOLLO_TEST_FIREFOX
+          APOLLO_TEST_FIREFOX="$(command -v firefox)"
+          test -x "$APOLLO_TEST_FIREFOX"
+          log="$(mktemp)"
+          trap 'rm -f -- "$log"' EXIT
+          cargo test --locked --bin apollo-office -- vpn::tests::tunnel_loss_rejects_live_and_future_logins --exact --nocapture | tee "$log"
+          grep -Fxq 'APOLLO_VPN_BROWSER_COMPLETE' "$log"
+          grep -Eq '^test result: ok\. 1 passed; 0 failed; 0 ignored;' "$log"
       # F15.1: screenshots of the exact HEAD for the visual reference review.
       - name: Upload Control Room visual reference
         if: runner.os == 'Linux' && steps.browser_smoke.outcome == 'success'
@@ -135,7 +187,7 @@ jobs:
           retention-days: 30
       - name: Real Docker worker lifecycle (isolated hosted runner)
         if: runner.os == 'Linux'
-        timeout-minutes: 35
+        timeout-minutes: 240
         env:
           APOLLO_OFFICE_CONTAINER: apollo-ci-${{ github.run_id }}-${{ github.run_attempt }}
           APOLLO_OFFICE_REAL_DOCKER: "1"
@@ -178,9 +230,18 @@ jobs:
           python3 quality/ci_docker_cleanup.py --preflight
           export APOLLO_OFFICE_CI_DOCKER_PREFLIGHT="$name"
           preflight_ok=1
+          # Compile Node and its embedded SQLite/ICU from the same recipe
+          # before the parallel worker stages. Do not tag or import a worker.
+          DOCKER_BUILDKIT=1 docker build --progress plain --target nodebuild \
+            --output type=cacheonly --file src/worker.Dockerfile src/worker
           bash quality/run_required_rust_test.sh sh::t::real_docker_worker_lifecycle
           bash quality/run_required_rust_test.sh sh::t::real_docker_untrusted_repositories_are_isolated
+          bash quality/run_required_rust_test.sh sh::t::real_docker_private_workers
           python3 quality/worker_node_acceptance.py
+          # Analyze the exact image of the disposable worker before replacement.
+          python3 quality/worker_security_gate.py
+          # Wolfi unfixed advisories require a separate inventory and review.
+          python3 quality/worker_advisories.py
           python3 quality/worker_build_failure_acceptance.py
           # F12.2: last, because the migration proof replaces the worker container
           # (Node versions installed by fnm live in its filesystem, not a volume).
@@ -195,6 +256,16 @@ jobs:
         if: runner.os == 'Linux'
         timeout-minutes: 10
         run: bash quality/ci_ssh_acceptance.sh
+
+      - name: Retain Docker security evidence
+        if: always() && runner.os == 'Linux'
+        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+        timeout-minutes: 5
+        with:
+          name: worker-trivy-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/worker-trivy/**/*.json
+          if-no-files-found: error
+          retention-days: 30
 
       # Optional representative comparison; keep all existing gates unchanged.
       - name: P4 release A/B acceptance (isolated network)
