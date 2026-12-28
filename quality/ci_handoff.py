@@ -75,9 +75,10 @@ def local_statuses(sha):
     for item in rows(f"commits/{sha}/statuses"):
         context = item["context"].casefold()
         latest.setdefault(context, dict(state=item["state"], url=item.get("target_url"),
+                                        description=item.get("description"),
                                         updated_at=item.get("updated_at")))
     for platform in ("linux", "windows"):
-        latest.setdefault("ci-local/" + platform, dict(state="missing", url=None, updated_at=None))
+        latest.setdefault("ci-local/" + platform, dict(state="missing", url=None, description=None, updated_at=None))
     return latest
 
 
@@ -188,6 +189,18 @@ class Tests(unittest.TestCase):
             get.assert_called_once_with("commits/abc/statuses?per_page=100")
             self.assertEqual(statuses["ci-local/linux"]["state"], "failure")
             self.assertEqual(statuses["ci-local/windows"]["state"], "missing")
+
+    def test_draft_reason(self):
+        from unittest.mock import patch
+
+        reason = "Rascunho, corre quando o PR estiver pronto"
+        history = [[dict(context="ci-local/windows", state="pending", description=reason)],
+                   [dict(context="ci-local/windows", state="success", description="Anterior")]]
+        with patch(__name__ + ".api", return_value=history):
+            statuses = local_statuses("abc")
+            self.assertEqual(statuses["ci-local/windows"]["description"], reason)
+            self.assertEqual(statuses["ci-local/windows"]["state"], "pending")
+            self.assertIsNone(statuses["ci-local/linux"]["description"])
 
     def test_ci_only(self):
         from unittest.mock import patch
