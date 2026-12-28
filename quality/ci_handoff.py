@@ -1,6 +1,8 @@
 """Retomar uma PR sem alterar o GitHub. Python 3.10+ e gh autenticado.
 
 python3 quality/ci_handoff.py PR > atual.json
+python3 quality/ci_handoff.py PR --ci-only
+Modo rápido omite revisões e sobreposições (null). missing indica ausência de prova.
 python3 quality/ci_handoff.py PR --baseline anterior.json > atual.json
 Variação positiva indica mais tempo. Sem pares comparáveis, changes fica vazio.
 python3 quality/ci_handoff.py --self-test
@@ -10,6 +12,7 @@ O relatório é informativo. Não substitui revisão, aprovação ou CI obrigat�
 Os tempos são por tarefa da última tentativa, não o tempo total do pipeline.
 """
 
+from concurrent.futures import ThreadPoolExecutor
 import argparse
 import json
 import subprocess
@@ -66,30 +69,53 @@ def snapshot(pr):
     return pr["head"]["sha"], pr["base"]["sha"], pr["state"]
 
 
-def report(number):
+def local_statuses(sha):
+    # A API devolve primeiro os estados mais recentes de cada contexto.
+    latest = {}
+    for item in rows(f"commits/{sha}/statuses"):
+        context = item["context"].casefold()
+        latest.setdefault(context, dict(state=item["state"], url=item.get("target_url"),
+                                        updated_at=item.get("updated_at")))
+    for platform in ("linux", "windows"):
+        latest.setdefault("ci-local/" + platform, dict(state="missing", url=None, updated_at=None))
+    return latest
+
+
+def find_overlaps(number, base_ref, names):
+    def inspect(n):
+        common = set()
+        count = 0
+        for f in rows(f"pulls/{n}/files"):
+            count += 1
+            common.update(names.intersection((f["filename"], f.get("previous_filename"))))
+        # O endpoint pode truncar a lista ao atingir 3000 ficheiros.
+        if count >= 3000 and api(f"pulls/{n}")[0]["changed_files"] != count:
+            raise ValueError(f"Lista de ficheiros incompleta na PR #{n}.")
+        return n, sorted(common)
+
+    others = sorted({p["number"] for p in rows("pulls?state=open")
+                     if p["number"] != number and p["base"]["ref"] == base_ref})
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        return {n: hits for n, hits in pool.map(inspect, others) if hits}
+
+
+def report(number, ci_only=False):
     path = f"pulls/{number}"
     pr = api(path)[0]
     sha, base, state = snapshot(pr)
     if state != "open":
         raise ValueError("A PR já não está aberta.")
-    files = list(rows(path + "/files"))
-    if len(files) != pr["changed_files"]:
-        raise ValueError("Lista de ficheiros incompleta.")
-    names = {f[k] for f in files for k in ("filename", "previous_filename") if k in f}
-    overlaps = {}
-    for other in rows("pulls?state=open"):
-        n = other["number"]
-        if n == number or other["base"]["ref"] != pr["base"]["ref"]:
-            continue
-        common = set()
-        for f in rows(f"pulls/{n}/files"):
-            common.update(names.intersection((f["filename"], f.get("previous_filename"))))
-        if common:
-            overlaps[n] = sorted(common)
-
-    reviews = [dict(login=(r["user"] or {}).get("login"), state=r["state"],
-                    current=r["commit_id"] == sha, url=r["html_url"])
-               for r in rows(path + "/reviews")]
+    overlaps = reviews = None
+    if not ci_only:
+        files = list(rows(path + "/files"))
+        if len(files) != pr["changed_files"]:
+            raise ValueError("Lista de ficheiros incompleta.")
+        names = {f[k] for f in files for k in ("filename", "previous_filename") if k in f}
+        overlaps = find_overlaps(number, pr["base"]["ref"], names)
+        reviews = [dict(login=(r["user"] or {}).get("login"), state=r["state"],
+                        current=r["commit_id"] == sha, url=r["html_url"])
+                   for r in rows(path + "/reviews")]
+    statuses = local_statuses(sha)
     runs = []
     for run in rows(f"actions/runs?head_sha={sha}", "workflow_runs"):
         if run["head_sha"] != sha:
@@ -100,11 +126,13 @@ def report(number):
         runs.append(dict(workflow=run["workflow_id"], name=run["name"], event=run["event"], url=run["html_url"],
                          attempt=run["run_attempt"], status=run["status"],
                          result=run["conclusion"], jobs=jobs))
-    if snapshot(api(path)[0]) != snapshot(pr):
+    final = api(path)[0]
+    if (snapshot(final) != snapshot(pr) or final["draft"] != pr["draft"]
+            or final["base"]["ref"] != pr["base"]["ref"]):
         raise ValueError("A base, o HEAD ou o estado mudou. Repete a consulta.")
     return dict(repo=REPO, pr=number, url=pr["html_url"], branch=pr["head"]["ref"],
                 head=sha, base=base, draft=pr["draft"], overlaps=overlaps,
-                reviews=reviews, actions=runs, guidance="Conferir a matriz Windows/Linux e a prova de aceitação por SHA.")
+                statuses=statuses, reviews=reviews, actions=runs, guidance="Conferir a matriz Windows/Linux e a prova de aceitação por SHA.")
 
 
 def compare(before, after):
@@ -150,6 +178,46 @@ class Tests(unittest.TestCase):
         with self.assertRaises(ValueError):
             compare(old, dict(new, base="changed"))
 
+    def test_statuses(self):
+        from unittest.mock import patch
+
+        history = [[dict(context="ci-local/linux", state="failure")],
+                   [dict(context="CI-LOCAL/Linux", state="success")]]
+        with patch(__name__ + ".api", return_value=history) as get:
+            statuses = local_statuses("abc")
+            get.assert_called_once_with("commits/abc/statuses?per_page=100")
+            self.assertEqual(statuses["ci-local/linux"]["state"], "failure")
+            self.assertEqual(statuses["ci-local/windows"]["state"], "missing")
+
+    def test_ci_only(self):
+        from unittest.mock import patch
+
+        pr = dict(head=dict(sha="a", ref="fix"), base=dict(sha="b", ref="main"),
+                  state="open", html_url="url", draft=True)
+        data = {
+            "pulls/1": [pr],
+            "commits/a/statuses?per_page=100": [[dict(context="ci-local/linux", state="pending")]],
+            "actions/runs?head_sha=a&per_page=100": [dict(workflow_runs=[])],
+        }
+        with patch(__name__ + ".api", side_effect=data.__getitem__) as get:
+            result = report(1, ci_only=True)
+            self.assertEqual(get.call_count, 4)
+            self.assertIsNone(result["overlaps"])
+            self.assertIsNone(result["reviews"])
+            self.assertEqual(result["statuses"]["ci-local/linux"]["state"], "pending")
+
+    def test_truncated_peer(self):
+        from unittest.mock import patch
+
+        data = {
+            "pulls?state=open&per_page=100": [[dict(number=2, base=dict(ref="main"))]],
+            "pulls/2/files?per_page=100": [[dict(filename="x")] * 3000],
+            "pulls/2": [dict(changed_files=3001)],
+        }
+        with patch(__name__ + ".api", side_effect=data.__getitem__):
+            with self.assertRaisesRegex(ValueError, "incompleta"):
+                find_overlaps(1, "main", {"x"})
+
     def test_pages(self):
         self.assertEqual(pages(' [1]\n[2] '), [[1], [2]])
         self.assertEqual(pages('{}{}'), [{}, {}])
@@ -173,6 +241,7 @@ class Tests(unittest.TestCase):
                    started_at="2026-01-01T10:00:00Z", completed_at="2026-01-01T10:01:00Z")
         data = {
             "pulls/1": [pr],
+            "commits/a/statuses?per_page=100": [[]],
             "pulls/1/files?per_page=100": [[]],
             "pulls?state=open&per_page=100": [[]],
             "pulls/1/reviews?per_page=100": [[]],
@@ -192,6 +261,7 @@ class Tests(unittest.TestCase):
                   state="open", changed_files=1, html_url="url", draft=True)
         data = {
             "pulls/1": [pr],
+            "commits/a/statuses?per_page=100": [[]],
             "pulls/1/files?per_page=100": [[dict(filename="new", previous_filename="old")]],
             "pulls?state=open&per_page=100": [[pr], [dict(pr, number=2)]],
             "pulls/2/files?per_page=100": [[dict(filename="old")]],
@@ -219,13 +289,14 @@ if __name__ == "__main__":
     parser.add_argument("pr", nargs="?", type=int)
     parser.add_argument("--self-test", action="store_true")
     parser.add_argument("--baseline", type=Path)
+    parser.add_argument("--ci-only", action="store_true")
     args = parser.parse_args()
     if args.self_test:
         unittest.main(argv=[sys.argv[0]])
     if not args.pr or args.pr < 1:
         parser.error("Indica o número da PR.")
     try:
-        result = report(args.pr)
+        result = report(args.pr, ci_only=args.ci_only)
         if args.baseline:
             previous = json.loads(args.baseline.read_text(encoding="utf-8-sig"))
             result["changes"] = compare(previous, result)
