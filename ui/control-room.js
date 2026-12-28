@@ -496,7 +496,8 @@
       '<p class="ao-empty">Sem pull requests registados.</p>';
     byId("aoEventList").innerHTML = eventRows.slice(0, 8).join("") ||
       '<p class="ao-empty">Sem atividade recente.</p>';
-    const stewardPRs = safeArray(s.pr_steward?.prs).filter((pr) => !selectedRepo || pr.repo === selectedRepo);
+    const allStewardPRs = safeArray(s.pr_steward?.prs);
+    const stewardPRs = selectedRepo ? allStewardPRs.filter((pr) => pr.repo === selectedRepo) : allStewardPRs;
     const stewardRepo = safeArray(s.pr_steward?.repos).find((repo) => repo.repo === selectedRepo);
     const stewardTotalValue = selectedRepo ? stewardRepo?.total : s.pr_steward?.total;
     const stewardBlockedValue = selectedRepo ? stewardRepo?.blocked : s.pr_steward?.blocked;
