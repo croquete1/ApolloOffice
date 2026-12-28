@@ -1,6 +1,6 @@
 # Apollo Office — Roadmap operacional
 
-A [aceitação local complementar](local-acceptance.md) cobre navegadores e permite executar os ensaios Docker e SSH numa VM descartável. Falta comparar as exclusões com a configuração efetiva do outro PC. Nenhum critério adicional encerrado.
+A [aceitação local](local-acceptance.md) cobre as seis partes do workflow antes excluídas: trabalho Windows, ensaios de processo com namespaces, Docker, SSH e conservação dos dois conjuntos de artefactos. O ensaio P4 A/B continua condicional ao título da PR. Nenhum critério adicional encerrado: esta alteração repõe a prova exigida pelo CI e não acrescenta funcionalidades.
 
 **28/12/2026 · [PR #689](https://github.com/croquete1/ApolloOffice/pull/689) · atualização de branches privadas**
 

@@ -1,6 +1,8 @@
 # Registo de aprendizagem de engenharia
 
-KB-LOCAL-CI · Na #689, omitir APOLLO_OFFICE_BUILD_COMMIT durante a compilação reproduziu a falha de release-identity no scheduler. Recompilar com o SHA aprovado restaurou o mesmo binário Linux. Conferir a identidade antes dos ensaios. A contagem de exclusões do estado GitHub não indica os respetivos nomes.
+**KB-LOCAL-CI · #689 e #692** — Omitir APOLLO_OFFICE_BUILD_COMMIT durante a compilação reproduziu a falha de release-identity no scheduler. Confirmar o HEAD, definir o SHA completo, compilar e verificar a identidade antes dos ensaios de processo. Um resultado verde com exclusões não prova cobertura: as seis partes tinham motivos diferentes (sistema, namespaces, Docker e publicação de artefactos) e outras etapas nem eram contadas, porque só corriam quando a PR alterava o workflow. Classificar cada etapa e falhar perante uma etapa nova.
+
+Num ambiente novo, comparar também as permissões por omissão e as ferramentas do runner. Com umask 0002, os testes recusam corretamente executáveis e certificados com escrita de grupo. Sem o gh real, o ensaio HTTP falha em vez de ser omitido.
 
 **KB-BRANCH-UPDATE · #689** — No [ensaio do Steward](../src/pipe/private_flow/detection/merges/updates.rs), a suspensão da quota após a reserva ainda deixava sair um PUT pela CLI nos dois sistemas. O [cliente da instalação](../src/origin/merge/update.rs) passa a repetir a decisão final dentro da intenção partilhada e a conferir a quota e a reserva antes e depois do pedido. A alteração de proteção da branch durante a consulta exige que a fixture também forneça as regras reais dessa modalidade.
 
