@@ -69,3 +69,15 @@ test("an unchanged server snapshot does not replace focused filter buttons",()=>
   h.mock.renderRepos(s);
   assert.equal(h.document.activeElement,current);
 });
+
+test("repository list merges sources and keeps the first configuration", () => {
+  const h = fixture();
+  const s = h.state(["owner/z", "owner/a", "owner/z"]);
+  s.rp = [{repo:"owner/z", on_:false}, {repo:"owner/z", on_:true}];
+  s.dn = ["owner/b"];
+  s.pr = [{repo:"owner/b"}, {repo:"owner/c"}];
+  h.mock.renderRepos(s);
+  assert.deepEqual(h.wrap.children.map(node => node.dataset.repo),
+    ["owner/a", "owner/b", "owner/c", "owner/z"]);
+  assert.doesNotMatch(h.wrap.children.at(-1).innerHTML, /is-enabled/);
+});

@@ -515,7 +515,17 @@
   const stagedFeedback = byId("aoStagedFeedback");
   const renderRepos = (s) => {
     const configured = safeArray(s.rp);
-    const repos = [...new Set(configured.map((v) => v.repo).concat(safeArray(s.q), safeArray(s.dn), safeArray(s.pr)).map((v) => typeof v === "string" ? v : v.repo).filter(Boolean))].sort();
+    const names = new Set();
+    for (const entry of configured) {
+      if (entry.repo) names.add(entry.repo);
+    }
+    for (const items of [s.q, s.dn, s.pr]) {
+      for (const item of safeArray(items)) {
+        const name = typeof item === "string" ? item : item?.repo;
+        if (name) names.add(name);
+      }
+    }
+    const repos = [...names].sort();
     if (selectedRepo && !repos.includes(selectedRepo)) selectedRepo = "";
     const signature = JSON.stringify([repos, configured.map((entry) => [entry.repo, !!entry.on_]), selectedRepo]);
     const projectSelect = byId("aoRepoFilter");
@@ -532,10 +542,14 @@
     const wrap = byId("aoRepos");
     const restoreFocus = wrap.contains(document.activeElement);
     wrap.replaceChildren();
+    const enabled = new Map();
+    for (const entry of configured) {
+      if (!enabled.has(entry.repo)) enabled.set(entry.repo, !!entry.on_);
+    }
     for (const repo of repos) {
       const item = document.createElement("button");
       item.type = "button"; item.className = "ao-repo-item" + (selectedRepo === repo ? " is-selected" : "");
-      item.innerHTML = '<span class="ao-repo-dot ' + (configured.find((entry) => entry.repo === repo)?.on_ ? 'is-enabled' : '') + '" aria-hidden="true"></span><span>' + escapeHTML(repo.split("/").at(-1)) + '</span>';
+      item.innerHTML = '<span class="ao-repo-dot ' + (enabled.get(repo) ? 'is-enabled' : '') + '" aria-hidden="true"></span><span>' + escapeHTML(repo.split("/").at(-1)) + '</span>';
       item.title = repo + (configured.some((entry) => entry.repo === repo && entry.on_) ? " · ativo" : " · configurado / sem atividade");
       item.dataset.repo = repo;
       item.addEventListener("click", () => { selectedRepo = repo; renderRepos(snapshot); renderLists(snapshot); renderPipeline(snapshot); renderOfficeCheck(snapshot); });
