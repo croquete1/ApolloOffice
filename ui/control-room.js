@@ -432,9 +432,12 @@
     if (!prSub.hidden) prSub.textContent = formatNum(reviewPRs.length) + " em revisão";
     byId("aoMetricDone").textContent = formatNum(s.delivery?.merged_fixes);
     const activeStages = ["hunt", "repro", "fix", "ci", "review", "gate", "submit"];
-    const activeTasks = q.filter((job) => activeStages.includes(job.st));
-    const approvals = q.filter((job) => job.st === "approve");
-    const otherOpenTasks = q.filter((job) => !activeStages.includes(job.st) && !["approve", "done", "drop"].includes(job.st));
+    const activeTasks = [], approvals = [], otherOpenTasks = [];
+    for (const job of q) {
+      if (activeStages.includes(job.st)) activeTasks.push(job);
+      else if (job.st === "approve") approvals.push(job);
+      else if (job.st !== "done" && job.st !== "drop") otherOpenTasks.push(job);
+    }
     const signature = JSON.stringify([selectedRepo, taskFilterText, q, prs, prs.map(stageFor), safeArray(s.ev).slice(0, 8), s.pr_steward]);
     if (signature === lastListSignature) return;
     lastListSignature = signature;
