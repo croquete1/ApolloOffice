@@ -69,10 +69,10 @@ function scene() {
     pct:(value)=>value, stageProgress:{fix:58,review:84},
     taskIcon:()=>"tasks.svg", projectName:(repo)=>String(repo).split("/").at(-1),
     prBadge:(_s,p)=>({t:p.st,tone:""}),
-    eventRowHTML:()=>""};
+    isoDate:(v)=>new Date(v).toISOString()};
   const block = "(() => { let selectedRepo='', lastListSignature='', taskFilterText='', snapshot=null;" +
     " const countTotals=(s)=>({active:s.n?.fix||0,done:s.n?.done||0}); " +
-    implementation + " return {renderLists,filter:value=>{taskFilterText=value}}; })()";
+    implementation + " return {renderLists,activity:()=>listDialogData.activity,filter:value=>{taskFilterText=value}}; })()";
   const api = runInNewContext(block, context);
   const state=(q,pr=[],pr_steward={})=>({q,pr,n:{fix:q.length,done:0},ev:[],pr_steward});
   return {api,state,document,elements};
@@ -162,4 +162,16 @@ test("40 open PRs do not trigger repeated scans of 60 jobs",()=>{
   assert.equal(h.elements.aoMetricPRSub.hidden,true);
   // Allow indexing, snapshot serialization and task labels, independent of PR count.
   assert.ok(reads<=6*jobs.length,`Unexpected job number reads: ${reads}`);
+});
+
+test("history reflects changes outside the eight-row preview", () => {
+  const h = scene();
+  const s = h.state([]);
+  s.ev = Array.from({length: 9}, (_, i) => ({t: 1000, w: "ci", m: "event-" + i}));
+  h.api.renderLists(s);
+  assert.match(h.api.activity(), /event-8/);
+  s.ev[8].m = "changed-tail";
+  h.api.renderLists(s);
+  assert.match(h.api.activity(), /changed-tail/);
+  assert.doesNotMatch(h.api.activity(), /event-8/);
 });

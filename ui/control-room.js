@@ -453,7 +453,7 @@
     prSub.hidden = reviewCount === 0;
     if (!prSub.hidden) prSub.textContent = formatNum(reviewCount) + " em revisão";
     byId("aoMetricDone").textContent = formatNum(s.delivery?.merged_fixes);
-    const signature = JSON.stringify([selectedRepo, taskFilterText, q, prs, prStages, safeArray(s.ev).slice(0, 8), s.pr_steward]);
+    const signature = JSON.stringify([selectedRepo, taskFilterText, q, prs, prStages, safeArray(s.ev), s.pr_steward]);
     if (signature === lastListSignature) return;
     lastListSignature = signature;
     const activeStages = ["hunt", "repro", "fix", "ci", "review", "gate", "submit"];
@@ -476,14 +476,15 @@
     const events = safeArray(s.ev);
     byId("aoTaskSummary").textContent = formatNum(activeTasks.length);
     byId("aoPRSummary").textContent = formatNum(openPRs.length);
-    byId("aoActivitySummary").textContent = formatNum(events.slice(0, 8).length);
+    byId("aoActivitySummary").textContent = formatNum(Math.min(events.length, 8));
     const allTaskRows = activeTasks.map(taskRowHTML).concat(
       otherOpenTasks.map((j) => rowHTML(j.title, j.repo + (j.num ? " · #" + j.num : ""), stageLabels[j.st] || j.st, "data-job", j.id, {progress: stageProgress[j.st] ?? null})),
       approvals.map((j) => rowHTML(j.title, j.repo + (j.num ? " · #" + j.num : ""), "Aprovação pendente", "data-job", j.id, {extraClass: "is-approval", badgeTone: "ao-badge-wait"}))
     );
     const allTasksHTML = allTaskRows.join("") || '<p class="ao-empty">Sem tarefas ou decisões pendentes.</p>';
     const allPRsHTML = prs.map((p, index) => pullRowHTML(prStages[index], p)).join("") || '<p class="ao-empty">Sem pull requests registados.</p>';
-    const allEventsHTML = events.map(eventRowHTML).join("") || '<p class="ao-empty">Sem atividade recente.</p>';
+    const eventRows = events.map(eventRowHTML);
+    const allEventsHTML = eventRows.join("") || '<p class="ao-empty">Sem atividade recente.</p>';
     listDialogData = {tasks: allTasksHTML, prs: allPRsHTML, activity: allEventsHTML};
     const previewTasks = taskFilterText ? activeTasks.concat(otherOpenTasks, approvals) : activeTasks;
     byId("aoTasksList").innerHTML = previewTasks.slice(0, 4).map((job) =>
@@ -493,7 +494,7 @@
       '<p class="ao-empty">Sem tarefas em aberto.</p>';
     byId("aoPRList").innerHTML = openPRs.slice(0, 3).map((p) => pullRowHTML(stageFor(p), p)).join("") ||
       '<p class="ao-empty">Sem pull requests registados.</p>';
-    byId("aoEventList").innerHTML = events.slice(0, 8).map(eventRowHTML).join("") ||
+    byId("aoEventList").innerHTML = eventRows.slice(0, 8).join("") ||
       '<p class="ao-empty">Sem atividade recente.</p>';
     const stewardPRs = safeArray(s.pr_steward?.prs).filter((pr) => !selectedRepo || pr.repo === selectedRepo);
     const stewardRepo = safeArray(s.pr_steward?.repos).find((repo) => repo.repo === selectedRepo);
