@@ -323,19 +323,88 @@ def remember(db, data, owner=None, release=False, note=None, now=None):
                    (*key, head, data["base"], now, json.dumps(compact)))
         db.execute("""DELETE FROM checkpoints WHERE rowid IN (SELECT rowid FROM checkpoints
             WHERE repo=? AND pr=? ORDER BY observed DESC,rowid DESC LIMIT -1 OFFSET 20)""", key)
+    recurring = [reason for reason, count in history if count > 1 and reason in reasons]
     checks = [
         (conflicts or data["overlaps"], "Coordenar ficheiros em comum antes de editar"),
+        (recurring, "Falha recorrente em vários SHA. Rever notas e reproduzir: " + ", ".join(recurring)),
         (audit["failures"], "Reproduzir a falha e acrescentar uma regressão"),
         (audit["changes_requested"], "Resolver pedidos de alteração"),
         (data["draft"], "Verificar critérios para sair de rascunho"),
+        (any(p["check_runner"] for p in local_progress(data["statuses"], now).values()),
+         "Verificar executor local sem atualização há pelo menos 30 minutos"),
         (audit["pending"], "Aguardar CI do SHA atual"),
         (alerts, "Repetir medições e investigar a regressão"),
         (not audit["reviewers"], "Obter revisão independente do SHA atual"),
     ]
-    return dict(audit=audit, conflicts=conflicts, notes=notes, failures_by_head=history,
+    return dict(recurring=recurring, local=local_progress(data["statuses"], now), audit=audit, conflicts=conflicts, notes=notes, failures_by_head=history,
                 changes=changes, alerts=alerts, roadmap=ROADMAP,
                 next_step=next((msg for condition, msg in checks if condition),
                                "Validar critérios e aprovações do projeto"))
+
+
+def local_progress(statuses, now):
+    progress = {}
+    for platform in ("linux", "windows"):
+        item = statuses.get("ci-local/" + platform, dict(state="missing"))
+        state = item["state"]
+        message = item.get("description") or ""
+        stamp = item.get("updated_at")
+        age = None
+        if stamp:
+            instant = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+            if instant.tzinfo:
+                age = max(0, int(now - instant.timestamp()))
+        if state == "pending" and "em fila" in message.casefold():
+            state = "queued"
+        progress[platform] = dict(state=state, description=message, age_seconds=age,
+                                  check_runner=state in ("pending", "queued")
+                                  and age is not None and age >= 1800)
+    return progress
+
+
+def watch_local(number, minutes):
+    # Consultar apenas estados locais. Nunca publicar estados nem reiniciar executores.
+    path = f"pulls/{number}"
+    stop = time.monotonic() + 60 * minutes
+    initial = snapshot(api(path)[0])
+    if initial[2] != "open":
+        raise ValueError("A PR já não está aberta.")
+    while True:
+        progress = local_progress(local_statuses(initial[0]), time.time())
+        if snapshot(api(path)[0]) != initial:
+            raise ValueError("PR alterada. Repetir para o novo SHA ou base.")
+        print(json.dumps(dict(pr=number, head=initial[0], platforms=progress)), flush=True)
+        states = {item["state"] for item in progress.values()}
+        if states.intersection(("failure", "error")):
+            return 1
+        if states == {"success"}:
+            return 0
+        remaining = stop - time.monotonic()
+        if remaining <= 0:
+            return 2
+        time.sleep(min(60, remaining))
+
+
+class WatchTests(unittest.TestCase):
+    def test_queue(self):
+        item = dict(state="pending", updated_at="1970-01-01T00:00:00Z", description="Em fila")
+        result = local_progress({"ci-local/windows": item, "ci-local/linux": dict(state="missing")}, 1800)
+        self.assertEqual(result["windows"]["state"], "queued")
+        self.assertTrue(result["windows"]["check_runner"])
+        self.assertFalse(result["linux"]["check_runner"])
+
+    def test_terminal(self):
+        from unittest.mock import patch
+        pr = dict(head=dict(sha="a"), base=dict(sha="b"), state="open")
+        with patch(__name__ + ".api", return_value=[pr]) as api_call, \
+                patch(__name__ + ".local_statuses") as statuses, patch("builtins.print"):
+            for state, code in [("failure", 1), ("success", 0), ("pending", 2), ("missing", 2)]:
+                statuses.return_value = {"ci-local/windows": dict(state=state),
+                                         "ci-local/linux": dict(state="success")}
+                self.assertEqual(watch_local(1, 0), code)
+            api_call.side_effect = [[pr], [dict(pr, head=dict(sha="c"))]]
+            with self.assertRaises(ValueError):
+                watch_local(1, 0)
 
 
 class ResumeTests(unittest.TestCase):
@@ -353,6 +422,13 @@ class ResumeTests(unittest.TestCase):
         self.assertEqual(result["notes"][0][1], "Repetir teste")
         self.data["head"] = "def"
         self.assertEqual(remember(self.db, self.data, now=3)["failures_by_head"][0][1], 2)
+
+    def test_recurring(self):
+        remember(self.db, self.data)
+        again = dict(self.data, head="abc2")
+        self.assertEqual(remember(self.db, again)["recurring"], ["ci-local/linux"])
+        again["statuses"] = {"ci-local/linux": dict(state="success")}
+        self.assertFalse(remember(self.db, again)["recurring"])
 
     def test_conflict(self):
         remember(self.db, self.data, "one", now=0)
@@ -526,6 +602,8 @@ if __name__ == "__main__":
     parser.add_argument("--self-test", action="store_true")
     parser.add_argument("--baseline", type=Path)
     parser.add_argument("--ci-only", action="store_true")
+    parser.add_argument("--watch-local", type=int, metavar="MIN",
+                        help="Monitorizar ci-local por SHA. 0 sucesso, 1 falha, 2 tempo esgotado.")
     parser.add_argument("--resume", action="store_true")
     parser.add_argument("--agent")
     parser.add_argument("--note")
@@ -542,6 +620,10 @@ if __name__ == "__main__":
             args.pr = active_pr()
         if not args.pr or args.pr < 1:
             parser.error("Indica o número da PR.")
+        if args.watch_local is not None:
+            if args.watch_local < 0 or args.baseline or args.ci_only or args.resume:
+                parser.error("Usar PR --watch-local MIN isoladamente, com MIN >= 0.")
+            sys.exit(watch_local(args.pr, args.watch_local))
         result = report(args.pr, ci_only=args.ci_only)
         if args.baseline:
             previous = json.loads(args.baseline.read_text(encoding="utf-8-sig"))
@@ -557,4 +639,5 @@ if __name__ == "__main__":
             result["continuity"]["diff_check"] = check
         print(json.dumps(result, indent=2))
     except (sqlite3.Error, OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError, IndexError) as exc:
-        sys.exit(f"Relatório indisponível. Verifica gh, permissões e dados. {exc}")
+        print(f"Relatório indisponível. Verifica gh, permissões e dados. {exc}", file=sys.stderr)
+        sys.exit(3 if args.watch_local is not None else 1)
