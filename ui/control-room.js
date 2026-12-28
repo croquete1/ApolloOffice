@@ -362,7 +362,12 @@
     hunt: "checklist.svg", vet: "checklist.svg", repro: "code.svg", fix: "code.svg",
     ci: "flask.svg", review: "pulls.svg", gate: "pulls.svg", approve: "pulls.svg", submit: "pulls.svg"
   }[stage] || "tasks.svg");
-  const projectName = (repo) => String(repo || "Projeto").split("/").filter(Boolean).pop() || "Projeto";
+  const projectName = (repo) => {
+    const path = String(repo || "Projeto");
+    let end = path.length;
+    while (end && path[end - 1] === "/") end--;
+    return end ? path.slice(path.lastIndexOf("/", end - 1) + 1, end) : "Projeto";
+  };
   const taskRowHTML = (job) => {
     const progress = stageProgress[job.st] ?? null;
     const bar = progress == null ? "" :
