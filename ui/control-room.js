@@ -932,7 +932,10 @@
     state.className = "ao-status-chip" + (isPaused || isWarn || isOffline ? " is-paused" : "");
     const statusLabel = isOffline ? "Serviços externos indisponíveis" : isPaused ? "Escritório em pausa" : isWarn ? "Aviso de utilização" : "Sistema operacional";
     if (state.textContent !== statusLabel) state.textContent = statusLabel;
-    const approvalsPending = safeArray(s.q).filter((j) => j.st === "approve" && (!selectedRepo || j.repo === selectedRepo)).length;
+    let approvalsPending = 0;
+    for (const job of safeArray(s.q)) {
+      if (job.st === "approve" && (!selectedRepo || job.repo === selectedRepo)) approvalsPending++;
+    }
     const bellDot = byId("aoBell")?.querySelector(".ao-bell-dot");
     if (bellDot) bellDot.hidden = approvalsPending === 0;
     byId("aoBell")?.setAttribute("aria-label", approvalsPending ? approvalsPending + " decisão(ões) pendente(s)" : "Sem notificações");
