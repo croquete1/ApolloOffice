@@ -1,5 +1,6 @@
 """Run selected Apollo acceptance checks locally. Never publish GitHub statuses."""
 import argparse
+import contextlib
 import hashlib
 import json
 import os
@@ -148,9 +149,15 @@ def run_profile(profile, directory, source, sha):
             release_identity(sha)
         cmd = ["timeout", "--kill-after=30s", f"{MINUTES[profile]}m", "bash", "-ec",
                shell_block(source, profile)]
-    with (directory / f"{profile}.log").open("xb") as log:
-        subprocess.run(cmd, check=True, cwd=ROOT, env=env, stdout=log, stderr=subprocess.STDOUT,
-                       timeout=600 if profile == "chromium" else None)
+    with tempfile.TemporaryDirectory(prefix=".apollo-", dir=Path.home()) if profile == "ssh" \
+            else contextlib.nullcontext() as short:
+        if short:
+            # The SSH agent socket has a 107-byte path limit. This also keeps the
+            # temporary keys out of the evidence folder.
+            env["RUNNER_TEMP"] = short
+        with (directory / f"{profile}.log").open("xb") as log:
+            subprocess.run(cmd, check=True, cwd=ROOT, env=env, stdout=log, stderr=subprocess.STDOUT,
+                           timeout=600 if profile == "chromium" else None)
     check_artifacts(directory, profile)
 
 

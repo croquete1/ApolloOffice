@@ -84,6 +84,26 @@ class LocalAcceptance(unittest.TestCase):
                 local.run_profile("process", Path(tmp), "", "a" * 40)
             run.assert_not_called()
 
+    def test_ssh_uses_a_short_private_folder_outside_the_evidence(self):
+        source = (local.ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+        with tempfile.TemporaryDirectory() as tmp:
+            evidence, home = Path(tmp, "evidence"), Path(tmp, "home")
+            evidence.mkdir()
+            home.mkdir()
+            with patch.object(local.sys, "platform", "linux"), \
+                    patch.object(local.os, "getuid", return_value=1000, create=True), \
+                    patch.object(local.os, "access", return_value=True), \
+                    patch.object(local.Path, "home", return_value=home), \
+                    patch.object(local.subprocess, "run") as run:
+                for profile in ("ssh", "firefox"):
+                    with patch.object(local.shutil, "which", return_value="found"):
+                        local.run_profile(profile, evidence, source, "a" * 40)
+            short, firefox = (Path(call.kwargs["env"]["RUNNER_TEMP"]) for call in run.call_args_list)
+            self.assertEqual(firefox, evidence)
+            self.assertEqual(short.parent, home)
+            self.assertLess(len(str(short.relative_to(home))), 24)
+            self.assertEqual(list(home.iterdir()), [])
+
     def test_verify_accepts_only_intact_evidence_of_the_same_run(self):
         sha = "a" * 40
         with tempfile.TemporaryDirectory() as tmp:
