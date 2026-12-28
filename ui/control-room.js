@@ -665,10 +665,19 @@
     const repos = safeArray(config.repos).filter((repo) => typeof repo === "string");
     if (config.active !== true || !repos.length) return {visible:false};
     const belongs = (job) => job && repos.includes(job.repo) && ["fix", "hunt"].includes(job.kind);
-    const open = safeArray(s.q).filter(belongs);
     const fixer = s.w?.fixer || {};
-    const current = open.find((job) => String(job.id) === String(fixer.job));
-    const job = current || open[0] || safeArray(s.dn).find((item) => item.st === "drop" && belongs(item));
+    const fixerId = String(fixer.job);
+    let firstMatch;
+    let current;
+    for (const candidate of safeArray(s.q)) {
+      if (!belongs(candidate)) continue;
+      firstMatch ??= candidate;
+      if (String(candidate.id) === fixerId) {
+        current = candidate;
+        break;
+      }
+    }
+    const job = current || firstMatch || safeArray(s.dn).find((item) => item.st === "drop" && belongs(item));
     if (!job) return {
       visible:true, config, job:null,
       phases:stagedPhases.map((phase) => ({...phase, state:"pending"})),
