@@ -1,5 +1,7 @@
 # Apollo Office — Roadmap operacional
 
+A [aceitação local complementar](local-acceptance.md) cobre navegadores e permite executar os ensaios Docker e SSH numa VM descartável. Falta comparar as exclusões com a configuração efetiva do outro PC. Nenhum critério adicional encerrado.
+
 **28/12/2026 · [PR #689](https://github.com/croquete1/ApolloOffice/pull/689) · atualização de branches privadas**
 
 A branch incorporou a main `286eb84b2ee3bd6086b1d325c06f45d0fa14a5ae` em `6c083ddd977f12693cecb299af45d82056dc0458`. A validação da PR exige os estados `ci-local/linux` e `ci-local/windows` no novo HEAD. O workflow de push está desativado. Confirmar no GitHub os resultados, a revisão e o estado de integração antes de prosseguir. A checklist publicada tem 39 caixas marcadas nas 16 fases. Nenhum critério novo encerrado. Os requisitos adicionais do [plano de produção](plano-producao-apollo.md) continuam bloqueantes.

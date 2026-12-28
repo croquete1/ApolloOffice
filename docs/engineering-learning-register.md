@@ -1,5 +1,7 @@
 # Registo de aprendizagem de engenharia
 
+KB-LOCAL-CI · Na #689, omitir APOLLO_OFFICE_BUILD_COMMIT durante a compilação reproduziu a falha de release-identity no scheduler. Recompilar com o SHA aprovado restaurou o mesmo binário Linux. Conferir a identidade antes dos ensaios. A contagem de exclusões do estado GitHub não indica os respetivos nomes.
+
 **KB-BRANCH-UPDATE · #689** — No [ensaio do Steward](../src/pipe/private_flow/detection/merges/updates.rs), a suspensão da quota após a reserva ainda deixava sair um PUT pela CLI nos dois sistemas. O [cliente da instalação](../src/origin/merge/update.rs) passa a repetir a decisão final dentro da intenção partilhada e a conferir a quota e a reserva antes e depois do pedido. A alteração de proteção da branch durante a consulta exige que a fixture também forneça as regras reais dessa modalidade.
 
 O [HTTP 202](https://docs.github.com/en/rest/pulls/pulls#update-a-pull-request-branch) só confirma a receção do pedido. Para o mesmo objeto e branch, comparar o novo HEAD com os dois commits reservados, exigir o destino exato e voltar a ler a PR antes e depois do recibo partilhado. Em recuperação, comparar os bytes capturados antes das leituras, incluindo espaços. A perda de resposta ou uma escrita ignorada não devem originar outro PUT.
