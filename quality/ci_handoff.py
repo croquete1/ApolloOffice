@@ -342,6 +342,12 @@ def remember(db, data, owner=None, release=False, note=None, now=None):
                                "Validar critérios e aprovações do projeto"))
 
 
+def current_statuses(sha):
+    # A triagem só precisa do último estado por contexto. O relatório mantém o histórico.
+    return {item["context"].casefold(): item
+            for item in rows(f"commits/{sha}/status", "statuses")}
+
+
 def local_progress(statuses, now):
     progress = {}
     for platform in ("linux", "windows"):
@@ -356,8 +362,12 @@ def local_progress(statuses, now):
                 age = max(0, int(now - instant.timestamp()))
         if state == "pending" and "em fila" in message.casefold():
             state = "queued"
+        elif state == "pending" and any(
+            part.strip().casefold() in ("em execução", "em execucao") for part in message.split("·")
+        ):
+            state = "running"
         progress[platform] = dict(state=state, description=message, age_seconds=age,
-                                  check_runner=state in ("pending", "queued")
+                                  check_runner=state in ("pending", "queued", "running")
                                   and age is not None and age >= 1800)
     return progress
 
@@ -370,7 +380,7 @@ def watch_local(number, minutes):
     if initial[2] != "open":
         raise ValueError("A PR já não está aberta.")
     while True:
-        progress = local_progress(local_statuses(initial[0]), time.time())
+        progress = local_progress(current_statuses(initial[0]), time.time())
         if snapshot(api(path)[0]) != initial:
             raise ValueError("PR alterada. Repetir para o novo SHA ou base.")
         print(json.dumps(dict(pr=number, head=initial[0], platforms=progress)), flush=True)
@@ -403,7 +413,7 @@ def batch_review():
         tests = sorted(f["filename"] for f in files if f.get("additions", 0) > 0
                        and any(token in ("/" + f["filename"].lower())
                                for token in ("/tests/", "/test/", "/test_", ".test.", ".spec.", "_test.")))
-        progress = local_progress(local_statuses(version[0]), time.time())
+        progress = local_progress(current_statuses(version[0]), time.time())
         states = {p["state"] for p in progress.values()}
         failed = bool(states & {"failure", "error"})
         delayed = any(p["check_runner"] for p in progress.values())
@@ -438,7 +448,7 @@ class BatchTests(unittest.TestCase):
                     "pulls/1/files": [dict(filename="new", previous_filename="old")],
                     "pulls/2/files": [dict(filename="old"), dict(filename="a.test.js", additions=1)]}
         with patch(__name__ + ".rows", side_effect=fixtures.__getitem__) as calls, \
-                patch(__name__ + ".local_statuses", side_effect=lambda sha: {
+                patch(__name__ + ".current_statuses", side_effect=lambda sha: {
                     "ci-local/linux": dict(state="failure" if sha == "2" else "success")}):
             first, second = batch_review()
             self.assertEqual(calls.call_count, 4)
@@ -457,6 +467,27 @@ class BatchTests(unittest.TestCase):
 
 
 class WatchTests(unittest.TestCase):
+    def test_running_and_partial(self):
+        for message, expected in [("VM · Em execucao · Rust", "running"),
+                                  ("Linux · Em execução", "running"),
+                                  ("2/3 · Passaram até agora: base, python", "pending"),
+                                  ("Sem execução", "pending")]:
+            item = dict(state="pending", description=message, updated_at="1970-01-01T00:00:00Z")
+            progress = local_progress({"ci-local/linux": item}, 1800)
+            self.assertEqual(progress["linux"]["state"], expected)
+            self.assertTrue(progress["linux"]["check_runner"])
+            self.assertEqual(progress["windows"]["state"], "missing")
+
+    def test_current_status_pages(self):
+        from unittest.mock import patch
+        pages = [dict(statuses=[dict(context="CI-local/Linux", state="success")]),
+                 dict(statuses=[dict(context="ci-local/windows", state="failure")])]
+        with patch(__name__ + ".api", return_value=pages) as fetch:
+            result = current_statuses("abc")
+            fetch.assert_called_once_with("commits/abc/status?per_page=100")
+            self.assertEqual(result["ci-local/linux"]["state"], "success")
+            self.assertEqual(result["ci-local/windows"]["state"], "failure")
+
     def test_queue(self):
         item = dict(state="pending", updated_at="1970-01-01T00:00:00Z", description="Em fila")
         result = local_progress({"ci-local/windows": item, "ci-local/linux": dict(state="missing")}, 1800)
@@ -468,7 +499,7 @@ class WatchTests(unittest.TestCase):
         from unittest.mock import patch
         pr = dict(head=dict(sha="a"), base=dict(sha="b"), state="open")
         with patch(__name__ + ".api", return_value=[pr]) as api_call, \
-                patch(__name__ + ".local_statuses") as statuses, patch("builtins.print"):
+                patch(__name__ + ".current_statuses") as statuses, patch("builtins.print"):
             for state, code in [("failure", 1), ("success", 0), ("pending", 2), ("missing", 2)]:
                 statuses.return_value = {"ci-local/windows": dict(state=state),
                                          "ci-local/linux": dict(state="success")}
