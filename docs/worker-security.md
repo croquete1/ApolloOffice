@@ -42,6 +42,12 @@ O verificador exige o mesmo SHA no objeto da API, na resposta de descarga, no [c
 
 A recolha das 12h05 UTC de 27/12 usou o [commit 9027f50](https://github.com/CVEProject/cvelistV5/commit/9027f50826fdaf06f0182c4aa47dd6600f3f52b8), publicado em `delta.json` às 12h00m31 UTC. Os 55 CVE foram lidos a partir de um ZIP de 818 690 319 bytes com SHA-256 `4429f02f4f041bf0fa8bebcad2ed3428324f95f7e5a10223632756f2a012cc2a`. A releitura offline confirmou o resultado. A receita e a cobertura mantêm-se.
 
+### Atualização do pacote Python em 29/12/2026
+
+O Wolfi publicou `python-3.13 3.13.18_git20261228-r0`. A verificação final da imagem exige a revisão exata e recusou a compilação sem cache da main `703c862` antes de criar o worker. A revisão anterior era `3.13.18_git20261215-r0`.
+
+A receita dos dois pacotes passa do commit CPython `c710551691189c331c5e0f58b88195fcfb7f82ee` para `4e9d319209dbc1365f50d4e7da4335976f70a542`. O [intervalo](https://github.com/python/cpython/compare/c710551691189c331c5e0f58b88195fcfb7f82ee...4e9d319209dbc1365f50d4e7da4335976f70a542) tem um único commit, limitado a `Android/testbed/settings.gradle.kts`. Os patches Wolfi são os mesmos. Em amd64 e arm64, os pacotes `python-3.13` e `python-3.13-base` contêm os mesmos ficheiros. Só diferem os binários recompilados e os metadados do pacote. A base de avisos do Wolfi não associa correções novas a esta revisão. As correções comprovadas pelos ensaios Python mantêm-se e continuam a ser exercidas na imagem final.
+
 ### Receita 2026.12.27.2 com Cargo reconstruído
 
 O Trivy 0.77.0 usou a base de 27/12 às 07h16m26 UTC, descarregada às 13h41m22 UTC. A imagem contém 361 pacotes Wolfi, 169 componentes Node e dez binários Go. A análise separada do XDo identificou dois pacotes Debian. Zero alertas de qualquer gravidade nas duas leituras. Os grafos Rust contêm 315 entradas do Cargo, 259 do fnm e 651 do pnpm. O Trivy confirmou gix 0.91.0 e gix-transport 0.63.0. Não surgiu `chrono`. A leitura das camadas percorreu 1 476 ficheiros ELF, 224 arquivos e o cabeçalho verificado de libstdc++. Confirmaram-se os 15 ficheiros ativos no contentor parado.

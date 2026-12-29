@@ -103,7 +103,7 @@ version = subprocess.run(
     ["apk", "--no-network", "--no-cache", "info", "-v", "--installed", "python-3.13-base"],
     check=True, capture_output=True, text=True,
 ).stdout.strip()
-if version != "python-3.13-base-3.13.18_git20261215-r0":
+if version != "python-3.13-base-3.13.18_git20261228-r0":
     raise RuntimeError(f"unexpected patched Python package version: {version}")
 
 class CountingHTMLParser(html.parser.HTMLParser):

@@ -1642,7 +1642,7 @@ RUN --network=none --mount=type=tmpfs,target=/tmp/xml-check set -eu; \
 RUN --network=none <<'RUNTIME'
 set -eu
 for package in linux-headers=7.4-r0 libxml2-16=2.15.4-r6 sqlite-libs=3.55.0-r0 \
-    python-3.13-base=3.13.18_git20261215-r0 util-linux=2.42.4-r4 libx11-6=1.8.14-r5 \
+    python-3.13-base=3.13.18_git20261228-r0 util-linux=2.42.4-r4 libx11-6=1.8.14-r5 \
     libxext6=1.3.7-r6 libxi6=1.8.4-r2 libxrender1=0.9.13-r2 libxtst6=1.2.6-r2 \
     libxfixes=6.0.2-r5 xorg-server=26.1.0-r0; do
     test "$(apk --no-network --no-cache info -v --installed "${package%=*}")" = "${package%=*}-${package#*=}"

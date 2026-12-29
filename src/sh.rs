@@ -2779,7 +2779,7 @@ mod t {
             "ucnv_clone",
             "libicuuc.a",
             "only protocol screen zero",
-            "python-3.13-base=3.13.18_git20261215-r0",
+            "python-3.13-base=3.13.18_git20261228-r0",
             "from=audit,source=/tmp/xml-build/result",
         ] {
             assert!(
