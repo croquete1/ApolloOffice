@@ -50,7 +50,7 @@ function scene() {
   elements.aoIssueList={innerHTML:""};
   elements.aoStewardSummary={textContent:""};
   elements.aoIssues={innerHTML:""};
-  for (const id of ["aoMetricQueue","aoMetricPR","aoMetricDone","aoTasks","aoPulls",
+  for (const id of ["aoMetricQueue","aoMetricQueueLabel","aoMetricPR","aoMetricDone","aoTasks","aoPulls",
     "aoTaskSummary","aoPRSummary","aoActivitySummary","aoTaskFilter"]) {
     elements[id]={textContent:"",focus(){document.activeElement=this}};
   }

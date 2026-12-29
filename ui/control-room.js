@@ -71,7 +71,7 @@
     '      <section id="aoDiag" class="ao-diag" aria-label="Diagnóstico do ambiente" aria-live="polite" hidden></section>',
     '      <section class="ao-metrics" aria-label="Indicadores operacionais">',
     '        <div class="ao-metric" data-tone="cyan"><span><small>Agentes ativos</small><strong id="aoMetricWorkers">—</strong></span><span id="aoMetricWorkersSub" class="ao-metric-sub" hidden></span></div>',
-    '        <div class="ao-metric" data-tone="blue"><span><small>Tarefas em aberto · Total registado no sistema</small><strong id="aoMetricQueue">—</strong></span><span id="aoMetricQueueBar" class="ao-metric-track" hidden><i></i></span></div>',
+    '        <div class="ao-metric" data-tone="blue"><span><small id="aoMetricQueueLabel">Tarefas em aberto</small><strong id="aoMetricQueue">—</strong></span><span id="aoMetricQueueBar" class="ao-metric-track" hidden><i></i></span></div>',
     '        <div class="ao-metric" data-tone="violet"><span><small>PRs abertos (recentes) · Até 40 PRs registados</small><strong id="aoMetricPR">—</strong></span><span id="aoMetricPRSub" class="ao-metric-sub" hidden></span></div>',
     '        <div class="ao-metric" data-tone="green"><span><small>Correções integradas</small><strong id="aoMetricDone">—</strong></span><span class="ao-metric-sub">Relatório do steward</span></div>',
     '      </section>',
@@ -449,6 +449,10 @@
       }
       return stage;
     });
+    const queueLabel = byId("aoMetricQueueLabel");
+    const scope = selectedRepo ? "Total registado no projeto" : "Total registado no sistema";
+    const caption = "Tarefas em aberto · " + scope;
+    if (queueLabel.textContent !== caption) queueLabel.textContent = caption;
     byId("aoMetricQueue").textContent = formatNum(totals.active);
     const qbar = byId("aoMetricQueueBar");
     qbar.hidden = totals.active <= 0;

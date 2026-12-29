@@ -315,6 +315,9 @@ class Handler(SimpleHTTPRequestHandler):
           assert(document.getElementById("aoMetricQueue").textContent.trim() === total &&
                  document.getElementById("aoNavTasks").textContent.trim() === total,
                  "O total de tarefas diverge do âmbito selecionado");
+          const caption = document.getElementById("aoMetricQueue").parentElement.querySelector("small");
+          assert(caption.textContent.endsWith(repoFilter.value ? "no projeto" : "no sistema"),
+                 "O título do total de tarefas indica o âmbito errado");
           assert(values("#aoPipeline .ao-pipeline-value") === pipeline &&
                  values("#aoOfficeCheck .ao-check-count") === office,
                  "As contagens por fase divergem do âmbito selecionado");
