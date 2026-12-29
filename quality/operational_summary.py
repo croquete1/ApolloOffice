@@ -49,9 +49,30 @@ def host_observations(value):
     return result
 
 
-def observed_range(values):
-    return {"samples": len(values), "min": min(values, default=None),
-            "max": max(values, default=None)}
+class ObservedRange:
+    """Keep only the range and count of already validated observations."""
+
+    __slots__ = ("samples", "minimum", "maximum")
+
+    def __init__(self):
+        self.samples = 0
+        self.minimum = self.maximum = None
+
+    def observe(self, value):
+        # Like min/max over the old lists, retain the first equal value.
+        if self.samples == 0:
+            self.minimum = self.maximum = value
+        elif value < self.minimum:
+            self.minimum = value
+        elif value > self.maximum:
+            self.maximum = value
+        self.samples += 1
+
+    def report(self):
+        return {"samples": self.samples, "min": self.minimum, "max": self.maximum}
+
+    def report_max(self):
+        return {"samples": self.samples, "max": self.maximum}
 
 
 def summarize(stream, interval, duration, *, expected_commit=None, expected_digest=None,
@@ -70,14 +91,15 @@ def summarize(stream, interval, duration, *, expected_commit=None, expected_dige
     gh_previous = None
     gh_samples = gh_intervals = gh_discontinuities = 0
     gh_delta = dict.fromkeys(GH_COUNTERS, 0)
-    age_known, oldest_age = [], []
-    latencies, waiting, eligible = [], [], []
+    age_known, oldest_age = ObservedRange(), ObservedRange()
+    latencies = []
+    waiting, eligible = ObservedRange(), ObservedRange()
     pre_request_latencies, exchange_latencies = [], []
-    block_values = {key: [] for key in BLOCKS}
-    delivery_values = {key: [] for key in ("published_fixes", "open_fixes", "merged_fixes")}
-    hosts = {key: [] for key in ("fresh", "cpu_load_ratio_max", "memory_free_ratio_min",
+    block_values = {key: ObservedRange() for key in BLOCKS}
+    delivery_values = {key: ObservedRange() for key in ("published_fixes", "open_fixes", "merged_fixes")}
+    hosts = {key: ObservedRange() for key in ("fresh", "cpu_load_ratio_max", "memory_free_ratio_min",
                                  "cpu_samples", "memory_samples")}
-    done_rolling = []
+    done_rolling = ObservedRange()
     first = previous = None
     max_gap = gaps = known_eligibility = 0
     rows = 0
@@ -187,21 +209,21 @@ def summarize(stream, interval, duration, *, expected_commit=None, expected_dige
         ready, unassigned, blocked = queue_counts(
             item.get("eligible_observed"), item.get("unassigned_observed"), item.get("blocked"))
         if count(queue):
-            waiting.append(queue)
+            waiting.observe(queue)
         if count(ready):
-            eligible.append(ready)
+            eligible.observe(ready)
         for observed, targets in ((blocked, block_values), (item.get("delivery"), delivery_values)):
             if not isinstance(observed, dict):
                 continue
             for key, values in targets.items():
                 value = observed.get(key)
                 if count(value):
-                    values.append(value)
+                    values.observe(value)
         for key, value in host_observations(item.get("host_telemetry")).items():
-            hosts[key].append(value)
+            hosts[key].observe(value)
         done = item.get("done_rolling_24h")
         if count(done):
-            done_rolling.append(done)
+            done_rolling.observe(done)
         gh = gh_observation(item.get("gh_cli"))
         pagination.observe(item.get("gh_pagination"), gh)
         if gh is not None:
@@ -226,10 +248,10 @@ def summarize(stream, interval, duration, *, expected_commit=None, expected_dige
         age_count, age_max = item.get("job_age_known"), item.get("oldest_unassigned_job_age_ms")
         if count(age_count) and count(unassigned) and age_count <= unassigned:
             if age_count == 0 and age_max is None:
-                age_known.append(0)
+                age_known.observe(0)
             elif age_count > 0 and count(age_max):
-                age_known.append(age_count)
-                oldest_age.append(age_max)
+                age_known.observe(age_count)
+                oldest_age.observe(age_max)
         roles = item.get("roles")
         holds = item.get("role_hold")
         if count(ready) and type(item.get("paused")) is bool and isinstance(roles, dict):
@@ -290,13 +312,13 @@ def summarize(stream, interval, duration, *, expected_commit=None, expected_dige
         "pre_request_latency_ms": latency_summary(pre_request_latencies),
         "http_exchange_latency_ms": latency_summary(exchange_latencies),
         "unknown_split_latency_samples": counts["ok"] - len(exchange_latencies),
-        "waiting": {"samples": len(waiting), "max": max(waiting, default=None)},
-        "eligible_observed": {"samples": len(eligible), "max": max(eligible, default=None)},
+        "waiting": waiting.report_max(),
+        "eligible_observed": eligible.report_max(),
         "eligibility_and_pause_samples": known_eligibility,
-        "blocked_observations": {key: observed_range(values) for key, values in block_values.items()},
-        "delivery_observations": {key: observed_range(values) for key, values in delivery_values.items()},
-        "host_telemetry_observations": {key: observed_range(values) for key, values in hosts.items()},
-        "done_rolling_24h": observed_range(done_rolling),
+        "blocked_observations": {key: values.report() for key, values in block_values.items()},
+        "delivery_observations": {key: values.report() for key, values in delivery_values.items()},
+        "host_telemetry_observations": {key: values.report() for key, values in hosts.items()},
+        "done_rolling_24h": done_rolling.report(),
         "gh_cli_observed_intervals": {
             "valid_samples": gh_samples,
             "comparable_intervals": gh_intervals,
@@ -305,8 +327,8 @@ def summarize(stream, interval, duration, *, expected_commit=None, expected_dige
         },
         "daemon_versions": versions,
         "daemon_version_unknown_samples": counts["ok"] - sum(versions.values()),
-        "job_age_known": observed_range(age_known),
-        "oldest_unassigned_job_age_ms": observed_range(oldest_age),
+        "job_age_known": age_known.report(),
+        "oldest_unassigned_job_age_ms": oldest_age.report(),
         "unheld_idle_or_sleep_with_observed_eligible_queue": {
             role: {"known_samples": hold_known[role], "matching_samples": unheld_idle[role]}
             for role in ROLES

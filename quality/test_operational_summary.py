@@ -15,6 +15,79 @@ def good(t, **fields):
 
 
 class SummaryTests(unittest.TestCase):
+    def test_summary_ranges_preserve_first_ties_and_reject_invalid_values(self):
+        rows = [good(0, eligible_observed=0, waiting=0, unassigned_observed=0,
+                     blocked={"budget": 0}, delivery={"open_fixes": 0},
+                     host_telemetry={"fresh": 1, "cpu_samples": 1,
+                                     "cpu_load_ratio_max": -0.0},
+                     job_age_known=0, done_rolling_24h=0),
+                good(10, eligible_observed=2**65, waiting=2**65,
+                     unassigned_observed=2**66, blocked={"budget": 2**65},
+                     delivery={"open_fixes": 2**65},
+                     host_telemetry={"fresh": 1, "cpu_samples": 1,
+                                     "cpu_load_ratio_max": 0},
+                     job_age_known=1, oldest_unassigned_job_age_ms=2**65,
+                     done_rolling_24h=2**65),
+                good(20, eligible_observed=1, waiting=1, unassigned_observed=4,
+                     blocked={"budget": 2}, delivery={"open_fixes": 2},
+                     host_telemetry={"fresh": 1, "cpu_samples": 1,
+                                     "cpu_load_ratio_max": float("nan")},
+                     job_age_known=1, oldest_unassigned_job_age_ms=5,
+                     done_rolling_24h=2),
+                good(30, waiting=True, delivery={"open_fixes": -1},
+                     host_telemetry={"fresh": 1, "cpu_samples": 1,
+                                     "cpu_load_ratio_max": float("inf")},
+                     done_rolling_24h=False),
+                {"elapsed_s": 40, "status": "unavailable", "waiting": 9999}]
+        result = summarize(stream(*rows), 10, 60)
+        self.assertEqual(result["waiting"], {"samples": 3, "max": 2**65})
+        self.assertEqual(result["eligible_observed"], {"samples": 3, "max": 2**65})
+        self.assertEqual(result["blocked_observations"]["budget"],
+                         {"samples": 3, "min": 0, "max": 2**65})
+        self.assertEqual(result["blocked_observations"]["paused"],
+                         {"samples": 0, "min": None, "max": None})
+        self.assertEqual(result["delivery_observations"]["open_fixes"],
+                         {"samples": 3, "min": 0, "max": 2**65})
+        self.assertEqual(result["done_rolling_24h"], {"samples": 3, "min": 0, "max": 2**65})
+        self.assertEqual(result["job_age_known"], {"samples": 3, "min": 0, "max": 1})
+        self.assertEqual(result["oldest_unassigned_job_age_ms"],
+                         {"samples": 2, "min": 5, "max": 2**65})
+        # Equal signed-zero and integer observations preserve the first value and type.
+        observed = result["host_telemetry_observations"]["cpu_load_ratio_max"]
+        self.assertEqual(json.dumps(observed), '{"samples": 2, "min": -0.0, "max": -0.0}')
+
+    def test_dense_ranges_do_not_retain_every_sample(self):
+        # Isolate tracemalloc so this memory guard does not change suite-global tracing.
+        import subprocess
+        import sys
+        from pathlib import Path
+        code = """
+import json, tracemalloc
+from operational_summary import summarize
+from operational_sample import BLOCKS
+class Stream:
+    def __init__(self): self.i = 0
+    def readline(self, limit):
+        if self.i == 4096: return b''
+        i = self.i
+        self.i += 1
+        v = 500 + i
+        row = dict(status='ok', elapsed_s=i*10, waiting=v, eligible_observed=v,
+                   unassigned_observed=v*2, blocked={k:v-j for j,k in enumerate(BLOCKS)},
+                   delivery=dict(published_fixes=v, open_fixes=2*v, merged_fixes=3*v),
+                   done_rolling_24h=v, job_age_known=v, oldest_unassigned_job_age_ms=v*60)
+        return json.dumps(row).encode()+b'\\n'
+tracemalloc.start()
+result = summarize(Stream(), 10, 86400)
+assert result['waiting'] == {'samples':4096, 'max':4595}
+assert result['blocked_observations']['budget']['samples'] == 4096
+print(tracemalloc.get_traced_memory()[1])
+"""
+        run = subprocess.run([sys.executable, "-B", "-c", code],
+                             cwd=Path(__file__).parent, capture_output=True,
+                             text=True, check=True)
+        self.assertLess(int(run.stdout), 2 * 1024 * 1024)
+
     def test_invalid_window_rejected_before_stream_consumption(self):
         for interval, duration in ((60.0, 86400), (60, 10.5), (None, 10), (10, "60")):
             source = stream(good(0))
