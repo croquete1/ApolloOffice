@@ -40,18 +40,18 @@
   const html = [
     '<div class="ao-app" id="aoControlRoom" lang="pt-PT">',
     '  <aside class="ao-sidebar">',
-    '    <div class="ao-brand"><span class="ao-logo" aria-hidden="true"><img src="/assets/brand/apollo-mark.svg" alt=""></span><span><strong>Apollo Office</strong><small>Control Center</small></span></div>',
+    '    <div class="ao-brand"><span class="ao-logo" aria-hidden="true"></span><span><strong>Apollo Office</strong><small>Control Center</small></span></div>',
     '    <nav class="ao-navigation" aria-label="Navegação principal">',
-    '      <button class="ao-nav-item is-active" type="button" data-target="aoOverview"><img src="/assets/icons/dashboard.svg" alt="" aria-hidden="true"><span>Painel</span></button>',
-    '      <button class="ao-nav-item" type="button" data-target="aoRoomPanel"><img src="/assets/icons/agents.svg" alt="" aria-hidden="true"><span>Agentes</span><span class="ao-nav-count" id="aoNavAgents">' + roles.length + '</span></button>',
-    '      <button class="ao-nav-item" type="button" data-target="aoTasks"><img src="/assets/icons/tasks.svg" alt="" aria-hidden="true"><span>Tarefas</span><span class="ao-nav-count" id="aoNavTasks" hidden></span></button>',
-    '      <button class="ao-nav-item" type="button" data-target="aoPulls"><img src="/assets/icons/pulls.svg" alt="" aria-hidden="true"><span>Pull Requests</span><span class="ao-nav-count" id="aoNavPulls" hidden></span></button>',
-    '      <button class="ao-nav-item" type="button" data-open="repos"><img src="/assets/icons/folder.svg" alt="" aria-hidden="true"><span>Repositórios</span></button>',
-    '      <button class="ao-nav-item" type="button" data-target="aoRepos"><img src="/assets/icons/projects.svg" alt="" aria-hidden="true"><span>Projetos</span></button>',
-    '      <button class="ao-nav-item" type="button" data-open="hosts"><img src="/assets/icons/machines.svg" alt="" aria-hidden="true"><span>Máquinas</span></button>',
-    '      <button class="ao-nav-item" type="button" data-open="costs"><img src="/assets/icons/costs.svg" alt="" aria-hidden="true"><span>Custos</span></button>',
-    '      <button class="ao-nav-item" type="button" data-target="aoActivity"><img src="/assets/icons/activity.svg" alt="" aria-hidden="true"><span>Logs</span></button>',
-    '      <button class="ao-nav-item" type="button" data-open="settings"><img src="/assets/icons/settings.svg" alt="" aria-hidden="true"><span>Definições</span></button>',
+    '      <button class="ao-nav-item is-active" type="button" data-target="aoOverview"><span>Painel</span></button>',
+    '      <button class="ao-nav-item" type="button" data-target="aoRoomPanel"><span>Agentes</span><span class="ao-nav-count" id="aoNavAgents">' + roles.length + '</span></button>',
+    '      <button class="ao-nav-item" type="button" data-target="aoTasks"><span>Tarefas</span><span class="ao-nav-count" id="aoNavTasks" hidden></span></button>',
+    '      <button class="ao-nav-item" type="button" data-target="aoPulls"><span>Pull Requests</span><span class="ao-nav-count" id="aoNavPulls" hidden></span></button>',
+    '      <button class="ao-nav-item" type="button" data-open="repos"><span>Repositórios</span></button>',
+    '      <button class="ao-nav-item" type="button" data-target="aoRepos"><span>Projetos</span></button>',
+    '      <button class="ao-nav-item" type="button" data-open="hosts"><span>Máquinas</span></button>',
+    '      <button class="ao-nav-item" type="button" data-open="costs"><span>Custos</span></button>',
+    '      <button class="ao-nav-item" type="button" data-target="aoActivity"><span>Logs</span></button>',
+    '      <button class="ao-nav-item" type="button" data-open="settings"><span>Definições</span></button>',
     '    </nav>',
     '    <div class="ao-sidebar-section"><div class="ao-sidebar-section-title"><span>Projetos ativos</span><button class="ao-project-add" type="button" data-open="repos" aria-label="Gerir projetos" title="Gerir projetos">+</button><span id="aoProjectCount" class="sr-only">—</span></div><div id="aoRepos" class="ao-repo-list"><div class="ao-muted">A carregar…</div></div></div>',
     '    <div class="ao-sidebar-footer"><span class="ao-presence-dot"></span><span><strong id="aoConnection">A estabelecer ligação…</strong><small id="aoUpdatedAt" aria-label="Último estado recebido">A aguardar dados</small></span></div>',
@@ -65,23 +65,23 @@
     '      <div class="ao-pixel-tools"><label for="aoRepoFilter">Projeto</label><select id="aoRepoFilter" aria-label="Filtrar por projeto"><option value="">Todos os projetos</option></select><button type="button" data-open="costs">Custos</button><button type="button" data-open="repos">Repositórios</button><button type="button" data-open="hosts">Máquinas</button><button type="button" data-open="settings">Definições</button></div>',
     '    </div>',
     '    <header class="ao-topbar"><div class="ao-top-heading"><strong id="aoGreeting">Olá</strong><span>Central de agentes de IA · Desenvolvimento · Revisão · Automação</span></div>',
-    '      <div class="ao-top-actions"><span id="aoOfficeStatus" class="ao-status-chip" role="status" aria-live="polite">A ligar…</span><button id="aoPause" type="button" class="ao-outline-button ao-pause-button" disabled aria-label="Pausar escritório" title="Pausar escritório"><span class="ao-pause-glyph" aria-hidden="true"></span><span id="aoPauseLabel">Pausar escritório</span></button><button id="aoBell" type="button" class="ao-icon-button ao-bell" aria-label="Notificações"><span class="ao-bell-dot" hidden></span>!</button><div class="ao-clock" aria-hidden="true"><strong id="aoClock">--:--</strong><small id="aoDate"></small></div></div>',
+    '      <div class="ao-top-actions"><span id="aoOfficeStatus" class="ao-status-chip" role="status" aria-live="polite">A ligar…</span><button id="aoPause" type="button" class="ao-outline-button ao-pause-button" disabled aria-label="Pausar escritório" title="Pausar escritório"><span class="ao-pause-glyph" aria-hidden="true"></span><span id="aoPauseLabel">Pausar escritório</span></button><button id="aoBell" type="button" class="ao-icon-button ao-bell" data-open-list="tasks" aria-haspopup="dialog" aria-label="Abrir tarefas e decisões"><span class="ao-bell-dot" hidden></span>!</button><div class="ao-clock" aria-hidden="true"><strong id="aoClock">--:--</strong><small id="aoDate"></small></div></div>',
     '    </header>',
     '    <main class="ao-content" id="aoOverview">',
     '      <section id="aoDiag" class="ao-diag" aria-label="Diagnóstico do ambiente" aria-live="polite" hidden></section>',
     '      <section class="ao-metrics" aria-label="Indicadores operacionais">',
-    '        <div class="ao-metric" data-tone="cyan"><img src="/assets/icons/agents.svg" alt="" aria-hidden="true"><span><small>Agentes ativos</small><strong id="aoMetricWorkers">—</strong></span><span id="aoMetricWorkersSub" class="ao-metric-sub" hidden></span></div>',
-    '        <div class="ao-metric" data-tone="blue"><img src="/assets/icons/tasks.svg" alt="" aria-hidden="true"><span><small>Tarefas em aberto · Total registado no sistema</small><strong id="aoMetricQueue">—</strong></span><span id="aoMetricQueueBar" class="ao-metric-track" hidden><i></i></span></div>',
-    '        <div class="ao-metric" data-tone="violet"><img src="/assets/icons/pulls.svg" alt="" aria-hidden="true"><span><small>PRs abertos (recentes) · Até 40 PRs registados</small><strong id="aoMetricPR">—</strong></span><span id="aoMetricPRSub" class="ao-metric-sub" hidden></span></div>',
-    '        <div class="ao-metric" data-tone="green"><img src="/assets/icons/complete.svg" alt="" aria-hidden="true"><span><small>Correções integradas</small><strong id="aoMetricDone">—</strong></span><span class="ao-metric-sub">Relatório do steward</span></div>',
+    '        <div class="ao-metric" data-tone="cyan"><span><small>Agentes ativos</small><strong id="aoMetricWorkers">—</strong></span><span id="aoMetricWorkersSub" class="ao-metric-sub" hidden></span></div>',
+    '        <div class="ao-metric" data-tone="blue"><span><small id="aoMetricQueueLabel">Tarefas em aberto</small><strong id="aoMetricQueue">—</strong></span><span id="aoMetricQueueBar" class="ao-metric-track" hidden><i></i></span></div>',
+    '        <div class="ao-metric" data-tone="violet"><span><small>PRs abertos (recentes) · Até 40 PRs registados</small><strong id="aoMetricPR">—</strong></span><span id="aoMetricPRSub" class="ao-metric-sub" hidden></span></div>',
+    '        <div class="ao-metric" data-tone="green"><span><small>Correções integradas</small><strong id="aoMetricDone">—</strong></span><span class="ao-metric-sub">Relatório do steward</span></div>',
     '      </section>',
     '      <section class="ao-primary-grid" aria-label="Escritório e estado dos agentes">',
     '      <section class="ao-panel ao-room-panel" id="aoRoomPanel" aria-labelledby="aoRoomTitle">',
-    '        <div class="ao-panel-heading"><img class="ao-panel-icon" src="/assets/icons/machines.svg" alt="" aria-hidden="true"><div><h2 id="aoRoomTitle">Escritório Virtual</h2><p>Dez papéis · estados observados em tempo real</p></div>',
+    '        <div class="ao-panel-heading"><div><h2 id="aoRoomTitle">Escritório Virtual</h2><p>Dez papéis · estados observados em tempo real</p></div>',
     '          <div class="ao-room-controls"><span id="aoOfficeMode" class="ao-room-live" aria-live="polite">A aguardar estado</span><span class="ao-room-view" aria-hidden="true">Vista: Escritório</span><label class="ao-motion-label" for="aoMotion">Animações</label><input id="aoMotion" type="checkbox" checked aria-label="Ativar animações" title="A preferência do sistema para movimento reduzido é respeitada"><button id="aoExpand" type="button" class="ao-icon-button" aria-label="Ampliar o escritório" aria-controls="aoRoomPanel" aria-expanded="false" title="Ampliar o escritório">⤢</button></div>',
     '        </div>',
     '        <div class="ao-office" role="group" aria-label="Escritório virtual com dez agentes">',
-    '          <div class="ao-office-brand" aria-hidden="true"><img src="/assets/brand/apollo-office-lockup.webp" alt=""><span>AI Agents Lab</span></div>',
+    '          <div class="ao-office-brand" aria-hidden="true"><span>AI Agents Lab</span></div>',
     '          <div class="ao-office-check" id="aoOfficeCheck" role="group" aria-label="Tarefas em aberto por fase"><span data-phase="develop"><i aria-hidden="true"></i><span>Desenvolver</span><b class="ao-check-count">—</b></span><span data-phase="test"><i aria-hidden="true"></i><span>Testar</span><b class="ao-check-count">—</b></span><span data-phase="review"><i aria-hidden="true"></i><span>Rever</span><b class="ao-check-count">—</b></span><span data-phase="integrate"><i aria-hidden="true"></i><span>Integrar</span><b class="ao-check-count">—</b></span></div>',
     '          <div class="ao-stations" id="aoStations"></div><div id="aoTransfer" class="ao-transfer-label" role="status" aria-live="polite" hidden></div>',
     '        </div>',
@@ -96,7 +96,7 @@
     '        <article class="ao-panel ao-task-panel" id="aoTasks" tabindex="-1"><div class="ao-panel-heading queue-heading"><div class="ao-panel-title"><h2>Tarefas em execução</h2><span id="aoTaskSummary" class="ao-section-count">—</span></div><input class="ao-task-filter" id="aoTaskFilter" type="search" placeholder="Filtrar tarefas" aria-label="Filtrar tarefas por texto"><button class="ao-panel-action" type="button" data-open-list="tasks">Ver todas <span aria-hidden="true">→</span></button></div><div id="aoTasksList" class="ao-list"></div>',
     '        </article>',
     '        <article class="ao-panel" id="aoPulls" tabindex="-1"><div class="ao-panel-heading"><div class="ao-panel-title"><h2>Pull Requests</h2><span id="aoPRSummary" class="ao-section-count">—</span></div><button class="ao-panel-action" type="button" data-open-list="prs">Ver todas <span aria-hidden="true">→</span></button></div><div id="aoMergeChart" class="ao-pr-trend" role="img" aria-label="Integrações dos últimos 30 dias"></div><div id="aoPRList" class="ao-list"></div></article>',
-    '        <article class="ao-panel" id="aoActivity" tabindex="-1"><div class="ao-panel-heading"><img class="ao-panel-icon" src="/assets/icons/activity-wave.svg" alt="" aria-hidden="true"><div class="ao-panel-title"><h2>Atividade recente</h2><span id="aoActivitySummary" class="ao-section-count">—</span></div><button class="ao-panel-action" type="button" data-open-list="activity">Ver todo o histórico <span aria-hidden="true">→</span></button></div><div id="aoEventList" class="ao-list"></div></article>',
+    '        <article class="ao-panel" id="aoActivity" tabindex="-1"><div class="ao-panel-heading"><div class="ao-panel-title"><h2>Atividade recente</h2><span id="aoActivitySummary" class="ao-section-count">—</span></div><button class="ao-panel-action" type="button" data-open-list="activity">Ver todo o histórico <span aria-hidden="true">→</span></button></div><div id="aoEventList" class="ao-list"></div></article>',
     '        <article class="ao-panel ao-steward-panel"><div class="ao-panel-heading"><div class="ao-panel-title"><h2>Fila de revisão de PRs</h2><span id="aoStewardSummary" class="ao-section-count">—</span></div><button class="ao-panel-action" type="button" data-open="steward">Abrir fila completa do steward <span aria-hidden="true">→</span></button></div><div id="aoIssues" class="ao-list ao-steward-list"></div></article>',
     '      </section>',
     '      <section class="ao-bottom-grid" aria-label="Métricas adicionais">',
@@ -108,15 +108,15 @@
     '  <div class="ao-agent-overlay" id="aoAgentOverlay" hidden>',
     '    <section class="ao-agent-dialog" role="dialog" aria-modal="true" aria-labelledby="aoDetailTitle" tabindex="-1">',
     '      <button class="ao-dialog-close" id="aoDetailClose" type="button" aria-label="Fechar detalhes">×</button>',
-    '      <div class="ao-agent-head"><img id="aoDetailAvatar" class="ao-agent-avatar" alt="" aria-hidden="true"><h2 id="aoDetailTitle"></h2></div><div id="aoDetailBody"></div>',
+    '      <div class="ao-agent-head"><h2 id="aoDetailTitle"></h2></div><div id="aoDetailBody"></div>',
     '      <div class="ao-detail-actions"><button id="aoDetailJob" type="button" hidden>Ver tarefa</button><button id="aoDetailModel" type="button" hidden>Configurar modelo</button></div>',
     '    </section>',
     '  </div>',
     '  <div class="ao-agent-overlay ao-list-overlay" id="aoListOverlay" hidden>',
     '    <section class="ao-agent-dialog ao-list-dialog" role="dialog" aria-modal="true" aria-labelledby="aoListDialogTitle" tabindex="-1">',
     '      <button class="ao-dialog-close" id="aoListClose" type="button" aria-label="Fechar lista">×</button>',
-    '      <div class="ao-list-dialog-head"><img id="aoListDialogIcon" src="/assets/icons/tasks.svg" alt="" aria-hidden="true"><div><h2 id="aoListDialogTitle">Lista completa</h2><span id="aoListDialogCount" class="ao-section-count">—</span></div></div>',
-    '      <div id="aoListDialogContent" class="ao-list-dialog-content"></div>',
+    '      <div class="ao-list-dialog-head"><div><h2 id="aoListDialogTitle">Lista completa</h2><span id="aoListDialogCount" class="ao-section-count">—</span></div></div>',
+    '      <div id="aoListDialogContent" class="ao-list-dialog-content"><div id="aoListRows" class="ao-list ao-list-expanded"></div></div>',
     '    </section>',
     '  </div>',
     '</div>'
@@ -211,7 +211,7 @@
   let snapshot = null, selected = null, selectedRepo = "", lastFocus = null;
   let taskFilterText = "";
   let lastRepoSignature = "", lastListSignature = "", lastMergeSignature = "", lastProdSignature = "", lastPipelineSignature = "";
-  let listDialogData = {tasks: "", prs: "", activity: ""};
+  let listDialogData = {};
   let lastMachineSignature = "", lastDetailSignature = "", lastStateAt = 0;
   let animationsOn = true;
   try { animationsOn = localStorage.getItem("ao.motion") !== "off"; } catch {}
@@ -359,10 +359,6 @@
       bar +
       '<span class="ao-row-badge ' + badgeTone + '">' + escapeHTML(badge) + '</span></button>';
   };
-  const taskIcon = (stage) => ({
-    hunt: "checklist.svg", vet: "checklist.svg", repro: "code.svg", fix: "code.svg",
-    ci: "flask.svg", review: "pulls.svg", gate: "pulls.svg", approve: "pulls.svg", submit: "pulls.svg"
-  }[stage] || "tasks.svg");
   const projectName = (repo) => {
     const path = String(repo || "Projeto");
     let end = path.length;
@@ -375,7 +371,6 @@
       '<span class="ao-row-progress" aria-label="' + pct(progress) + '% concluído"><i style="width:' + pct(progress) + '%"></i></span>' +
       '<span class="ao-row-pct">' + pct(progress) + '%</span>';
     return '<button class="ao-data-row ao-task-row" type="button" data-job="' + escapeHTML(job.id) + '">' +
-      '<img class="ao-task-kind" src="/assets/icons/' + taskIcon(job.st) + '" alt="" aria-hidden="true">' +
       '<span class="ao-task-title" title="' + escapeHTML(job.title) + '">' + escapeHTML(job.title) + '</span>' +
       '<span class="ao-project-chip" title="' + escapeHTML(job.repo) + '"><i aria-hidden="true"></i>' + escapeHTML(projectName(job.repo)) + '</span>' +
       bar + '</button>';
@@ -408,14 +403,13 @@
     const commentValue = p.comments_count ?? p.comment_count ?? p.comments;
     const commentCount = Array.isArray(commentValue) ? commentValue.length : Number(commentValue);
     const comments = commentValue != null && Number.isFinite(commentCount)
-      ? '<span class="ao-pr-comments" aria-label="' + formatNum(commentCount) + ' comentários"><img src="/assets/icons/comment.svg" alt="" aria-hidden="true">' + formatNum(commentCount) + '</span>' : "";
+      ? '<span class="ao-pr-comments" aria-label="' + formatNum(commentCount) + ' comentários">' + formatNum(commentCount) + '</span>' : "";
     return '<button class="ao-data-row ao-pr-row" type="button" ' + (p.url ? 'data-pr-url="' + escapeHTML(p.url) + '"' : 'disabled title="Ligação indisponível"') + '>' +
-      '<img class="ao-pr-mark" src="/assets/icons/github.svg" alt="" aria-hidden="true">' +
       '<span class="ao-pr-main"><strong><span class="ao-pr-number">#' + escapeHTML(p.num) + '</span> ' + escapeHTML(p.title) + '</strong><small><i aria-hidden="true"></i>' + escapeHTML(projectName(p.repo)) + '</small></span>' +
       '<span class="ao-row-badge ' + badge.tone + '">' + escapeHTML(badge.t) + '</span>' + comments + '</button>';
   };
   const eventRowHTML = (e) =>
-    '<div class="ao-event"><img class="ao-event-mark" src="/assets/icons/complete.svg" alt="" aria-hidden="true"><time datetime="' + escapeHTML(isoDate(e.t)) + '">' + datum(e.t) + '</time><span class="ao-event-agent">' + escapeHTML(names[e.w] || e.w || "Sistema") +
+    '<div class="ao-event"><time datetime="' + escapeHTML(isoDate(e.t)) + '">' + datum(e.t) + '</time><span class="ao-event-agent">' + escapeHTML(names[e.w] || e.w || "Sistema") +
     '</span><span class="ao-event-message" title="' + escapeHTML(e.m) + '">' + escapeHTML(e.m) + '</span></div>';
   const inSelectedRepo = (item) => !selectedRepo || item.repo === selectedRepo;
   /**
@@ -423,7 +417,7 @@
    * Preserves keyboard focus on an equivalent row after live updates.
    * @param {object} s Latest server state.
    */
-  const renderLists = (s, repoCounts) => {
+  const renderLists = (s, repoCounts = countsForRepo(s)) => {
     const matchesTask = (job) => !taskFilterText || [job.title, job.repo, job.num, job.kind, job.why, stageLabels[job.st] || job.st]
       .filter(Boolean).join(" ").toLocaleLowerCase("pt-PT").includes(taskFilterText);
     const queueItems = safeArray(s.q);
@@ -433,6 +427,16 @@
       : queueItems;
     const prs = selectedRepo ? prItems.filter(inSelectedRepo) : prItems;
     const totals = countTotals(s, repoCounts);
+    // Decisions beyond the 60-job preview still need the operator's attention.
+    const pending = Number.isSafeInteger(repoCounts.approve) && repoCounts.approve > 0 ? repoCounts.approve : 0;
+    const notice = pending === 0 ? "Sem decisões pendentes"
+      : pending === 1 ? "1 decisão pendente" : formatNum(pending) + " decisões pendentes";
+    const bell = byId("aoBell");
+    if (bell.title !== notice) {
+      bell.title = notice;
+      bell.setAttribute("aria-label", notice + ". Abrir tarefas e decisões");
+      bell.querySelector(".ao-bell-dot").hidden = !pending;
+    }
     const stages = indexPRStages(safeArray(s.q));
     const stageFor = (p) => stages.get(p.repo)?.get(String(p.num));
     const openPRs = [];
@@ -445,6 +449,10 @@
       }
       return stage;
     });
+    const queueLabel = byId("aoMetricQueueLabel");
+    const scope = selectedRepo ? "Total registado no projeto" : "Total registado no sistema";
+    const caption = "Tarefas em aberto · " + scope;
+    if (queueLabel.textContent !== caption) queueLabel.textContent = caption;
     byId("aoMetricQueue").textContent = formatNum(totals.active);
     const qbar = byId("aoMetricQueueBar");
     qbar.hidden = totals.active <= 0;
@@ -458,7 +466,7 @@
     prSub.hidden = reviewCount === 0;
     if (!prSub.hidden) prSub.textContent = formatNum(reviewCount) + " em revisão";
     byId("aoMetricDone").textContent = formatNum(s.delivery?.merged_fixes);
-    const signature = JSON.stringify([selectedRepo, taskFilterText, q, prs, prStages, safeArray(s.ev), s.pr_steward]);
+    const signature = JSON.stringify([selectedRepo, taskFilterText, totals.active, q, prs, prStages, safeArray(s.ev), s.pr_steward]);
     if (signature === lastListSignature) return;
     lastListSignature = signature;
     const activeStages = ["hunt", "repro", "fix", "ci", "review", "gate", "submit"];
@@ -471,7 +479,9 @@
     // A backend update should not unexpectedly reset keyboard navigation.
     // Capture only a focused work item, never an unrelated control.
     const active = document.activeElement;
-    const focusedParent = active?.closest?.("#aoTasksList, #aoPRList");
+    const openView = byId("aoListOverlay")?.dataset.view;
+    const focusedParent = active?.closest?.(openView
+      ? "#aoTasksList, #aoPRList, #aoListDialogContent" : "#aoTasksList, #aoPRList");
     const focusedAttr = focusedParent && active.matches?.("[data-job], [data-pr-url]")
       ? (active.hasAttribute("data-job") ? "data-job" : "data-pr-url") : null;
     const focusKey = focusedAttr ? {
@@ -486,17 +496,28 @@
       otherOpenTasks.map((j) => rowHTML(j.title, j.repo + (j.num ? " · #" + j.num : ""), stageLabels[j.st] || j.st, "data-job", j.id, {progress: stageProgress[j.st] ?? null})),
       approvals.map((j) => rowHTML(j.title, j.repo + (j.num ? " · #" + j.num : ""), "Aprovação pendente", "data-job", j.id, {extraClass: "is-approval", badgeTone: "ao-badge-wait"}))
     );
-    const allTasksHTML = allTaskRows.join("") || '<p class="ao-empty">Sem tarefas ou decisões pendentes.</p>';
+    const emptyTasks = taskFilterText ? "Sem correspondências na lista recebida."
+      : totals.active ? "Há tarefas fora da lista recebida." : "Sem tarefas ou decisões pendentes.";
+    const allTasksHTML = allTaskRows.join("") || '<p class="ao-empty">' + emptyTasks + '</p>';
+    const taskCount = allTaskRows.length < totals.active
+      ? formatNum(allTaskRows.length) + " de " + formatNum(totals.active) : formatNum(allTaskRows.length);
     const allPRsHTML = prs.map((p, index) => pullRowHTML(prStages[index], p)).join("") || '<p class="ao-empty">Sem pull requests registados.</p>';
     const eventRows = events.map(eventRowHTML);
     const allEventsHTML = eventRows.join("") || '<p class="ao-empty">Sem atividade recente.</p>';
-    listDialogData = {tasks: allTasksHTML, prs: allPRsHTML, activity: allEventsHTML};
+    const previous = listDialogData[openView];
+    listDialogData = {
+      tasks: {html: allTasksHTML, count: taskCount},
+      prs: {html: allPRsHTML, count: formatNum(prs.length)},
+      activity: {html: allEventsHTML, count: formatNum(events.length)}
+    };
+    if (Object.hasOwn(listDialogData, openView)) renderListContent(openView, previous);
     const previewTasks = taskFilterText ? activeTasks.concat(otherOpenTasks, approvals) : activeTasks;
     byId("aoTasksList").innerHTML = previewTasks.slice(0, 4).map((job) =>
       activeStages.includes(job.st) ? taskRowHTML(job)
         : rowHTML(job.title, job.repo + (job.num ? " · #" + job.num : ""), stageLabels[job.st] || (job.st === "approve" ? "Aprovação pendente" : job.st), "data-job", job.id)
     ).join("") ||
-      '<p class="ao-empty">Sem tarefas em aberto.</p>';
+      '<p class="ao-empty">' + (taskFilterText ? emptyTasks : totals.active
+        ? "Sem tarefas em execução nesta lista." : "Sem tarefas em aberto.") + '</p>';
     byId("aoPRList").innerHTML = openPRs.slice(0, 3).map((p) => pullRowHTML(stageFor(p), p)).join("") ||
       '<p class="ao-empty">Sem pull requests registados.</p>';
     byId("aoEventList").innerHTML = eventRows.slice(0, 8).join("") ||
@@ -520,6 +541,7 @@
       const next = Array.from(parent.querySelectorAll("button[" + focusKey.attribute + "]"))
         .find((node) => node.getAttribute(focusKey.attribute) === focusKey.value);
       if (next) next.focus({preventScroll:true});
+      else if (focusKey.parent === "aoListDialogContent") byId("aoListClose").focus({preventScroll:true});
       else byId(focusKey.parent === "aoTasksList" ? "aoTasks" : "aoPulls").focus({preventScroll:true});
     }
   };
@@ -578,7 +600,7 @@
       item.innerHTML = '<span class="ao-repo-dot ' + (enabled.get(repo) ? 'is-enabled' : '') + '" aria-hidden="true"></span><span>' + escapeHTML(repo.split("/").at(-1)) + '</span>';
       item.title = repo + (activeRepos.has(repo) ? " · ativo" : " · configurado / sem atividade");
       item.dataset.repo = repo;
-      item.addEventListener("click", () => { selectedRepo = repo; renderRepos(snapshot); renderLists(snapshot); renderPipeline(snapshot); renderOfficeCheck(snapshot); });
+      item.addEventListener("click", () => { selectedRepo = repo; renderProject(snapshot); });
       wrap.appendChild(item);
     }
     if (!repos.length) {
@@ -592,12 +614,17 @@
       target?.focus({preventScroll:true});
     }
   };
+  const renderProject = (s) => {
+    renderRepos(s);
+    const repoCounts = countsForRepo(s);
+    renderPipeline(s, repoCounts);
+    renderOfficeCheck(s, repoCounts);
+    renderStagedPipeline(s);
+    renderLists(s, repoCounts);
+  };
   byId("aoRepoFilter").addEventListener("change", (event) => {
     selectedRepo = event.currentTarget.value;
-    renderRepos(snapshot);
-    renderLists(snapshot);
-    renderPipeline(snapshot);
-    renderOfficeCheck(snapshot);
+    renderProject(snapshot);
   });
   // Unlike the limited queue preview, s.n contains the server's full database counts.
   const pipelineSteps = [
@@ -665,9 +692,9 @@
     {key:"approval", label:"Aprovação humana", short:"Humana"}
   ];
   const stagedRank = {fix:0, ci:1, review:2, gate:3, approve:4, submit:5, done:6};
-  const resolveStagedPipeline = (s) => {
+  const resolveStagedPipeline = (s, project = "") => {
     const config = s?.tdd && typeof s.tdd === "object" ? s.tdd : {};
-    const repos = safeArray(config.repos).filter((repo) => typeof repo === "string");
+    const repos = safeArray(config.repos).filter((repo) => typeof repo === "string" && (!project || repo === project));
     if (config.active !== true || !repos.length) return {visible:false};
     const belongs = (job) => job && repos.includes(job.repo) && ["fix", "hunt"].includes(job.kind);
     const fixer = s.w?.fixer || {};
@@ -728,12 +755,15 @@
   };
   let lastStagedSignature = "";
   const renderStagedPipeline = (s) => {
-    const view = resolveStagedPipeline(s);
+    const view = resolveStagedPipeline(s, selectedRepo);
     stagedPanel.hidden = !view.visible;
-    if (!view.visible) { lastStagedSignature = ""; return; }
-    const signature = JSON.stringify(view);
+    const signature = view.visible ? JSON.stringify(view) : "";
     if (signature === lastStagedSignature) return;
     lastStagedSignature = signature;
+    if (view.visible) updateStagedPanel(view);
+    if (listOverlay.dataset.view === "tasks") renderStagedCopy();
+  };
+  const updateStagedPanel = (view) => {
     const modelName = (value) => value && typeof A.mdn === "function" ? A.mdn(value) : value || "Sem modelo configurado";
     const primary = view.config.primary || "";
     const reviewer = view.config.reviewer || "";
@@ -966,13 +996,6 @@
     state.className = "ao-status-chip" + (isPaused || isWarn || isOffline ? " is-paused" : "");
     const statusLabel = isOffline ? "Serviços externos indisponíveis" : isPaused ? "Escritório em pausa" : isWarn ? "Aviso de utilização" : "Sistema operacional";
     if (state.textContent !== statusLabel) state.textContent = statusLabel;
-    let approvalsPending = 0;
-    for (const job of safeArray(s.q)) {
-      if (job.st === "approve" && (!selectedRepo || job.repo === selectedRepo)) approvalsPending++;
-    }
-    const bellDot = byId("aoBell")?.querySelector(".ao-bell-dot");
-    if (bellDot) bellDot.hidden = approvalsPending === 0;
-    byId("aoBell")?.setAttribute("aria-label", approvalsPending ? approvalsPending + " decisão(ões) pendente(s)" : "Sem notificações");
     const connection = isOffline ? "Problema em serviços externos" : "Dados em tempo real";
     if (byId("aoConnection").textContent !== connection) byId("aoConnection").textContent = connection;
     byId("aoConnection").closest(".ao-sidebar-footer").dataset.state = isOffline ? "offline" : isPaused ? "paused" : isWarn ? "warning" : "live";
@@ -986,9 +1009,8 @@
     pauseButton.title = pauseLabel;
     pauseButton.dataset.state = isPaused ? "paused" : "running";
     pauseButton.disabled = !s.o;
-    renderDiagnostics(s); updateAgents(s); renderRepos(s);
-    const repoCounts = countsForRepo(s);
-    renderPipeline(s, repoCounts); renderOfficeCheck(s, repoCounts); renderStagedPipeline(s); renderLists(s, repoCounts); renderMerges(s); renderProductivity(s); renderMachines(s);
+    renderDiagnostics(s); updateAgents(s); renderProject(s);
+    renderMerges(s); renderProductivity(s); renderMachines(s);
     if (selected) showAgent(selected, false);
   };
   const overlay = byId("aoAgentOverlay");
@@ -1011,8 +1033,6 @@
     if (!focus && signature === lastDetailSignature) return;
     lastDetailSignature = signature;
     byId("aoDetailTitle").textContent = names[role];
-    const avatar = byId("aoDetailAvatar");
-    if (avatar) { avatar.src = "/assets/agents/" + role + ".webp"; avatar.alt = names[role]; }
     const rows = [
       ["Estado",stale ? "Por confirmar — dados desatualizados" : statusText[stage]],
       ["Modelo",w.md ? A.mdn(w.md) : "Sem modelo atribuído"],
@@ -1062,33 +1082,46 @@
   };
   const listOverlay = byId("aoListOverlay");
   let listReturnFocus = null;
-  const listViews = {
-    tasks: {title: "Tarefas e decisões", icon: "tasks.svg", count: "aoTaskSummary"},
-    prs: {title: "Pull Requests", icon: "pulls.svg", count: "aoPRSummary"},
-    activity: {title: "Histórico de atividade", icon: "activity-wave.svg", count: "aoActivitySummary"}
+  const listTitles = {
+    tasks: "Tarefas e decisões",
+    prs: "Pull Requests",
+    activity: "Histórico de atividade"
   };
   const hideList = () => {
     if (listOverlay.hidden) return;
     listOverlay.hidden = true;
+    delete listOverlay.dataset.view;
     if (listReturnFocus?.isConnected) listReturnFocus.focus();
   };
-  const showList = (kind) => {
-    const view = listViews[kind];
-    if (!view) return;
-    listReturnFocus = document.activeElement;
-    byId("aoListDialogTitle").textContent = view.title;
-    byId("aoListDialogIcon").src = "/assets/icons/" + view.icon;
-    byId("aoListDialogCount").textContent = byId(view.count).textContent;
-    const content = byId("aoListDialogContent");
-    content.innerHTML = '<div class="ao-list ao-list-expanded">' + (listDialogData[kind] || '<p class="ao-empty">Sem registos.</p>') + '</div>';
-    if (kind === "tasks" && !stagedPanel.hidden) {
-      const stagedCopy = stagedPanel.cloneNode(true);
-      stagedCopy.removeAttribute("id");
-      stagedCopy.classList.remove("ao-staged-panel");
-      stagedCopy.setAttribute("aria-label", "Estado do pipeline test-first");
-      stagedCopy.querySelectorAll("[id]").forEach((node) => node.removeAttribute("id"));
-      content.appendChild(stagedCopy);
+  const renderListContent = (kind, previous) => {
+    const view = listDialogData[kind];
+    if (!previous || previous.count !== view.count) {
+      byId("aoListDialogCount").textContent = view?.count ?? "—";
     }
+    if (!previous || previous.html !== view.html) {
+      byId("aoListRows").innerHTML = view?.html || '<p class="ao-empty">Sem registos.</p>';
+    }
+  };
+  const renderStagedCopy = () => {
+    const content = byId("aoListDialogContent");
+    content.querySelector("[data-staged-copy]")?.remove();
+    if (listOverlay.dataset.view !== "tasks" || stagedPanel.hidden) return;
+    const copy = stagedPanel.cloneNode(true);
+    copy.dataset.stagedCopy = "";
+    copy.removeAttribute("id");
+    copy.removeAttribute("aria-labelledby");
+    copy.classList.remove("ao-staged-panel");
+    copy.setAttribute("aria-label", "Estado do pipeline test-first");
+    copy.querySelectorAll("[id]").forEach((node) => node.removeAttribute("id"));
+    content.appendChild(copy);
+  };
+  const showList = (kind) => {
+    if (!Object.hasOwn(listTitles, kind)) return;
+    listReturnFocus = document.activeElement;
+    byId("aoListDialogTitle").textContent = listTitles[kind];
+    listOverlay.dataset.view = kind;
+    renderListContent(kind);
+    renderStagedCopy();
     listOverlay.hidden = false;
     byId("aoListClose").focus();
   };

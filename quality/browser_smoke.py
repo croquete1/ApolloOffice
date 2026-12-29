@@ -53,15 +53,26 @@ def fixture(active: bool, telemetry: str = "", codex: dict | None = None) -> dic
             "title": "Fix dashboard issue", "url": "https://github.com/example/apollo/pull/44",
             "upd": stamp, "merged": None,
         }]
-        counts = {"fix": 1, "done": 6}
+        # The queue preview omits the second project and most review jobs.
+        counts = {"ready": 2, "fix": 1, "review": 4, "done": 6, "drop": 3}
         events = [{"t": stamp, "w": "fixer", "m": "GREEN: implementing the fix for #123", "j": 17}]
         steward_prs = [{
             "repo": "example/apollo", "num": number, "title": f"Steward PR {number}",
             "url": f"https://github.com/example/apollo/pull/{number}",
             "state": "ci_pendente", "priority": number, "next_action": "Aguardar testes",
         } for number in range(1, 41)]
+    # Idle workers still belong to a configured office. Zero projects opens setup.
+    projects = [{"repo": name, "on_": 1} for name in ("example/apollo", "example/other")]
     return {
-        "t": stamp, "v": "smoke-fixture", "nr": 1,
+        "t": stamp, "v": "smoke-fixture", "nr": len(projects), "rp": projects,
+        "byRepo": [
+            {"repo": "example/apollo", "st": "done", "n": 6},
+            {"repo": "example/apollo", "st": "fix", "n": 1},
+            {"repo": "example/apollo", "st": "review", "n": 2},
+            {"repo": "example/other", "st": "drop", "n": 3},
+            {"repo": "example/other", "st": "ready", "n": 2},
+            {"repo": "example/other", "st": "review", "n": 2},
+        ] if active else [],
         "o": {"off": False, "man": False, "pause": "", "warn": False,
               "net": {"local": True, "gh": True, "an": True}},
         "w": workers, "q": jobs, "dn": [], "pr": prs, "mg": [], "ev": events,
@@ -189,6 +200,66 @@ class Handler(SimpleHTTPRequestHandler):
     };
     document.body.appendChild(frame);
   }
+  function closeList(assert, opener) {
+    document.activeElement.dispatchEvent(new KeyboardEvent("keydown", {
+      key: "Escape", bubbles: true, cancelable: true
+    }));
+    assert(document.getElementById("aoListOverlay").hidden && document.activeElement === opener,
+           "O foco não regressou à lista");
+  }
+  function verifyRecentLists(assert, original) {
+    const dialogCount = () => document.getElementById("aoListDialogCount").textContent;
+    const dialogRows = selector => document.querySelectorAll("#aoListDialogContent " + selector);
+    const closed = {...original.pr[0], num: 45, st: "closed", title: "PR fechada",
+                    url: "https://github.com/example/apollo/pull/45"};
+    const recent = {...original, pr: [closed, ...original.pr],
+                    ev: Array.from({length: 10}, (_, i) => ({...original.ev[0], m: "Evento " + i}))};
+    window.AO.apply(recent);
+    const pulls = document.querySelector('[data-open-list="prs"]');
+    pulls.focus();
+    pulls.click();
+    const closedRow = () => document.querySelector('#aoListDialogContent [data-pr-url$="/45"]');
+    assert(dialogRows(".ao-pr-row").length === 2 && dialogCount() === "2" &&
+           document.getElementById("aoPRSummary").textContent === "1",
+           "O diálogo de PRs contou apenas as abertas");
+    if (closedRow()) {
+      closedRow().focus();
+      window.AO.apply({...recent, pr: [{...closed, title: "Título novo"}]});
+      assert(dialogCount() === "1" && dialogRows(".ao-pr-row").length === 1 &&
+             closedRow()?.textContent.includes("Título novo") && document.activeElement === closedRow(),
+             "A atualização da PR perdeu o conteúdo ou o foco");
+      window.AO.apply(original);
+      assert(!closedRow() && document.activeElement === document.getElementById("aoListClose"),
+             "A PR removida continuou acessível no diálogo");
+    }
+    closeList(assert, pulls);
+    window.AO.apply(recent);
+    const historyButton = document.querySelector('[data-open-list="activity"]');
+    historyButton.focus();
+    historyButton.click();
+    assert(dialogCount() === "10" && dialogRows(".ao-event").length === 10 &&
+           document.getElementById("aoActivitySummary").textContent === "8",
+           "O histórico contou apenas os eventos da pré-visualização");
+    window.AO.apply({...recent, ev: [...recent.ev.slice(0, 9), {...recent.ev[9], m: "Evento alterado"}]});
+    assert(dialogRows(".ao-event")[9]?.textContent.includes("Evento alterado"),
+           "O histórico manteve o evento antigo fora da pré-visualização");
+    window.AO.apply(original);
+    assert(dialogCount() === "1" && dialogRows(".ao-event").length === 1,
+           "O histórico não acompanhou a redução de eventos");
+    closeList(assert, historyButton);
+  }
+  function verifyStagedDialog(assert, original, bell) {
+    bell.focus();
+    bell.click();
+    const stagedCopy = () => document.querySelector('#aoListDialogContent [aria-label="Estado do pipeline test-first"]');
+    assert(stagedCopy() && !stagedCopy().hasAttribute("aria-labelledby") && !stagedCopy().querySelector("[id]"),
+           "O pipeline na lista depende de identificadores do painel");
+    window.AO.apply({...original, tdd: {...original.tdd, active: false}});
+    assert(!stagedCopy(), "O diálogo manteve o pipeline desativado");
+    window.AO.apply(original);
+    assert(stagedCopy(), "O diálogo não recuperou o pipeline");
+    closeList(assert, bell);
+  }
   function verify(motion, phone) {
     var errors = (phone || []).slice();
     function assert(value, message) { if (!value) errors.push(message); }
@@ -249,6 +320,9 @@ class Handler(SimpleHTTPRequestHandler):
              "A lista de estado dos dez agentes não carregou");
       assert(Boolean(filter && repoFilter), "Faltam os filtros de tarefa ou projeto");
       assert(Boolean(document.getElementById("aoPipeline")), "O módulo do fluxo de trabalho não carregou");
+      assert(Array.from(document.querySelectorAll("#aoControlRoom img[src]")).every(
+        image => image.complete && image.naturalWidth > 0),
+        "A vista moderna pediu uma imagem indisponível");
       assert(Boolean(document.getElementById("aoTasksList") && document.getElementById("aoPRList") &&
                      document.getElementById("aoEventList")), "Falta o módulo de tarefas, PRs ou atividade");
       assert(Boolean(document.getElementById("aoProductivityChart") && document.getElementById("aoMachines")),
@@ -295,6 +369,20 @@ class Handler(SimpleHTTPRequestHandler):
                "Os modelos staged não refletem a configuração do controlador");
         assert(document.getElementById("aoStagedStatus").textContent.includes("GREEN em execução"),
                "O estado GREEN não acompanha o trabalho ativo");
+        const checkTotals = (total, pipeline, office) => {
+          const values = selector => Array.from(document.querySelectorAll(selector),
+                                                 node => node.textContent.trim()).join(",");
+          assert(document.getElementById("aoMetricQueue").textContent.trim() === total &&
+                 document.getElementById("aoNavTasks").textContent.trim() === total,
+                 "O total de tarefas diverge do âmbito selecionado");
+          const caption = document.getElementById("aoMetricQueue").parentElement.querySelector("small");
+          assert(caption.textContent.endsWith(repoFilter.value ? "no projeto" : "no sistema"),
+                 "O título do total de tarefas indica o âmbito errado");
+          assert(values("#aoPipeline .ao-pipeline-value") === pipeline &&
+                 values("#aoOfficeCheck .ao-check-count") === office,
+                 "As contagens por fase divergem do âmbito selecionado");
+        };
+        checkTotals("7", "2,0,0,0,1,0,4,0,0,0", "3,0,4,0");
         filter.value = "validar dashboard";
         filter.dispatchEvent(new Event("input", {bubbles: true}));
         assert(document.querySelectorAll("#aoTasksList .ao-data-row").length === 1,
@@ -302,14 +390,81 @@ class Handler(SimpleHTTPRequestHandler):
         filter.value = "no-matching-task";
         filter.dispatchEvent(new Event("input", {bubbles: true}));
         assert(document.querySelector("#aoTasksList .ao-empty"), "A pesquisa não mostrou o estado sem resultados");
+        checkTotals("7", "2,0,0,0,1,0,4,0,0,0", "3,0,4,0");
         filter.value = "";
         filter.dispatchEvent(new Event("input", {bubbles: true}));
         repoFilter.value = "example/apollo";
         repoFilter.dispatchEvent(new Event("change", {bubbles: true}));
         assert(document.getElementById("aoTasksList").textContent.includes("Validar dashboard"),
                "O filtro por projeto removeu indevidamente o projeto selecionado");
+        checkTotals("3", "0,0,0,0,1,0,2,0,0,0", "1,0,2,0");
+        repoFilter.value = "example/other";
+        repoFilter.dispatchEvent(new Event("change", {bubbles: true}));
+        checkTotals("4", "2,0,0,0,0,0,2,0,0,0", "2,0,2,0");
+        assert(!document.getElementById("aoTasksList").textContent.includes("Validar dashboard"),
+               "A lista mostra uma tarefa de outro projeto");
         repoFilter.value = "";
         repoFilter.dispatchEvent(new Event("change", {bubbles: true}));
+        checkTotals("7", "2,0,0,0,1,0,4,0,0,0", "3,0,4,0");
+        // The server returns at most 60 jobs. Decisions can fall outside that page.
+        const original = window.AO.S;
+        const fullPage = {
+          ...original,
+          q: Array.from({length: 60}, (_, i) => ({...original.q[0], id: 17 + i})),
+          n: {fix: 60, approve: 1},
+          byRepo: [{repo: "example/apollo", st: "fix", n: 60},
+                   {repo: "example/other", st: "approve", n: 1}]
+        };
+        const bell = document.getElementById("aoBell");
+        const checkDecisions = (count, label) => {
+          assert(bell.querySelector(".ao-bell-dot").hidden === (count === 0) &&
+                 bell.getAttribute("aria-label").includes(label),
+                 "Aviso de decisões incorreto para " + (repoFilter.value || "todos") + " (" + count + ")");
+        };
+        window.AO.apply(fullPage);
+        checkDecisions(1, "1 decisão pendente");
+        repoFilter.value = "example/apollo";
+        repoFilter.dispatchEvent(new Event("change", {bubbles: true}));
+        checkDecisions(0, "Sem decisões pendentes");
+        document.querySelector('#aoRepos [data-repo="example/other"]').click();
+        checkDecisions(1, "1 decisão pendente");
+        checkTotals("1", "0,0,0,0,0,0,0,0,1,0", "0,0,0,1");
+        bell.focus();
+        bell.click();
+        const taskOverlay = document.getElementById("aoListOverlay");
+        assert(staged.hidden && !document.querySelector("#aoListDialogContent .ao-staged-phases"),
+               "O diálogo apresentou o pipeline de outro projeto");
+        assert(!taskOverlay.hidden && document.getElementById("aoListDialogCount").textContent === "0 de 1" &&
+               document.getElementById("aoListDialogContent").textContent.includes("lista recebida"),
+               "O aviso não distinguiu as decisões fora da lista recebida");
+        window.AO.apply({...fullPage, n: {fix: 60, approve: 2},
+                         byRepo: [fullPage.byRepo[0], {...fullPage.byRepo[1], n: 2}]});
+        checkDecisions(2, "2 decisões pendentes");
+        assert(document.getElementById("aoListDialogCount").textContent === "0 de 2",
+               "Uma alteração fora da lista não atualizou o diálogo aberto");
+        const approval = {...original.q[0], repo: "example/other", id: 99, st: "approve"};
+        const visible = {...fullPage, q: [...fullPage.q.slice(0, 59), approval],
+                         n: {fix: 59, approve: 1}, byRepo: [{...fullPage.byRepo[0], n: 59}, fullPage.byRepo[1]]};
+        window.AO.apply(visible);
+        const decision = () => document.querySelector('#aoListDialogContent [data-job="99"]');
+        assert(decision() && document.getElementById("aoListDialogCount").textContent === "1",
+               "Uma decisão recebida não apareceu no diálogo aberto");
+        if (decision()) {
+          decision().focus();
+          window.AO.apply({...visible, q: [...visible.q.slice(0, 59), {...approval, title: "Decisão atualizada"}]});
+          assert(document.activeElement === decision() && decision().textContent.includes("Decisão atualizada"),
+                 "A atualização perdeu o foco da decisão");
+          window.AO.apply(fullPage);
+          assert(!decision() && document.activeElement === document.getElementById("aoListClose"),
+                 "A decisão removida deixou um controlo ativo ou perdeu o foco");
+        }
+        closeList(assert, bell);
+        repoFilter.value = "";
+        repoFilter.dispatchEvent(new Event("change", {bubbles: true}));
+        window.AO.apply(original);
+        checkDecisions(0, "Sem decisões pendentes");
+        verifyRecentLists(assert, original);
+        verifyStagedDialog(assert, original, bell);
         var reviewer = document.querySelector('#aoAgentList .ao-agent-row[data-role="reviewer"]');
         assert(reviewer && reviewer.getClientRects().length > 0,
                "O controlo visível do Reviewer não existe");

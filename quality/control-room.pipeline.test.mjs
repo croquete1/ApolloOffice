@@ -13,6 +13,18 @@ const implementation = source.slice(from, to);
 
 function fixture() {
   const stages = [];
+  const phases = Array.from({length: 4}, () => ({
+    dataset: {},
+    value: {textContent: ""},
+    querySelector(selector) {
+      assert.equal(selector, ".ao-check-count");
+      return this.value;
+    },
+    setAttribute(name, value) {
+      assert.equal(name, "aria-label");
+      this.label = value;
+    }
+  }));
   let updates = 0;
   const pipeline = {
     children: stages,
@@ -47,16 +59,51 @@ function fixture() {
     let lastPipelineSignature = "", selectedRepo = "";
     const safeArray = (value) => Array.isArray(value) ? value : [];
     const byId = (id) => {
+      if (id === "aoOfficeCheck") return {children: __phases};
       if (id !== "aoPipeline") throw Error("unexpected DOM lookup");
       return __scene;
     };
     const formatNum = (number) => Number(number || 0).toLocaleString("pt-PT");
     ${implementation}
-    return { renderPipeline, countTotals, pipelineSteps };
+    return { renderPipeline, renderOfficeCheck, countTotals, countsForRepo, pipelineSteps,
+             select(repo) { selectedRepo = repo; } };
   })()`;
-  const api = runInNewContext(script, {__scene: pipeline});
-  return { api, stages, get updates() { return updates; } };
+  const api = runInNewContext(script, {__scene: pipeline, __phases: phases});
+  return { api, stages, phases, get updates() { return updates; } };
 }
+
+test("project totals stay scoped beyond the preview and restore the global snapshot", () => {
+  const {api, stages, phases} = fixture();
+  const state = {
+    n: {ready: 2, fix: 1, review: 4, done: 6, drop: 3},
+    q: [{id: 1, repo: "org/a", st: "fix"}],
+    byRepo: [
+      {repo: "org/a", st: "done", n: 6}, {repo: "org/a", st: "fix", n: 1},
+      {repo: "org/a", st: "review", n: 2}, {repo: "org/b", st: "drop", n: 3},
+      {repo: "org/b", st: "ready", n: 2}, {repo: "org/b", st: "review", n: 2}
+    ]
+  };
+  function check(project, active, done, ready, fix, review) {
+    api.select(project);
+    const counts = api.countsForRepo(state);
+    api.renderPipeline(state, counts);
+    api.renderOfficeCheck(state, counts);
+    assert.deepEqual({...api.countTotals(state, counts)}, {active, done});
+    assert.deepEqual({...api.countTotals(state)}, {active, done});
+    assert.deepEqual(stages.map(s => Number(s.count)), [ready,0,0,0,fix,0,review,0,0,0]);
+    assert.deepEqual(phases.map(p => Number(p.value.textContent)), [ready + fix,0,review,0]);
+    assert.equal(phases[2].dataset.active, String(review > 0));
+  }
+  check("", 7, 6, 2, 1, 4);
+  check("org/a", 3, 6, 0, 1, 2);
+  check("org/b", 4, 0, 2, 0, 2);
+  check("org/unknown", 0, 0, 0, 0, 0);
+  check("", 7, 6, 2, 1, 4);
+  state.n.review = 9;
+  state.byRepo[2].n = 7;
+  check("org/a", 8, 6, 0, 1, 7);
+  check("", 12, 6, 2, 1, 9);
+});
 
 test("pipeline uses real phase totals independently of the limited queue", () => {
   const x = fixture();

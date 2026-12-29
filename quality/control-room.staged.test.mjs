@@ -33,6 +33,20 @@ const snapshot = (stage, say = "", fields = {}) => ({
 });
 const states = (view) => Array.from(view.phases, (phase) => phase.state).join(",");
 
+test("the project dialog never shows another repository's staged job or rejection", () => {
+  const s = snapshot("fix", "GREEN: working");
+  s.tdd = {...s.tdd, repos: ["o/r", "o/second"]};
+  s.q.push({...s.q[0], id: 2, repo: "o/second", st: "approve"});
+  assert.equal(resolve(s).job.id, 1);
+  assert.equal(resolve(s, "o/second").job.id, 2);
+  assert.equal(resolve(s, "o/second").status, "Aprovação humana pendente");
+  assert.equal(resolve(s, "o/unconfigured").visible, false);
+  s.dn = [{...s.q[0], st:"drop", why:"rejected"}];
+  s.q = [];
+  assert.equal(resolve(s, "o/second").job, null);
+  assert.equal(resolve(s, "o/r").job.id, 1);
+});
+
 test("RED and GREEN reflect the Fixer's current controller message", () => {
   const red = resolve(snapshot("fix", "RED: writing the failing test"));
   assert.equal(red.status, "RED em execução");

@@ -1,5 +1,7 @@
 # Apollo Office — Roadmap de continuidade e handoff para Codex
 
+A #689 foi integrada em `017d8a1ddb61ba412d8b497e6f31ff0af6267cc3` após aprovação dos dois checks locais em `e48a428`. Não houve revisão externa ou CI de push. O estado Linux referia seis partes por correr. A [aceitação local](docs/local-acceptance.md) identifica-as pelo nome e define a cobertura exigida. O executor local passa a correr todas as etapas aplicáveis do workflow no commit em teste, numa VM Linux descartável e na VM Windows, e a validar também a main depois do merge. Confirmar no GitHub os dois estados no SHA exato antes de prosseguir. O GitHub Actions continua desativado.
+
 **28/12/2026 · [PR #689](https://github.com/croquete1/ApolloOffice/pull/689) · atualização de branches privadas**
 
 A branch incorporou a main `286eb84b2ee3bd6086b1d325c06f45d0fa14a5ae` em `6c083ddd977f12693cecb299af45d82056dc0458`. A validação da PR exige os estados `ci-local/linux` e `ci-local/windows` no novo HEAD. O workflow de push está desativado. Confirmar no GitHub os resultados, a revisão e o estado de integração antes de prosseguir.
@@ -1057,6 +1059,8 @@ A4. Fechar a matriz de admissão, quota, aprovação e merge: identificar fronte
 Preservar política e regressões. F11/F06/F07 mantêm os seus próprios limites e não são substituídos por perfis.
 
 ### F15 / P2 — Dashboard operacional (3/3)
+
+**KB-F15-PROJECTS · 29/12/2026** — A correção dependente da #694 conserva as contagens por projeto e usa os totais completos também no aviso de decisões. Os diálogos de tarefas, PRs e atividade contam as linhas recebidas e acompanham as alterações sem perder o foco. O estado do pipeline respeita o projeto selecionado. A sincronização com #692 inclui a revisão do workflow e os dois perfis de depuração. Aguardar validação conjunta e os estados de Linux e Windows antes da integração.
 
 - [x] **F15.1** Preservar a interface atual visual e funcional; regressão desktop/mobile, canvas, disposição, personagens, animações, navegação e ações; não integrar #47.
 - [x] **F15.2** Mostrar próxima tarefa elegível, dependências, bloqueios, quota, cooldown, razões de seleção, histórico e tempos por fase; dados reais ou desconhecidos.

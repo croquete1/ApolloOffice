@@ -50,12 +50,17 @@ function scene() {
   elements.aoIssueList={innerHTML:""};
   elements.aoStewardSummary={textContent:""};
   elements.aoIssues={innerHTML:""};
-  for (const id of ["aoMetricQueue","aoMetricPR","aoMetricDone","aoTasks","aoPulls",
+  for (const id of ["aoMetricQueue","aoMetricQueueLabel","aoMetricPR","aoMetricDone","aoTasks","aoPulls",
     "aoTaskSummary","aoPRSummary","aoActivitySummary","aoTaskFilter"]) {
     elements[id]={textContent:"",focus(){document.activeElement=this}};
   }
   elements.aoMetricQueueBar={hidden:true,firstElementChild:{style:{}}};
   elements.aoMetricPRSub={hidden:true};
+  elements.aoBell={
+    dot: {hidden:true},
+    setAttribute(name,value){assert.equal(name,"aria-label");this.label=value},
+    querySelector(selector){assert.equal(selector,".ao-bell-dot");return this.dot}
+  };
   const formatNum = (n)=>String(n);
   const safeArray = (v)=>Array.isArray(v)?v:[];
   const escapeHTML = (v)=>String(v ?? "").replace(/[&<>"]/g, c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
@@ -67,16 +72,41 @@ function scene() {
   const A = {workLabel:(kind)=>kind || "other"};
   const context = {A,document,formatNum,safeArray,escapeHTML,datum,names,stageLabels,byId,taskFilterInput,
     pct:(value)=>value, stageProgress:{fix:58,review:84},
-    taskIcon:()=>"tasks.svg", projectName:(repo)=>String(repo).split("/").at(-1),
+    projectName:(repo)=>String(repo).split("/").at(-1),
     prBadge:(_s,p)=>({t:p.st,tone:""}),
     isoDate:(v)=>new Date(v).toISOString()};
-  const block = "(() => { let selectedRepo='', lastListSignature='', taskFilterText='', snapshot=null;" +
-    " const countTotals=(s)=>({active:s.n?.fix||0,done:s.n?.done||0}); " +
-    implementation + " return {renderLists,activity:()=>listDialogData.activity,filter:value=>{taskFilterText=value}}; })()";
+  const block = "(() => { let selectedRepo='', lastListSignature='', taskFilterText='', snapshot=null, listDialogData={};" +
+    " const countsForRepo=(s)=>s.n, countTotals=(s)=>({active:(s.n?.fix||0)+(s.n?.approve||0),done:s.n?.done||0}); " +
+    implementation + " return {renderLists,dialog:()=>listDialogData,filter:value=>{taskFilterText=value}}; })()";
   const api = runInNewContext(block, context);
   const state=(q,pr=[],pr_steward={})=>({q,pr,n:{fix:q.length,done:0},ev:[],pr_steward});
   return {api,state,document,elements};
 }
+
+test("decision notice and list show changes beyond the preview even when the visible rows do not change",()=>{
+  const {api,state,elements}=scene();
+  const s=state([{id:1,title:"Correção",repo:"a/r",st:"fix"}]);
+  s.n.approve=1;
+  api.renderLists(s);
+  assert.equal(elements.aoBell.dot.hidden,false);
+  assert.match(elements.aoBell.label,/1 decisão pendente/);
+  assert.equal(api.dialog().tasks.count,"1 de 2");
+  api.filter("sem correspondência");
+  api.renderLists(s);
+  assert.equal(api.dialog().tasks.count,"0 de 2");
+  assert.match(api.dialog().tasks.html,/Sem correspondências na lista recebida/);
+  assert.equal(elements.aoBell.dot.hidden,false);
+  s.n.approve=2;
+  api.renderLists(s);
+  assert.match(elements.aoBell.label,/2 decisões pendentes/);
+  assert.equal(api.dialog().tasks.count,"0 de 3");
+  api.filter("");
+  s.n.approve=0;
+  api.renderLists(s);
+  assert.equal(elements.aoBell.dot.hidden,true);
+  assert.match(elements.aoBell.label,/Sem decisões pendentes/);
+  assert.equal(api.dialog().tasks.count,"1");
+});
 
 test("focused task is restored after a different item changes",()=>{
   const h=scene();
@@ -164,14 +194,32 @@ test("40 open PRs do not trigger repeated scans of 60 jobs",()=>{
   assert.ok(reads<=6*jobs.length,`Unexpected job number reads: ${reads}`);
 });
 
+test("the PR dialog counts closed rows too while the overview counts open rows", () => {
+  const {api, state, elements} = scene();
+  const open = {repo:"owner/repo",num:1,title:"First",st:"open",url:"https://github.com/owner/repo/pull/1"};
+  const closed = {...open,num:2,title:"Second",st:"closed",url:"https://github.com/owner/repo/pull/2"};
+  api.renderLists(state([], [open, closed]));
+  assert.equal(elements.aoPRSummary.textContent, "1");
+  assert.equal(api.dialog().prs.count, "2");
+  assert.match(api.dialog().prs.html, /Second/);
+  api.renderLists(state([], [closed]));
+  assert.equal(elements.aoPRSummary.textContent, "0");
+  assert.equal(api.dialog().prs.count, "1");
+  assert.doesNotMatch(api.dialog().prs.html, /First/);
+  api.renderLists(state([]));
+  assert.equal(api.dialog().prs.count, "0");
+});
+
 test("history reflects changes outside the eight-row preview", () => {
   const h = scene();
   const s = h.state([]);
   s.ev = Array.from({length: 9}, (_, i) => ({t: 1000, w: "ci", m: "event-" + i}));
   h.api.renderLists(s);
-  assert.match(h.api.activity(), /event-8/);
+  assert.equal(h.elements.aoActivitySummary.textContent, "8");
+  assert.equal(h.api.dialog().activity.count, "9");
+  assert.match(h.api.dialog().activity.html, /event-8/);
   s.ev[8].m = "changed-tail";
   h.api.renderLists(s);
-  assert.match(h.api.activity(), /changed-tail/);
-  assert.doesNotMatch(h.api.activity(), /event-8/);
+  assert.match(h.api.dialog().activity.html, /changed-tail/);
+  assert.doesNotMatch(h.api.dialog().activity.html, /event-8/);
 });
