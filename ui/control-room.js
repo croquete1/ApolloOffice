@@ -283,12 +283,13 @@
       if (state === "work") working++;
       const activeJob = w.job;
       const priorJob = el.dataset.lastJob;
-      const completed = Number.isFinite(Number(s.t)) && safeArray(s.dn).some((job) => {
+      const completed = el.dataset.mode === "work" && state !== "work" && priorJob &&
+        Number.isFinite(Number(s.t)) && safeArray(s.dn).some((job) => {
         const finishedAt = Number(job.t1), age = Number(s.t) - finishedAt;
-        return priorJob && String(job.id) === priorJob && job.st === "done" && job.t1 != null &&
+        return String(job.id) === priorJob && job.st === "done" && job.t1 != null &&
           Number.isFinite(finishedAt) && age >= 0 && age <= 60_000;
       });
-      if (el.dataset.mode === "work" && state !== "work" && completed && !paused(s) && animationsOn &&
+      if (completed && !paused(s) && animationsOn &&
           !document.hidden && !window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches) {
         el.classList.remove("ao-celebrate");
         void el.offsetWidth;
