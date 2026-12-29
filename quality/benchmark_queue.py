@@ -39,6 +39,9 @@ MAX_BODY = 8 * 1024 * 1024
 FIRST_BINDING_SCHEMA = 18
 APPROVAL_BLOCKER = "repository_approval_required"
 PAUSED_LANES = ("repro", "fixer", "submit")
+FIXTURE_STAR_REPO = "fixture/stars"
+STAR_QUERY = ("query($owner:String!,$name:String!){repository(owner:$owner,name:$name)"
+              "{nameWithOwner visibility viewerHasStarred}}")
 
 
 def digest(path):
@@ -856,8 +859,12 @@ def prolonged_soak(port, process, root, duration, semantic, fingerprints):
 
 def write_fixture_gh(root):
     fake = root / "gh"
-    # Permit read-only startup probes and empty Scout inventories for fixture
-    # repositories. Record every other invocation without retaining its arguments.
+    # At 20 s the old daemon checks visibility and stars via REST, the new
+    # one via GraphQL. Permit only those exact reads of a synthetic repo.
+    # Record every other unexpected invocation without retaining its arguments.
+    owner, name = FIXTURE_STAR_REPO.split("/")
+    star = json.dumps({"data": {"repository": {"nameWithOwner": FIXTURE_STAR_REPO,
+                                               "visibility": "PRIVATE", "viewerHasStarred": True}}})
     fake.write_text(
         "#!/bin/sh\n"
         "if [ \"$#\" -eq 2 ] && [ \"$1\" = api ] && [ \"$2\" = user ]; then\n"
@@ -865,6 +872,16 @@ def write_fixture_gh(root):
         "elif [ \"$#\" -eq 4 ] && [ \"$1\" = api ] && [ \"$2\" = rate_limit ] "
         "&& [ \"$3\" = --jq ] && [ \"$4\" = .rate.remaining ]; then\n"
         "  echo 5000\n"
+        f"elif [ \"$#\" -eq 4 ] && [ \"$1\" = api ] && [ \"$2\" = 'repos/{FIXTURE_STAR_REPO}' ] "
+        "&& [ \"$3\" = --jq ] && [ \"$4\" = .visibility ]; then\n"
+        "  echo private\n"
+        f"elif [ \"$#\" -eq 2 ] && [ \"$1\" = api ] && [ \"$2\" = 'user/starred/{FIXTURE_STAR_REPO}' ]; then\n"
+        "  exit 0\n"
+        "elif [ \"$#\" -eq 8 ] && [ \"$1\" = api ] && [ \"$2\" = graphql ] "
+        f"&& [ \"$3\" = -f ] && [ \"$4\" = 'query={STAR_QUERY}' ] "
+        f"&& [ \"$5\" = -f ] && [ \"$6\" = 'owner={owner}' ] "
+        f"&& [ \"$7\" = -f ] && [ \"$8\" = 'name={name}' ]; then\n"
+        f"  printf '%s\\n' '{star}'\n"
         "elif [ \"$#\" -eq 5 ] && [ \"$1\" = api ] && [ \"$2\" = --paginate ] "
         "&& [ \"$3\" = -H ] && [ \"$4\" = 'Accept: application/vnd.github+json' ]; then\n"
         "  case \"$5\" in\n"
@@ -919,6 +936,7 @@ def run_fixture(source, *, jobs, history, cost_rows, repos, samples, day, at,
         fake = write_fixture_gh(root)
         tools, fake_docker, fake_ssh = write_fixture_worker_tools(root)
         env = {"PATH": f"{tools}:/usr/bin:/bin", "HOME": str(root / "home"), "TZ": "UTC",
+               "APOLLO_OFFICE_STAR_REPO": FIXTURE_STAR_REPO,
                "APOLLO_OFFICE_GH": str(fake), "APOLLO_OFFICE_DOCKER": str(fake_docker),
                "APOLLO_OFFICE_SSH": str(fake_ssh), "APOLLO_OFFICE_CLAUDE": "/bin/false",
                "APOLLO_OFFICE_CODEX": "/bin/false", "APOLLO_OFFICE_OPENCODE": "/bin/false"}

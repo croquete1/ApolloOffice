@@ -628,6 +628,34 @@ class QueueBenchmarkTests(unittest.TestCase):
                 self.assertEqual(result.returncode, 99)
             self.assertEqual(marker.read_text().splitlines(), ["unexpected"] * len(invalid_calls))
 
+    @unittest.skipUnless(os.name == "posix" and Path("/bin/sh").is_file(), "POSIX benchmark harness")
+    def test_delayed_star_checks_are_read_only_and_limited_to_the_synthetic_repository(self):
+        query = ("query($owner:String!,$name:String!){repository(owner:$owner,name:$name)"
+                 "{nameWithOwner visibility viewerHasStarred}}")
+        self.assertIn(f'"{query}"', (Path(__file__).resolve().parents[1] / "src/star.rs").read_text())
+        visibility = ["api", "repos/fixture/stars", "--jq", ".visibility"]
+        starred = ["api", "user/starred/fixture/stars"]
+        graphql = ["api", "graphql", "-f", "query=" + query, "-f", "owner=fixture", "-f", "name=stars"]
+        with tempfile.TemporaryDirectory() as directory:
+            fake = write_fixture_gh(Path(directory))
+            marker = fake.with_suffix(".unexpected")
+
+            def invoke(args, *, check=True):
+                return subprocess.run([str(fake), *args], capture_output=True, text=True, check=check, timeout=5)
+
+            self.assertEqual(invoke(visibility).stdout.strip(), "private")
+            self.assertEqual(invoke(starred).stdout, "")
+            self.assertEqual(json.loads(invoke(graphql).stdout), {"data": {"repository": {
+                "nameWithOwner": "fixture/stars", "visibility": "PRIVATE", "viewerHasStarred": True}}})
+            self.assertFalse(marker.exists())
+            invalid = (["api", "-X", "PUT", starred[1]], [*starred, "--method", "DELETE"],
+                       ["api", "user/starred/other/stars"], [*visibility[:-1], ".name"],
+                       [*graphql[:-1], "name=other"], [*graphql[:5], "owner=other", *graphql[6:]],
+                       [*graphql[:3], "query=mutation{unexpected}", *graphql[4:]], [*graphql, "--verbose"])
+            for args in invalid:
+                self.assertEqual(invoke(args, check=False).returncode, 99)
+            self.assertEqual(marker.read_text().splitlines(), ["unexpected"] * len(invalid))
+
     def test_state_repository_fixture_is_bounded_and_semantically_checked(self):
         names = expected_state_repositories()
         self.assertEqual(len(names), 128)

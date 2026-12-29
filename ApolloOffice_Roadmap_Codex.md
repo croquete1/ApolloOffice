@@ -4,6 +4,8 @@
 
 Em `codex/p414-queue-approvals-20261229`, a [fila](docs/operational-roadmap.md#aprovações-individuais-na-fila) distingue indisponibilidade de SQLite de falta de aprovação individual. As decisões da fila são informativas. O scheduler volta a consultar a autorização na admissão. Ver KB-QUEUE-APPROVALS e repetir o ensaio histórico com `[perf-acceptance]` no título. O modo incremental mede a alteração face à base da PR. Sem alteração de esquema, do canvas ou das condições de produção.
 
+Na [#695](https://github.com/croquete1/ApolloOffice/pull/695), o controlo histórico e a fila densa passaram em `62623964`. A comparação adicional de WebSocket revelou uma consulta periódica ausente do simulador. Ver KB-WS-STAR. Repetir a comparação com a referência `d951568c` e confirmar os dois estados de CI no novo SHA.
+
 A #689 foi integrada em `017d8a1ddb61ba412d8b497e6f31ff0af6267cc3` após aprovação dos dois checks locais em `e48a428`. Não houve revisão externa ou CI de push. O estado Linux referia seis partes por correr. A [aceitação local](docs/local-acceptance.md) identifica-as pelo nome e define a cobertura exigida. O executor local passa a correr todas as etapas aplicáveis do workflow no commit em teste, numa VM Linux descartável e na VM Windows, e a validar também a main depois do merge. Confirmar no GitHub os dois estados no SHA exato antes de prosseguir. O GitHub Actions continua desativado.
 
 **28/12/2026 · [PR #689](https://github.com/croquete1/ApolloOffice/pull/689) · atualização de branches privadas**
