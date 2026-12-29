@@ -14,7 +14,7 @@ import sys
 import tempfile
 from datetime import datetime, timedelta, timezone
 
-from local_evidence import (MANIFEST_LIMIT, check_docker, check_executable, check_log,
+from local_evidence import (CHROMIUM_VIEWS, MANIFEST_LIMIT, check_docker, check_executable, check_log,
                             check_manifest, check_run, inventory)
 from worker_evidence import decode, read_evidence
 
@@ -119,7 +119,7 @@ def check_artifacts(directory, profile):
     if profile == "chromium":
         from browser_smoke import validate_png
 
-        for name, size in (("desktop", (1656, 1146)), ("mobile", (390, 844))):
+        for name, _, size in CHROMIUM_VIEWS:
             validate_png(directory / "visual-reference" / f"{name}-active.png", size)
     if profile == "docker":
         check_docker(directory / "worker-trivy")

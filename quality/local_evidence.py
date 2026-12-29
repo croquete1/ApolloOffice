@@ -10,6 +10,7 @@ from worker_evidence import decode, read_evidence, require, sha256
 
 MANIFEST_LIMIT = 4 * 1024 * 1024
 LOG_LIMIT = 128 * 1024 * 1024
+CHROMIUM_VIEWS = (("desktop", (1366, 768), (1656, 1146)), ("mobile", (390, 844), (390, 844)))
 FIELDS = {"repository", "pr", "sha", "attempt", "platform", "machine", "profiles",
           "executable", "workflow_sha256", "finished", "retain_until", "sha256"}
 
@@ -116,6 +117,35 @@ def check_rust_log(data, batches):
     require(next(records, None) is None, "Unexpected Rust test result")
 
 
+def check_chromium_log(data: bytes) -> None:
+    """Replay browser_smoke.main in order, independently of the original evidence path."""
+    settings_widths = (1366, 390)
+    # Browser and summary, then two scenarios and one screenshot per view.
+    records = 2 + 3 * len(CHROMIUM_VIEWS) + len(settings_widths)
+    lines = data.split(b"\n", records)
+    require(len(lines) == records + 1 and not lines[-1]
+            and re.fullmatch(rb"Browser: [^\x00-\x20][^\x00-\x1f]*", lines[0]),
+            "Incomplete Chromium capture")
+    receipts = iter(lines[1:-1])
+    folder = None
+    for name, idle, active in CHROMIUM_VIEWS:
+        for (width, height), label in ((idle, "agentes em repouso"), (active, "Fixer ativo")):
+            expected = f"PASS: Chromium {width},{height} validou canvas, navegação e estado de {label}."
+            require(next(receipts) == expected.encode(), "Unexpected Chromium scenario")
+        # A Windows run may be replayed on Linux and vice versa.
+        prefix, _, image = next(receipts).replace(b"\\", b"/").rpartition(b"/")
+        require(prefix.startswith(b"Screenshot: ") and prefix.endswith(b"/visual-reference")
+                and not re.search(rb"[\x00-\x1f]", prefix) and (folder is None or prefix == folder)
+                and image == f"{name}-active.png ({active[0]},{active[1]})".encode(),
+                "Unexpected Chromium screenshot")
+        folder = prefix
+    for width in settings_widths:
+        require(next(receipts) == f"PASS: private settings, approval and legacy controls at {width}px".encode(),
+                "Missing Chromium settings run")
+    require(next(receipts) == "PASS: módulos, filtros, pipeline staged, produtividade e recursos.".encode(),
+            "Missing Chromium completion")
+
+
 def check_log(directory, profile, executable=None):
     """Replay the completion receipts emitted by the reviewed workflow."""
     data = read_evidence(directory / f"{profile}.log", LOG_LIMIT).replace(b"\r\n", b"\n")
@@ -142,7 +172,8 @@ def check_log(directory, profile, executable=None):
         check_rust_log(data, [("vpn::tests::tunnel_loss_rejects_live_and_future_logins",)])
         marker = "APOLLO_VPN_BROWSER_COMPLETE"
     elif profile == "chromium":
-        marker = "PASS: módulos, filtros, pipeline staged, produtividade e recursos."
+        check_chromium_log(data)
+        return
     else:
         raise ValueError("Unexpected profile")
     matches = re.finditer(rb"^" + re.escape(marker.encode()) + rb"(?=\n)", data, re.MULTILINE)

@@ -29,6 +29,17 @@ RELEASE_LOG = f"{EXECUTABLE}\n" + rust_run(
 FIREFOX_LOG = rust_run("vpn::tests::tunnel_loss_rejects_live_and_future_logins",
                        output="APOLLO_VPN_BROWSER_COMPLETE\n")
 SSH_LOG = rust_run("sh::t::real_ssh_worker_transport")
+CHROMIUM_LOG = """Browser: /usr/bin/chromium
+PASS: Chromium 1366,768 validou canvas, navegação e estado de agentes em repouso.
+PASS: Chromium 1656,1146 validou canvas, navegação e estado de Fixer ativo.
+Screenshot: /tmp/run/visual-reference/desktop-active.png (1656,1146)
+PASS: Chromium 390,844 validou canvas, navegação e estado de agentes em repouso.
+PASS: Chromium 390,844 validou canvas, navegação e estado de Fixer ativo.
+Screenshot: /tmp/run/visual-reference/mobile-active.png (390,844)
+PASS: private settings, approval and legacy controls at 1366px
+PASS: private settings, approval and legacy controls at 390px
+PASS: módulos, filtros, pipeline staged, produtividade e recursos.
+"""
 
 
 class LocalAcceptance(unittest.TestCase):
@@ -178,7 +189,7 @@ class LocalAcceptance(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         directory = Path(tmp.name)
-        log = RELEASE_LOG if profile == "release" else FIREFOX_LOG
+        log = {"release": RELEASE_LOG, "chromium": CHROMIUM_LOG}.get(profile, FIREFOX_LOG)
         (directory / f"{profile}.log").write_text(log, encoding="utf-8")
         statuses = dict.fromkeys(local.PROFILES, "NOT_RUN")
         statuses[profile] = "PASS"
@@ -327,12 +338,40 @@ class LocalAcceptance(unittest.TestCase):
                 local.run_profile("process", Path(tmp), source, SHA)
             run.assert_called_once()
 
+    def test_chromium_replays_the_complete_ordered_run_even_with_two_valid_captures(self):
+        from test_browser_smoke import rgb_png
+
+        directory, report = self.evidence("chromium")
+        shots = directory / "visual-reference"
+        shots.mkdir()
+        (shots / "desktop-active.png").write_bytes(rgb_png(1656, 1146))
+        (shots / "mobile-active.png").write_bytes(rgb_png(390, 844))
+
+        def replay(transcript):
+            (directory / "chromium.log").write_bytes(transcript.encode("utf-8"))
+            report["sha256"] = local.inventory(directory)
+            report["sha256"].pop("manifest.json", None)
+            self.verify(directory, report, "chromium")
+
+        replay(CHROMIUM_LOG)
+        windows_log = CHROMIUM_LOG.replace("/usr/bin/chromium", "C:/Program Files/Chrome/chrome.exe")
+        replay(windows_log.replace("/tmp/run/", "C:/Test Run/").replace("/", "\\").replace("\n", "\r\n"))
+        lines = CHROMIUM_LOG.splitlines(keepends=True)
+        for damaged in (lines[-1], CHROMIUM_LOG + "FAIL: Chromium\n",
+                        "".join(lines[:4] + lines[7:]), "".join(lines[:3] + lines[1:]),
+                        "".join(lines[:7] + [lines[8], lines[7], lines[9]]),
+                        CHROMIUM_LOG.replace("(390,844)", "(1656,1146)"),
+                        CHROMIUM_LOG.replace("mobile-active.png", "desktop-active.png"),
+                        CHROMIUM_LOG.replace("/tmp/run/", "/tmp/another/", 1),
+                        CHROMIUM_LOG.replace("Fixer ativo", "agentes em repouso"),
+                        CHROMIUM_LOG.replace("Browser: /usr/bin/chromium", "FAIL: browser")):
+            with self.subTest(damaged), self.assertRaises(ValueError):
+                replay(damaged)
+
     def test_rehashed_wrong_size_screenshot_cannot_replace_the_capture(self):
         from test_browser_smoke import PNG
 
         directory, report = self.evidence("chromium")
-        (directory / "chromium.log").write_text(
-            "PASS: módulos, filtros, pipeline staged, produtividade e recursos.\n", encoding="utf-8")
         shots = directory / "visual-reference"
         shots.mkdir()
         for viewport in ("desktop", "mobile"):

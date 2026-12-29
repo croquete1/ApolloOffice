@@ -88,7 +88,7 @@ Nos perfis com testes Rust, o cabeçalho, os resultados individuais e o resumo d
 | --- | --- |
 | release | Registo dos dois testes de recursos incorporados e identidade completa do executável Linux. |
 | process | Identidade do executável, sete grupos pela ordem prevista, cada um com saída zero e o seu recibo terminal, e o resumo final. A execução compara também as identidades antes e depois dos ensaios. |
-| chromium | Fim do ensaio e duas imagens PNG válidas, de 1656 × 1146 e 390 × 844. |
+| chromium | Registo completo pela ordem do ensaio, com repouso e atividade nas duas vistas, capturas na mesma pasta e definições a 1366 e 390 píxeis. Dois PNG válidos, de 1656 × 1146 e 390 × 844. |
 | firefox e ssh | Marcador do ensaio de perda de túnel ou resultado do teste de transporte, conforme o perfil. |
 | docker | Recibos dos cinco ensaios, relatórios da mesma imagem e registos locais dos CVE. A conferência é offline e preserva os avisos que exigem revisão. |
 

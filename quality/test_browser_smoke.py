@@ -15,10 +15,14 @@ def chunk(kind, payload):
             + struct.pack(">I", zlib.crc32(kind + payload)))
 
 
-PNG = (b"\x89PNG\r\n\x1a\n"
-       + chunk(b"IHDR", struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0))
-       + chunk(b"IDAT", zlib.compress(b"\x00\x00\x00\x00"))
-       + chunk(b"IEND", b""))
+def rgb_png(width: int, height: int) -> bytes:
+    return (b"\x89PNG\r\n\x1a\n"
+            + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress(bytes((1 + width * 3) * height)))
+            + chunk(b"IEND", b""))
+
+
+PNG = rgb_png(1, 1)
 
 
 class ScreenshotEvidenceTests(unittest.TestCase):
@@ -51,11 +55,7 @@ class ScreenshotEvidenceTests(unittest.TestCase):
 
     def test_valid_png_of_wrong_dimensions_is_not_published(self):
         self.exercise(PNG, 0, False, viewport="390,844")
-        width, height = 390, 844
-        mobile = (b"\x89PNG\r\n\x1a\n"
-                  + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0))
-                  + chunk(b"IDAT", zlib.compress(bytes((1 + width * 3) * height)))
-                  + chunk(b"IEND", b""))
+        mobile = rgb_png(390, 844)
         self.exercise(mobile, 0, True, viewport="390,844")
         self.exercise(mobile, 0, False, viewport="844,390")
 
