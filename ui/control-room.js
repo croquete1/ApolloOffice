@@ -785,13 +785,16 @@
     const signature = JSON.stringify([s.mg, todayUtc]);
     if (signature === lastMergeSignature) return;
     lastMergeSignature = signature;
-    const counts = new Map(safeArray(s.mg).map((item) => [item.d, Number(item.n) || 0]));
+    const counts = new Map();
+    for (const item of safeArray(s.mg)) counts.set(item.d, Number(item.n) || 0);
     const days = [];
+    let max = 1;
     for (let i = 29; i >= 0; i--) {
       const key = new Date(now - i * 86400000).toISOString().slice(0, 10);
-      days.push({date:key, count:counts.get(key) || 0});
+      const count = counts.get(key) || 0;
+      max = Math.max(max, count);
+      days.push({date:key, count});
     }
-    const max = Math.max(1, ...days.map((day) => day.count));
     byId("aoMergeChart").innerHTML = '<div class="ao-merge-graph" role="img" aria-label="Gráfico de integrações dos últimos 30 dias">' +
       days.map((day) => '<span title="' + day.date + ': ' + day.count + ' PRs" style="height:' + Math.max(2, day.count / max * 100) + '%" class="' + (day.count ? "ao-bar-live" : "ao-bar-zero") + '"></span>').join("") +
       '</div><div class="ao-trend-labels"><span>Há 30 dias</span><span>Hoje (UTC)</span></div>';
