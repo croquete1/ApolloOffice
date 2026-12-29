@@ -82,10 +82,12 @@ A verificação recusa ficheiros em falta, alterados ou a mais, outro commit, ou
 
 O programa verifica a integridade de **todos os perfis declarados com PASS**. O argumento `--profile` indica os que têm de ter passado. A tentativa deve ser positiva, o inventário de estados deve estar completo e o workflow deve corresponder à versão revista pelo verificador. Uma pasta antiga deve ser verificada com a versão correspondente do verificador após confirmar a sua origem. Não alterar um manifesto para o fazer passar.
 
+Nos perfis com testes Rust, o cabeçalho, os resultados individuais e o resumo devem indicar o mesmo conjunto de testes, pela ordem de execução e sem falhas nem omissões. Um marcador isolado não comprova a conclusão do ensaio.
+
 | Perfil | Prova exigida na pasta |
 | --- | --- |
 | release | Registo dos dois testes de recursos incorporados e identidade completa do executável Linux. |
-| process | Identidade do executável, um recibo de cada uma das sete suites e o resumo final. A execução compara também as identidades antes e depois dos ensaios. |
+| process | Identidade do executável, sete grupos pela ordem prevista, cada um com saída zero e o seu recibo terminal, e o resumo final. A execução compara também as identidades antes e depois dos ensaios. |
 | chromium | Fim do ensaio e duas imagens PNG válidas, de 1656 × 1146 e 390 × 844. |
 | firefox e ssh | Marcador do ensaio de perda de túnel ou resultado do teste de transporte, conforme o perfil. |
 | docker | Recibos dos cinco ensaios, relatórios da mesma imagem e registos locais dos CVE. A conferência é offline e preserva os avisos que exigem revisão. |

@@ -8,7 +8,7 @@ A [aceitação local](local-acceptance.md) cobre as seis partes do workflow ante
 
 | Percurso e condição | Prova negativa | Controlo e evidência | Falta confirmar |
 | --- | --- | --- | --- |
-| [Validação de cada PASS](../quality/local_evidence.py) com workflow revisto, recibos completos e artefactos coerentes | A base aceitava a ausência de capturas e relatórios, identidade parcial ou um hash de workflow diferente. Um manifesto que não era um objeto causava uma exceção. | [18 testes](../quality/test_local_acceptance.py) em Linux e Windows, com registos sintéticos, análise offline de relatórios de uma imagem de teste e rejeição de um executável trocado. Ver KB-LOCAL-EVIDENCE. | Execução integral do CI nas duas plataformas no SHA publicado. A identidade do executor depende da conservação independente do manifesto. |
+| [Validação de cada PASS](../quality/local_evidence.py) com workflow revisto, recibos completos e artefactos coerentes | A base aceitava a ausência de capturas e relatórios, identidade parcial ou um hash de workflow diferente. Um manifesto que não era um objeto causava uma exceção. | [Testes de regressão](../quality/test_local_acceptance.py) com registos sintéticos, análise offline de relatórios e rejeição de um executável trocado. A #696 também rejeita um resumo Rust negativo e a saída não nula de uma suite mesmo com marcadores de sucesso. Ver KB-LOCAL-EVIDENCE. | Execução integral do CI nas duas plataformas no SHA publicado. A identidade do executor depende da conservação independente do manifesto. |
 
 **28/12/2026 · [PR #689](https://github.com/croquete1/ApolloOffice/pull/689) · atualização de branches privadas**
 

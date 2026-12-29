@@ -1,4 +1,6 @@
+import contextlib
 import copy
+import io
 import json
 import subprocess
 import tempfile
@@ -12,9 +14,21 @@ import local_acceptance as local
 SHA = "a" * 40
 EXECUTABLE = {"asset": "apollo-office-linux-x64", "v": "0.10.16", "source_commit": SHA,
               "size": 73, "sha256": "c" * 64}
-RELEASE_LOG = (f"{EXECUTABLE}\n"
-               "test ai::release_embedded_prompts_match_sources ... ok\n"
-               "test web::release_embedded_ui_matches_sources ... ok\n")
+
+
+def rust_run(*names, output=""):
+    count = len(names)
+    return (f"running {count} test{'s' if count > 1 else ''}\n" + output
+            + "".join(f"test {name} ... ok\n" for name in names)
+            + f"test result: ok. {count} passed; 0 failed; 0 ignored; 0 measured; "
+              "1339 filtered out; finished in 0.01s\n\n")
+
+
+RELEASE_LOG = f"{EXECUTABLE}\n" + rust_run(
+    "ai::release_embedded_prompts_match_sources", "web::release_embedded_ui_matches_sources")
+FIREFOX_LOG = rust_run("vpn::tests::tunnel_loss_rejects_live_and_future_logins",
+                       output="APOLLO_VPN_BROWSER_COMPLETE\n")
+SSH_LOG = rust_run("sh::t::real_ssh_worker_transport")
 
 
 class LocalAcceptance(unittest.TestCase):
@@ -97,9 +111,7 @@ class LocalAcceptance(unittest.TestCase):
         source = (local.ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
 
         def finish(_cmd, *, stdout, **_kwargs):
-            marker = (b"test sh::t::real_ssh_worker_transport ... ok\n"
-                      if Path(stdout.name).stem == "ssh" else b"APOLLO_VPN_BROWSER_COMPLETE\n")
-            stdout.write(marker)
+            stdout.write((SSH_LOG if Path(stdout.name).stem == "ssh" else FIREFOX_LOG).encode())
 
         with tempfile.TemporaryDirectory() as tmp:
             evidence, home = Path(tmp, "evidence"), Path(tmp, "home")
@@ -166,7 +178,7 @@ class LocalAcceptance(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         directory = Path(tmp.name)
-        log = RELEASE_LOG if profile == "release" else "APOLLO_VPN_BROWSER_COMPLETE\n"
+        log = RELEASE_LOG if profile == "release" else FIREFOX_LOG
         (directory / f"{profile}.log").write_text(log, encoding="utf-8")
         statuses = dict.fromkeys(local.PROFILES, "NOT_RUN")
         statuses[profile] = "PASS"
@@ -243,19 +255,61 @@ class LocalAcceptance(unittest.TestCase):
                 local.run_profile("chromium", Path(tmp), source + "\n", SHA)
             run.assert_not_called()
 
+    def test_rust_receipts_reject_contradictory_or_partial_runs_even_after_rehashing(self):
+        for profile, good in (("release", RELEASE_LOG), ("firefox", FIREFOX_LOG), ("ssh", SSH_LOG)):
+            directory, report = self.evidence(profile)
+            log = directory / f"{profile}.log"
+            for text in (good, good.replace("test result: ok.", "test result: FAILED."),
+                         good.replace("0 ignored", "1 ignored"), good.split("test result:")[0],
+                         good.replace("running ", "missing "), good + "test result: FAILED.\n",
+                         good.replace("running ", "test other ... FAILED\nrunning ")):
+                log.write_text(text, encoding="utf-8")
+                report["sha256"] = local.inventory(directory)
+                report["sha256"].pop("manifest.json", None)
+                with self.subTest(profile=profile, transcript=text):
+                    if text == good:
+                        self.verify(directory, report, profile)
+                    else:
+                        with self.assertRaises(ValueError):
+                            self.verify(directory, report, profile)
+
+    def test_docker_requires_the_five_distinct_ordered_transport_results(self):
+        names = ["sh::t::real_docker_" + case for case in (
+            "worker_lifecycle", "untrusted_repositories_are_isolated", "private_workers",
+            "image_migration_preserves_worker_data", "jobs_get_no_credentials_and_stop_with_their_transport")]
+        directory, _ = self.evidence("docker")
+        for order in (names, names[::-1], names[:-1], names + names[:1]):
+            data = "".join(rust_run(name) for name in order)
+            (directory / "docker.log").write_text(data, encoding="utf-8")
+            if order == names:
+                local.check_log(directory, "docker")
+            else:
+                with self.assertRaises(ValueError):
+                    local.check_log(directory, "docker")
+
     def test_process_receipts_are_unique_and_cover_every_suite(self):
-        from ci_process_acceptance import LANES
+        import ci_process_acceptance as ci
+
+        def finish(_root, _binary, logs, name, _seconds):
+            log = logs / name
+            log.write_bytes(f"fixture output\nAPOLLO_CI_PROCESS_COMPLETE {name}\n".encode())
+            return name, 0, 0.01, log
 
         directory, report = self.evidence("process")
-        markers = [f"APOLLO_CI_PROCESS_COMPLETE {name}\n" for lane in LANES for name, _ in lane]
-        summary = "CI process acceptance: 7/7 passed; wall=100s\n"
-        for lines, accepted in ((markers + [summary], True), (markers, False),
-                                (markers[:-1] + [summary], False),
-                                ([markers[0]] + markers + [summary], False)):
-            (directory / "process.log").write_text("".join(lines), encoding="utf-8")
+        # Exercise the actual grouping, replay and summary on both platforms.
+        with tempfile.TemporaryDirectory() as logs, contextlib.redirect_stdout(io.StringIO()) as out, \
+                patch.object(ci, "open_regular_log", side_effect=lambda path, mode: path.open(mode)):
+            self.assertEqual(ci.run_all(None, None, Path(logs), execute=finish), 0)
+        good = out.getvalue()
+        marker = f"APOLLO_CI_PROCESS_COMPLETE {ci.LANES[0][0][0]}\n"
+        for text in (good, marker + good, good.split("CI process acceptance:")[0], good.replace(marker, ""),
+                     good.replace(marker, marker * 2), good.replace(marker, marker + "extra\n"),
+                     good.replace("exit=0", "exit=1", 1), good.replace("::endgroup::", "", 1),
+                     good.replace("::stop-commands::", "::broken::", 1)):
+            (directory / "process.log").write_text(text, encoding="utf-8")
             report["sha256"] = local.inventory(directory)
             report["sha256"].pop("manifest.json", None)
-            if accepted:
+            if text == good:
                 self.verify(directory, report, "process")
             else:
                 with self.assertRaises(ValueError):

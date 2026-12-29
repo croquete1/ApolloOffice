@@ -80,7 +80,7 @@ As falhas repetidas de Rustfmt são um problema de processo: aplicar formataçã
 
 ## Evidência, orçamento de CI e recuperação
 
-- Na aceitação local, reproduzir a remoção de uma prova mesmo quando o manifesto contém as novas somas. Verificar os recibos de todos os perfis declarados com PASS e exigir que o executável dos ensaios de processo mantenha a identidade antes e depois. Conservar os alertas do worker na conferência offline.
+- Na aceitação local, reproduzir a remoção de uma prova mesmo quando o manifesto contém as novas somas. Verificar os recibos de todos os perfis declarados com PASS e exigir que o executável dos ensaios de processo mantenha a identidade antes e depois. Testar a rejeição de marcadores de sucesso seguidos de um resumo negativo e de grupos com saída não nula. Conservar os alertas do worker na conferência offline.
 
 - Capturar identidade HEAD/árvore do candidato antes de CI, verificar antes/depois de cada tentativa e após restauração da baseline, invalidar evidência anterior e só atribuir sucesso à identidade capturada. Não afirmar isolamento contínuo ou ausência de ABA com verificações pontuais.
 - Baseline de CI deve usar SHA/árvore exatos e o mesmo comando do candidato; cache de falhas exige identidade e hash do comando, tipos completos. Restaurar e verificar candidato mesmo após erro de baseline, não aceitar cache antiga/incompleta como prova. Não confundir igualdade de comando com identidade do ambiente.
