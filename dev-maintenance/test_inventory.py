@@ -59,6 +59,81 @@ class InventoryTests(unittest.TestCase):
             self.assertTrue(all(x["disposal"] == "not_authorized_by_inventory" for x in result["worktrees"]))
             self.assertEqual((other / "keep").read_text(), "preserve")
 
+    def test_empty_or_malformed_success_is_unavailable(self):
+        path = os.fsencode(os.path.abspath("fixture"))
+        valid = b"worktree " + path + b"\0HEAD " + b"a" * 40 + b"\0detached\0\0"
+        for raw in (b"", b"\0\0", b"\0\0" + valid, valid + b"\0\0"):
+            with self.subTest(raw=raw):
+                with patch.object(m, "command", return_value={"status": "ok", "output": raw}):
+                    self.assertEqual(m.worktree_inventory(".")["status"], "unavailable")
+        self.assertEqual(len(m.parse_worktrees(valid)), 1)
+
+    def test_bare_does_not_relax_other_identity_checks(self):
+        prefix = b"worktree " + os.fsencode(os.path.abspath("fixture")) + b"\0"
+        for metadata in (
+            b"detached\0\0",
+            b"branch refs/heads/main\0\0",
+            b"bare\0detached\0\0",
+            b"bare\0branch refs/heads/main\0\0",
+            b"bare\0HEAD wrong\0\0",
+            b"bare\0unknown\0\0",
+        ):
+            with self.subTest(metadata=metadata), self.assertRaises(ValueError):
+                m.parse_worktrees(prefix + metadata)
+        bare = prefix + b"bare\0\0"
+        with self.assertRaises(ValueError):
+            m.parse_worktrees(bare + bare)
+
+    def test_only_lock_and_prune_flags_may_have_reasons(self):
+        prefix = b"worktree " + os.fsencode(os.path.abspath("fixture")) + b"\0"
+        head = b"HEAD " + b"a" * 40 + b"\0"
+        for metadata in (
+            b"bare unexpected\0\0",
+            b"bare \0\0",
+            head + b"detached unexpected\0\0",
+            head + b"detached \0\0",
+        ):
+            with self.subTest(metadata=metadata), self.assertRaises(ValueError):
+                m.parse_worktrees(prefix + metadata)
+        self.assertEqual(m.parse_worktrees(prefix + b"bare\0\0")[0]["flags"], ["bare"])
+        for flags, expected in (
+            (b"detached\0locked reason with spaces\0\0", ["detached", "locked"]),
+            (b"detached\0prunable missing gitdir\0\0", ["detached", "prunable"]),
+            (b"detached\0locked\0\0", ["detached", "locked"]),
+            (b"detached\0prunable\0\0", ["detached", "prunable"]),
+        ):
+            with self.subTest(flags=flags):
+                self.assertEqual(m.parse_worktrees(prefix + head + flags)[0]["flags"], expected)
+
+    def test_real_bare_repo_and_linked_worktree(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            seed = Path(tmp) / "seed"
+            seed.mkdir()
+            git_command(seed, "init", "-q")
+            git_command(seed, "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+                        "commit", "--allow-empty", "-qm", "test")
+            bare = Path(tmp) / "bare.git"
+            git_command(seed, "clone", "--bare", str(seed), str(bare))
+            initial = m.worktree_inventory(bare)
+            self.assertEqual(initial["status"], "ok", initial)
+            self.assertEqual(len(initial["worktrees"]), 1)
+            bare_record = initial["worktrees"][0]
+            self.assertEqual(bare_record["flags"], ["bare"])
+            self.assertNotIn("HEAD", bare_record)
+            self.assertEqual(bare_record["disposal"], "not_authorized_by_inventory")
+            linked = Path(tmp) / "linked checkout"
+            git_command(bare, "worktree", "add", "--detach", str(linked))
+            (linked / "keep").write_text("preserve")
+            report = m.worktree_inventory(bare)
+            self.assertEqual(report["status"], "ok", report)
+            self.assertEqual(len(report["worktrees"]), 2)
+            records = {Path(row["path"]): row for row in report["worktrees"]}
+            self.assertIn("bare", records[bare]["flags"])
+            self.assertIn("detached", records[linked]["flags"])
+            self.assertEqual(records[linked]["HEAD"], git_command(linked, "rev-parse", "HEAD").stdout.decode().strip())
+            self.assertTrue(all(row["disposal"] == "not_authorized_by_inventory" for row in records.values()))
+            self.assertEqual((linked / "keep").read_text(), "preserve")
+
     def test_git_environment_isolation(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / "repo"

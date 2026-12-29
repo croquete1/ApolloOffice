@@ -33,13 +33,13 @@ def command(args, cwd, *, git=False):
 
 
 def parse_worktrees(raw):
-    if raw and not raw.endswith(b"\0\0"):
+    if not raw or not raw.endswith(b"\0\0"):
         raise ValueError("Incomplete worktree inventory")
     records = []
     seen_paths = set()
-    for record in raw.split(b"\0\0"):
+    for record in raw[:-2].split(b"\0\0"):
         if not record:
-            continue
+            raise ValueError("Empty worktree record")
         fields = record.split(b"\0")
         if not fields[0].startswith(b"worktree "):
             raise ValueError("Missing worktree identity")
@@ -51,22 +51,27 @@ def parse_worktrees(raw):
             raise ValueError("Duplicate worktree path")
         seen_paths.add(normalized_path)
         for field in fields[1:]:
-            key, _, value = field.partition(b" ")
+            key, separator, value = field.partition(b" ")
             if key in (b"HEAD", b"branch"):
                 name = key.decode("ascii")
                 if name in item or not value:
                     raise ValueError("Duplicate or missing worktree metadata")
                 item[name] = os.fsdecode(value)
             elif key in (b"detached", b"bare", b"locked", b"prunable"):
+                if key in (b"detached", b"bare") and separator:
+                    raise ValueError("Unexpected value for worktree flag")
                 flag = key.decode("ascii")
                 if flag in item["flags"]:
                     raise ValueError("Duplicate worktree flag")
                 item["flags"].append(flag)
             else:
                 raise ValueError("Unknown worktree metadata")
-        if not re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", item.get("HEAD", "")):
-            raise ValueError("Missing or invalid worktree HEAD")
         flags = item["flags"]
+        # Git reports the bare repository itself without a HEAD field.
+        # Attached and detached checkouts still require an exact HEAD.
+        if ("bare" not in flags or "HEAD" in item) and not re.fullmatch(
+                r"(?:[0-9a-f]{40}|[0-9a-f]{64})", item.get("HEAD", "")):
+            raise ValueError("Missing or invalid worktree HEAD")
         if "branch" in item:
             if not item["branch"].startswith("refs/heads/") or "detached" in flags or "bare" in flags:
                 raise ValueError("Invalid worktree branch metadata")
