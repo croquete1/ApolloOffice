@@ -986,9 +986,6 @@
     const stale = app.classList.contains("ao-data-stale");
     const stage = stale ? "unknown" : mode(snapshot, role);
     selected = role;
-    byId("aoDetailTitle").textContent = names[role];
-    const avatar = byId("aoDetailAvatar");
-    if (avatar) { avatar.src = "/assets/agents/" + role + ".webp"; avatar.alt = names[role]; }
     const jobs = safeArray(snapshot.q);
     const job = w.job != null ? jobs.find((j) => String(j.id) === String(w.job)) : null;
     const recent = lastCommands(w);
@@ -996,6 +993,9 @@
     const signature = JSON.stringify([role, stage, stale, w.md, w.say, w.mood, recent, job?.id, job?.title]);
     if (!focus && signature === lastDetailSignature) return;
     lastDetailSignature = signature;
+    byId("aoDetailTitle").textContent = names[role];
+    const avatar = byId("aoDetailAvatar");
+    if (avatar) { avatar.src = "/assets/agents/" + role + ".webp"; avatar.alt = names[role]; }
     const rows = [
       ["Estado",stale ? "Por confirmar — dados desatualizados" : statusText[stage]],
       ["Modelo",w.md ? A.mdn(w.md) : "Sem modelo atribuído"],
