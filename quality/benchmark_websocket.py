@@ -43,12 +43,21 @@ class Wire:
             raise ValueError("truncated WebSocket stream")
         self.buffer.extend(chunk)
 
-    def exact(self, count, deadline):
+    def _take(self, count, deadline):
         while len(self.buffer) < count:
             self.receive(deadline, min(65536, count - len(self.buffer)))
-        result = bytes(self.buffer[:count])
+        # Hand off a complete buffer instead of copying the frame twice.
+        # Keep a separate buffer for the next socket read.
+        if len(self.buffer) == count:
+            result = self.buffer
+            self.buffer = bytearray()
+            return result
+        result = self.buffer[:count]
         del self.buffer[:count]
         return result
+
+    def exact(self, count, deadline):
+        return bytes(self._take(count, deadline))
 
     def handshake(self, key, deadline):
         delimiter = b"\r\n\r\n"
@@ -93,7 +102,7 @@ class Wire:
                 raise ValueError("noncanonical frame length")
         if not 0 < length <= MAX_BODY:
             raise ValueError("invalid WebSocket payload size")
-        value = loads(self.exact(length, deadline))
+        value = loads(self._take(length, deadline))
         if (not isinstance(value, dict) or type(value.get("t")) is not int
                 or value["t"] <= 0):
             raise ValueError("invalid dashboard frame")

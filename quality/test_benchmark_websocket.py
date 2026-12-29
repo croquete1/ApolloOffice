@@ -8,6 +8,7 @@ import unittest
 from unittest.mock import patch
 
 from benchmark_websocket import GUID, Wire, MAX_HANDSHAKE, aggregate, benchmark
+from operational_json import loads
 
 
 def frame(raw):
@@ -126,6 +127,34 @@ class WebSocketBenchmarkTests(unittest.TestCase):
                 right.shutdown(socket.SHUT_WR)
                 with self.assertRaises((ValueError, OSError)):
                     Wire(left).frame(time.monotonic() + 2)
+
+    def test_payload_transfers_complete_buffer_without_mutating_other_frames(self):
+        left, right = socket.socketpair()
+        with left, right:
+            wire = Wire(left)
+            first = b'{"t":1,"text":"fixture"}'
+            second = b'{"t":2}'
+            # An upgrade may already have read several pipelined frames.
+            wire.buffer.extend(frame(first) + frame(second))
+            buffered = wire.buffer
+            with patch("benchmark_websocket.loads", wraps=loads) as parse:
+                self.assertEqual(wire.frame(time.monotonic() + 2), (json.loads(first), len(first)))
+                first_payload = parse.call_args.args[0]
+                self.assertEqual(first_payload, first)
+                self.assertIsNot(first_payload, buffered)
+                self.assertEqual(wire.buffer, frame(second))
+                self.assertEqual(wire.frame(time.monotonic() + 2), (json.loads(second), len(second)))
+                self.assertIs(parse.call_args.args[0], buffered)
+                self.assertEqual(buffered, second)
+                self.assertIsNot(wire.buffer, buffered)
+                self.assertEqual(wire.buffer, bytearray())
+                # A subsequent real socket read cannot overwrite either result.
+                right.sendall(frame(first))
+                self.assertEqual(wire.frame(time.monotonic() + 2), (json.loads(first), len(first)))
+                self.assertEqual(first_payload, first)
+                self.assertEqual(buffered, second)
+                right.sendall(b"ok")
+                self.assertIs(type(wire.exact(2, time.monotonic() + 2)), bytes)
 
     def test_deadline_and_bounded_handshake(self):
         left, right = socket.socketpair()
