@@ -2,6 +2,8 @@
 
 A #689 foi integrada em `017d8a1ddb61ba412d8b497e6f31ff0af6267cc3` após aprovação dos dois checks locais em `e48a428`. Não houve revisão externa ou CI de push. O estado Linux referia seis partes por correr. A [aceitação local](docs/local-acceptance.md) identifica-as pelo nome e define a cobertura exigida. O executor local passa a correr todas as etapas aplicáveis do workflow no commit em teste, numa VM Linux descartável e na VM Windows, e a validar também a main depois do merge. Confirmar no GitHub os dois estados no SHA exato antes de prosseguir. O GitHub Actions continua desativado.
 
+**29/12/2026 · Aceitação local** — A #692 entrou em `703c8626`. A branch `codex/local-acceptance-evidence-20261229` corrige a aceitação de pastas incompletas e exige a conferência de cada perfil declarado com PASS. A #696 confere a sequência dos resultados Rust, o código de saída de cada suite e os cenários do Chromium em computador e telemóvel. Ver [provas por perfil](docs/local-acceptance.md#como-interpretar-a-verificação) e KB-LOCAL-EVIDENCE. Preservar os manifestos históricos e os alertas do worker. Confirmar separadamente o CI, a revisão e a decisão de distribuição.
+
 **28/12/2026 · [PR #689](https://github.com/croquete1/ApolloOffice/pull/689) · atualização de branches privadas**
 
 A branch incorporou a main `286eb84b2ee3bd6086b1d325c06f45d0fa14a5ae` em `6c083ddd977f12693cecb299af45d82056dc0458`. A validação da PR exige os estados `ci-local/linux` e `ci-local/windows` no novo HEAD. O workflow de push está desativado. Confirmar no GitHub os resultados, a revisão e o estado de integração antes de prosseguir.
