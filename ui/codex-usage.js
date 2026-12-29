@@ -1,5 +1,5 @@
 /* Painel de limites reais Codex, sem scraping nem leitura de credenciais. */
-(() => {
+(function initCodexUsage(previous) {
   "use strict";
   const A = window.AO;
   if (!A || typeof A.subscribeState !== "function") return;
@@ -40,7 +40,7 @@
   const prediction = panel.querySelector("#codexWeeklyForecast");
   const policy = panel.querySelector("#codexBackgroundPolicy");
   const breakers = panel.querySelector("#providerBreakers");
-  let providers = [];
+  let providers = previous ? previous.providers : [];
   const breakerLabel = {
     cooldown: "em pausa", probe: "a testar recuperação", probe_due: "recuperação na próxima chamada",
     storage_hold: "em pausa (registo pendente)", unavailable: "estado ilegível"
@@ -70,9 +70,9 @@
     five_hour: panel.querySelector('[data-codex-window="five_hour"]'),
     weekly: panel.querySelector('[data-codex-window="weekly"]')
   };
-  let usage = null;
-  let serverTime = NaN;
-  let receivedAt = 0;
+  let usage = previous ? previous.usage : null;
+  let serverTime = previous ? previous.serverTime : NaN;
+  let receivedAt = previous ? previous.receivedAt : 0;
   // A base temporal é a hora do servidor, atualizada pelo relógio monotónico.
   // Evita contagens incorretas quando os relógios locais divergem.
   const validTime = (at) => Number.isSafeInteger(at) && at > 0
@@ -233,13 +233,26 @@
     providers = Array.isArray(s?.providers) ? s.providers : null;
     refresh();
   };
-  A.subscribeState(receiveState);
+  const unsubscribe = A.subscribeState(receiveState);
   // O primeiro /api/state pode chegar antes de este script ser carregado.
   // Reutilizar o snapshot existente evita deixar a previsão por inicializar
   // até ao próximo polling/WebSocket.
-  if (A.S) receiveState(A.S);
+  if (previous) refresh();
+  else if (A.S) receiveState(A.S);
+  let disposed = false;
   const timer = setInterval(() => {
-    if (!panel.isConnected) { clearInterval(timer); return; }
+    if (disposed) return;
+    if (!panel.isConnected) {
+      disposed = true;
+      clearInterval(timer);
+      unsubscribe();
+      // The control room restores the legacy markup synchronously on fallback.
+      // Preserve the last observation clock: a remount is not a new reading.
+      if (modern && !document.getElementById("aoControlRoom")) {
+        initCodexUsage({ usage, providers, serverTime, receivedAt });
+      }
+      return;
+    }
     refresh();
   }, 1000);
 })();

@@ -280,3 +280,140 @@ test("missing, malformed or stale provider data is never shown as available", ()
   h.advance(61000);
   assert.equal(h.breakers.textContent, "Fornecedores: estado desatualizado (sem ligação recente)");
 });
+
+function lifecycleHarness(initial) {
+  let modern = true;
+  let monotonic = 1000;
+  let nextTimer = 0;
+  let cleared = 0;
+  let unsubscribed = 0;
+  const listeners = new Set();
+  const timers = new Map();
+  const panels = [];
+  const targets = {
+    modern: { append(panel) { panel.isConnected = true; panel.mount = "modern"; } },
+    legacy: { querySelector() { return null; }, append(panel) { panel.isConnected = true; panel.mount = "legacy"; } }
+  };
+  const makePanel = () => {
+    const panel = element();
+    panel.isConnected = false;
+    const windows = { five_hour: quotaWindow(), weekly: quotaWindow() };
+    panel.status = element();
+    panel.querySelector = selector => ({
+      "#codexQuotaStatus": panel.status,
+      "#codexQuotaUpdated": element(),
+      "#codexWeeklyForecast": element(),
+      "#codexBackgroundPolicy": element(),
+      "#providerBreakers": element(),
+      '[data-codex-window="five_hour"]': windows.five_hour,
+      '[data-codex-window="weekly"]': windows.weekly
+    })[selector] || null;
+    panel.windows = windows;
+    panels.push(panel);
+    return panel;
+  };
+  const AO = {
+    S: initial,
+    subscribeState(listener) {
+      listeners.add(listener);
+      return () => { if (listeners.delete(listener)) unsubscribed++; };
+    }
+  };
+  const document = {
+    getElementById(id) {
+      if (id === "aoControlRoom") return modern ? {} : null;
+      if (id === "codexQuota") return panels.find(panel => panel.isConnected) || null;
+      return null;
+    },
+    querySelector(selector) {
+      if (selector === ".ao-bottom-grid") return modern ? targets.modern : null;
+      if (selector === ".side") return modern ? null : targets.legacy;
+      return null;
+    },
+    createElement() { return makePanel(); }
+  };
+  const context = {
+    window: { AO }, document, Intl, Date,
+    performance: { now: () => monotonic },
+    setInterval(fn) { const id = ++nextTimer; timers.set(id, fn); return id; },
+    clearInterval(id) { if (timers.delete(id)) cleared++; }
+  };
+  const start = () => new Script(script, { filename: "codex-usage.js" }).runInNewContext(context);
+  const send = state => {
+    AO.S = state;
+    for (const listener of listeners) listener(state);
+  };
+  const tick = () => { for (const fn of [...timers.values()]) fn(); };
+  start();
+  return { panels, listeners, timers, start, send, tick,
+    advance(ms) { monotonic += ms; tick(); },
+    fallback() { modern = false; panels[0].isConnected = false; },
+    counts() { return { unsubscribed, cleared }; } };
+}
+
+test("quota fallback releases its old subscription and timer and restores one live legacy panel", () => {
+  const h = lifecycleHarness(snapshot("on_track"));
+  assert.equal(h.panels.length, 1);
+  assert.equal(h.panels[0].mount, "modern");
+  assert.equal(h.listeners.size, 1);
+  assert.equal(h.timers.size, 1);
+  const original = h.panels[0];
+  const oldListener = [...h.listeners][0];
+  const oldTimer = [...h.timers.values()][0];
+  h.fallback();
+  const next = snapshot("near_limit");
+  next.codex_usage.five_hour.remaining = 17;
+  h.send(next);
+  h.tick();
+  assert.equal(h.listeners.has(oldListener), false, "detached panel must not be retained by state subscriptions");
+  assert.equal(h.listeners.size, 1);
+  assert.equal(h.timers.size, 1);
+  assert.deepEqual(h.counts(), { unsubscribed: 1, cleared: 1 });
+  assert.equal(h.panels.length, 2);
+  assert.equal(h.panels[1].mount, "legacy");
+  const latest = h.panels[1].windows.five_hour.querySelector('[role="progressbar"]');
+  assert.equal(latest.attributes["aria-valuenow"], "17", "replay snapshot received during fallback");
+  oldTimer();
+  h.start();
+  assert.equal(h.panels.length, 2, "stale timer/re-evaluation do not build a duplicate");
+  assert.equal(h.listeners.size, 1);
+  assert.equal(h.timers.size, 1);
+  const later = snapshot("at_risk");
+  later.codex_usage.five_hour.remaining = 12;
+  h.send(later);
+  assert.equal(latest.attributes["aria-valuenow"], "12");
+  assert.equal(original.windows.five_hour.querySelector('[role="progressbar"]').attributes["aria-valuenow"], "88");
+  h.panels[1].isConnected = false;
+  h.tick();
+  h.tick();
+  assert.equal(h.listeners.size, 0);
+  assert.equal(h.timers.size, 0);
+  assert.deepEqual(h.counts(), { unsubscribed: 2, cleared: 2 });
+  assert.equal(h.panels.length, 2);
+});
+
+test("quota panel reparented synchronously keeps its original active subscription and timer", () => {
+  const h = lifecycleHarness(snapshot("on_track"));
+  const oldListener = [...h.listeners][0];
+  const panel = h.panels[0];
+  panel.isConnected = false;
+  h.send(snapshot("near_limit"));
+  panel.isConnected = true;
+  h.tick();
+  assert.equal(h.panels.length, 1);
+  assert.equal(h.listeners.has(oldListener), true);
+  assert.equal(h.timers.size, 1);
+  assert.deepEqual(h.counts(), { unsubscribed: 0, cleared: 0 });
+  assert.equal(panel.status.textContent, "Atualizado");
+});
+
+test("fallback does not refresh the age of an old snapshot merely by remounting", () => {
+  const h = lifecycleHarness(snapshot("on_track"));
+  assert.equal(h.panels[0].status.textContent, "Atualizado");
+  h.fallback();
+  h.advance(360001);
+  assert.equal(h.panels[1].status.textContent, "Dados anteriores");
+  assert.equal(h.panels[1].windows.five_hour.querySelector('[role="progressbar"]').attributes["aria-valuenow"], undefined);
+  h.send(snapshot("near_limit"));
+  assert.equal(h.panels[1].status.textContent, "Atualizado");
+});
