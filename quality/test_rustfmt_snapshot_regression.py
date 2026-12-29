@@ -2,6 +2,7 @@ import tempfile
 import unittest
 import subprocess
 from pathlib import Path
+from git_fixture import init_git_fixture
 from rustfmt_preflight import pinned_version, require_staged_format_snapshot
 
 class Regression(unittest.TestCase):
@@ -27,11 +28,7 @@ class Regression(unittest.TestCase):
                 root = Path(d)
                 def git(*args):
                     return subprocess.run(['git', *args], cwd=root, check=True, capture_output=True).stdout
-                git('init', '-q')
-                git('config', 'user.email', 'test@example.invalid')
-                git('config', 'user.name', 'test')
-                git('config', 'commit.gpgsign', 'false')
-                git('config', 'core.autocrlf', 'false')
+                init_git_fixture(self, root)
                 path = root / 'a.rs'
                 path.write_text('fn main() {}\n', encoding='utf-8')
                 git('add', 'a.rs')
