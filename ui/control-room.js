@@ -776,7 +776,7 @@
       .reduce((total, [, amount]) => total + Math.max(0, Number(amount) || 0), 0);
     return {active, done:Math.max(0, Number(counts.done) || 0)};
   };
-  const hourLabel = (ago) => { const d = new Date(Date.now() - ago * 3600000); return String(d.getHours()).padStart(2, "0") + "h"; };
+  const hourLabel = (ago, now) => { const d = new Date(now - ago * 3600000); return String(d.getHours()).padStart(2, "0") + "h"; };
   /** Draw the backend's UTC merge counts over a rolling 30-day window. */
   const renderMerges = (s) => {
     const now = Date.now();
@@ -804,20 +804,30 @@
    */
   const renderProductivity = (s) => {
     const rows = safeArray(s.prod24);
-    const signature = JSON.stringify([rows, Math.floor(Date.now() / 3600000)]);
+    const now = Date.now();
+    const signature = JSON.stringify([rows, Math.floor(now / 3600000)]);
     if (signature === lastProdSignature) return;
     lastProdSignature = signature;
-    const total = rows.reduce((t, r) => t + (Number(r.n) || 0), 0);
-    const counts = new Map(rows.map((r) => [Number(r.g), Number(r.n) || 0]));
+    let total = 0;
+    const counts = new Map();
+    for (const row of rows) {
+      const count = Number(row.n) || 0;
+      total += count;
+      counts.set(Number(row.g), count);
+    }
     const hours = [];
-    for (let i = 23; i >= 0; i--) hours.push({ago: i, n: counts.get(i) || 0});
-    const max = Math.max(1, ...hours.map((h) => h.n));
+    let max = 1;
+    for (let i = 23; i >= 0; i--) {
+      const n = counts.get(i) || 0;
+      max = Math.max(max, n);
+      hours.push({ago:i, n, label:hourLabel(i, now)});
+    }
     const top = max <= 4 ? 5 : Math.ceil(max / 5) * 5;
     const yTicks = total
       ? [top, Math.round(top * 0.75), Math.round(top * 0.5), Math.round(top * 0.25), 0]
       : ["", "", "", "", 0];
     const xIdx = [0, 4, 8, 12, 16, 20, 23];
-    const xLabels = xIdx.map((i) => hours[i].ago === 0 ? "Agora" : hourLabel(hours[i].ago));
+    const xLabels = xIdx.map((i) => hours[i].ago === 0 ? "Agora" : hours[i].label);
     byId("aoProductivityChart").innerHTML =
       '<div class="ao-prod">' +
         '<div class="ao-prod-yaxis" aria-hidden="true">' + yTicks.map((t) => '<span>' + t + '</span>').join("") + '</div>' +
@@ -825,7 +835,7 @@
         '<div class="ao-merge-graph" role="img" aria-label="' + (total
           ? "Tarefas concluídas por hora nas últimas 24 horas"
           : "Nenhuma tarefa concluída nas últimas 24 horas") + '">' +
-            hours.map((h) => '<span title="' + hourLabel(h.ago) + ': ' + h.n + ' tarefas" style="height:' + (h.n ? Math.max(2, h.n / top * 100) : 0) + '%" class="' + (h.n ? "ao-bar-live" : "ao-bar-zero") + '"></span>').join("") +
+            hours.map((h) => '<span title="' + h.label + ': ' + h.n + ' tarefas" style="height:' + (h.n ? Math.max(2, h.n / top * 100) : 0) + '%" class="' + (h.n ? "ao-bar-live" : "ao-bar-zero") + '"></span>').join("") +
           '</div>' +
           (total ? "" : '<span class="ao-prod-empty">Sem conclusões registadas</span>') +
           '<div class="ao-prod-xaxis" aria-hidden="true">' + xLabels.map((l) => '<span>' + l + '</span>').join("") + '</div>' +
