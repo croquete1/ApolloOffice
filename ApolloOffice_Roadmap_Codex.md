@@ -1068,6 +1068,8 @@ Preservar política e regressões. F11/F06/F07 mantêm os seus próprios limites
 
 ### F16 / P2 — Métricas e validação (3/3)
 
+Para reproduzir as [medições da inspeção Git](docs/engineering-learning-register.md#kb-preflight-git), manter o commit observado fixo e distinguir o custo das sondas de versões. Confirmar os dois estados de CI local no SHA da PR. A [#697](https://github.com/croquete1/ApolloOffice/pull/697) trata em separado os fins de linha das fixtures Windows.
+
 - [x] **F16.1** Produtividade por repo/modelo, primeira passagem, tempo por fase, taxa de merge e custo por correção validada; distinguir contagens/amostras; comparar baseline e medições.
 - [x] **F16.2** Gates Rustfmt, Clippy, Rust, Node, Python quality/adapters, Chromium desktop/mobile, Docker real e fornecedores autorizados.
 - [x] **F16.3** Sem versão assinada sem gates, backup, drain, validação de instalação e rollback; não concluir sem resultados.

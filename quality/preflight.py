@@ -1,4 +1,6 @@
 """Bounded, non-executing repository inspection at an exact Git commit."""
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack, contextmanager
 import hashlib
 import json
 import pathlib
@@ -11,11 +13,106 @@ import urllib.request
 
 MAX_FILES = 32
 MAX_BYTES = 56000
+MAX_BLOB_BYTES = 200000
+GIT_TIMEOUT = 15
+# Replacement refs must not substitute objects behind an exact base SHA.
+GIT = ('git', '--no-replace-objects')
 
 
 def git(*args):
-    # Replacement refs must not substitute objects behind an exact base SHA.
-    return subprocess.check_output(['git', '--no-replace-objects', *args], timeout=15)
+    return subprocess.check_output([*GIT, *args], timeout=GIT_TIMEOUT)
+
+
+@contextmanager
+def git_batch(option):
+    args = [*GIT, 'cat-file', option]
+    with subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as process:
+        try:
+            yield process
+            process.stdin.close()
+            if process.wait(timeout=GIT_TIMEOUT):
+                raise subprocess.CalledProcessError(process.returncode, args)
+            if process.stdout.read(1):
+                raise ValueError('unexpected trailing Git output')
+        finally:
+            if process.poll() is None:
+                process.kill()
+
+
+def batch_size(process, oid):
+    if not re.fullmatch(r'(?:[0-9a-f]{40}|[0-9a-f]{64})', oid):
+        raise ValueError('invalid Git object ID')
+    encoded = oid.encode('ascii')
+    process.stdin.write(encoded + b'\n')
+    process.stdin.flush()
+    header = process.stdout.readline(128)
+    match = re.fullmatch(encoded + rb' blob ([0-9]+)\n', header)
+    if not match:
+        raise ValueError('unexpected Git blob header')
+    return int(match[1])
+
+
+def batch_content(process, oid, size):
+    if batch_size(process, oid) != size:
+        raise ValueError('inconsistent Git blob size')
+    raw = process.stdout.read(size)
+    if len(raw) != size or process.stdout.read(1) != b'\n':
+        raise ValueError('incomplete Git blob')
+    return raw
+
+
+def file_evidence(path, raw, names, issue, remaining):
+    name = pathlib.PurePosixPath(path).name
+    limit = min(20000 if name in names else 4000, remaining)
+    text = raw.decode('utf-8', 'replace')
+    location = re.search(re.escape(name) + r':(\d+)', issue)
+    if location and len(raw) > limit:
+        lines = text.splitlines(keepends=True)
+        # Issue line hints are untrusted. Keep the bounded prefix if the
+        # hint cannot identify an actual line; never convert huge integers.
+        hint = location[1]
+        if len(hint) <= 10 and 1 <= int(hint) <= len(lines):
+            start = max(0, int(hint) - 65)
+            text = ''.join(lines[start:])
+    # The encoded text is valid UTF-8; ignore only an incomplete final codepoint.
+    text = text.encode()[:limit].decode('utf-8', 'ignore')
+    emitted = text.encode('utf-8')
+    return {'path': path, 'content': text, 'sha256': hashlib.sha256(raw).hexdigest(),
+            'truncated': emitted != raw}, len(emitted)
+
+
+def selected_files(wanted, entries, names, issue):
+    files = []
+    used = 0
+    inventory_incomplete = False
+    # Request a single OID at a time. Even a size lookup past the budget
+    # could cause a partial clone to fetch a blob it will never use.
+    # Keep the original deadline per request. On timeout, stop Git before
+    # joining the single worker blocked on its pipe (including on Windows).
+    with ThreadPoolExecutor(max_workers=1) as reader, ExitStack() as commands:
+        metadata = contents = None
+        for path in dict.fromkeys(wanted):
+            if len(files) >= MAX_FILES or used >= MAX_BYTES:
+                break
+            # Reject symlinks/gitlinks; inspect tracked blobs, never local files.
+            mode, oid = entries[path]
+            if mode not in ('100644', '100755'):
+                inventory_incomplete = True
+                continue
+            if metadata is None:
+                metadata = commands.enter_context(git_batch('--batch-check'))
+            size = reader.submit(batch_size, metadata, oid).result(timeout=GIT_TIMEOUT)
+            if size > MAX_BLOB_BYTES:
+                inventory_incomplete = True
+                continue
+            if contents is None:
+                contents = commands.enter_context(git_batch('--batch'))
+            raw = reader.submit(batch_content, contents, oid, size).result(timeout=GIT_TIMEOUT)
+            item, emitted = file_evidence(path, raw, names, issue, MAX_BYTES - used)
+            inventory_incomplete |= item['truncated']
+            files.append(item)
+            used += emitted
+    return files, used, inventory_incomplete
 
 
 class PinnedRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -58,40 +155,8 @@ def scan(base, issue):
     wanted += sorted((p for p in paths if pathlib.PurePosixPath(p).name in manifests), key=lambda p: (p.count('/'), p))
     workflows = [p for p in paths if p.startswith('.github/workflows/') and p.endswith(('.yml', '.yaml'))]
     wanted += workflows[:4]
-    files = []
-    inventory_incomplete = undecodable_paths or len(workflows) > 4
-    used = 0
-    for path in dict.fromkeys(wanted):
-        if len(files) >= MAX_FILES or used >= MAX_BYTES:
-            break
-        # Reject symlinks/gitlinks; inspect tracked blobs, never local files.
-        mode, oid = entries[path]
-        if mode not in ('100644', '100755'):
-            inventory_incomplete = True
-            continue
-        size = int(git('cat-file', '-s', oid))
-        if size > 200000:
-            inventory_incomplete = True
-            continue
-        raw = git('cat-file', 'blob', oid)
-        limit = min(20000 if pathlib.PurePosixPath(path).name in names else 4000, MAX_BYTES-used)
-        text = raw.decode('utf-8', 'replace')
-        location = re.search(re.escape(pathlib.PurePosixPath(path).name)+r':(\d+)', issue)
-        if location and len(raw)>limit:
-            lines = text.splitlines(keepends=True)
-            # Issue line hints are untrusted. Keep the bounded prefix if the
-            # hint cannot identify an actual line; never convert huge integers.
-            hint = location[1]
-            if len(hint) <= 10 and 1 <= int(hint) <= len(lines):
-                start = max(0, int(hint)-65)
-                text = ''.join(lines[start:])
-        # The encoded text is valid UTF-8; ignore only an incomplete final codepoint.
-        text = text.encode()[:limit].decode('utf-8', 'ignore')
-        emitted = text.encode('utf-8')
-        truncated = emitted != raw
-        inventory_incomplete |= truncated
-        files.append({'path': path, 'content': text, 'sha256': hashlib.sha256(raw).hexdigest(), 'truncated': truncated})
-        used += len(emitted)
+    files, used, skipped = selected_files(wanted, entries, names, issue)
+    inventory_incomplete = skipped or undecodable_paths or len(workflows) > 4
     unresolved = []
     modules = next((f for f in files if f['path'] == '.gitmodules'), None)
     sections = {}

@@ -1662,6 +1662,14 @@ Face à primeira referência histórica de uma execução (119,31 / 90,26 s), a 
 
 O p95 da fila aumentou 5,12 ms. Na série de 591dbed o p95 foi 29,84 → 30,05 ms e em f32bc46 foi 29,64 → 24,24 ms. Sem tendência estável ou alteração do SQL neste lote. Os hashes da fila e custos corresponderam aos esperados, o estado refletiu os totais e bloqueios e o ledger ficou intacto. Chromium, mediana de 11 leituras de estado com aplicação e layout forçado. A 1440 px, clássico 61,0 → 61,1 ms, moderno 58,8 → 58,9 ms. A 390 px, clássico 59,7 → 59,7 ms, moderno 59,0 → 58,8 ms. Receção WebSocket em todas as vistas. Sem ganho consistente no painel.
 
+## KB-PREFLIGHT-GIT
+
+Em 29/12/2026, `quality/preflight.py` na base `703c8626` iniciava dois processos por ficheiro para consultar o tamanho e o conteúdo. Reutilizar os leitores de `git cat-file` conserva a seleção por ordem. Pedir antecipadamente até os tamanhos pode provocar uma transferência desnecessária num clone parcial. Verificar o identificador, tipo, tamanho e delimitador de cada resposta e interromper a leitura se faltar informação.
+
+Medições alternadas de `scan(base, '')` com Git real, sem submódulos e com igualdade do JSON completo em cada par. Em Windows, para 32 pastas com um `package.json` distinto de 80 bytes cada, a mediana de nove pares sem sondas de versões passou de 4934 ms para 354 ms. Com as sondas, sete pares deram 5805 ms e 1584 ms. Para um só manifesto sem sondas, 276 ms e 278 ms. A contagem de processos Git mantém-se em quatro nesse caso.
+
+Em Linux, num contentor sem rede com um CPU e 256 MiB, nove pares com sondas deram 327 ms e 215 ms para os mesmos 32 manifestos. No próprio Apollo Office, 221 ms e 207 ms ficaram dentro da variabilidade observada. Os tempos medem apenas a inspeção opcional. As [regressões](../quality/test_preflight_inventory.py) verificam o protocolo, o número de leitores e os limites sem impor um limiar temporal ao CI.
+
 ## P4.11 — Leituras Git e resultados de testes
 
 Código 5873e79 contra 83731b3 na [PR #687](https://github.com/croquete1/ApolloOffice/pull/687). A main 8f25a03 tinha [CI de push aprovado](https://github.com/croquete1/ApolloOffice/actions/runs/51074868075). O [CI anterior da PR](https://github.com/croquete1/ApolloOffice/actions/runs/51210585569) cobre apenas 83731b3. Sem revisão independente ou integração. Coordenar os três documentos com #686.
