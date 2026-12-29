@@ -9315,15 +9315,27 @@ fn host_retry_delay(attempt: i64) -> i64 {
 // The final SQLite admission boundary rechecks the actual job state, retry
 // dependencies and all applicable CI holds. The reservation callback runs
 // only after commit while the database (and any HEAD proof) remains locked.
-// Count lane reservations which have not yet transitioned from ready, in
-// addition to the existing open PR, approval and active-fix inventory.
+type RepoQuotaSnapshot = (i64, i64, i64, i64);
+
 fn admission_quota_snapshot(
     tx: &rusqlite::Connection,
     repo: &str,
     reserved: &str,
     day_start: i64,
-) -> rusqlite::Result<(i64, i64, i64, i64)> {
-    let snapshot: (i64,i64,i64,i64) = tx.query_row(
+) -> rusqlite::Result<RepoQuotaSnapshot> {
+    observed_repo_quota(tx, repo, reserved, day_start)?.ok_or(rusqlite::Error::InvalidQuery)
+}
+
+// Count reservations still in ready alongside open PRs, approvals and active
+// fixes. A missing or malformed limit is local to the repository. SQL failures
+// invalidate the observation and must reach both diagnostic endpoints.
+fn observed_repo_quota(
+    tx: &rusqlite::Connection,
+    repo: &str,
+    reserved: &str,
+    day_start: i64,
+) -> rusqlite::Result<Option<RepoQuotaSnapshot>> {
+    let snapshot: RepoQuotaSnapshot = match tx.query_row(
         "select coalesce(maxo,3),coalesce(maxd,5),
          (select count(*) from prs where repo=?1 and st='open') +
          (select count(*) from jobs where repo=?1
@@ -9334,21 +9346,35 @@ fn admission_quota_snapshot(
          (select count(*) from prs where repo=?1 and st is not 'open' and t0>=?3)
          from rp where full=?1",
         rusqlite::params![repo, reserved, day_start],
-        |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?)),
-    )?;
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+    ) {
+        Ok(snapshot) => snapshot,
+        Err(
+            rusqlite::Error::QueryReturnedNoRows | rusqlite::Error::InvalidColumnType(0 | 1, ..),
+        ) => {
+            return Ok(None);
+        }
+        Err(error) => return Err(error),
+    };
     if snapshot.0 < 0 || snapshot.1 < 0 || snapshot.2 < 0 || snapshot.3 < 0 {
-        return Err(rusqlite::Error::InvalidQuery);
+        return Ok(None);
     }
-    Ok(snapshot)
+    Ok(Some(snapshot))
 }
 
 // A preliminary read uses the same quota arithmetic as final admission.
 // It is not a reservation: the final IMMEDIATE transaction must recheck.
-fn pick_quota_available(a:&Ax,repo:&str)->rusqlite::Result<bool> {
-    let reserved=a.lk.lock().unwrap().iter().copied().collect::<Vec<_>>();
-    let c=a.db.0.lock().unwrap();
-    let (max_open,max_daily,open,daily)=admission_quota_snapshot(&c,repo,&json!(reserved).to_string(),crate::db::day0())?;
-    Ok(!repo_limit_reached(open,daily,max_open,max_daily))
+fn pick_quota_available(a: &Ax, repo: &str) -> rusqlite::Result<bool> {
+    observe_pick_quota(a, repo)?.ok_or(rusqlite::Error::InvalidQuery)
+}
+
+fn observe_pick_quota(a: &Ax, repo: &str) -> rusqlite::Result<Option<bool>> {
+    let reserved = a.lk.lock().unwrap().iter().copied().collect::<Vec<_>>();
+    let c = a.db.0.lock().unwrap();
+    let snapshot = observed_repo_quota(&c, repo, &json!(reserved).to_string(), crate::db::day0())?;
+    Ok(snapshot.map(|(max_open, max_daily, open, daily)| {
+        !repo_limit_reached(open, daily, max_open, max_daily)
+    }))
 }
 
 // New review/rebase work shares half the configured lanes (minimum one).
@@ -10231,7 +10257,7 @@ fn queue_observation(a: &Ax, listing: Option<usize>) -> rusqlite::Result<Value> 
         })
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let approvals = crate::repository::queue_approvals(&a.db, &requested)?;
-    let mut job_budgets = crate::ai::queue_budgets(a, &requested);
+    let mut job_budgets = crate::ai::queue_budgets(a, &requested)?;
     let mut attempt_summaries = queue_attempts(a, &rows[..limit.min(rows.len())])?;
     let mut next = Value::Null;
     let mut jobs = Vec::new();
@@ -10318,10 +10344,12 @@ fn queue_observation(a: &Ax, listing: Option<usize>) -> rusqlite::Result<Value> 
                 _ => blocked.add("repository_unknown"),
             }
             if j["kind"] == "fix" {
-                match *repo_quotas
-                    .entry(repo.clone())
-                    .or_insert_with(|| pick_quota_available(a, &repo).ok())
-                {
+                use std::collections::btree_map::Entry;
+                let quota = match repo_quotas.entry(repo.clone()) {
+                    Entry::Occupied(entry) => *entry.get(),
+                    Entry::Vacant(entry) => *entry.insert(observe_pick_quota(a, &repo)?),
+                };
+                match quota {
                     Some(false) => blocked.add("repository_quota"),
                     None => blocked.add("repository_quota_unavailable"),
                     Some(true) => {}

@@ -209,68 +209,61 @@ fn queue_budget_from_context(
     repo: &str,
     current: Result<String, String>,
     observed: &mut std::collections::BTreeMap<String, Option<String>>,
-) -> Option<String> {
-    match current {
-        Ok(current) if current == repo => observed
-            .entry(current)
-            .or_insert_with(|| repo_budget(a, repo))
-            .clone(),
-        Ok(_) => Some("provider repository context changed".into()),
-        Err(reason) => Some(reason),
+) -> rusqlite::Result<Option<String>> {
+    use std::collections::btree_map::Entry;
+
+    let current = match current {
+        Ok(current) if current == repo => current,
+        Ok(_) => return Ok(Some("provider repository context changed".into())),
+        Err(reason) => return Ok(Some(reason)),
+    };
+    match observed.entry(current) {
+        Entry::Occupied(entry) => Ok(entry.get().clone()),
+        Entry::Vacant(entry) => {
+            let limit = repo_budget_limit(a, repo)?;
+            Ok(entry.insert(repo_budget_reason(a, repo, limit)?).clone())
+        }
     }
 }
 
 /// Recheck all requested identities in one observation, independently of
 /// the earlier scheduler inventory. Missing, changed or malformed identities
-/// still block the affected job. A failed statement blocks every requested
-/// job; it must never turn an unavailable budget into an eligible job.
+/// still block the affected job. A failed statement invalidates the view.
 /// No observation escapes the current diagnostic or authorizes admission.
 pub(crate) fn queue_budgets(
     a: &Ax,
     jobs: &[(i64, &str)],
-) -> std::collections::BTreeMap<i64, Option<String>> {
+) -> rusqlite::Result<std::collections::BTreeMap<i64, Option<String>>> {
     use std::collections::BTreeMap;
 
     if jobs.is_empty() {
-        return BTreeMap::new();
+        return Ok(BTreeMap::new());
     }
     let ids: Vec<_> = jobs.iter().map(|&(id, _)| id).collect();
-    let contexts =
-        a.db.try_all(
-            "select j.id,j.repo from json_each(?) ids join jobs j on j.id=ids.value order by j.id",
-            crate::pa![json!(ids).to_string()],
-        )
-        .and_then(|rows| {
-            let mut contexts = BTreeMap::new();
-            for row in rows {
-                let id = row["id"].as_i64().ok_or(rusqlite::Error::InvalidQuery)?;
-                if contexts.insert(id, row).is_some() {
-                    return Err(rusqlite::Error::InvalidQuery);
-                }
-            }
-            Ok(contexts)
-        });
+    let rows = a.db.try_all(
+        "select j.id,j.repo from json_each(?) ids join jobs j on j.id=ids.value order by j.id",
+        crate::pa![json!(ids).to_string()],
+    )?;
+    let mut contexts = BTreeMap::new();
+    for row in rows {
+        let id = row["id"].as_i64().ok_or(rusqlite::Error::InvalidQuery)?;
+        if contexts.insert(id, row).is_some() {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
+    }
     let mut budgets = BTreeMap::new();
     jobs.iter()
         .map(|&(id, repo)| {
-            let current = match &contexts {
-                Ok(rows) => match rows.get(&id) {
-                    None => Err("provider job context unavailable".into()),
-                    Some(row) => row["repo"].as_str().map(str::to_owned).ok_or_else(|| {
-                        format!(
-                            "provider job context read failed; waiting for database recovery: {}",
-                            rusqlite::Error::InvalidQuery
-                        )
-                    }),
-                },
-                Err(error) => Err(format!(
-                    "provider job context read failed; waiting for database recovery: {error}"
-                )),
+            let current = match contexts.get(&id) {
+                None => Err("provider job context unavailable".into()),
+                Some(row) => row["repo"].as_str().map(str::to_owned).ok_or_else(|| {
+                    "provider job context read failed; waiting for database recovery".to_owned()
+                }),
             };
-            (
+            Ok((
                 id,
-                queue_budget_from_context(a, repo, current, &mut budgets),
-            )
+                queue_budget_from_context(a, repo, current, &mut budgets)?,
+            ))
         })
         .collect()
 }
@@ -300,39 +293,41 @@ fn job_repo_matches(a: &Ax, id: i64, repo: &str) -> Result<(), String> {
 }
 
 fn repo_budget(a: &Ax, r: &str) -> Option<String> {
-    let rows = match a
-        .db
-        .try_all("select bud from rp where full=?", crate::pa![r.to_string()])
-    {
-        Ok(rows) => rows,
-        Err(_) => {
-            return Some(format!(
-                "{r}: budget configuration unavailable; waiting for database recovery"
-            ))
-        }
+    let Ok(limit) = repo_budget_limit(a, r) else {
+        return Some(format!(
+            "{r}: budget configuration unavailable; waiting for database recovery"
+        ));
     };
-    let Some(b) = rows
+    repo_budget_reason(a, r, limit).unwrap_or_else(|_| Some(ledger_unavailable(r)))
+}
+
+fn repo_budget_limit(a: &Ax, r: &str) -> rusqlite::Result<Option<f64>> {
+    let rows =
+        a.db.try_all("select bud from rp where full=?", crate::pa![r.to_string()])?;
+    Ok(rows
         .first()
         .and_then(|row| row["bud"].as_f64())
-        .filter(|b| b.is_finite() && *b >= 0.0)
-    else {
-        return Some(format!("{r}: budget configuration unavailable"));
+        .filter(|b| b.is_finite() && *b >= 0.0))
+}
+
+fn ledger_unavailable(repo: &str) -> String {
+    format!("{repo}: cost ledger unavailable; waiting for database recovery")
+}
+
+fn repo_budget_reason(a: &Ax, r: &str, limit: Option<f64>) -> rusqlite::Result<Option<String>> {
+    let Some(b) = limit else {
+        return Ok(Some(format!("{r}: budget configuration unavailable")));
     };
     if b == 0.0 {
-        return None;
+        return Ok(None);
     }
-    match a.db.try_usd(Some(r)) {
-        Ok(used) if used < b => return None,
-        Ok(_) => {}
-        Err(_) => {
-            return Some(format!(
-                "{r}: cost ledger unavailable; waiting for database recovery"
-            ))
-        }
-    }
-    Some(format!(
-        "{r} reached its daily budget of ${b:.2}, waiting until midnight"
-    ))
+    Ok(match a.db.observe_repo_usd(r)? {
+        Some(used) if used < b => None,
+        Some(_) => Some(format!(
+            "{r} reached its daily budget of ${b:.2}, waiting until midnight"
+        )),
+        None => Some(ledger_unavailable(r)),
+    })
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -1900,21 +1895,29 @@ mod t {
         assert!(rbud(&a, Some(id)).is_some());
         assert!(owner_admission(&a, Some(id), Some("o/a")).is_err());
         let mut observed = std::collections::BTreeMap::new();
-        assert!(queue_budgets(&a, &[(id, "o/a")])[&id].is_some());
-        assert!(queue_budget_from_context(&a, "o/a", job_repo(&a, id), &mut observed).is_some());
+        assert!(queue_budgets(&a, &[(id, "o/a")]).unwrap()[&id].is_some());
+        assert!(
+            queue_budget_from_context(&a, "o/a", job_repo(&a, id), &mut observed)
+                .unwrap()
+                .is_some()
+        );
         a.db.run("update rp set bud=0 where full='o/a'", crate::pa![]);
-        assert!(queue_budget_from_context(&a, "o/a", job_repo(&a, id), &mut observed).is_some());
+        assert!(
+            queue_budget_from_context(&a, "o/a", job_repo(&a, id), &mut observed)
+                .unwrap()
+                .is_some()
+        );
         assert!(rbud(&a, Some(id)).is_none());
-        assert!(queue_budgets(&a, &[(id, "o/a")])[&id].is_none());
+        assert!(queue_budgets(&a, &[(id, "o/a")]).unwrap()[&id].is_none());
         a.db.run("update jobs set repo='o/b' where id=?", crate::pa![id]);
         assert_eq!(
-            queue_budgets(&a, &[(id, "o/a")])[&id].as_deref(),
+            queue_budgets(&a, &[(id, "o/a")]).unwrap()[&id].as_deref(),
             Some("provider repository context changed")
         );
-        assert!(queue_budgets(&a, &[(id, "o/b")])[&id].is_none());
+        assert!(queue_budgets(&a, &[(id, "o/b")]).unwrap()[&id].is_none());
         a.db.run("delete from jobs where id=?", crate::pa![id]);
         assert_eq!(
-            queue_budgets(&a, &[(id, "o/b")])[&id].as_deref(),
+            queue_budgets(&a, &[(id, "o/b")]).unwrap()[&id].as_deref(),
             Some("provider job context unavailable")
         );
     }
@@ -1961,7 +1964,7 @@ mod t {
             (malformed, "o/a"),
             (missing, "o/a"),
         ];
-        let result = queue_budgets(&a, &requested);
+        let result = queue_budgets(&a, &requested).unwrap();
         assert!(result[&good].is_none());
         assert_eq!(
             result[&changed].as_deref(),
@@ -1980,18 +1983,35 @@ mod t {
             .unwrap()
             .execute_batch("alter table jobs rename to unavailable_jobs")
             .unwrap();
-        assert!(queue_budgets(&a, &requested).values().all(|reason| reason
-            .as_deref()
-            .is_some_and(|text| text.contains("context read failed"))));
-        assert!(queue_budgets(&a, &[]).is_empty());
+        assert!(queue_budgets(&a, &requested).is_err());
+        assert!(queue_budgets(&a, &[]).unwrap().is_empty());
+        assert!(rbud(&a, Some(good)).is_some());
         a.db.0
             .lock()
             .unwrap()
             .execute_batch("alter table unavailable_jobs rename to jobs")
             .unwrap();
         assert!(queue_budgets(&a, &[(good, "o/a"), (changed, "o/b")])
+            .unwrap()
             .values()
             .all(Option::is_none));
+        a.db.0
+            .lock()
+            .unwrap()
+            .execute_batch("alter table rp rename to unavailable_limits")
+            .unwrap();
+        assert!(queue_budgets(&a, &requested).is_err());
+        assert_eq!(
+            rbud(&a, Some(good)).as_deref(),
+            Some("o/a: budget configuration unavailable; waiting for database recovery")
+        );
+        a.db.0
+            .lock()
+            .unwrap()
+            .execute_batch("alter table unavailable_limits rename to rp")
+            .unwrap();
+        assert!(queue_budgets(&a, &requested).unwrap()[&good].is_none());
+        assert!(rbud(&a, Some(good)).is_none());
     }
 
     #[test]

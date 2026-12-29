@@ -968,6 +968,16 @@ fn cv(v: ValueRef) -> Value {
 }
 
 fn cost_total(c: &Connection, repo: Option<&str>, day: &str) -> rusqlite::Result<f64> {
+    observed_cost_total(c, repo, day)?.ok_or(rusqlite::Error::InvalidQuery)
+}
+
+// An incomplete ledger blocks spending even when the query succeeded.
+// The queue must also distinguish a failed query from this per-repository block.
+fn observed_cost_total(
+    c: &Connection,
+    repo: Option<&str>,
+    day: &str,
+) -> rusqlite::Result<Option<f64>> {
     let total: Option<f64> = match repo {
         Some(repo) => c.query_row(
             "select case when count(case when sub is null or sub not in (0,1) or (sub=0 and (state is null or state<>'settled' or usage_complete is null or usage_complete<>1 or usd is null or usd<0 or typeof(usd) not in ('integer','real'))) then 1 end)>0 then null else coalesce(sum(case when sub=0 then usd end),0.0) end from cost where day=? and repo=?",
@@ -980,9 +990,7 @@ fn cost_total(c: &Connection, repo: Option<&str>, day: &str) -> rusqlite::Result
             |row| row.get(0),
         )?,
     };
-    total
-        .filter(|value| value.is_finite() && *value >= 0.0)
-        .ok_or(rusqlite::Error::InvalidQuery)
+    Ok(total.filter(|value| value.is_finite() && *value >= 0.0))
 }
 
 struct UniqueSettingsObject(Map<String, Value>);
@@ -1679,6 +1687,11 @@ impl Db {
     pub fn try_usd(&self, r: Option<&str>) -> rusqlite::Result<f64> {
         let c = self.0.lock().unwrap();
         cost_total(&c, r, &day())
+    }
+
+    pub(crate) fn observe_repo_usd(&self, repo: &str) -> rusqlite::Result<Option<f64>> {
+        let c = self.0.lock().unwrap();
+        observed_cost_total(&c, Some(repo), &day())
     }
 
     pub(crate) fn try_daily_budget_limits(&self) -> rusqlite::Result<DailyBudgetLimits> {
