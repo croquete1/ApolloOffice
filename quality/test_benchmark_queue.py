@@ -16,10 +16,22 @@ from benchmark_queue import (
     COST_BREAKDOWN_KEYS, dashboard_ledger, expected_cost_breakdown, expected_cost_history,
     expected_dashboard, expected_host_setup, expected_runtime_ready_hosts,
     expected_state_repositories, expected_worker_holds,
-    fixture_controls, ledger_fingerprint, request, seed_admission_history, seed_cost_history,
+    fixture_approval_contract, fixture_controls, ledger_fingerprint, request, seed_admission_history, seed_cost_history,
     seed_dashboard, semantic_cost,
     semantic_dashboard, semantic_queue, summarize, validate_cost_breakdown, write_fixture_gh,
 )
+
+
+def fixture_queue(*, approvals=True):
+    lanes = ["repro", "fixer", "submit"]
+    blocked = [{"reason": "paused", "lanes": lanes}, {"reason": "repository_disabled"}]
+    if approvals:
+        blocked.append({"reason": "repository_approval_required"})
+    return {"total": 1, "unassigned_total": 1, "eligible_total": 0, "job_age_known": 1,
+            "blocked_counts": {item["reason"]: 1 for item in blocked},
+            "next": None, "paused": lanes, "draining": False,
+            "reconciling_hunter_results": 0,
+            "jobs": [{"id": 1, "age_ms": 8, "eligible": False, "blocked": blocked}]}
 
 
 class QueueBenchmarkTests(unittest.TestCase):
@@ -121,10 +133,7 @@ class QueueBenchmarkTests(unittest.TestCase):
                                   " ".join(str(i) for i in range(1, 20))), 23)
 
     def test_queue_requires_actual_evaluation_and_stable_semantics(self):
-        queue = {"total": 1, "unassigned_total": 1, "eligible_total": 0,
-                 "job_age_known": 1, "blocked_counts": {"repository_disabled": 1},
-                 "next": None, "paused": [], "draining": False,
-                 "reconciling_hunter_results": 0, "jobs": [{"id": 1, "age_ms": 8}]}
+        queue = fixture_queue()
         first = semantic_queue("/api/queue", queue, 1)
         queue["jobs"][0]["age_ms"] = 20
         self.assertEqual(semantic_queue("/api/queue", queue, 1), first)
@@ -155,6 +164,14 @@ class QueueBenchmarkTests(unittest.TestCase):
             },
         }
         first_state = semantic_queue("/api/state", state, 1, active_intake=True)
+        historical = copy.deepcopy(state)
+        historical["ops"]["queue_diagnostics"] = fixture_queue(approvals=False)
+        self.assertEqual(first_state, semantic_queue("/api/state", historical, 1,
+                                                     active_intake=True, repository_approvals=False))
+        with self.assertRaises(ValueError):
+            semantic_queue("/api/state", historical, 1, active_intake=True)
+        with self.assertRaises(ValueError):
+            semantic_queue("/api/state", state, 1, active_intake=True, repository_approvals=False)
         ready_state = copy.deepcopy(state)
         ready_id = expected_runtime_ready_hosts(1)[0]
         ready_state["diag"]["hosts"].append({
@@ -179,6 +196,72 @@ class QueueBenchmarkTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             semantic_queue("/api/state", state, 1, active_intake=True)
         self.assertTrue(first_state)
+
+    def test_historical_queue_compares_only_after_validating_both_approval_contracts(self):
+        approval = "repository_approval_required"
+        original = fixture_queue()
+        historical = fixture_queue(approvals=False)
+        baseline = semantic_queue("/api/queue", historical, 1, repository_approvals=False)
+        current = copy.deepcopy(original)
+        self.assertEqual(semantic_queue("/api/queue", current, 1), baseline)
+        self.assertEqual(current, original)
+        with self.assertRaises(ValueError):
+            semantic_queue("/api/queue", historical, 1)
+        with self.assertRaises(ValueError):
+            semantic_queue("/api/queue", current, 1, repository_approvals=False)
+        for change in (
+            lambda q: q["blocked_counts"].pop(approval),
+            lambda q: q["blocked_counts"].update({approval: True}),
+            lambda q: q["blocked_counts"].update({approval: 2}),
+            lambda q: q["blocked_counts"].update({"other": 1}),
+            lambda q: q["jobs"][0]["blocked"].pop(),
+            lambda q: q["jobs"][0]["blocked"].append({"reason": approval}),
+            lambda q: q["jobs"][0]["blocked"][-1].update({"detail": "unknown"}),
+            lambda q: q["jobs"][0]["blocked"].reverse(),
+            lambda q: q["jobs"][0].update(eligible=True),
+            lambda q: q.update(next=1),
+            lambda q: q.update(draining=0),
+            lambda q: q.update(reconciling_hunter_results=False),
+            lambda q: q.update(reconciling_hunter_results=1),
+        ):
+            altered = copy.deepcopy(original)
+            change(altered)
+            with self.subTest(altered=altered), self.assertRaises(ValueError):
+                semantic_queue("/api/queue", altered, 1)
+        current["jobs"][0]["title"] = "unexpected"
+        self.assertNotEqual(semantic_queue("/api/queue", current, 1), baseline)
+
+    def test_queue_approval_contract_uses_the_local_schema_and_refuses_partial_receipts(self):
+        with closing(sqlite3.connect(":memory:")) as db:
+            with self.assertRaises(ValueError):
+                fixture_approval_contract(db)
+            db.execute("pragma user_version=16")
+            self.assertFalse(fixture_approval_contract(db))
+            db.execute("create table repository_jobs(job integer)")
+            with self.assertRaises(ValueError):
+                fixture_approval_contract(db)
+            db.execute("pragma user_version=26")
+            with self.assertRaises(ValueError):
+                fixture_approval_contract(db)
+            db.executescript("create table repository_bindings(full text,owner_id,repository_id,approved);"
+                             "create table rp(id integer primary key,full text,on_ integer);"
+                             "insert into rp values(1,'fixture/r000',0);")
+            self.assertTrue(fixture_approval_contract(db))
+            db.execute("insert into repository_jobs values(1)")
+            with self.assertRaises(ValueError):
+                fixture_approval_contract(db)
+            db.execute("delete from repository_jobs")
+            db.execute("insert into repository_bindings values('fixture/r000',1,2,1)")
+            with self.assertRaises(ValueError):
+                fixture_approval_contract(db)
+            db.execute("update rp set on_=1")
+            self.assertTrue(fixture_approval_contract(db))
+            db.execute("update repository_bindings set repository_id=5")
+            with self.assertRaises(ValueError):
+                fixture_approval_contract(db)
+            db.execute("delete from repository_bindings")
+            with self.assertRaises(ValueError):
+                fixture_approval_contract(db)
 
     def test_ledger_fingerprint_detects_changes_without_count_changes(self):
         with closing(sqlite3.connect(":memory:")) as db:
@@ -569,7 +652,7 @@ class QueueBenchmarkTests(unittest.TestCase):
                 ],
                 "queue_diagnostics": {
                     "unassigned_total": 1, "eligible_total": 0, "job_age_known": 1,
-                    "blocked_counts": {"repository_disabled": 1},
+                    "blocked_counts": fixture_queue()["blocked_counts"],
                 },
             },
             "diag": {"hosts": [

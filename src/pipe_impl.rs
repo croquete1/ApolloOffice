@@ -10226,10 +10226,11 @@ fn queue_observation(a: &Ax, listing: Option<usize>) -> rusqlite::Result<Value> 
         .map(|j| {
             Ok((
                 j["id"].as_i64().ok_or(rusqlite::Error::InvalidQuery)?,
-                j["repo"].as_str().unwrap_or(""),
+                j["repo"].as_str().ok_or(rusqlite::Error::InvalidQuery)?,
             ))
         })
         .collect::<rusqlite::Result<Vec<_>>>()?;
+    let approvals = crate::repository::queue_approvals(&a.db, &requested)?;
     let mut job_budgets = crate::ai::queue_budgets(a, &requested);
     let mut attempt_summaries = queue_attempts(a, &rows[..limit.min(rows.len())])?;
     let mut next = Value::Null;
@@ -10246,8 +10247,8 @@ fn queue_observation(a: &Ax, listing: Option<usize>) -> rusqlite::Result<Value> 
     // Every row is evaluated, so "no eligible job" is never claimed from a
     // truncated page; only the listing is limited.
     for (position, j) in rows.iter().enumerate() {
-        let id = j["id"].as_i64().unwrap_or(0);
-        let repo = j["repo"].as_str().unwrap_or("").to_string();
+        let (id, repo) = requested[position];
+        let repo = repo.to_owned();
         let d = &j["d"];
         let pin = j["st"] == "submit" || d["rs"] == true || d["rp"] == true;
         let is_assigned = assigned.contains(&id);
@@ -10340,7 +10341,7 @@ fn queue_observation(a: &Ax, listing: Option<usize>) -> rusqlite::Result<Value> 
                 }
             }
         }
-        if crate::repository::Grant::read(&a.db, &repo, Some(id)).is_err() {
+        if !approvals[position] {
             blocked.add("repository_approval_required");
         }
         let eligible = !blocked.any;

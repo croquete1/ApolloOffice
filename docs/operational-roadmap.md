@@ -1,5 +1,16 @@
 # Apollo Office — Roadmap operacional
 
+### Aprovações individuais na fila
+
+**29/12/2026 · P4.14 e F15.2** — Base [703c8626](https://github.com/croquete1/ApolloOffice/commit/703c8626ea45aa678737dfb67a4b2d2df634602b), com #689 e #692 integradas. Recontagem da checklist em `main` com 39/39 critérios e 16/16 fases. Este lote corrige uma regressão nos diagnósticos. A recolha P4.3 de 24 horas e a aceitação das instalações continuam pendentes.
+
+Codex reserva `src/repository.rs`, `src/pipe_impl.rs`, `src/pipe_tests.rs` e os ensaios de fila e distribuição P4 em `quality/` na branch `codex/p414-queue-approvals-20261229`. A triagem da #693 separou estes caminhos da interface e do workflow em curso na #694. Ver KB-QUEUE-APPROVALS.
+
+| Percurso e condição | Prova negativa | Controlo e evidência | Falta confirmar |
+| --- | --- | --- | --- |
+| [Fila e resumo](../src/pipe_impl.rs) com SQLite legível e recibo próprio por tarefa | Ao retirar a tabela de recibos, os dois endpoints respondiam 200. Devem responder 503. Uma tarefa sem recibo fica visível e bloqueada. | [Regressões](../src/pipe_tests.rs) de recuperação, revogação, recibos trocados, tarefa em submissão e inventário além da primeira página. Em Windows passaram os 18 testes selecionados de fila. | CI integral nas duas plataformas no SHA publicado e após integração. |
+| [Comparação P4](../quality/benchmark_queue.py) entre os esquemas anteriores e posteriores à aprovação individual | O ensaio histórico falhava com os mesmos dados. Exigir a contagem e a lista exatas de bloqueios em cada versão antes de comparar os campos comuns. | Em Linux isolado, controlo com 100 tarefas, 1 000 registos históricos e duas rondas entre `779ca6a4` e `703c8626`. Reproduzida a divergência e confirmada a paridade com o verificador corrigido. | Confirmar a matriz A/B no candidato. A carga é sintética. |
+
 A [aceitação local](local-acceptance.md) cobre as seis partes do workflow antes excluídas: trabalho Windows, ensaios de processo com namespaces, Docker, SSH e conservação dos dois conjuntos de artefactos. O ensaio P4 A/B continua condicional ao título da PR. Nenhum critério adicional encerrado: esta alteração repõe a prova exigida pelo CI e não acrescenta funcionalidades.
 
 **28/12/2026 · [PR #689](https://github.com/croquete1/ApolloOffice/pull/689) · atualização de branches privadas**

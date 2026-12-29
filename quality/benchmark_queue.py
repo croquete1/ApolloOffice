@@ -36,6 +36,9 @@ FIXTURE_RUNTIME_READY_HOSTS = 16
 MIN_SOAK_SECONDS = 60
 MAX_SOAK_SECONDS = 300
 MAX_BODY = 8 * 1024 * 1024
+FIRST_BINDING_SCHEMA = 18
+APPROVAL_BLOCKER = "repository_approval_required"
+PAUSED_LANES = ("repro", "fixer", "submit")
 
 
 def digest(path):
@@ -72,7 +75,7 @@ def expected_intake_skips():
 def bind_fixture_repositories(db):
     # The A/B baseline may predate schema 18. Current builds require explicit
     # numeric identities even in the isolated, synthetic benchmark.
-    if db.execute("pragma user_version").fetchone()[0] >= 18:
+    if db.execute("pragma user_version").fetchone()[0] >= FIRST_BINDING_SCHEMA:
         db.execute("insert into repository_bindings(full,owner_id,repository_id,approved) "
                    "select full,1,id+1,1 from rp where on_=1 and not exists "
                    "(select 1 from repository_bindings where full=rp.full)")
@@ -113,10 +116,72 @@ def seed_state_repositories(db, at):
     )
 
 
-def semantic_queue(path, payload, expected, *, active_intake=False, runtime_ready_hosts=0):
+def fixture_approval_contract(db):
+    version = db.execute("pragma user_version").fetchone()[0]
+    tables = {row[0] for row in db.execute(
+        "select name from sqlite_schema where type='table' "
+        "and name in ('repository_bindings','repository_jobs')")}
+    if version in (16, 17) and not tables:
+        return False
+    if version < FIRST_BINDING_SCHEMA or tables != {"repository_bindings", "repository_jobs"}:
+        raise ValueError("unexpected fixture approval schema")
+    if db.execute("""
+            select exists(select 1 from repository_jobs)
+                or exists(select 1 from repository_bindings b left join rp r on r.full=b.full
+                    where r.on_ is not 1 or b.approved is not 1
+                    or b.owner_id is not 1 or b.repository_id is not r.id+1)
+                or exists(select 1 from rp r where r.on_=1 and not exists(
+                    select 1 from repository_bindings b where b.full=r.full))
+            """).fetchone() != (0,):
+        raise ValueError("fixture repository approvals changed")
+    return True
+
+
+def queue_signature(queue, expected, *, detailed, repository_approvals):
+    # Schema 18 added one mandatory denial for every disabled fixture job.
+    # Verify both complete contracts before comparing their shared fields.
+    blockers = [{"reason": "paused", "lanes": list(PAUSED_LANES)},
+                {"reason": "repository_disabled"}]
+    if repository_approvals:
+        blockers.append({"reason": APPROVAL_BLOCKER})
+    if not isinstance(queue, dict):
+        raise ValueError("fixture queue diagnostics missing")
+    counts = queue.get("blocked_counts")
+    if (not isinstance(counts, dict) or counts != {item["reason"]: expected for item in blockers}
+            or any(type(value) is not int for value in counts.values())):
+        raise ValueError("fixture queue blockers changed")
+    totals = {"unassigned_total": expected, "eligible_total": 0, "job_age_known": expected}
+    if any(type(queue.get(key)) is not int or queue[key] != value for key, value in totals.items()):
+        raise ValueError("fixture eligibility or coverage changed")
+    result = {**totals, "blocked_counts": {k: v for k, v in counts.items() if k != APPROVAL_BLOCKER}}
+    if not detailed:
+        return result
+    jobs = queue.get("jobs")
+    reconciling = queue.get("reconciling_hunter_results")
+    if (type(queue.get("total")) is not int or queue["total"] != expected
+            or not isinstance(jobs, list) or len(jobs) != min(expected, 50)
+            or queue.get("draining") is not False or type(reconciling) is not int or reconciling != 0
+            or queue.get("next", False) is not None or queue.get("paused") != list(PAUSED_LANES)):
+        raise ValueError("queue inventory is incomplete or changed")
+    result.update({key: queue[key] for key in
+                   ("total", "next", "paused", "draining", "reconciling_hunter_results")})
+    result["jobs"] = []
+    for job in jobs:
+        if (not isinstance(job, dict) or job.get("eligible") is not False
+                or job.get("blocked") != blockers):
+            raise ValueError("fixture job blockers changed")
+        observed = {k: v for k, v in job.items() if k != "age_ms"}
+        if repository_approvals:
+            observed["blocked"] = job["blocked"][:-1]
+        result["jobs"].append(observed)
+    return result
+
+
+def semantic_queue(path, payload, expected, *, active_intake=False, runtime_ready_hosts=0,
+                   repository_approvals=True):
     if path == "/api/state":
         ops = payload["ops"]
-        if ops["waiting"] != expected or ops["paused"] is not False:
+        if type(ops.get("waiting")) is not int or ops["waiting"] != expected or ops["paused"] is not False:
             raise ValueError("state did not evaluate the expected queue")
         if active_intake:
             workers = payload.get("w")
@@ -168,24 +233,13 @@ def semantic_queue(path, payload, expected, *, active_intake=False, runtime_read
             raise ValueError("state repository breaker inventory changed")
     elif path == "/api/queue":
         queue = payload
-        if queue["total"] != expected or len(queue["jobs"]) != min(expected, 50):
-            raise ValueError("queue inventory is incomplete")
     else:
         raise ValueError("unsupported endpoint")
-    if (queue["unassigned_total"] != expected or queue["eligible_total"] != 0
-            or queue["job_age_known"] != expected
-            or queue["blocked_counts"].get("repository_disabled") != expected):
-        raise ValueError("fixture eligibility or coverage changed")
-    result = {key: queue[key] for key in
-              ("unassigned_total", "eligible_total", "job_age_known", "blocked_counts")}
+    result = queue_signature(queue, expected, detailed=path == "/api/queue",
+                             repository_approvals=repository_approvals)
     if path == "/api/state":
         result["hosts"] = expected_host_setup()
         result["runtime_ready_hosts"] = expected_runtime_ready_hosts(runtime_ready_hosts)
-    if path == "/api/queue":
-        result.update({key: queue[key] for key in
-                       ("total", "next", "paused", "draining", "reconciling_hunter_results")})
-        result["jobs"] = [{k: v for k, v in job.items() if k != "age_ms"}
-                          for job in queue["jobs"]]
     return hashlib.sha256(json.dumps(result, sort_keys=True,
                                      separators=(",", ":")).encode()).hexdigest()
 
@@ -843,7 +897,8 @@ def run_fixture(source, *, jobs, history, cost_rows, repos, samples, day, at,
         if path == COST_PATH:
             return semantic_cost(payload, jobs, expected_costs, breakdown)
         signature = semantic_queue(path, payload, jobs, active_intake=active_intake,
-                                    runtime_ready_hosts=runtime_ready_hosts)
+                                   runtime_ready_hosts=runtime_ready_hosts,
+                                   repository_approvals=repository_approvals)
         if path == "/api/state":
             check_live_holds(payload, active_intake=active_intake)
             if expected_dash is not None:
@@ -878,6 +933,7 @@ def run_fixture(source, *, jobs, history, cost_rows, repos, samples, day, at,
                 seed_cost_history(db, jobs, history, repos, at)
             seed_dashboard(db, groups, at)
             bind_fixture_repositories(db)
+            repository_approvals = fixture_approval_contract(db)
             fixture_controls(db, groups, active_intake=active_intake,
                              runtime_ready_hosts=runtime_ready_hosts)
             before_ledger = ledger_fingerprint(db, include_cost=include_cost,
@@ -959,6 +1015,8 @@ def run_fixture(source, *, jobs, history, cost_rows, repos, samples, day, at,
             fixture_controls(db, groups, active_intake=active_intake,
                              runtime_ready_hosts=runtime_ready_hosts,
                              ready_hosts=bool(runtime_ready_hosts))
+            if fixture_approval_contract(db) != repository_approvals:
+                raise RuntimeError("fixture approval contract changed")
             counts = dict(db.execute("select st,count(*) from jobs group by st"))
             expected = {"ready": jobs, **({"done": history} if history else {})}
             if counts != expected or db.execute("select count(*) from cost").fetchone() != (cost_rows,):
@@ -1167,7 +1225,8 @@ def benchmark(candidate, baseline=None, *, jobs=500, history=10000, cost_rows=20
                         "runtime_ready_hosts": runtime_ready_hosts, "soak_seconds": soak_seconds},
             "measurements": compare(runs, (*PATHS, COST_PATH) if include_cost else PATHS,
                                     samples=samples, rounds=rounds),
-            "scope": "authenticated loopback HTTP; synthetic queue, optional linked PR history and dashboard inventories; "
+            "scope": "authenticated loopback HTTP; schema-specific approval blockers checked before comparing shared queue fields; "
+                     "synthetic queue, optional linked PR history and dashboard inventories; "
                      "optional retained admission history; process CPU excludes children; RSS high-water includes startup; "
                      "optional runtime Docker readiness and bounded concurrent SQLite write soak are synthetic; "
                      "not production or full agent lifecycle"}

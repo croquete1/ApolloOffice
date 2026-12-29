@@ -858,6 +858,189 @@ open(os.path.join(d, "finished"), "w").write("0")
         assert!(unknown["oldest_unassigned_job_age_ms"].is_null());
     }
 
+    #[tokio::test]
+    async fn queue_distinguishes_unreadable_approval_from_a_missing_receipt() {
+        use axum::http::StatusCode;
+
+        async fn statuses(a: &Ax) -> [StatusCode; 2] {
+            [
+                crate::web::api_for_test(a, "/api/queue").await,
+                crate::web::api_for_test(a, "/api/state").await,
+            ]
+        }
+
+        let a = queue_approval_fixture();
+        let id = queue_fixture_job(&a.db, "o/a", 1, "ready");
+        assert_eq!(statuses(&a).await, [StatusCode::OK; 2]);
+        assert_eq!(queue_explain(&a, 1).unwrap()["next"], id);
+        a.db.0
+            .lock()
+            .unwrap()
+            .execute_batch("alter table repository_jobs rename to missing_receipts")
+            .unwrap();
+        assert_eq!(statuses(&a).await, [StatusCode::SERVICE_UNAVAILABLE; 2]);
+        assert!(queue_summary(&a).is_err());
+        assert!(queue_explain(&a, 0).is_err());
+        a.db.0
+            .lock()
+            .unwrap()
+            .execute_batch("alter table missing_receipts rename to repository_jobs")
+            .unwrap();
+        assert_eq!(statuses(&a).await, [StatusCode::OK; 2]);
+        assert_eq!(queue_explain(&a, 1).unwrap()["next"], id);
+        a.db.run("delete from repository_jobs where job=?", pa![id]);
+        assert_eq!(statuses(&a).await, [StatusCode::OK; 2]);
+        for view in [queue_summary(&a).unwrap(), queue_explain(&a, 1).unwrap()] {
+            assert_eq!(view["blocked_counts"]["repository_approval_required"], 1);
+            assert_eq!(view["eligible_total"], 0);
+        }
+        let mut calls = 0;
+        let mut check_ci = |_, _| {
+            calls += 1;
+            std::future::ready(false)
+        };
+        assert!(pick_with(&a, "local", false, &mut check_ci).await.is_none());
+        assert!(a.lk.lock().unwrap().is_empty());
+        a.db.run(
+            "insert into repository_jobs(job,owner_id,repository_id)
+             select ?,owner_id,repository_id from repository_bindings where full='o/a'",
+            pa![id],
+        );
+        assert_eq!(
+            pick_with(&a, "local", false, check_ci).await,
+            Some((id, "o/a".into()))
+        );
+        assert_eq!(calls, 1);
+    }
+
+    fn queue_approval_fixture() -> Ax {
+        let db = crate::db::Db::mem();
+        db.run(
+            "insert into hs(id,ssh,ln,dk,on_) values('local','',4,0,1)",
+            pa![],
+        );
+        db.run(
+            "insert into rp(full,ci,on_,maxo,maxd) values('o/a','true',1,0,0),('o/b','true',1,0,0)",
+            pa![],
+        );
+        crate::test_support::bind_scheduler_fixtures(&db);
+        std::sync::Arc::new(crate::app::App::new(
+            db,
+            std::env::temp_dir(),
+            1,
+            "x".into(),
+        ))
+    }
+
+    fn queue_fixture_job(db: &crate::db::Db, repo: &str, number: i64, state: &str) -> i64 {
+        db.jnew(
+            repo,
+            number,
+            "fix",
+            "fixture",
+            "",
+            state,
+            "",
+            json!({}),
+            None,
+            0.0,
+        )
+    }
+
+    #[test]
+    fn queue_approval_receipts_stay_bound_to_each_job_and_refresh_on_revocation() {
+        let a = queue_approval_fixture();
+        let ids: Vec<_> = (1..=53)
+            .map(|n| queue_fixture_job(&a.db, "o/a", n, "ready"))
+            .collect();
+        let pinned = queue_fixture_job(&a.db, "o/b", 1, "submit");
+        let count = |expected| {
+            let detailed = queue_explain(&a, 1).unwrap();
+            let summary = queue_summary(&a).unwrap();
+            assert_eq!(detailed["jobs"].as_array().unwrap().len(), 1);
+            assert_eq!(detailed["blocked_counts"], summary["blocked_counts"]);
+            assert_eq!(
+                summary["blocked_counts"]["repository_approval_required"],
+                expected
+            );
+        };
+        assert!(
+            queue_summary(&a).unwrap()["blocked_counts"]["repository_approval_required"].is_null()
+        );
+        a.db.run(
+            "update repository_jobs set owner_id=owner_id+1 where job=?",
+            pa![ids[52]],
+        );
+        a.db.run(
+            "update repository_jobs set repository_id=(
+                select repository_id from repository_bindings where full='o/b') where job=?",
+            pa![ids[51]],
+        );
+        a.db.run("delete from repository_jobs where job=?", pa![pinned]);
+        count(3);
+        let listed = queue_explain(&a, 54).unwrap();
+        for job in listed["jobs"].as_array().unwrap() {
+            let id = job["id"].as_i64().unwrap();
+            let repo = job["repo"].as_str().unwrap();
+            let approved = crate::repository::snapshot(&a.db.0.lock().unwrap(), repo, Some(id))
+                .unwrap()
+                .is_some();
+            assert_eq!(approved, ![ids[52], ids[51], pinned].contains(&id));
+            let denied = job["blocked"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|b| b["reason"] == "repository_approval_required");
+            assert_eq!(denied, !approved);
+        }
+        a.db.run(
+            "update repository_bindings set approved=0 where full='o/a'",
+            pa![],
+        );
+        count(54);
+        a.db.run(
+            "update repository_bindings set approved=1 where full='o/a'",
+            pa![],
+        );
+        count(3);
+        a.lk.lock().unwrap().insert(ids[52]);
+        count(2);
+    }
+
+    #[test]
+    fn queue_approval_snapshot_rejects_stale_jobs_and_invalid_private_profiles() {
+        use crate::repository::queue_approvals;
+
+        let db = crate::db::Db::mem();
+        let repo = "croquete1/example";
+        db.run(
+            "insert into private_installation(slot,instance) values(1,?)",
+            pa!["a".repeat(32)],
+        );
+        db.run("insert into rp(full,ci,on_) values(?,'true',1)", pa![repo]);
+        db.run(
+            "insert into repository_bindings(full,owner_id,repository_id,approved) values(?,?,12,1)",
+            pa![repo, crate::coordination::OWNER],
+        );
+        let id = queue_fixture_job(&db, repo, 1, "ready");
+        let jobs = [(id, repo)];
+        assert_eq!(queue_approvals(&db, &jobs).unwrap(), [true]);
+        assert!(queue_approvals(&db, &[(id, "croquete1/other")]).is_err());
+        assert!(queue_approvals(&db, &[(id + 1, repo)]).is_err());
+        db.run(
+            "update private_installation set instance=?",
+            pa!["0".repeat(32)],
+        );
+        assert!(queue_approvals(&db, &jobs).is_err());
+        db.run(
+            "update private_installation set instance=?",
+            pa!["b".repeat(32)],
+        );
+        assert_eq!(queue_approvals(&db, &jobs).unwrap(), [true]);
+        db.run("update jobs set repo=null where id=?", pa![id]);
+        assert!(queue_approvals(&db, &jobs).is_err());
+    }
+
     #[test]
     fn queue_budget_observations_refresh_and_preserve_ledger_errors() {
         let db=crate::db::Db::mem();

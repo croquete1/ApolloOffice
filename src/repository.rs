@@ -204,6 +204,51 @@ pub(crate) fn snapshot(c: &Connection, repo: &str, job: Option<i64>) -> Result<O
         }).optional()
 }
 
+/// Read-only queue diagnostics. The scheduler must still obtain its own live
+/// grant before admission. Never reuse a receipt for another job in the repo.
+pub(crate) fn queue_approvals(db: &Db, jobs: &[(i64, &str)]) -> Result<Vec<bool>> {
+    use std::collections::{btree_map::Entry, BTreeMap};
+
+    if jobs.is_empty() {
+        return Ok(Vec::new());
+    }
+    let ids = json!(jobs.iter().map(|&(id, _)| id).collect::<Vec<_>>()).to_string();
+    let mut approvals = Vec::with_capacity(jobs.len());
+    let mut connection = db.0.lock().unwrap();
+    let tx = connection.transaction()?;
+    {
+        // Read grants and receipts in the same SQLite snapshot, including
+        // pinned submissions and rows beyond the visible page.
+        let mut grants = BTreeMap::new();
+        let mut statement = tx.prepare_cached(
+            "select j.id,j.repo,a.owner_id,a.repository_id from json_each(?1) ids
+             join jobs j on j.id=ids.value left join repository_jobs a on a.job=j.id
+             order by ids.key",
+        )?;
+        let mut rows = statement.query([ids])?;
+        for &(id, repo) in jobs {
+            let row = rows.next()?.ok_or(Error::InvalidQuery)?;
+            if row.get::<_, i64>(0)? != id || row.get::<_, String>(1)? != repo {
+                return Err(Error::InvalidQuery);
+            }
+            let grant = match grants.entry(repo) {
+                Entry::Occupied(entry) => entry.into_mut(),
+                Entry::Vacant(entry) => entry.insert(snapshot(&tx, repo, None)?),
+            };
+            let owner = row.get::<_, Option<i64>>(2)?;
+            let repository = row.get::<_, Option<i64>>(3)?;
+            approvals.push(grant.as_ref().is_some_and(|g| {
+                g.full == repo && owner == Some(g.owner_id) && repository == Some(g.repository_id)
+            }));
+        }
+        if rows.next()?.is_some() {
+            return Err(Error::InvalidQuery);
+        }
+    }
+    tx.commit()?;
+    Ok(approvals)
+}
+
 pub(crate) struct Activation {
     pub observed: String,
     pub remote: OwnedRepository,
