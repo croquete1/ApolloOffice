@@ -422,7 +422,7 @@
    * Preserves keyboard focus on an equivalent row after live updates.
    * @param {object} s Latest server state.
    */
-  const renderLists = (s) => {
+  const renderLists = (s, repoCounts) => {
     const matchesTask = (job) => !taskFilterText || [job.title, job.repo, job.num, job.kind, job.why, stageLabels[job.st] || job.st]
       .filter(Boolean).join(" ").toLocaleLowerCase("pt-PT").includes(taskFilterText);
     const queueItems = safeArray(s.q);
@@ -431,7 +431,7 @@
       ? queueItems.filter((job) => inSelectedRepo(job) && matchesTask(job))
       : queueItems;
     const prs = selectedRepo ? prItems.filter(inSelectedRepo) : prItems;
-    const totals = countTotals(s);
+    const totals = countTotals(s, repoCounts);
     const stages = indexPRStages(safeArray(s.q));
     const stageFor = (p) => stages.get(p.repo)?.get(String(p.num));
     const openPRs = [];
@@ -621,10 +621,7 @@
    * Present full job totals grouped by the backend's ten distinct statuses.
    * @param {object} s Server state with untruncated s.n status counts.
    */
-  const renderPipeline = (s) => {
-    const counts = s.n && typeof s.n === "object" ? s.n : {};
-    const repoCounts = selectedRepo ? safeArray(s.byRepo).filter((row) => row.repo === selectedRepo)
-      .reduce((total, row) => { total[row.st] = Number(row.n) || 0; return total; }, {}) : counts;
+  const renderPipeline = (s, repoCounts = countsForRepo(s)) => {
     const values = pipelineSteps.map(({statuses}) =>
       statuses.reduce((sum, key) => sum + Math.max(0, Number(repoCounts[key]) || 0), 0)
     );
@@ -639,10 +636,7 @@
     }
   };
   let lastOfficeCheckSignature = "";
-  const renderOfficeCheck = (s) => {
-    const counts = s.n && typeof s.n === "object" ? s.n : {};
-    const repoCounts = selectedRepo ? safeArray(s.byRepo).filter((row) => row.repo === selectedRepo)
-      .reduce((total, row) => { total[row.st] = Number(row.n) || 0; return total; }, {}) : counts;
+  const renderOfficeCheck = (s, repoCounts = countsForRepo(s)) => {
     const values = officePhases.map(({statuses}) => statuses.reduce((sum, key) =>
       sum + Math.max(0, Number(repoCounts[key]) || 0), 0));
     const signature = JSON.stringify(values);
@@ -768,10 +762,15 @@
       ? view.notice.label + (jobTag ? " · " + jobTag : "") + (view.notice.message ? " · " + view.notice.message : "")
       : "";
   };
-  const countTotals = (s) => {
-    const allCounts = s.n && typeof s.n === "object" ? s.n : {};
-    const counts = selectedRepo ? safeArray(s.byRepo).filter((row) => row.repo === selectedRepo)
-      .reduce((total, row) => { total[row.st] = Number(row.n) || 0; return total; }, {}) : allCounts;
+  const countsForRepo = (s) => {
+    if (!selectedRepo) return s.n && typeof s.n === "object" ? s.n : {};
+    const counts = {};
+    for (const row of safeArray(s.byRepo)) {
+      if (row.repo === selectedRepo) counts[row.st] = Number(row.n) || 0;
+    }
+    return counts;
+  };
+  const countTotals = (s, counts = countsForRepo(s)) => {
     const active = Object.entries(counts)
       .filter(([key]) => key !== "done" && key !== "drop")
       .reduce((total, [, amount]) => total + Math.max(0, Number(amount) || 0), 0);
@@ -970,7 +969,9 @@
     pauseButton.title = pauseLabel;
     pauseButton.dataset.state = isPaused ? "paused" : "running";
     pauseButton.disabled = !s.o;
-    renderDiagnostics(s); updateAgents(s); renderPipeline(s); renderOfficeCheck(s); renderStagedPipeline(s); renderRepos(s); renderLists(s); renderMerges(s); renderProductivity(s); renderMachines(s);
+    renderDiagnostics(s); updateAgents(s); renderRepos(s);
+    const repoCounts = countsForRepo(s);
+    renderPipeline(s, repoCounts); renderOfficeCheck(s, repoCounts); renderStagedPipeline(s); renderLists(s, repoCounts); renderMerges(s); renderProductivity(s); renderMachines(s);
     if (selected) showAgent(selected, false);
   };
   const overlay = byId("aoAgentOverlay");
