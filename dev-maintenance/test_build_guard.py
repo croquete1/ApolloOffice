@@ -50,7 +50,8 @@ class GuardTests(unittest.TestCase):
             repo.mkdir()
             managed = m.m.scope(repo, "apollo")
             managed.mkdir(parents=True)
-            threshold = 25 * m.m.GB
+            # Contract: 25 decimal GB, independent of the production constant.
+            threshold = 25_000_000_000
             for checkout_free, managed_free, allowed in (
                 (threshold - 1, threshold + 1, False),
                 (threshold + 1, threshold - 1, False),
