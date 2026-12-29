@@ -277,6 +277,19 @@
     return recent;
   };
   const updateAgents = (s) => {
+    const wanted = new Set();
+    for (const role of roles) {
+      const id = s.w?.[role]?.job;
+      if (id != null) wanted.add(String(id));
+    }
+    const jobsById = new Map();
+    if (wanted.size) {
+      for (const item of safeArray(s.q)) {
+        const key = String(item.id);
+        if (wanted.delete(key)) jobsById.set(key, item);
+        if (!wanted.size) break;
+      }
+    }
     let working = 0;
     for (const role of roles) {
       const w = s.w?.[role] || {}, el = stationNodes[role], state = mode(s, role);
@@ -310,7 +323,7 @@
       }
       const row = agentList.querySelector('[data-role="' + role + '"]');
       const job = (row || el) && w.job != null
-        ? safeArray(s.q).find((item) => String(item.id) === String(w.job))
+        ? jobsById.get(String(w.job))
         : null;
       if (row) {
         const activity = row.querySelector(".ao-agent-activity");

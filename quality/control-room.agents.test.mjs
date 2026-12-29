@@ -108,3 +108,19 @@ test("recent commands skip malformed entries without reordering telemetry", () =
   assert.deepEqual(Array.from(recent(worker, 1), entry => entry[0]), [5]);
   assert.equal(recent({}).length, 0);
 });
+
+test("agents share one queue scan and retain the first matching ID per snapshot", () => {
+  const h = harness();
+  let reads = 0;
+  const q = Array.from({length: 500}, (_, i) => ({
+    get id() { reads++; return i; }, title: "job " + i
+  }));
+  q.push({id:"498", title:"duplicate"});
+  const w = {fixer:{st:"work", job:"498"}, reviewer:{st:"work", job:499}};
+  h.api.updateAgents({w, q, o:{}});
+  assert.equal(h.rows.fixer.activity.textContent, "job 498");
+  assert.equal(h.rows.reviewer.activity.textContent, "job 499");
+  assert.equal(reads, 500);
+  h.api.updateAgents({w, q:[{id:498, title:"new"}], o:{}});
+  assert.equal(h.rows.fixer.activity.textContent, "new");
+});
