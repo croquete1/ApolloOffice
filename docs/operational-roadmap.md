@@ -1260,6 +1260,13 @@ Total: 39/39 critérios, 16/16 fases.
 
 ### F15 / P2 — Dashboard operacional
 
+**F15.1 e F15.2 · KB-F15-PROJECTS · 29/12/2026** — Codex, `codex/ci-694-project-counts-20261229`, dependente da [#694](https://github.com/croquete1/ApolloOffice/pull/694) e da base com #692. Âmbito reservado a `ui/control-room.js`, testes do painel e revisão da correspondência do executor local com o workflow. Mantêm-se as caixas de aceitação da main.
+
+| Percurso e invariante | Teste negativo e controlo | Prova local e bloqueio |
+| --- | --- | --- |
+| `/api/state` → painel. A seleção de projeto usa `byRepo` e a vista global usa `n`. O limite de 60 linhas de `q` não oculta decisões. | Com 60 correções e uma aprovação fora da página, o aviso omitia a decisão. Alternar projetos, abrir o aviso, atualizar e retirar a decisão, verificar o foco e regressar ao total global. | Node e Chromium em computador e telemóvel. Sem pedidos de imagens inexistentes. A integração depende da #694 e dos dois estados obrigatórios no commit candidato. |
+| Workflow da #694 → `quality/local_acceptance.py`. Perfis de depuração equivalentes e ficheiro revisto na íntegra. | O SHA-256 anterior impedia a execução após sincronizar com #692. O executor deve aceitar só o ficheiro revisto e recusar alterações posteriores. | `test_local_acceptance.py` verifica os dois perfis e a recusa de desvios. A validação local não publica estados. |
+
 Aceitação F15.1 em curso: o CI existente executava Chromium apenas em desktop (mobile condicionado à opção de screenshot). Este lote torna desktop/mobile, repouso/trabalho, raster efetivamente pintado, teclado (Escape no diálogo visível) e regresso de foco obrigatórios. O primeiro CI (46304130911) detetou que a fixture focava postos antigos ocultos por CSS; usar os controlos visíveis e conservar os testes Node de navegação do grid legado. Usa as fixtures sintéticas existentes e mantém todos os ficheiros `ui/` inalterados; CI #308 46304885936 aprovado em Ubuntu/Windows com quatro casos Chromium; revisão visual de referência e cobertura dos movimentos ativos ainda necessárias para fechar F15.1. Não declarar regressão visual pixel-a-pixel nem alterar a interface ou integrar #47.
 
 - [x] Manter a interface atual dos agentes visual e funcionalmente inalterada. Validar regressão desktop/mobile, canvas, disposição, personagens, animações, navegação e ações; não integrar a PR #47.

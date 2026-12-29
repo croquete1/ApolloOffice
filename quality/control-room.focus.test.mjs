@@ -56,6 +56,11 @@ function scene() {
   }
   elements.aoMetricQueueBar={hidden:true,firstElementChild:{style:{}}};
   elements.aoMetricPRSub={hidden:true};
+  elements.aoBell={
+    dot: {hidden:true},
+    setAttribute(name,value){assert.equal(name,"aria-label");this.label=value},
+    querySelector(selector){assert.equal(selector,".ao-bell-dot");return this.dot}
+  };
   const formatNum = (n)=>String(n);
   const safeArray = (v)=>Array.isArray(v)?v:[];
   const escapeHTML = (v)=>String(v ?? "").replace(/[&<>"]/g, c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
@@ -67,16 +72,41 @@ function scene() {
   const A = {workLabel:(kind)=>kind || "other"};
   const context = {A,document,formatNum,safeArray,escapeHTML,datum,names,stageLabels,byId,taskFilterInput,
     pct:(value)=>value, stageProgress:{fix:58,review:84},
-    taskIcon:()=>"tasks.svg", projectName:(repo)=>String(repo).split("/").at(-1),
+    projectName:(repo)=>String(repo).split("/").at(-1),
     prBadge:(_s,p)=>({t:p.st,tone:""}),
     isoDate:(v)=>new Date(v).toISOString()};
-  const block = "(() => { let selectedRepo='', lastListSignature='', taskFilterText='', snapshot=null;" +
-    " const countTotals=(s)=>({active:s.n?.fix||0,done:s.n?.done||0}); " +
-    implementation + " return {renderLists,activity:()=>listDialogData.activity,filter:value=>{taskFilterText=value}}; })()";
+  const block = "(() => { let selectedRepo='', lastListSignature='', taskFilterText='', snapshot=null, listDialogData={};" +
+    " const countsForRepo=(s)=>s.n, countTotals=(s)=>({active:(s.n?.fix||0)+(s.n?.approve||0),done:s.n?.done||0}); " +
+    implementation + " return {renderLists,dialog:()=>listDialogData,activity:()=>listDialogData.activity,filter:value=>{taskFilterText=value}}; })()";
   const api = runInNewContext(block, context);
   const state=(q,pr=[],pr_steward={})=>({q,pr,n:{fix:q.length,done:0},ev:[],pr_steward});
   return {api,state,document,elements};
 }
+
+test("decision notice and list show changes beyond the preview even when the visible rows do not change",()=>{
+  const {api,state,elements}=scene();
+  const s=state([{id:1,title:"Correção",repo:"a/r",st:"fix"}]);
+  s.n.approve=1;
+  api.renderLists(s);
+  assert.equal(elements.aoBell.dot.hidden,false);
+  assert.match(elements.aoBell.label,/1 decisão pendente/);
+  assert.equal(api.dialog().taskCount,"1 de 2");
+  api.filter("sem correspondência");
+  api.renderLists(s);
+  assert.equal(api.dialog().taskCount,"0 de 2");
+  assert.match(api.dialog().tasks,/Sem correspondências na lista recebida/);
+  assert.equal(elements.aoBell.dot.hidden,false);
+  s.n.approve=2;
+  api.renderLists(s);
+  assert.match(elements.aoBell.label,/2 decisões pendentes/);
+  assert.equal(api.dialog().taskCount,"0 de 3");
+  api.filter("");
+  s.n.approve=0;
+  api.renderLists(s);
+  assert.equal(elements.aoBell.dot.hidden,true);
+  assert.match(elements.aoBell.label,/Sem decisões pendentes/);
+  assert.equal(api.dialog().taskCount,"1");
+});
 
 test("focused task is restored after a different item changes",()=>{
   const h=scene();

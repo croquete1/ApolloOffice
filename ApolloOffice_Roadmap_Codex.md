@@ -1060,6 +1060,8 @@ Preservar política e regressões. F11/F06/F07 mantêm os seus próprios limites
 
 ### F15 / P2 — Dashboard operacional (3/3)
 
+**KB-F15-PROJECTS · 29/12/2026** — A correção dependente da #694 conserva as contagens por projeto e usa os totais completos também no aviso de decisões. O diálogo mostra quantas tarefas recebeu e acompanha as alterações da fila sem perder o foco. A sincronização com #692 inclui a revisão do workflow e os dois perfis de depuração. Aguardar validação conjunta e os estados de Linux e Windows antes da integração.
+
 - [x] **F15.1** Preservar a interface atual visual e funcional; regressão desktop/mobile, canvas, disposição, personagens, animações, navegação e ações; não integrar #47.
 - [x] **F15.2** Mostrar próxima tarefa elegível, dependências, bloqueios, quota, cooldown, razões de seleção, histórico e tempos por fase; dados reais ou desconhecidos.
 - [x] **F15.3** Não redesenhar, remover, ocultar ou substituir a interface existente dos agentes; não adicionar personagens/cenários/animações sem autorização expressa.

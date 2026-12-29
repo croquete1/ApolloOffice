@@ -100,6 +100,10 @@ class LocalAcceptance(unittest.TestCase):
                         local.run_profile(profile, evidence, source, "a" * 40)
             short, firefox = (Path(call.kwargs["env"]["RUNNER_TEMP"]) for call in run.call_args_list)
             self.assertEqual(firefox, evidence)
+            for key in ("CARGO_PROFILE_DEV_DEBUG", "CARGO_PROFILE_TEST_DEBUG"):
+                self.assertIn(f"      {key}: line-tables-only\n", source)
+                for call in run.call_args_list:
+                    self.assertEqual(call.kwargs["env"][key], "line-tables-only")
             self.assertEqual(short.parent, home)
             self.assertLess(len(str(short.relative_to(home))), 24)
             self.assertEqual(list(home.iterdir()), [])

@@ -18,7 +18,7 @@ from operational_json import loads
 
 ROOT = Path(__file__).resolve().parents[1]
 # Only execute the reviewed shell blocks. A workflow change requires review here too.
-WORKFLOW_SHA256 = "1205827ae92df7f6b88d6374f60239bae7c48f0adf40515f2f8baedaa5d83d95"
+WORKFLOW_SHA256 = "c9adf829721ddda0c0844629e5a2114d4614122d4c7da67d71de3123f3133d85"
 STEPS = {
     "release": ("Release build", "Embedded release resources"),
     "process": "Process acceptance (seven isolated Linux suites)",
@@ -128,6 +128,8 @@ def run_profile(profile, directory, source, sha):
     ) if key in os.environ}
     env.update(PYTHONUTF8="1", RUNNER_TEMP=str(directory), RUNNER_OS="Linux", GITHUB_SHA=sha,
                APOLLO_OFFICE_BUILD_COMMIT=sha,
+               CARGO_PROFILE_DEV_DEBUG="line-tables-only",
+               CARGO_PROFILE_TEST_DEBUG="line-tables-only",
                RUSTUP_TOOLCHAIN=(ROOT / "quality/rust-version.txt").read_text().strip())
     if profile == "chromium":
         shots = directory / "visual-reference"

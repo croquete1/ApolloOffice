@@ -43,7 +43,7 @@ function fixture() {
     " const safeArray=(v)=>Array.isArray(v)?v:[];"+
     " const formatNum=(n)=>String(Number(n||0));"+
     " const escapeHTML=(value)=>String(value??'').replace(/[&<>\"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','\"':'&quot;'}[c]));"+
-    " const renderLists=()=>{};const renderPipeline=()=>{};const renderOfficeCheck=()=>{};"+implementation+
+    " const countsForRepo=()=>({});const renderLists=()=>{};const renderPipeline=()=>{};const renderOfficeCheck=()=>{};"+implementation+
     " return {renderRepos, setSnapshot(s){snapshot=s}}; })()",
     {document,__wrap:wrap,__selector:selector,Option:function(label,value){return {label,value}}});
   const state=(repos)=>({q:repos.map((repo)=>({repo})),pr:[],dn:[]});

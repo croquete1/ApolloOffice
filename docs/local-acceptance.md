@@ -4,6 +4,8 @@ O GitHub Actions está desativado. A aceitação de cada PR e da main depende do
 
 ## Cobertura exigida
 
+O executor local reproduz `CARGO_PROFILE_DEV_DEBUG=line-tables-only` e `CARGO_PROFILE_TEST_DEBUG=line-tables-only` da #694. Estes valores afetam a informação de depuração em desenvolvimento e nos testes. O perfil de distribuição mantém a configuração própria. Ao alterar o workflow, rever o ficheiro completo, os parâmetros efetivos e a cobertura antes de atualizar o SHA-256 fixado no executor.
+
 O [workflow](../.github/workflows/ci.yml) continua a ser a definição única dos testes. O executor lê esse ficheiro no commit em teste e corre todas as etapas aplicáveis. A lista `COVERAGE` do programa classifica cada etapa. Uma etapa nova, retirada ou com outro nome faz falhar `test_local_acceptance.py` até ser classificada.
 
 | Classe | Regra |
