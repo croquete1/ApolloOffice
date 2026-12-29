@@ -1,5 +1,9 @@
 # Registo de aprendizagem de engenharia
 
+**KB-LOCAL-CI · #689 e #692** — Omitir APOLLO_OFFICE_BUILD_COMMIT durante a compilação reproduziu a falha de release-identity no scheduler. Confirmar o HEAD, definir o SHA completo, compilar e verificar a identidade antes dos ensaios de processo. Um resultado verde com exclusões não prova cobertura: as seis partes tinham motivos diferentes (sistema, namespaces, Docker e publicação de artefactos) e outras etapas nem eram contadas, porque só corriam quando a PR alterava o workflow. Classificar cada etapa e falhar perante uma etapa nova.
+
+Num ambiente novo, comparar também as permissões por omissão e as ferramentas do runner. Com umask 0002, os testes recusam corretamente executáveis e certificados com escrita de grupo. Sem o gh real, o ensaio HTTP falha em vez de ser omitido.
+
 **KB-BRANCH-UPDATE · #689** — No [ensaio do Steward](../src/pipe/private_flow/detection/merges/updates.rs), a suspensão da quota após a reserva ainda deixava sair um PUT pela CLI nos dois sistemas. O [cliente da instalação](../src/origin/merge/update.rs) passa a repetir a decisão final dentro da intenção partilhada e a conferir a quota e a reserva antes e depois do pedido. A alteração de proteção da branch durante a consulta exige que a fixture também forneça as regras reais dessa modalidade.
 
 O [HTTP 202](https://docs.github.com/en/rest/pulls/pulls#update-a-pull-request-branch) só confirma a receção do pedido. Para o mesmo objeto e branch, comparar o novo HEAD com os dois commits reservados, exigir o destino exato e voltar a ler a PR antes e depois do recibo partilhado. Em recuperação, comparar os bytes capturados antes das leituras, incluindo espaços. A perda de resposta ou uma escrita ignorada não devem originar outro PUT.

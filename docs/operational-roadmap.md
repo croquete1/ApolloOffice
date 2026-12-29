@@ -1,5 +1,7 @@
 # Apollo Office — Roadmap operacional
 
+A [aceitação local](local-acceptance.md) cobre as seis partes do workflow antes excluídas: trabalho Windows, ensaios de processo com namespaces, Docker, SSH e conservação dos dois conjuntos de artefactos. O ensaio P4 A/B continua condicional ao título da PR. Nenhum critério adicional encerrado: esta alteração repõe a prova exigida pelo CI e não acrescenta funcionalidades.
+
 **28/12/2026 · [PR #689](https://github.com/croquete1/ApolloOffice/pull/689) · atualização de branches privadas**
 
 A branch incorporou a main `286eb84b2ee3bd6086b1d325c06f45d0fa14a5ae` em `6c083ddd977f12693cecb299af45d82056dc0458`. A validação da PR exige os estados `ci-local/linux` e `ci-local/windows` no novo HEAD. O workflow de push está desativado. Confirmar no GitHub os resultados, a revisão e o estado de integração antes de prosseguir. A checklist publicada tem 39 caixas marcadas nas 16 fases. Nenhum critério novo encerrado. Os requisitos adicionais do [plano de produção](plano-producao-apollo.md) continuam bloqueantes.
