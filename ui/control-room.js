@@ -546,7 +546,7 @@
       }
     }
     const repos = [...names].sort();
-    if (selectedRepo && !repos.includes(selectedRepo)) selectedRepo = "";
+    if (selectedRepo && !names.has(selectedRepo)) selectedRepo = "";
     const signature = JSON.stringify([repos, configured.map((entry) => [entry.repo, !!entry.on_]), selectedRepo]);
     const projectSelect = byId("aoRepoFilter");
     const optionSignature = JSON.stringify(repos);
@@ -558,19 +558,25 @@
     projectSelect.value = selectedRepo;
     if (signature === lastRepoSignature) return;
     lastRepoSignature = signature;
-    byId("aoProjectCount").textContent = formatNum(configured.filter((entry) => !!entry.on_).length);
+    let activeCount = 0;
     const wrap = byId("aoRepos");
     const restoreFocus = wrap.contains(document.activeElement);
     wrap.replaceChildren();
     const enabled = new Map();
+    const activeRepos = new Set();
     for (const entry of configured) {
+      if (entry.on_) {
+        activeCount++;
+        activeRepos.add(entry.repo);
+      }
       if (!enabled.has(entry.repo)) enabled.set(entry.repo, !!entry.on_);
     }
+    byId("aoProjectCount").textContent = formatNum(activeCount);
     for (const repo of repos) {
       const item = document.createElement("button");
       item.type = "button"; item.className = "ao-repo-item" + (selectedRepo === repo ? " is-selected" : "");
       item.innerHTML = '<span class="ao-repo-dot ' + (enabled.get(repo) ? 'is-enabled' : '') + '" aria-hidden="true"></span><span>' + escapeHTML(repo.split("/").at(-1)) + '</span>';
-      item.title = repo + (configured.some((entry) => entry.repo === repo && entry.on_) ? " · ativo" : " · configurado / sem atividade");
+      item.title = repo + (activeRepos.has(repo) ? " · ativo" : " · configurado / sem atividade");
       item.dataset.repo = repo;
       item.addEventListener("click", () => { selectedRepo = repo; renderRepos(snapshot); renderLists(snapshot); renderPipeline(snapshot); renderOfficeCheck(snapshot); });
       wrap.appendChild(item);
