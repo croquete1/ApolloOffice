@@ -10258,6 +10258,12 @@ fn queue_observation(a: &Ax, listing: Option<usize>) -> rusqlite::Result<Value> 
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let approvals = crate::repository::queue_approvals(&a.db, &requested)?;
     let mut job_budgets = crate::ai::queue_budgets(a, &requested)?;
+    let hunts = rows
+        .iter()
+        .zip(&requested)
+        .filter(|(job, _)| job["kind"] == "hunt")
+        .map(|(_, (_, repo))| *repo);
+    let blocked_hunts = crate::hunt_health::queue_blocked_repos(a, hunts)?;
     let mut attempt_summaries = queue_attempts(a, &rows[..limit.min(rows.len())])?;
     let mut next = Value::Null;
     let mut jobs = Vec::new();
@@ -10320,7 +10326,7 @@ fn queue_observation(a: &Ax, listing: Option<usize>) -> rusqlite::Result<Value> 
             if a.hold("hunter") {
                 blocked.add("hunter_paused");
             }
-            if crate::hunt_health::blocked(a, &repo) {
+            if blocked_hunts.contains(repo.as_str()) {
                 blocked.add("hunt_blocked");
             }
             if a.hunter_quota_blocked() {

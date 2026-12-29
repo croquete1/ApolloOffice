@@ -2433,6 +2433,7 @@ async fn checks(a: &Ax) -> Value {
 }
 
 fn try_cfg(a: &Ax) -> rusqlite::Result<Value> {
+    let settings = transfer::report_settings(&a.db.0.lock().unwrap())?;
     let mut rs = a.db.try_all("select * from rp order by full", pa![])?;
     for r in &mut rs {
         let repo = r["full"]
@@ -2464,7 +2465,7 @@ fn try_cfg(a: &Ax) -> rusqlite::Result<Value> {
     Ok(json!({
         "repos": rs,
         "hosts": hosts,
-        "set": public_settings(a,a.set()),
+        "set": public_settings(a,settings),
         "private_installation": a.coordinator.is_some(),
         "data": a.dd.display().to_string(),
         "auto": crate::sys::autostart_on(&a.dd),
@@ -2561,6 +2562,7 @@ fn cfg_response(a: &Ax) -> Response<Body> {
 const COST_STATS_SQL: &str = "select c.repo, c.w, c.md, count(distinct c.job) jobs, count(distinct case when j.pr is not null then c.job end) prs, count(distinct case when p.st='merged' then c.job end) mg, count(distinct case when p.st='closed' then c.job end) cl, sum(c.usd) usd, max(c.sub) sub from cost c join jobs j on j.id=c.job left join prs p on p.repo=j.repo and p.num=j.pr where c.job is not null and c.t>=? group by 1,2,3 order by 1,2,4 desc";
 
 fn try_costs(a: &Ax) -> rusqlite::Result<Value> {
+    let settings = transfer::report_settings(&a.db.0.lock().unwrap())?;
     let at = now();
     let t30 = at - 30 * 86_400_000;
     let t90 = at - 90 * 86_400_000;
@@ -2578,7 +2580,6 @@ fn try_costs(a: &Ax) -> rusqlite::Result<Value> {
     for r in &mut fm {
         r["nm"] = json!(crate::prov::name(r["model"].as_str().unwrap_or("")));
     }
-    let settings = a.set();
     let lesson = lesson_metrics(a, at)?;
     let ops_metrics = {
         let c = a.db.0.lock().unwrap();
@@ -5025,7 +5026,7 @@ async fn dashboard(
                 .ok()
                 .and_then(|raw| {
                     if matches!(p.as_str(), "/api/import" | "/api/set" | "/api/repo") {
-                        transfer::configuration_json(raw)
+                        crate::db::configuration_json(raw)
                     } else {
                         crate::codex_usage::unique_json(raw).ok()
                     }
@@ -7384,6 +7385,51 @@ mod t {
         assert_eq!(request(json!(true)).await.status(), StatusCode::OK);
         assert!(a.lv.lock().unwrap().o.man);
         assert_eq!(a.db.kg("man"), json!(true));
+    }
+
+    #[tokio::test]
+    async fn settings_reports_require_fresh_valid_data_even_when_runtime_has_a_cache() {
+        let (dir, _guard) = crate::test_support::protected_directory();
+        let a = std::sync::Arc::new(crate::app::App::new(
+            crate::db::Db::mem(),
+            dir,
+            47308,
+            "apollo-office".into(),
+        ));
+        let routes = [
+            ("/api/cfg", "configuration is temporarily unavailable"),
+            ("/api/cost", "cost report is temporarily unavailable"),
+        ];
+        assert_eq!(try_cfg(&a).unwrap()["set"]["budday"], 0);
+        assert_eq!(try_costs(&a).unwrap()["budday"], 0);
+        a.db.ks("set", &json!({"budday":123}));
+        assert_eq!(a.set()["budday"], 123);
+        for raw in [
+            "{",
+            r#"{"budday":71,"budday":0}"#,
+            r#"{"wh":{"on":"yes"}}"#,
+            r#"{"budday":"invalid"}"#,
+            r#"{"tokday":true}"#,
+            r#"{"budday":1e-500}"#,
+            r#"{"px":{"provider":[-2,1]}}"#,
+        ] {
+            a.db.run("update kv set v=? where k='set'", pa![raw]);
+            for (path, message) in routes {
+                let response = api(&a, &Method::GET, path, "", Value::Null).await;
+                assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE, "{path}");
+                let body = to_bytes(response.into_body(), 1024).await.unwrap();
+                assert_eq!(
+                    serde_json::from_slice::<Value>(&body).unwrap(),
+                    json!({"error":message})
+                );
+            }
+        }
+        a.db.ks("set", &json!({"budday":127}));
+        assert_eq!(try_cfg(&a).unwrap()["set"]["budday"], 127);
+        assert_eq!(try_costs(&a).unwrap()["budday"], 127);
+        for (path, _) in routes {
+            assert_eq!(api_for_test(&a, path).await, StatusCode::OK);
+        }
     }
 
     #[tokio::test]

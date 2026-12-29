@@ -25,29 +25,6 @@ fn require(test: bool) -> Result<()> {
     test.then_some(()).ok_or(Error::InvalidQuery)
 }
 
-// An explicit zero can disable the daily budget. Once decoded into a
-// Value, a nonzero decimal that underflowed is indistinguishable from zero.
-// Only inspect numeric tokens in otherwise valid JSON. Commands and other
-// quoted text, including escaped quotes, must remain opaque.
-pub(super) fn configuration_json(raw: &str) -> Option<Value> {
-    static TOKENS: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-        regex::Regex::new(r#""(?:[^"\\]|\\.)*"|-?[0-9][0-9.eE+-]*"#).unwrap()
-    });
-    let value = crate::codex_usage::unique_json(raw).ok()?;
-    for token in TOKENS.find_iter(raw).map(|token| token.as_str()) {
-        if token.starts_with('"') || !token.contains(['.', 'e', 'E']) {
-            continue;
-        }
-        let mantissa = token.split(['e', 'E']).next()?;
-        if mantissa.bytes().any(|b| matches!(b, b'1'..=b'9'))
-            && !token.parse::<f64>().ok()?.is_normal()
-        {
-            return None;
-        }
-    }
-    Some(value)
-}
-
 pub(super) fn stored_settings(c: &Connection) -> Result<Value> {
     let Some(raw) = c
         .query_row("select v from kv where k='set'", [], |r| {
@@ -57,9 +34,18 @@ pub(super) fn stored_settings(c: &Connection) -> Result<Value> {
     else {
         return Ok(json!({}));
     };
-    let value = configuration_json(&raw).ok_or(Error::InvalidQuery)?;
+    let value = crate::db::configuration_json(&raw).ok_or(Error::InvalidQuery)?;
     require(crate::app::valid_settings(&value))?;
     Ok(value)
+}
+
+// Runtime may retain the last valid settings while paused. A report must
+// present the current configuration and prices from one successful read.
+pub(super) fn report_settings(c: &Connection) -> Result<Value> {
+    let settings = stored_settings(c)?;
+    crate::db::daily_budget_limits(&settings)?;
+    policy::validate_prices(&settings)?;
+    Ok(crate::app::merge_settings(&settings))
 }
 
 pub(super) fn verify_settings(c: &Connection, expected: &str) -> Result<()> {
