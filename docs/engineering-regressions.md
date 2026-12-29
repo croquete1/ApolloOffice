@@ -131,7 +131,7 @@ As falhas repetidas de Rustfmt são um problema de processo: aplicar formataçã
 
 ## Paginação, entregas e identidade remota
 
-- No painel, validar as contagens com um projeto ausente da primeira página e uma decisão depois da 60.ª tarefa. Verificar pesquisa, troca de projeto e regresso à vista global. Com o diálogo aberto, alterar a contagem sem alterar as linhas, depois atualizar e retirar a decisão focada. O foco deve permanecer na decisão ou passar ao botão de fechar. Ver KB-F15-PROJECTS.
+- No painel, validar as contagens com um projeto ausente da primeira página e uma decisão depois da 60.ª tarefa. Verificar pesquisa, troca de projeto e regresso à vista global. Com o diálogo aberto, alterar a contagem sem alterar as linhas, depois atualizar e retirar a decisão focada. O foco deve permanecer na decisão ou passar ao botão de fechar. Incluir PRs fechadas e mais de oito eventos nos diálogos. Confirmar que o pipeline acompanha o projeto, a tarefa e a desativação. Ver KB-F15-PROJECTS.
 
 - Nas leituras paginadas com reserva, validar a instalação, o recibo e a quota antes e depois de cada pedido. Nos ensaios de reinício, datar a resposta incompleta dentro da vigência da reserva e testar a expiração separadamente. Contar os pedidos no transporte e conservar o último lote confirmado.
 - Ao substituir leituras individuais por um arquivo, vincular a referência oficial ao commit devolvido, limitar o diretório antes de o carregar e exigir publicação recente, seleção completa e conteúdo confirmado. Comparar a seleção com registos reais e distinguir reprodução offline de nova recolha.

@@ -116,7 +116,7 @@
     '    <section class="ao-agent-dialog ao-list-dialog" role="dialog" aria-modal="true" aria-labelledby="aoListDialogTitle" tabindex="-1">',
     '      <button class="ao-dialog-close" id="aoListClose" type="button" aria-label="Fechar lista">×</button>',
     '      <div class="ao-list-dialog-head"><div><h2 id="aoListDialogTitle">Lista completa</h2><span id="aoListDialogCount" class="ao-section-count">—</span></div></div>',
-    '      <div id="aoListDialogContent" class="ao-list-dialog-content"></div>',
+    '      <div id="aoListDialogContent" class="ao-list-dialog-content"><div id="aoListRows" class="ao-list ao-list-expanded"></div></div>',
     '    </section>',
     '  </div>',
     '</div>'
@@ -211,7 +211,7 @@
   let snapshot = null, selected = null, selectedRepo = "", lastFocus = null;
   let taskFilterText = "";
   let lastRepoSignature = "", lastListSignature = "", lastMergeSignature = "", lastProdSignature = "", lastPipelineSignature = "";
-  let listDialogData = {tasks: "", taskCount: "—", prs: "", activity: ""};
+  let listDialogData = {};
   let lastMachineSignature = "", lastDetailSignature = "", lastStateAt = 0;
   let animationsOn = true;
   try { animationsOn = localStorage.getItem("ao.motion") !== "off"; } catch {}
@@ -479,8 +479,8 @@
     // A backend update should not unexpectedly reset keyboard navigation.
     // Capture only a focused work item, never an unrelated control.
     const active = document.activeElement;
-    const taskDialogOpen = byId("aoListOverlay")?.dataset.view === "tasks";
-    const focusedParent = active?.closest?.(taskDialogOpen
+    const openView = byId("aoListOverlay")?.dataset.view;
+    const focusedParent = active?.closest?.(openView
       ? "#aoTasksList, #aoPRList, #aoListDialogContent" : "#aoTasksList, #aoPRList");
     const focusedAttr = focusedParent && active.matches?.("[data-job], [data-pr-url]")
       ? (active.hasAttribute("data-job") ? "data-job" : "data-pr-url") : null;
@@ -504,12 +504,13 @@
     const allPRsHTML = prs.map((p, index) => pullRowHTML(prStages[index], p)).join("") || '<p class="ao-empty">Sem pull requests registados.</p>';
     const eventRows = events.map(eventRowHTML);
     const allEventsHTML = eventRows.join("") || '<p class="ao-empty">Sem atividade recente.</p>';
-    const tasksChanged = listDialogData.tasks !== allTasksHTML;
-    listDialogData = {tasks: allTasksHTML, taskCount, prs: allPRsHTML, activity: allEventsHTML};
-    if (taskDialogOpen) {
-      byId("aoListDialogCount").textContent = taskCount;
-      if (tasksChanged) renderListContent("tasks");
-    }
+    const previous = listDialogData[openView];
+    listDialogData = {
+      tasks: {html: allTasksHTML, count: taskCount},
+      prs: {html: allPRsHTML, count: formatNum(prs.length)},
+      activity: {html: allEventsHTML, count: formatNum(events.length)}
+    };
+    if (Object.hasOwn(listDialogData, openView)) renderListContent(openView, previous);
     const previewTasks = taskFilterText ? activeTasks.concat(otherOpenTasks, approvals) : activeTasks;
     byId("aoTasksList").innerHTML = previewTasks.slice(0, 4).map((job) =>
       activeStages.includes(job.st) ? taskRowHTML(job)
@@ -618,6 +619,7 @@
     const repoCounts = countsForRepo(s);
     renderPipeline(s, repoCounts);
     renderOfficeCheck(s, repoCounts);
+    renderStagedPipeline(s);
     renderLists(s, repoCounts);
   };
   byId("aoRepoFilter").addEventListener("change", (event) => {
@@ -690,9 +692,9 @@
     {key:"approval", label:"Aprovação humana", short:"Humana"}
   ];
   const stagedRank = {fix:0, ci:1, review:2, gate:3, approve:4, submit:5, done:6};
-  const resolveStagedPipeline = (s) => {
+  const resolveStagedPipeline = (s, project = "") => {
     const config = s?.tdd && typeof s.tdd === "object" ? s.tdd : {};
-    const repos = safeArray(config.repos).filter((repo) => typeof repo === "string");
+    const repos = safeArray(config.repos).filter((repo) => typeof repo === "string" && (!project || repo === project));
     if (config.active !== true || !repos.length) return {visible:false};
     const belongs = (job) => job && repos.includes(job.repo) && ["fix", "hunt"].includes(job.kind);
     const fixer = s.w?.fixer || {};
@@ -753,12 +755,15 @@
   };
   let lastStagedSignature = "";
   const renderStagedPipeline = (s) => {
-    const view = resolveStagedPipeline(s);
+    const view = resolveStagedPipeline(s, selectedRepo);
     stagedPanel.hidden = !view.visible;
-    if (!view.visible) { lastStagedSignature = ""; return; }
-    const signature = JSON.stringify(view);
+    const signature = view.visible ? JSON.stringify(view) : "";
     if (signature === lastStagedSignature) return;
     lastStagedSignature = signature;
+    if (view.visible) updateStagedPanel(view);
+    if (listOverlay.dataset.view === "tasks") renderStagedCopy();
+  };
+  const updateStagedPanel = (view) => {
     const modelName = (value) => value && typeof A.mdn === "function" ? A.mdn(value) : value || "Sem modelo configurado";
     const primary = view.config.primary || "";
     const reviewer = view.config.reviewer || "";
@@ -1004,7 +1009,7 @@
     pauseButton.title = pauseLabel;
     pauseButton.dataset.state = isPaused ? "paused" : "running";
     pauseButton.disabled = !s.o;
-    renderDiagnostics(s); updateAgents(s); renderStagedPipeline(s); renderProject(s);
+    renderDiagnostics(s); updateAgents(s); renderProject(s);
     renderMerges(s); renderProductivity(s); renderMachines(s);
     if (selected) showAgent(selected, false);
   };
@@ -1077,10 +1082,10 @@
   };
   const listOverlay = byId("aoListOverlay");
   let listReturnFocus = null;
-  const listViews = {
-    tasks: {title: "Tarefas e decisões"},
-    prs: {title: "Pull Requests", count: "aoPRSummary"},
-    activity: {title: "Histórico de atividade", count: "aoActivitySummary"}
+  const listTitles = {
+    tasks: "Tarefas e decisões",
+    prs: "Pull Requests",
+    activity: "Histórico de atividade"
   };
   const hideList = () => {
     if (listOverlay.hidden) return;
@@ -1088,26 +1093,35 @@
     delete listOverlay.dataset.view;
     if (listReturnFocus?.isConnected) listReturnFocus.focus();
   };
-  const renderListContent = (kind) => {
-    const content = byId("aoListDialogContent");
-    content.innerHTML = '<div class="ao-list ao-list-expanded">' + (listDialogData[kind] || '<p class="ao-empty">Sem registos.</p>') + '</div>';
-    if (kind === "tasks" && !stagedPanel.hidden) {
-      const stagedCopy = stagedPanel.cloneNode(true);
-      stagedCopy.removeAttribute("id");
-      stagedCopy.classList.remove("ao-staged-panel");
-      stagedCopy.setAttribute("aria-label", "Estado do pipeline test-first");
-      stagedCopy.querySelectorAll("[id]").forEach((node) => node.removeAttribute("id"));
-      content.appendChild(stagedCopy);
+  const renderListContent = (kind, previous) => {
+    const view = listDialogData[kind];
+    if (!previous || previous.count !== view.count) {
+      byId("aoListDialogCount").textContent = view?.count ?? "—";
+    }
+    if (!previous || previous.html !== view.html) {
+      byId("aoListRows").innerHTML = view?.html || '<p class="ao-empty">Sem registos.</p>';
     }
   };
+  const renderStagedCopy = () => {
+    const content = byId("aoListDialogContent");
+    content.querySelector("[data-staged-copy]")?.remove();
+    if (listOverlay.dataset.view !== "tasks" || stagedPanel.hidden) return;
+    const copy = stagedPanel.cloneNode(true);
+    copy.dataset.stagedCopy = "";
+    copy.removeAttribute("id");
+    copy.removeAttribute("aria-labelledby");
+    copy.classList.remove("ao-staged-panel");
+    copy.setAttribute("aria-label", "Estado do pipeline test-first");
+    copy.querySelectorAll("[id]").forEach((node) => node.removeAttribute("id"));
+    content.appendChild(copy);
+  };
   const showList = (kind) => {
-    const view = listViews[kind];
-    if (!view) return;
+    if (!Object.hasOwn(listTitles, kind)) return;
     listReturnFocus = document.activeElement;
-    byId("aoListDialogTitle").textContent = view.title;
-    byId("aoListDialogCount").textContent = kind === "tasks" ? listDialogData.taskCount : byId(view.count).textContent;
+    byId("aoListDialogTitle").textContent = listTitles[kind];
     listOverlay.dataset.view = kind;
     renderListContent(kind);
+    renderStagedCopy();
     listOverlay.hidden = false;
     byId("aoListClose").focus();
   };

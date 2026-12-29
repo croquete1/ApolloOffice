@@ -200,6 +200,66 @@ class Handler(SimpleHTTPRequestHandler):
     };
     document.body.appendChild(frame);
   }
+  function closeList(assert, opener) {
+    document.activeElement.dispatchEvent(new KeyboardEvent("keydown", {
+      key: "Escape", bubbles: true, cancelable: true
+    }));
+    assert(document.getElementById("aoListOverlay").hidden && document.activeElement === opener,
+           "O foco não regressou à lista");
+  }
+  function verifyRecentLists(assert, original) {
+    const dialogCount = () => document.getElementById("aoListDialogCount").textContent;
+    const dialogRows = selector => document.querySelectorAll("#aoListDialogContent " + selector);
+    const closed = {...original.pr[0], num: 45, st: "closed", title: "PR fechada",
+                    url: "https://github.com/example/apollo/pull/45"};
+    const recent = {...original, pr: [closed, ...original.pr],
+                    ev: Array.from({length: 10}, (_, i) => ({...original.ev[0], m: "Evento " + i}))};
+    window.AO.apply(recent);
+    const pulls = document.querySelector('[data-open-list="prs"]');
+    pulls.focus();
+    pulls.click();
+    const closedRow = () => document.querySelector('#aoListDialogContent [data-pr-url$="/45"]');
+    assert(dialogRows(".ao-pr-row").length === 2 && dialogCount() === "2" &&
+           document.getElementById("aoPRSummary").textContent === "1",
+           "O diálogo de PRs contou apenas as abertas");
+    if (closedRow()) {
+      closedRow().focus();
+      window.AO.apply({...recent, pr: [{...closed, title: "Título novo"}]});
+      assert(dialogCount() === "1" && dialogRows(".ao-pr-row").length === 1 &&
+             closedRow()?.textContent.includes("Título novo") && document.activeElement === closedRow(),
+             "A atualização da PR perdeu o conteúdo ou o foco");
+      window.AO.apply(original);
+      assert(!closedRow() && document.activeElement === document.getElementById("aoListClose"),
+             "A PR removida continuou acessível no diálogo");
+    }
+    closeList(assert, pulls);
+    window.AO.apply(recent);
+    const historyButton = document.querySelector('[data-open-list="activity"]');
+    historyButton.focus();
+    historyButton.click();
+    assert(dialogCount() === "10" && dialogRows(".ao-event").length === 10 &&
+           document.getElementById("aoActivitySummary").textContent === "8",
+           "O histórico contou apenas os eventos da pré-visualização");
+    window.AO.apply({...recent, ev: [...recent.ev.slice(0, 9), {...recent.ev[9], m: "Evento alterado"}]});
+    assert(dialogRows(".ao-event")[9]?.textContent.includes("Evento alterado"),
+           "O histórico manteve o evento antigo fora da pré-visualização");
+    window.AO.apply(original);
+    assert(dialogCount() === "1" && dialogRows(".ao-event").length === 1,
+           "O histórico não acompanhou a redução de eventos");
+    closeList(assert, historyButton);
+  }
+  function verifyStagedDialog(assert, original, bell) {
+    bell.focus();
+    bell.click();
+    const stagedCopy = () => document.querySelector('#aoListDialogContent [aria-label="Estado do pipeline test-first"]');
+    assert(stagedCopy() && !stagedCopy().hasAttribute("aria-labelledby") && !stagedCopy().querySelector("[id]"),
+           "O pipeline na lista depende de identificadores do painel");
+    window.AO.apply({...original, tdd: {...original.tdd, active: false}});
+    assert(!stagedCopy(), "O diálogo manteve o pipeline desativado");
+    window.AO.apply(original);
+    assert(stagedCopy(), "O diálogo não recuperou o pipeline");
+    closeList(assert, bell);
+  }
   function verify(motion, phone) {
     var errors = (phone || []).slice();
     function assert(value, message) { if (!value) errors.push(message); }
@@ -372,6 +432,8 @@ class Handler(SimpleHTTPRequestHandler):
         bell.focus();
         bell.click();
         const taskOverlay = document.getElementById("aoListOverlay");
+        assert(staged.hidden && !document.querySelector("#aoListDialogContent .ao-staged-phases"),
+               "O diálogo apresentou o pipeline de outro projeto");
         assert(!taskOverlay.hidden && document.getElementById("aoListDialogCount").textContent === "0 de 1" &&
                document.getElementById("aoListDialogContent").textContent.includes("lista recebida"),
                "O aviso não distinguiu as decisões fora da lista recebida");
@@ -396,14 +458,13 @@ class Handler(SimpleHTTPRequestHandler):
           assert(!decision() && document.activeElement === document.getElementById("aoListClose"),
                  "A decisão removida deixou um controlo ativo ou perdeu o foco");
         }
-        document.activeElement.dispatchEvent(new KeyboardEvent("keydown", {
-          key: "Escape", bubbles: true, cancelable: true
-        }));
-        assert(taskOverlay.hidden && document.activeElement === bell, "O foco não regressou ao aviso");
+        closeList(assert, bell);
         repoFilter.value = "";
         repoFilter.dispatchEvent(new Event("change", {bubbles: true}));
         window.AO.apply(original);
         checkDecisions(0, "Sem decisões pendentes");
+        verifyRecentLists(assert, original);
+        verifyStagedDialog(assert, original, bell);
         var reviewer = document.querySelector('#aoAgentList .ao-agent-row[data-role="reviewer"]');
         assert(reviewer && reviewer.getClientRects().length > 0,
                "O controlo visível do Reviewer não existe");
