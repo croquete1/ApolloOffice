@@ -910,9 +910,17 @@
     return events.filter(e => (!worker || e.w === worker) &&
       (!needle || String(e.m ?? "").toLowerCase().includes(needle)));
   };
-  const logRows = (events) => events.map(e =>
-    `<div><span class="tm">${esc(new Date(e.t).toLocaleTimeString("en-GB", {hour:"2-digit",minute:"2-digit"}))}</span><span>${esc(e.w)}</span><span>${esc(e.m)}</span></div>`
-  ).join("");
+  const logRows = (events) => {
+    if (!events.length) return "";
+    const options = {hour:"2-digit",minute:"2-digit"};
+    // Reuse the formatter within this render, not across timezone changes.
+    const formatter = new Intl.DateTimeFormat("en-GB", options);
+    return events.map(e => {
+      const date = new Date(e.t);
+      const time = Number.isNaN(date.getTime()) ? date.toLocaleTimeString("en-GB", options) : formatter.format(date);
+      return `<div><span class="tm">${esc(time)}</span><span>${esc(e.w)}</span><span>${esc(e.m)}</span></div>`;
+    }).join("");
+  };
   const normalizeJobEvents = (value) => Array.isArray(value) ? value.filter(e => e && typeof e === "object") : [];
   const jobLogWorkerOptions = (events, selected = "") => {
     const workers = [...new Set([...events.map(e => e.w), selected].filter(w => typeof w === "string" && w))].sort();
