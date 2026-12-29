@@ -1,5 +1,7 @@
 """Exercise fake GitHub state with independent processes and failure controls."""
+import errno
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path
@@ -17,6 +19,65 @@ SPEC.loader.exec_module(state)
 
 
 class FakeGithubStateTests(unittest.TestCase):
+    def test_windows_reader_confirms_missing_state_under_the_writer_lock(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            lock = root / ".fake-gh-mutation"
+            observations = []
+
+            def open_during_replace(*args, **kwargs):
+                observations.append(lock.is_dir())
+                if len(observations) == 1:
+                    raise FileNotFoundError()
+                return io.StringIO('[{"number": 123}]')
+
+            with patch.object(sys, "platform", "win32"), \
+                    patch.object(state.Path, "open", side_effect=open_during_replace):
+                self.assertEqual(state.load_json(root, "prs.json", []), [{"number": 123}])
+            self.assertEqual(observations, [False, True])
+            self.assertFalse(lock.exists())
+            with patch.object(sys, "platform", "win32"), state.mutation(root):
+                self.assertEqual(state.load_json(root, "missing.json", []), [])
+                self.assertTrue(lock.is_dir())
+            self.assertFalse(lock.exists())
+
+    def test_windows_reader_can_reopen_a_published_snapshot(self):
+        busy = PermissionError(errno.EACCES, "sharing conflict")
+        source = io.StringIO('[{"number": 123}]')
+        with tempfile.TemporaryDirectory() as root, patch.object(sys, "platform", "win32"), \
+                patch.object(state.Path, "open", side_effect=[busy, source]) as opened:
+            self.assertEqual(state.load_json(root, "prs.json", []), [{"number": 123}])
+        self.assertEqual(opened.call_count, 2)
+        self.assertTrue(source.closed)
+
+    def test_windows_reader_never_reports_absence_after_an_access_error(self):
+        busy = PermissionError(errno.EACCES, "sharing conflict")
+        with tempfile.TemporaryDirectory() as root, patch.object(sys, "platform", "win32"), \
+                patch.object(state.Path, "open", side_effect=[busy, FileNotFoundError()]):
+            with self.assertRaises(FileNotFoundError):
+                state.load_json(root, "prs.json", [])
+        with tempfile.TemporaryDirectory() as root, state.mutation(root), \
+                patch.object(sys, "platform", "win32"), \
+                patch.object(state.Path, "open", side_effect=busy) as opened, \
+                patch.object(state.time, "monotonic", side_effect=[0, 5]):
+            with self.assertRaises(PermissionError):
+                state.load_json(root, "prs.json", [])
+        self.assertEqual(opened.call_count, 2)
+
+    def test_unrelated_open_errors_and_corrupt_snapshots_are_not_retried(self):
+        for system, number in [("linux", errno.EACCES), ("win32", errno.EPERM)]:
+            with self.subTest(system=system, number=number), \
+                    patch.object(sys, "platform", system), \
+                    patch.object(state.Path, "open", side_effect=PermissionError(number, "denied")) as opened:
+                with self.assertRaises(PermissionError):
+                    state.load_json(".", "prs.json", [])
+                opened.assert_called_once()
+        with patch.object(sys, "platform", "win32"), \
+                patch.object(state.Path, "open", return_value=io.StringIO("[")) as opened:
+            with self.assertRaises(json.JSONDecodeError):
+                state.load_json(".", "prs.json", [])
+            opened.assert_called_once()
+
     def test_atomic_snapshots_and_serialized_updates(self):
         code = '''import sys
 from pathlib import Path
@@ -50,6 +111,29 @@ for i in range(25):
                     if process.poll() is None:
                         process.kill()
                     process.wait(timeout=10)
+
+    def test_windows_lock_creation_retries_only_before_acquiring_its_own_directory(self):
+        busy = PermissionError(errno.EACCES, "pending removal")
+        with patch.object(sys, "platform", "win32"), \
+                patch.object(state.Path, "mkdir", side_effect=[busy, None]) as acquire, \
+                patch.object(state.Path, "rmdir") as release:
+            with state.mutation("."):
+                self.assertEqual(acquire.call_count, 2)
+                release.assert_not_called()
+            release.assert_called_once()
+
+    def test_denied_lock_creation_never_releases_another_directory(self):
+        for system, number, timeout in [("win32", errno.EACCES, 0), ("linux", errno.EACCES, 10),
+                                        ("win32", errno.EPERM, 10)]:
+            with self.subTest(system=system, number=number), \
+                    patch.object(sys, "platform", system), \
+                    patch.object(state.Path, "mkdir", side_effect=PermissionError(number, "denied")) as acquire, \
+                    patch.object(state.Path, "rmdir") as release:
+                with self.assertRaises(PermissionError):
+                    with state.mutation(".", timeout=timeout):
+                        self.fail("mutation without lock")
+                acquire.assert_called_once()
+                release.assert_not_called()
 
     def test_real_fake_cli_keeps_all_dispatches_and_injects_one_lost_receipt(self):
         cli = SOURCE.with_name("fake-gh.py")
