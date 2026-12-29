@@ -103,6 +103,8 @@ As falhas repetidas de Rustfmt são um problema de processo: aplicar formataçã
 - Recuperação ao arrancar: contagem de linhas não comprova retenção de metadados. Comparar snapshot de origem e verificar todos os jobs recuperados/preservados no fim da transação (incluindo alterações de linhas anteriores por triggers), antes de declarar sucesso; testar preservação do débito CI e aprovação. Não confundir com fencing integral de todas as tabelas.
 - Ao alterar argumentos, nomes ou ordem de chamadas Rust, procurar também as verificações textuais em quality/*.test.mjs e quality/test_*.py por símbolo alterado. Atualizar as asserções para comprovar a nova semântica, não apenas remover a antiga; verificar casos de controlo antes/depois. Não limpar manualmente estado que o caminho de recuperação deve limpar no teste de aceitação.
 
+- Ao classificar atrasos do CI local, testar a mensagem exata por plataforma com a PR em rascunho e pronta, fila real e falha. Revalidar branches e SHA depois da leitura. Confirmar que um estado inválido não grava checkpoints nem renova reservas. Incluir os testes do comando autónomo na descoberta da matriz.
+
 ## Worker, autorizações e fornecedores
 
 - Ao alterar a cadeia de compilação do worker, confrontar as bibliotecas incorporadas e os grafos dos executáveis com os inventários da imagem. Verificar os pontos de entrada com o mesmo utilizador, ambiente, rede e forma de invocação do serviço. Um comando que passa na shell pode falhar no arranque direto. Distinguir a repetição de uma captura antiga de uma consulta independente com dados novos.

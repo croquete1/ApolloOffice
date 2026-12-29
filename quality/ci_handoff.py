@@ -12,12 +12,15 @@ Notas locais sem segredos. Consultar a fonte oficial antes de executar a próxim
 
 Conferir a matriz Windows/Linux e a prova de aceitação por SHA.
 O relatório é informativo. Não substitui revisão, aprovação ou CI obrigatório.
+waiting_for_ready indica que o executor aguarda a saída de rascunho.
+O estado continua pendente. Um atraso real na fila mantém o aviso check_runner.
 Os tempos são por tarefa da última tentativa, não o tempo total do pipeline.
 """
 
 from concurrent.futures import ThreadPoolExecutor
 import argparse
 import contextlib
+import re
 import sqlite3
 import time
 import json
@@ -26,8 +29,19 @@ import sys
 from pathlib import Path
 import unittest
 from datetime import datetime
+from typing import NamedTuple
 
 REPO = "croquete1/ApolloOffice"
+RUNNER_WARNING_SECONDS = 30 * 60
+# Apenas mensagens completas observadas no executor. Um texto novo ou ambíguo
+# não deve suprimir um aviso de atraso, mesmo numa PR em rascunho.
+DRAFT_WAITS = {
+    "linux": frozenset({"PC local · Docker Linux · 2/3 · Rascunho: testes rápidos passaram. Os completos correm quando o PR estiver pronto"}),
+    "windows": frozenset({
+        "Rascunho, corre quando o PR estiver pronto",
+        "PC local · VM Windows Server 2025 · Rascunho, corre quando o PR estiver pronto · Rust MSVC, Node, identidade e recursos",
+    }),
+}
 
 
 def api(path):
@@ -71,8 +85,49 @@ def job_info(job):
                 seconds=seconds, url=job["html_url"])
 
 
-def snapshot(pr):
-    return pr["head"]["sha"], pr["base"]["sha"], pr["state"]
+class PullSnapshot(NamedTuple):
+    head: str
+    base: str
+    state: str
+    branch: str
+    target: str
+    source_repo: str
+
+
+def snapshot(pr: dict, number: int) -> PullSnapshot:
+    if type(pr["number"]) is not int or pr["number"] != number or number < 1:
+        raise ValueError("Número de PR inválido ou inesperado.")
+    base = pr["base"]["repo"]
+    source = pr["head"]["repo"]
+    if not isinstance(base, dict) or base.get("full_name") != REPO or not isinstance(source, dict):
+        raise ValueError("Repositório da PR inválido ou inesperado.")
+    value = PullSnapshot(pr["head"]["sha"], pr["base"]["sha"], pr["state"],
+                         pr["head"]["ref"], pr["base"]["ref"], source.get("full_name"))
+    if (type(pr["draft"]) is not bool
+            or not all(isinstance(field, str) and field and field.strip() == field for field in value)
+            or not re.fullmatch(r"[^/\s]+/[^/\s]+", value.source_repo)):
+        raise ValueError("Identidade ou estado da PR incompleto.")
+    if any(not re.fullmatch(r"[a-f0-9]{40}", oid) or oid == "0" * 40 for oid in (value.head, value.base)):
+        raise ValueError("O SHA da PR está incompleto ou é inválido.")
+    return value
+
+
+def status_description(item: dict) -> str:
+    value = item.get("description")
+    if value is None:
+        return ""
+    if not isinstance(value, str):
+        raise ValueError("Descrição de estado inválida.")
+    return value
+
+
+def status_time(stamp: str) -> datetime:
+    if not isinstance(stamp, str):
+        raise ValueError("Data de estado inválida.")
+    instant = datetime.fromisoformat(stamp[:-1] + "+00:00" if stamp.endswith("Z") else stamp)
+    if instant.tzinfo is None:
+        raise ValueError("Data de estado sem fuso horário.")
+    return instant
 
 
 def local_statuses(sha):
@@ -113,9 +168,10 @@ def find_overlaps(number, base_ref, names):
 def report(number, ci_only=False):
     path = f"pulls/{number}"
     pr = api(path)[0]
-    sha, base, state = snapshot(pr)
-    if state != "open":
+    initial = snapshot(pr, number)
+    if initial.state != "open":
         raise ValueError("A PR já não está aberta.")
+    sha = initial.head
     overlaps = reviews = None
     names = set()
     if not ci_only:
@@ -123,7 +179,7 @@ def report(number, ci_only=False):
         if len(files) != pr["changed_files"]:
             raise ValueError("Lista de ficheiros incompleta.")
         names = {f[k] for f in files for k in ("filename", "previous_filename") if k in f}
-        overlaps = find_overlaps(number, pr["base"]["ref"], names)
+        overlaps = find_overlaps(number, initial.target, names)
         reviews = [dict(kind=(r["user"] or {}).get("type"), login=(r["user"] or {}).get("login"), state=r["state"],
                         current=r["commit_id"] == sha, url=r["html_url"])
                    for r in rows(path + "/reviews")]
@@ -139,12 +195,11 @@ def report(number, ci_only=False):
                          attempt=run["run_attempt"], status=run["status"],
                          result=run["conclusion"], jobs=jobs))
     final = api(path)[0]
-    if (snapshot(final) != snapshot(pr) or final["draft"] != pr["draft"]
-            or final["base"]["ref"] != pr["base"]["ref"]):
+    if snapshot(final, number) != initial or final["draft"] != pr["draft"]:
         raise ValueError("A base, o HEAD ou o estado mudou. Repete a consulta.")
     return dict(repo=REPO, pr=number, paths=sorted(names), author=(pr.get("user") or {}).get("login"),
-                url=pr["html_url"], branch=pr["head"]["ref"],
-                head=sha, base=base, draft=pr["draft"], overlaps=overlaps,
+                url=pr["html_url"], branch=initial.branch,
+                head=sha, base=initial.base, draft=pr["draft"], overlaps=overlaps,
                 statuses=statuses, reviews=reviews, actions=runs, guidance="Conferir a matriz Windows/Linux e a prova de aceitação por SHA.")
 
 
@@ -187,14 +242,13 @@ def local_elapsed(entries):
         return None
     end = entries[0].get("created_at")
     for event in entries[1:]:
-        description = (event.get("description") or "").casefold()
+        description = status_description(event).casefold()
         if event["state"] != "pending" or "em fila" in description or "rascunho" in description:
             break
         if "em execucao" in description or "em execução" in description:
             start = event.get("created_at")
             if start and end:
-                seconds = (datetime.fromisoformat(end.replace("Z", "+00:00")) -
-                           datetime.fromisoformat(start.replace("Z", "+00:00"))).total_seconds()
+                seconds = (status_time(end) - status_time(start)).total_seconds()
                 return seconds if seconds >= 0 else None
     return None
 
@@ -265,6 +319,7 @@ def remember(db, data, owner=None, release=False, note=None, now=None):
     now = int(time.time()) if now is None else now
     key = (REPO, data["pr"])
     head = data["head"]
+    progress = local_progress(data["statuses"], now, draft=data["draft"])
     audit = review_snapshot(data)
     if owner is not None and not owner.strip():
         raise ValueError("Identificador de sessão vazio.")
@@ -330,35 +385,35 @@ def remember(db, data, owner=None, release=False, note=None, now=None):
         (audit["failures"], "Reproduzir a falha e acrescentar uma regressão"),
         (audit["changes_requested"], "Resolver pedidos de alteração"),
         (data["draft"], "Verificar critérios para sair de rascunho"),
-        (any(p["check_runner"] for p in local_progress(data["statuses"], now).values()),
+        (any(p["check_runner"] for p in progress.values()),
          "Verificar executor local sem atualização há pelo menos 30 minutos"),
         (audit["pending"], "Aguardar CI do SHA atual"),
         (alerts, "Repetir medições e investigar a regressão"),
         (not audit["reviewers"], "Obter revisão independente do SHA atual"),
     ]
-    return dict(recurring=recurring, local=local_progress(data["statuses"], now), audit=audit, conflicts=conflicts, notes=notes, failures_by_head=history,
+    return dict(recurring=recurring, local=progress, audit=audit, conflicts=conflicts, notes=notes, failures_by_head=history,
                 changes=changes, alerts=alerts, roadmap=ROADMAP,
                 next_step=next((msg for condition, msg in checks if condition),
                                "Validar critérios e aprovações do projeto"))
 
 
-def local_progress(statuses, now):
+def local_progress(statuses: dict, now: float, *, draft: bool = False) -> dict:
     progress = {}
     for platform in ("linux", "windows"):
         item = statuses.get("ci-local/" + platform, dict(state="missing"))
         state = item["state"]
-        message = item.get("description") or ""
+        if state not in ("missing", "pending", "success", "failure", "error"):
+            raise ValueError("Estado de CI inválido.")
+        message = status_description(item)
         stamp = item.get("updated_at")
-        age = None
-        if stamp:
-            instant = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
-            if instant.tzinfo:
-                age = max(0, int(now - instant.timestamp()))
+        age = None if stamp is None else max(0, int(now - status_time(stamp).timestamp()))
         if state == "pending" and "em fila" in message.casefold():
             state = "queued"
+        waiting = draft is True and state == "pending" and message in DRAFT_WAITS[platform]
         progress[platform] = dict(state=state, description=message, age_seconds=age,
-                                  check_runner=state in ("pending", "queued")
-                                  and age is not None and age >= 1800)
+                                  waiting_for_ready=waiting,
+                                  check_runner=not waiting and state in ("pending", "queued")
+                                  and age is not None and age >= RUNNER_WARNING_SECONDS)
     return progress
 
 
@@ -366,14 +421,16 @@ def watch_local(number, minutes):
     # Consultar apenas estados locais. Nunca publicar estados nem reiniciar executores.
     path = f"pulls/{number}"
     stop = time.monotonic() + 60 * minutes
-    initial = snapshot(api(path)[0])
-    if initial[2] != "open":
+    initial = snapshot(api(path)[0], number)
+    if initial.state != "open":
         raise ValueError("A PR já não está aberta.")
     while True:
-        progress = local_progress(local_statuses(initial[0]), time.time())
-        if snapshot(api(path)[0]) != initial:
+        statuses = local_statuses(initial.head)
+        current = api(path)[0]
+        if snapshot(current, number) != initial:
             raise ValueError("PR alterada. Repetir para o novo SHA ou base.")
-        print(json.dumps(dict(pr=number, head=initial[0], platforms=progress)), flush=True)
+        progress = local_progress(statuses, time.time(), draft=current["draft"])
+        print(json.dumps(dict(pr=number, head=initial.head, platforms=progress)), flush=True)
         states = {item["state"] for item in progress.values()}
         if states.intersection(("failure", "error")):
             return 1
@@ -388,14 +445,19 @@ def watch_local(number, minutes):
 def batch_review():
     """Triagem partilhada pelo GitHub. Não atribui trabalho nem aprova PRs."""
     def inventory():
-        return {p["number"]: (snapshot(p), p["base"]["ref"], p["draft"],
-                              sorted(a["login"] for a in p["assignees"]))
-                for p in rows("pulls?state=open")}
+        pulls = {}
+        for pr in rows("pulls?state=open"):
+            number = pr["number"]
+            version = snapshot(pr, number)
+            if version.state != "open" or number in pulls:
+                raise ValueError("Inventário de PRs inconsistente. Repetir a triagem.")
+            pulls[number] = version, pr["draft"], sorted(a["login"] for a in pr["assignees"])
+        return pulls
 
     initial = inventory()
 
     def inspect(number):
-        version, branch, draft, owners = initial[number]
+        version, draft, owners = initial[number]
         files = list(rows(f"pulls/{number}/files"))
         if len(files) >= 3000 and api(f"pulls/{number}")[0]["changed_files"] != len(files):
             raise ValueError(f"Lista incompleta na PR #{number}")
@@ -403,12 +465,12 @@ def batch_review():
         tests = sorted(f["filename"] for f in files if f.get("additions", 0) > 0
                        and any(token in ("/" + f["filename"].lower())
                                for token in ("/tests/", "/test/", "/test_", ".test.", ".spec.", "_test.")))
-        progress = local_progress(local_statuses(version[0]), time.time())
+        progress = local_progress(local_statuses(version.head), time.time(), draft=draft)
         states = {p["state"] for p in progress.values()}
         failed = bool(states & {"failure", "error"})
         delayed = any(p["check_runner"] for p in progress.values())
         priority = 0 if failed else 1 if delayed else 2 if states != {"success"} else 3
-        return dict(pr=number, head=version[0], base=branch, draft=draft, owners=owners,
+        return dict(pr=number, head=version.head, base=version.target, draft=draft, owners=owners,
                     local=progress, priority=priority, test_files_with_additions=tests,
                     overlaps={}), paths
 
@@ -429,17 +491,54 @@ def batch_review():
     return sorted(reports.values(), key=lambda row: (row["priority"], row["pr"]))
 
 
+def pull_fixture(*, number=1, head="a" * 40, branch="fix", draft=False, source=REPO, target=REPO, **fields):
+    return dict(number=number, head=dict(sha=head, ref=branch, repo=dict(full_name=source)),
+                base=dict(sha="b" * 40, ref="main", repo=dict(full_name=target)),
+                state="open", draft=draft, **fields)
+
+
 class BatchTests(unittest.TestCase):
+    def test_confirmed_draft_wait_is_pending_without_a_stalled_runner_warning(self):
+        from unittest.mock import patch
+        pr = pull_fixture(number=1, draft=True, assignees=[])
+        files = {"pulls?state=open": [pr], "pulls/1/files": []}
+        notices = {
+            "linux": "PC local · Docker Linux · 2/3 · Rascunho: testes rápidos passaram. Os completos correm quando o PR estiver pronto",
+            "windows": "PC local · VM Windows Server 2025 · Rascunho, corre quando o PR estiver pronto · Rust MSVC, Node, identidade e recursos",
+        }
+        statuses = {"ci-local/" + key: dict(state="pending", updated_at="1970-01-01T00:00:00Z",
+                                            description=message) for key, message in notices.items()}
+        with patch(__name__ + ".rows", side_effect=files.__getitem__), \
+                patch(__name__ + ".local_statuses", return_value=statuses), patch("time.time", return_value=3600):
+            report_row, = batch_review()
+            self.assertEqual(report_row["priority"], 2)
+            for key, message in notices.items():
+                self.assertEqual(report_row["local"][key],
+                                 dict(state="pending", description=message, age_seconds=3600,
+                                      waiting_for_ready=True, check_runner=False))
+            pr["draft"] = False
+            ready, = batch_review()
+            self.assertEqual(ready["priority"], 1)
+            self.assertTrue(all(result["check_runner"] for result in ready["local"].values()))
+            pr["draft"] = True
+            statuses["ci-local/linux"]["description"] = "Em fila"
+            queued, = batch_review()
+            self.assertEqual(queued["priority"], 1)
+            self.assertEqual(queued["local"]["linux"]["state"], "queued")
+            statuses["ci-local/linux"]["state"] = "failure"
+            failed, = batch_review()
+            self.assertEqual(failed["priority"], 0)
+
     def test_shared_inventory(self):
         from unittest.mock import patch
-        prs = [dict(number=n, head=dict(sha=str(n)), base=dict(sha="b", ref="main"),
-                    state="open", draft=False, assignees=[dict(login="Ana")]) for n in (1, 2)]
+        prs = [pull_fixture(number=n, head=str(n) * 40, branch=f"fix-{n}",
+                            assignees=[dict(login="Ana")]) for n in (1, 2)]
         fixtures = {"pulls?state=open": prs,
                     "pulls/1/files": [dict(filename="new", previous_filename="old")],
                     "pulls/2/files": [dict(filename="old"), dict(filename="a.test.js", additions=1)]}
         with patch(__name__ + ".rows", side_effect=fixtures.__getitem__) as calls, \
                 patch(__name__ + ".local_statuses", side_effect=lambda sha: {
-                    "ci-local/linux": dict(state="failure" if sha == "2" else "success")}):
+                    "ci-local/linux": dict(state="failure" if sha == "2" * 40 else "success")}):
             first, second = batch_review()
             self.assertEqual(calls.call_count, 4)
             self.assertEqual(first["pr"], 2)
@@ -450,13 +549,87 @@ class BatchTests(unittest.TestCase):
 
     def test_changed_inventory(self):
         from unittest.mock import patch
-        with patch(__name__ + ".rows", side_effect=[[], [dict(number=1, head=dict(sha="a"),
-                   base=dict(sha="b", ref="main"), state="open", draft=False, assignees=[])]]):
+        with patch(__name__ + ".rows", side_effect=[[], [pull_fixture(number=1, assignees=[])]]):
             with self.assertRaises(ValueError):
                 batch_review()
 
+    def test_duplicate_pull_across_pages_stops_the_inventory(self):
+        from unittest.mock import patch
+        pr = pull_fixture(assignees=[])
+        pages = {"pulls?state=open": [pr, pr], "pulls/1/files": []}
+        with patch(__name__ + ".rows", side_effect=pages.__getitem__), \
+                patch(__name__ + ".local_statuses", return_value={}) as statuses:
+            with self.assertRaises(ValueError):
+                batch_review()
+            statuses.assert_not_called()
+
 
 class WatchTests(unittest.TestCase):
+    def test_incomplete_identity_is_rejected_before_fetching_statuses(self):
+        from unittest.mock import patch
+        for pr in (pull_fixture(head="abc"), pull_fixture(head="0" * 40),
+                   pull_fixture(branch=" "), pull_fixture(draft="false"), pull_fixture(number=True),
+                   pull_fixture(number=2), pull_fixture(target="other/repo"), pull_fixture(source=None)):
+            with self.subTest(pr), patch(__name__ + ".api", return_value=[pr]), \
+                    patch(__name__ + ".local_statuses", return_value={}) as statuses, \
+                    patch("builtins.print"):
+                with self.assertRaises(ValueError):
+                    watch_local(1, 0)
+                statuses.assert_not_called()
+
+    def test_unknown_draft_reason_does_not_hide_delays_or_change_results(self):
+        message = "Rascunho, corre quando o PR estiver pronto"
+        item = dict(updated_at="1970-01-01T00:00:00Z")
+        for state, reason, expected in (("pending", message + " · erro", True),
+                                        ("pending", None, True), ("failure", message, False),
+                                        ("success", message, False), ("error", message, False)):
+            with self.subTest(state=state, reason=reason):
+                statuses = {"ci-local/windows": dict(item, state=state, description=reason)}
+                windows = local_progress(statuses, 1800, draft=True)["windows"]
+                self.assertEqual(windows["state"], state)
+                self.assertFalse(windows["waiting_for_ready"])
+                self.assertEqual(windows["check_runner"], expected)
+
+        linux = local_progress({"ci-local/linux": dict(item, state="pending", description=message)},
+                               1800, draft=True)["linux"]
+        self.assertTrue(linux["check_runner"])
+        self.assertFalse(linux["waiting_for_ready"])
+
+    def test_draft_message_never_turns_a_pending_check_into_a_pass(self):
+        from unittest.mock import patch
+        pr = pull_fixture(draft=True)
+        item = dict(state="pending", updated_at="1970-01-01T00:00:00Z",
+                    description="Rascunho, corre quando o PR estiver pronto")
+        statuses = {"ci-local/linux": dict(state="success"), "ci-local/windows": item}
+        with patch(__name__ + ".api", return_value=[pr]) as api_call, \
+                patch(__name__ + ".local_statuses", return_value=statuses), patch("builtins.print") as output:
+            self.assertEqual(watch_local(1, 0), 2)
+            windows = json.loads(output.call_args.args[0])["platforms"]["windows"]
+            self.assertEqual(windows["state"], "pending")
+            self.assertFalse(windows["check_runner"])
+            self.assertTrue(windows["waiting_for_ready"])
+            api_call.side_effect = [[pr], [dict(pr, draft=False)]]
+            self.assertEqual(watch_local(1, 0), 2)
+            changed = json.loads(output.call_args.args[0])["platforms"]["windows"]
+            self.assertFalse(changed["waiting_for_ready"])
+            self.assertTrue(changed["check_runner"])
+
+    def test_watcher_stops_if_the_destination_changes_at_the_same_commit(self):
+        from unittest.mock import patch
+        pr = pull_fixture()
+        success = {"ci-local/" + key: dict(state="success") for key in ("linux", "windows")}
+        with patch(__name__ + ".local_statuses", return_value=success), patch("builtins.print") as output:
+            for key in ("head", "base"):
+                moved = {**pr, key: dict(pr[key], ref="other")}
+                with self.subTest(key), patch(__name__ + ".api", side_effect=[[pr], [moved]]), \
+                        self.assertRaises(ValueError):
+                    watch_local(1, 0)
+                output.assert_not_called()
+            with patch(__name__ + ".api", side_effect=[[pr], [pull_fixture(source="other/fork")]]), \
+                    self.assertRaises(ValueError):
+                watch_local(1, 0)
+            output.assert_not_called()
+
     def test_queue(self):
         item = dict(state="pending", updated_at="1970-01-01T00:00:00Z", description="Em fila")
         result = local_progress({"ci-local/windows": item, "ci-local/linux": dict(state="missing")}, 1800)
@@ -466,14 +639,14 @@ class WatchTests(unittest.TestCase):
 
     def test_terminal(self):
         from unittest.mock import patch
-        pr = dict(head=dict(sha="a"), base=dict(sha="b"), state="open")
+        pr = pull_fixture()
         with patch(__name__ + ".api", return_value=[pr]) as api_call, \
                 patch(__name__ + ".local_statuses") as statuses, patch("builtins.print"):
             for state, code in [("failure", 1), ("success", 0), ("pending", 2), ("missing", 2)]:
                 statuses.return_value = {"ci-local/windows": dict(state=state),
                                          "ci-local/linux": dict(state="success")}
                 self.assertEqual(watch_local(1, 0), code)
-            api_call.side_effect = [[pr], [dict(pr, head=dict(sha="c"))]]
+            api_call.side_effect = [[pr], [pull_fixture(head="c" * 40)]]
             with self.assertRaises(ValueError):
                 watch_local(1, 0)
 
@@ -485,6 +658,28 @@ class ResumeTests(unittest.TestCase):
         self.data = dict(repo=REPO, pr=7, head="abc", base="base", paths=["a"],
                          actions=[], author="dev", reviews=[], overlaps={}, draft=False,
                          statuses={"ci-local/linux": dict(state="failure")})
+
+    def test_resume_keeps_an_explicit_draft_wait_pending(self):
+        windows = dict(state="pending", description="Rascunho, corre quando o PR estiver pronto",
+                       updated_at="1970-01-01T00:00:00Z")
+        data = dict(self.data, draft=True, statuses={"ci-local/windows": windows})
+        record = remember(self.db, data, now=1800)
+        self.assertIn("ci-local/windows", record["audit"]["pending"])
+        self.assertTrue(record["local"]["windows"]["waiting_for_ready"])
+        self.assertFalse(record["local"]["windows"]["check_runner"])
+        self.assertEqual(record["next_step"], "Verificar critérios para sair de rascunho")
+
+    def test_invalid_status_cannot_write_a_checkpoint_or_renew_a_lease(self):
+        remember(self.db, self.data, "dev", now=1)
+        for invalid in (dict(description=True), dict(updated_at=3), dict(updated_at="bad"),
+                        dict(updated_at="2026-01-01T00:00:00"), dict(state="pending?")):
+            with self.subTest(invalid):
+                item = dict({"state": "pending"}, **invalid)
+                data = dict(self.data, head="new", statuses={"ci-local/linux": item})
+                changes = self.db.total_changes
+                with self.assertRaises(ValueError):
+                    remember(self.db, data, "dev", now=2)
+                self.assertEqual(self.db.total_changes, changes)
 
     def test_persistence(self):
         remember(self.db, self.data, "dev", note="Repetir teste", now=1)
@@ -575,12 +770,12 @@ class Tests(unittest.TestCase):
     def test_ci_only(self):
         from unittest.mock import patch
 
-        pr = dict(head=dict(sha="a", ref="fix"), base=dict(sha="b", ref="main"),
-                  state="open", html_url="url", draft=True)
+        pr = pull_fixture(html_url="url", draft=True)
+        sha = pr["head"]["sha"]
         data = {
             "pulls/1": [pr],
-            "commits/a/statuses?per_page=100": [[dict(context="ci-local/linux", state="pending")]],
-            "actions/runs?head_sha=a&per_page=100": [dict(workflow_runs=[])],
+            f"commits/{sha}/statuses?per_page=100": [[dict(context="ci-local/linux", state="pending")]],
+            f"actions/runs?head_sha={sha}&per_page=100": [dict(workflow_runs=[])],
         }
         with patch(__name__ + ".api", side_effect=data.__getitem__) as get:
             result = report(1, ci_only=True)
@@ -616,19 +811,19 @@ class Tests(unittest.TestCase):
     def test_failure_and_order(self):
         from unittest.mock import patch
 
-        pr = dict(head=dict(sha="a", ref="fix"), base=dict(sha="b", ref="main"),
-                  state="open", changed_files=0, html_url="url", draft=False)
-        run = dict(workflow_id=1, id=9, head_sha="a", run_attempt=2, name="CI", event="pull_request",
+        pr = pull_fixture(changed_files=0, html_url="url")
+        sha = pr["head"]["sha"]
+        run = dict(workflow_id=1, id=9, head_sha=sha, run_attempt=2, name="CI", event="pull_request",
                    status="completed", conclusion="failure", html_url="url")
         job = dict(name="linux", status="completed", conclusion="failure", html_url="url",
                    started_at="2026-01-01T10:00:00Z", completed_at="2026-01-01T10:01:00Z")
         data = {
             "pulls/1": [pr],
-            "commits/a/statuses?per_page=100": [[]],
+            f"commits/{sha}/statuses?per_page=100": [[]],
             "pulls/1/files?per_page=100": [[]],
             "pulls?state=open&per_page=100": [[]],
             "pulls/1/reviews?per_page=100": [[]],
-            "actions/runs?head_sha=a&per_page=100": [dict(workflow_runs=[run])],
+            f"actions/runs?head_sha={sha}&per_page=100": [dict(workflow_runs=[run])],
             "actions/runs/9/attempts/2/jobs?per_page=100": [
                 dict(jobs=[dict(job, name="win", completed_at=None)]), dict(jobs=[job])],
         }
@@ -640,17 +835,17 @@ class Tests(unittest.TestCase):
     def test_snapshot(self):
         from unittest.mock import patch
 
-        pr = dict(number=1, head=dict(sha="a", ref="fix"), base=dict(sha="b", ref="main"),
-                  state="open", changed_files=1, html_url="url", draft=True)
+        pr = pull_fixture(number=1, changed_files=1, html_url="url", draft=True)
+        sha = pr["head"]["sha"]
         data = {
             "pulls/1": [pr],
-            "commits/a/statuses?per_page=100": [[]],
+            f"commits/{sha}/statuses?per_page=100": [[]],
             "pulls/1/files?per_page=100": [[dict(filename="new", previous_filename="old")]],
             "pulls?state=open&per_page=100": [[pr], [dict(pr, number=2)]],
             "pulls/2/files?per_page=100": [[dict(filename="old")]],
             "pulls/1/reviews?per_page=100": [[dict(user=None, state="APPROVED",
                                                   commit_id="old", html_url="url")]],
-            "actions/runs?head_sha=a&per_page=100": [dict(workflow_runs=[dict(head_sha="z")])],
+            f"actions/runs?head_sha={sha}&per_page=100": [dict(workflow_runs=[dict(head_sha="z")])],
         }
         with patch(__name__ + ".api", side_effect=data.__getitem__):
             result = report(1)
@@ -660,7 +855,7 @@ class Tests(unittest.TestCase):
             data["pulls/1"] = [dict(pr, changed_files=2)]
             with self.assertRaisesRegex(ValueError, "incompleta"):
                 report(1)
-        reads = iter([[pr], [dict(pr, head=dict(sha="changed"))]])
+        reads = iter([[pr], [dict(pr, head=dict(pr["head"], sha="c" * 40))]])
         with patch(__name__ + ".api", side_effect=lambda p: next(reads) if p == "pulls/1"
                    else data[p]):
             with self.assertRaisesRegex(ValueError, "HEAD"):

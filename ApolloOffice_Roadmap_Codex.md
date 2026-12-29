@@ -1066,6 +1066,9 @@ Preservar política e regressões. F11/F06/F07 mantêm os seus próprios limites
 
 ### F16 / P2 — Métricas e validação (3/3)
 
+**KB-CI-DRAFT · candidata dependente da #693.** `quality/ci_handoff.py` distingue espera explícita em rascunho de atraso do executor. `waiting_for_ready` mantém o check pendente. Na #695, a observação terminou com código 2 e, na #697, o aviso de fila manteve-se. O comando de descoberta do CI passou a executar os 27 testes. Aguardar a decisão sobre a #693 e os dois checks obrigatórios.
+
+
 - [x] **F16.1** Produtividade por repo/modelo, primeira passagem, tempo por fase, taxa de merge e custo por correção validada; distinguir contagens/amostras; comparar baseline e medições.
 - [x] **F16.2** Gates Rustfmt, Clippy, Rust, Node, Python quality/adapters, Chromium desktop/mobile, Docker real e fornecedores autorizados.
 - [x] **F16.3** Sem versão assinada sem gates, backup, drain, validação de instalação e rollback; não concluir sem resultados.
