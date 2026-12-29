@@ -425,8 +425,12 @@
   const renderLists = (s) => {
     const matchesTask = (job) => !taskFilterText || [job.title, job.repo, job.num, job.kind, job.why, stageLabels[job.st] || job.st]
       .filter(Boolean).join(" ").toLocaleLowerCase("pt-PT").includes(taskFilterText);
-    const q = safeArray(s.q).filter((job) => inSelectedRepo(job) && matchesTask(job));
-    const prs = safeArray(s.pr).filter(inSelectedRepo);
+    const queueItems = safeArray(s.q);
+    const prItems = safeArray(s.pr);
+    const q = selectedRepo || taskFilterText
+      ? queueItems.filter((job) => inSelectedRepo(job) && matchesTask(job))
+      : queueItems;
+    const prs = selectedRepo ? prItems.filter(inSelectedRepo) : prItems;
     const totals = countTotals(s);
     const stages = indexPRStages(safeArray(s.q));
     const stageFor = (p) => stages.get(p.repo)?.get(String(p.num));
