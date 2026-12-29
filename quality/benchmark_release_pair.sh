@@ -67,11 +67,19 @@ git archive "$baseline" | tar -xf - -C "$work/source"
 # never overwrite the candidate or its cached artefacts. No network downloads.
 (
   cd "$work/source"
-  CARGO_TARGET_DIR="$work/target" cargo build --release --locked --offline
+  APOLLO_OFFICE_BUILD_COMMIT="$baseline" CARGO_TARGET_DIR="$work/target" cargo build --release --locked --offline
 )
 baseline_bin="$work/target/release/apollo-office"
 [[ -f "$baseline_bin" && -x "$baseline_bin" ]]
 baseline_hash="$(sha256sum "$baseline_bin" | cut -d' ' -f1)"
+# A stable file hash cannot establish which checkout produced the binary.
+# Only the pinned historical builds predate release-identity.
+bash "$root/quality/run_isolated_benchmark.sh" "$root/quality/check_release_identity.py" \
+  "$candidate_bin" "$candidate" >/dev/null
+if [[ "$comparison" == *incremental || -f "$work/source/quality/check_release_identity.py" ]]; then
+  bash "$root/quality/run_isolated_benchmark.sh" "$work/source/quality/check_release_identity.py" \
+    "$baseline_bin" "$baseline" >/dev/null
+fi
 [[ "$(sha256sum "$candidate_bin" | cut -d' ' -f1)" == "$candidate_hash" ]]
 verify_binaries() {
   [[ "$(sha256sum "$candidate_bin" | cut -d' ' -f1)" == "$candidate_hash" ]]

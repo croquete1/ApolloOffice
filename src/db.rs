@@ -3,8 +3,6 @@ pub(crate) mod followup;
 mod followup_tests;
 pub(crate) mod security;
 use rusqlite::{params_from_iter, types::ValueRef, Connection, OptionalExtension, ToSql};
-use serde::de::{self, MapAccess, Visitor};
-use serde::{Deserialize, Deserializer};
 use serde_json::{json, Map, Value};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -968,6 +966,16 @@ fn cv(v: ValueRef) -> Value {
 }
 
 fn cost_total(c: &Connection, repo: Option<&str>, day: &str) -> rusqlite::Result<f64> {
+    observed_cost_total(c, repo, day)?.ok_or(rusqlite::Error::InvalidQuery)
+}
+
+// An incomplete ledger blocks spending even when the query succeeded.
+// The queue must also distinguish a failed query from this per-repository block.
+fn observed_cost_total(
+    c: &Connection,
+    repo: Option<&str>,
+    day: &str,
+) -> rusqlite::Result<Option<f64>> {
     let total: Option<f64> = match repo {
         Some(repo) => c.query_row(
             "select case when count(case when sub is null or sub not in (0,1) or (sub=0 and (state is null or state<>'settled' or usage_complete is null or usage_complete<>1 or usd is null or usd<0 or typeof(usd) not in ('integer','real'))) then 1 end)>0 then null else coalesce(sum(case when sub=0 then usd end),0.0) end from cost where day=? and repo=?",
@@ -980,43 +988,30 @@ fn cost_total(c: &Connection, repo: Option<&str>, day: &str) -> rusqlite::Result
             |row| row.get(0),
         )?,
     };
-    total
-        .filter(|value| value.is_finite() && *value >= 0.0)
-        .ok_or(rusqlite::Error::InvalidQuery)
+    Ok(total.filter(|value| value.is_finite() && *value >= 0.0))
 }
 
-struct UniqueSettingsObject(Map<String, Value>);
-
-impl<'de> Deserialize<'de> for UniqueSettingsObject {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        struct UniqueSettingsObjectVisitor;
-
-        impl<'de> Visitor<'de> for UniqueSettingsObjectVisitor {
-            type Value = UniqueSettingsObject;
-
-            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                formatter.write_str("a settings object with unique keys")
-            }
-
-            fn visit_map<A>(self, mut access: A) -> Result<Self::Value, A::Error>
-            where
-                A: MapAccess<'de>,
-            {
-                let mut settings = Map::new();
-                while let Some((key, value)) = access.next_entry::<String, Value>()? {
-                    if settings.insert(key.clone(), value).is_some() {
-                        return Err(de::Error::custom(format!("duplicate settings key: {key}")));
-                    }
-                }
-                Ok(UniqueSettingsObject(settings))
-            }
+// An explicit zero can disable the daily budget. Once decoded into a
+// Value, a nonzero decimal that underflowed is indistinguishable from zero.
+// Only inspect numeric tokens in otherwise valid JSON. Commands and other
+// quoted text, including escaped quotes, must remain opaque.
+pub(crate) fn configuration_json(raw: &str) -> Option<Value> {
+    static TOKENS: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r#""(?:[^"\\]|\\.)*"|-?[0-9][0-9.eE+-]*"#).unwrap()
+    });
+    let value = crate::codex_usage::unique_json(raw).ok()?;
+    for token in TOKENS.find_iter(raw).map(|token| token.as_str()) {
+        if token.starts_with('"') || !token.contains(['.', 'e', 'E']) {
+            continue;
         }
-
-        deserializer.deserialize_map(UniqueSettingsObjectVisitor)
+        let mantissa = token.split(['e', 'E']).next()?;
+        if mantissa.bytes().any(|b| matches!(b, b'1'..=b'9'))
+            && !token.parse::<f64>().ok()?.is_normal()
+        {
+            return None;
+        }
     }
+    Some(value)
 }
 
 fn parse_daily_budget_limits(raw: Option<&str>) -> rusqlite::Result<DailyBudgetLimits> {
@@ -1026,13 +1021,12 @@ fn parse_daily_budget_limits(raw: Option<&str>) -> rusqlite::Result<DailyBudgetL
             usd_limit: 0.0,
         });
     };
-    let mut deserializer = serde_json::Deserializer::from_str(raw);
-    let UniqueSettingsObject(settings) = UniqueSettingsObject::deserialize(&mut deserializer)
-        .map_err(|_| rusqlite::Error::InvalidQuery)?;
-    deserializer
-        .end()
-        .map_err(|_| rusqlite::Error::InvalidQuery)?;
+    let settings = configuration_json(raw).ok_or(rusqlite::Error::InvalidQuery)?;
+    daily_budget_limits(&settings)
+}
 
+pub(crate) fn daily_budget_limits(settings: &Value) -> rusqlite::Result<DailyBudgetLimits> {
+    let settings = settings.as_object().ok_or(rusqlite::Error::InvalidQuery)?;
     let token_limit = match settings.get("tokday") {
         Some(value) => value
             .as_i64()
@@ -1679,6 +1673,11 @@ impl Db {
     pub fn try_usd(&self, r: Option<&str>) -> rusqlite::Result<f64> {
         let c = self.0.lock().unwrap();
         cost_total(&c, r, &day())
+    }
+
+    pub(crate) fn observe_repo_usd(&self, repo: &str) -> rusqlite::Result<Option<f64>> {
+        let c = self.0.lock().unwrap();
+        observed_cost_total(&c, Some(repo), &day())
     }
 
     pub(crate) fn try_daily_budget_limits(&self) -> rusqlite::Result<DailyBudgetLimits> {
@@ -3349,6 +3348,7 @@ impl Db {
         Ok(Some(job))
     }
 
+    #[cfg(test)]
     pub fn jg(&self, id: i64) -> Option<Job> {
         self.one("select * from jobs where id=?", crate::pa![id])
             .map(Job::of)
@@ -6105,6 +6105,9 @@ mod strict_db_tests {
             r#"{"budday":"1.0"}"#,
             r#"{"budday":-0.1}"#,
             r#"{"budday":1e999}"#,
+            r#"{"budday":1e-500}"#,
+            r#"{"budday":5e-324}"#,
+            r#"{"md":{"fixer":"a","fixer":"b"}}"#,
             r#"{"tokday":1,"tokday":2}"#,
             r#"{"budday":1,"budday":2}"#,
         ] {
@@ -7256,6 +7259,31 @@ mod strict_db_tests {
             )
             .unwrap();
         assert_ne!(first.attempt, second.attempt);
+    }
+
+    #[test]
+    fn unreadable_daily_budget_never_reserves_usage_as_unlimited() {
+        let db = Db::mem();
+        let reserve = || {
+            db.reserve_provider_usage(
+                None,
+                String::new(),
+                "guard".into(),
+                "anthropic:model".into(),
+                false,
+            )
+        };
+        for raw in [r#"{"budday":1e-500}"#, r#"{"budday":5e-324}"#] {
+            db.run("insert or replace into kv(k,v) values('set',?)", pa![raw]);
+            assert!(reserve().is_err());
+            assert_eq!(db.n("select count(*) from cost", pa![]), 0);
+        }
+        db.run(
+            "update kv set v=? where k='set'",
+            pa![r#"{"budday":0.0,"note":"1e-500"}"#],
+        );
+        assert!(reserve().is_ok());
+        assert_eq!(db.n("select count(*) from cost", pa![]), 1);
     }
 
     #[test]

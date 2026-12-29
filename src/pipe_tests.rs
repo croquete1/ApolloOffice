@@ -858,6 +858,191 @@ open(os.path.join(d, "finished"), "w").write("0")
         assert!(unknown["oldest_unassigned_job_age_ms"].is_null());
     }
 
+    async fn queue_statuses(a: &Ax) -> [axum::http::StatusCode; 2] {
+        [
+            crate::web::api_for_test(a, "/api/queue").await,
+            crate::web::api_for_test(a, "/api/state").await,
+        ]
+    }
+
+    #[tokio::test]
+    async fn queue_distinguishes_unreadable_approval_from_a_missing_receipt() {
+        use axum::http::StatusCode;
+
+        let a = queue_approval_fixture();
+        let id = queue_fixture_job(&a.db, "o/a", 1, "ready");
+        assert_eq!(queue_statuses(&a).await, [StatusCode::OK; 2]);
+        assert_eq!(queue_explain(&a, 1).unwrap()["next"], id);
+        a.db.0
+            .lock()
+            .unwrap()
+            .execute_batch("alter table repository_jobs rename to missing_receipts")
+            .unwrap();
+        assert_eq!(
+            queue_statuses(&a).await,
+            [StatusCode::SERVICE_UNAVAILABLE; 2]
+        );
+        assert!(queue_summary(&a).is_err());
+        assert!(queue_explain(&a, 0).is_err());
+        a.db.0
+            .lock()
+            .unwrap()
+            .execute_batch("alter table missing_receipts rename to repository_jobs")
+            .unwrap();
+        assert_eq!(queue_statuses(&a).await, [StatusCode::OK; 2]);
+        assert_eq!(queue_explain(&a, 1).unwrap()["next"], id);
+        a.db.run("delete from repository_jobs where job=?", pa![id]);
+        assert_eq!(queue_statuses(&a).await, [StatusCode::OK; 2]);
+        for view in [queue_summary(&a).unwrap(), queue_explain(&a, 1).unwrap()] {
+            assert_eq!(view["blocked_counts"]["repository_approval_required"], 1);
+            assert_eq!(view["eligible_total"], 0);
+        }
+        let mut calls = 0;
+        let mut check_ci = |_, _| {
+            calls += 1;
+            std::future::ready(false)
+        };
+        assert!(pick_with(&a, "local", false, &mut check_ci).await.is_none());
+        assert!(a.lk.lock().unwrap().is_empty());
+        a.db.run(
+            "insert into repository_jobs(job,owner_id,repository_id)
+             select ?,owner_id,repository_id from repository_bindings where full='o/a'",
+            pa![id],
+        );
+        assert_eq!(
+            pick_with(&a, "local", false, check_ci).await,
+            Some((id, "o/a".into()))
+        );
+        assert_eq!(calls, 1);
+    }
+
+    fn queue_approval_fixture() -> Ax {
+        queue_approval_fixture_in(std::env::temp_dir())
+    }
+
+    fn queue_approval_fixture_in(dir: std::path::PathBuf) -> Ax {
+        let db = crate::db::Db::mem();
+        db.run(
+            "insert into hs(id,ssh,ln,dk,on_) values('local','',4,0,1)",
+            pa![],
+        );
+        db.run(
+            "insert into rp(full,ci,on_,maxo,maxd) values('o/a','true',1,0,0),('o/b','true',1,0,0)",
+            pa![],
+        );
+        crate::test_support::bind_scheduler_fixtures(&db);
+        std::sync::Arc::new(crate::app::App::new(db, dir, 1, "x".into()))
+    }
+
+    fn queue_fixture_job(db: &crate::db::Db, repo: &str, number: i64, state: &str) -> i64 {
+        db.jnew(
+            repo,
+            number,
+            "fix",
+            "fixture",
+            "",
+            state,
+            "",
+            json!({}),
+            None,
+            0.0,
+        )
+    }
+
+    #[test]
+    fn queue_approval_receipts_stay_bound_to_each_job_and_refresh_on_revocation() {
+        let a = queue_approval_fixture();
+        let ids: Vec<_> = (1..=53)
+            .map(|n| queue_fixture_job(&a.db, "o/a", n, "ready"))
+            .collect();
+        let pinned = queue_fixture_job(&a.db, "o/b", 1, "submit");
+        let count = |expected| {
+            let detailed = queue_explain(&a, 1).unwrap();
+            let summary = queue_summary(&a).unwrap();
+            assert_eq!(detailed["jobs"].as_array().unwrap().len(), 1);
+            assert_eq!(detailed["blocked_counts"], summary["blocked_counts"]);
+            assert_eq!(
+                summary["blocked_counts"]["repository_approval_required"],
+                expected
+            );
+        };
+        assert!(
+            queue_summary(&a).unwrap()["blocked_counts"]["repository_approval_required"].is_null()
+        );
+        a.db.run(
+            "update repository_jobs set owner_id=owner_id+1 where job=?",
+            pa![ids[52]],
+        );
+        a.db.run(
+            "update repository_jobs set repository_id=(
+                select repository_id from repository_bindings where full='o/b') where job=?",
+            pa![ids[51]],
+        );
+        a.db.run("delete from repository_jobs where job=?", pa![pinned]);
+        count(3);
+        let listed = queue_explain(&a, 54).unwrap();
+        for job in listed["jobs"].as_array().unwrap() {
+            let id = job["id"].as_i64().unwrap();
+            let repo = job["repo"].as_str().unwrap();
+            let approved = crate::repository::snapshot(&a.db.0.lock().unwrap(), repo, Some(id))
+                .unwrap()
+                .is_some();
+            assert_eq!(approved, ![ids[52], ids[51], pinned].contains(&id));
+            let denied = job["blocked"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|b| b["reason"] == "repository_approval_required");
+            assert_eq!(denied, !approved);
+        }
+        a.db.run(
+            "update repository_bindings set approved=0 where full='o/a'",
+            pa![],
+        );
+        count(54);
+        a.db.run(
+            "update repository_bindings set approved=1 where full='o/a'",
+            pa![],
+        );
+        count(3);
+        a.lk.lock().unwrap().insert(ids[52]);
+        count(2);
+    }
+
+    #[test]
+    fn queue_approval_snapshot_rejects_stale_jobs_and_invalid_private_profiles() {
+        use crate::repository::queue_approvals;
+
+        let db = crate::db::Db::mem();
+        let repo = "croquete1/example";
+        db.run(
+            "insert into private_installation(slot,instance) values(1,?)",
+            pa!["a".repeat(32)],
+        );
+        db.run("insert into rp(full,ci,on_) values(?,'true',1)", pa![repo]);
+        db.run(
+            "insert into repository_bindings(full,owner_id,repository_id,approved) values(?,?,12,1)",
+            pa![repo, crate::coordination::OWNER],
+        );
+        let id = queue_fixture_job(&db, repo, 1, "ready");
+        let jobs = [(id, repo)];
+        assert_eq!(queue_approvals(&db, &jobs).unwrap(), [true]);
+        assert!(queue_approvals(&db, &[(id, "croquete1/other")]).is_err());
+        assert!(queue_approvals(&db, &[(id + 1, repo)]).is_err());
+        db.run(
+            "update private_installation set instance=?",
+            pa!["0".repeat(32)],
+        );
+        assert!(queue_approvals(&db, &jobs).is_err());
+        db.run(
+            "update private_installation set instance=?",
+            pa!["b".repeat(32)],
+        );
+        assert_eq!(queue_approvals(&db, &jobs).unwrap(), [true]);
+        db.run("update jobs set repo=null where id=?", pa![id]);
+        assert!(queue_approvals(&db, &jobs).is_err());
+    }
+
     #[test]
     fn queue_budget_observations_refresh_and_preserve_ledger_errors() {
         let db=crate::db::Db::mem();
@@ -884,6 +1069,58 @@ open(os.path.join(d, "finished"), "w").write("0")
         a.db.run("update cost set usage_complete=0 where repo='o/a'",pa![]);
         assert_eq!(blocked("o/a"),2);
         assert_eq!(blocked("o/b"),0);
+    }
+
+    #[tokio::test]
+    async fn queue_distinguishes_unreadable_costs_from_incomplete_usage() {
+        use axum::http::StatusCode;
+
+        let a = queue_approval_fixture();
+        let id = queue_fixture_job(&a.db, "o/a", 1, "ready");
+        let other = queue_fixture_job(&a.db, "o/b", 2, "ready");
+        a.db.run("update rp set bud=1 where full='o/a'", pa![]);
+        assert_eq!(queue_statuses(&a).await, [StatusCode::OK; 2]);
+        assert_eq!(queue_summary(&a).unwrap()["eligible_total"], 2);
+        a.db.0
+            .lock()
+            .unwrap()
+            .execute_batch("alter table cost rename to unavailable_cost")
+            .unwrap();
+        assert_eq!(
+            queue_statuses(&a).await,
+            [StatusCode::SERVICE_UNAVAILABLE; 2]
+        );
+        assert!(queue_summary(&a).is_err());
+        assert!(queue_explain(&a, 0).is_err());
+        assert!(crate::ai::rbud(&a, Some(id)).is_some());
+        assert!(crate::ai::rbud(&a, Some(other)).is_none());
+        assert!(a.lk.lock().unwrap().is_empty());
+        a.db.0
+            .lock()
+            .unwrap()
+            .execute_batch("alter table unavailable_cost rename to cost")
+            .unwrap();
+        a.db.run(
+            "insert into cost(day,repo,sub,usd,state,usage_complete)
+             values(?,'o/a',0,0.5,'settled',0)",
+            pa![crate::db::day()],
+        );
+        assert_eq!(
+            crate::web::api_for_test(&a, "/api/queue").await,
+            StatusCode::OK
+        );
+        let blocked = queue_explain(&a, 0).unwrap();
+        assert_eq!(blocked["blocked_counts"]["budget"], 1);
+        assert_eq!(blocked["eligible_total"], 1);
+        assert!(crate::ai::rbud(&a, Some(id)).is_some());
+        assert!(crate::ai::rbud(&a, Some(other)).is_none());
+        assert!(a.db.try_usd(Some("o/a")).is_err());
+        a.db.run("update cost set usage_complete=1 where repo='o/a'", pa![]);
+        assert_eq!(queue_statuses(&a).await, [StatusCode::OK; 2]);
+        assert_eq!(queue_summary(&a).unwrap()["eligible_total"], 2);
+        assert!(crate::ai::rbud(&a, Some(id)).is_none());
+        assert_eq!(a.db.try_usd(Some("o/a")).unwrap(), 0.5);
+        assert!(a.lk.lock().unwrap().is_empty());
     }
 
     #[test]
@@ -956,6 +1193,111 @@ open(os.path.join(d, "finished"), "w").write("0")
         assert_eq!(admission_quota_snapshot(&c, "o/a", "[]", 100).unwrap(), (10,20,5,3));
         c.execute_batch("update prs set st='closed' where num=13").unwrap();
         assert_eq!(admission_quota_snapshot(&c, "o/a", "[]", 100).unwrap(), (10,20,4,3));
+    }
+
+    #[tokio::test]
+    async fn queue_distinguishes_unreadable_hunter_state_from_a_repository_hold() {
+        use axum::http::StatusCode;
+
+        let (dir, _guard) = crate::test_support::protected_directory();
+        let a = queue_approval_fixture_in(dir);
+        let hunt = queue_fixture_job(&a.db, "o/a", 1, "ready");
+        let fix = queue_fixture_job(&a.db, "o/a", 2, "ready");
+        a.db.run("update jobs set kind='hunt' where id=?", pa![hunt]);
+        a.db.ks("hunt-storage-hold:o/a", &json!(true));
+        let view = queue_explain(&a, 2).unwrap();
+        let jobs = view["jobs"].as_array().unwrap();
+        assert_eq!(jobs.len(), 2);
+        let held = jobs.iter().find(|job| job["id"] == hunt).unwrap();
+        assert!(held["blocked"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|reason| reason["reason"] == "hunt_blocked"));
+        let other = jobs.iter().find(|job| job["id"] == fix).unwrap();
+        assert_eq!(other["eligible"], true);
+        a.db.run("delete from kv where k=?", pa!["hunt-storage-hold:o/a"]);
+        // Disabled repositories skip host capacity, which also reads kv.
+        a.db.run("update rp set on_=0 where full='o/a'", pa![]);
+        assert_eq!(queue_statuses(&a).await, [StatusCode::OK; 2]);
+        a.db.0
+            .lock()
+            .unwrap()
+            .execute_batch("alter table kv rename to hunter_state_unavailable")
+            .unwrap();
+        assert_eq!(
+            queue_statuses(&a).await,
+            [StatusCode::SERVICE_UNAVAILABLE; 2]
+        );
+        assert!(queue_summary(&a).is_err());
+        assert!(queue_explain(&a, 0).is_err());
+        assert!(crate::hunt_health::blocked(&a, "o/a"));
+        assert!(a.lk.lock().unwrap().is_empty());
+        a.db.0
+            .lock()
+            .unwrap()
+            .execute_batch("alter table hunter_state_unavailable rename to kv")
+            .unwrap();
+        a.db.ks("hunt-storage-hold:o/a", &json!(true));
+        assert_eq!(queue_statuses(&a).await, [StatusCode::OK; 2]);
+        for view in [queue_summary(&a).unwrap(), queue_explain(&a, 0).unwrap()] {
+            assert_eq!(view["blocked_counts"]["hunt_blocked"], 1);
+            assert_eq!(view["blocked_counts"]["repository_disabled"], 2);
+        }
+        a.db.run("update rp set on_=1 where full='o/a'", pa![]);
+        a.db.run("delete from kv where k=?", pa!["hunt-storage-hold:o/a"]);
+        assert_eq!(queue_statuses(&a).await, [StatusCode::OK; 2]);
+        let counts = &queue_summary(&a).unwrap()["blocked_counts"];
+        assert!(counts["hunt_blocked"].is_null());
+        assert_eq!(counts["repository_approval_required"], 2);
+        assert!(!crate::hunt_health::blocked(&a, "o/a"));
+        assert!(a.lk.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn queue_distinguishes_unreadable_quota_from_invalid_limits() {
+        use axum::http::StatusCode;
+
+        let a = queue_approval_fixture();
+        queue_fixture_job(&a.db, "o/a", 1, "ready");
+        queue_fixture_job(&a.db, "o/b", 2, "ready");
+        assert_eq!(queue_statuses(&a).await, [StatusCode::OK; 2]);
+        a.db.0
+            .lock()
+            .unwrap()
+            .execute_batch("alter table rp rename column maxo to unavailable_limit")
+            .unwrap();
+        assert_eq!(
+            queue_statuses(&a).await,
+            [StatusCode::SERVICE_UNAVAILABLE; 2]
+        );
+        assert!(queue_summary(&a).is_err());
+        assert!(queue_explain(&a, 0).is_err());
+        assert!(pick_quota_available(&a, "o/a").is_err());
+        assert!(a.lk.lock().unwrap().is_empty());
+        a.db.0
+            .lock()
+            .unwrap()
+            .execute_batch("alter table rp rename column unavailable_limit to maxo")
+            .unwrap();
+        for invalid in [
+            rusqlite::types::Value::Integer(-1),
+            rusqlite::types::Value::Text("invalid".to_owned()),
+        ] {
+            a.db.run("update rp set maxo=? where full='o/a'", pa![invalid]);
+            assert_eq!(queue_statuses(&a).await, [StatusCode::OK; 2]);
+            for view in [queue_summary(&a).unwrap(), queue_explain(&a, 0).unwrap()] {
+                assert_eq!(view["blocked_counts"]["repository_quota_unavailable"], 1);
+                assert_eq!(view["eligible_total"], 1);
+            }
+            assert!(pick_quota_available(&a, "o/a").is_err());
+            assert!(pick_quota_available(&a, "o/b").unwrap());
+        }
+        a.db.run("update rp set maxo=0 where full='o/a'", pa![]);
+        assert_eq!(queue_statuses(&a).await, [StatusCode::OK; 2]);
+        assert_eq!(queue_summary(&a).unwrap()["eligible_total"], 2);
+        assert!(pick_quota_available(&a, "o/a").unwrap());
+        assert!(a.lk.lock().unwrap().is_empty());
     }
 
     #[test]

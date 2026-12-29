@@ -569,7 +569,7 @@ fn load_provider_holds(dd: &std::path::Path) -> HashMap<String, (String, i64)> {
     holds
 }
 
-fn merge_settings(s: &Value) -> Value {
+pub(crate) fn merge_settings(s: &Value) -> Value {
     let mut d = dset();
     {
         if let Some(o) = s.as_object() {

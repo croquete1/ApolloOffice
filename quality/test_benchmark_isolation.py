@@ -69,6 +69,52 @@ class BenchmarkIsolationTests(unittest.TestCase):
         self.assertIn("report = decode_json(raw)", source)
         self.assertIn("stream.read(4 * 1024 * 1024 + 1)", source)
 
+    def test_pair_checks_the_two_build_identities_before_measurement(self):
+        source = (ROOT / "quality/benchmark_release_pair.sh").read_text()
+        build = source[source.index('(\n  cd "$work/source"'):source.index("verify_binaries()")]
+        setup = r'''
+set -euo pipefail
+root=$1
+work=$root/temp
+comparison=$2
+candidate=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+baseline=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+export APOLLO_OFFICE_BUILD_COMMIT=$candidate
+candidate_bin="$root/candidate"
+printf '%s' "$3" >"$candidate_bin"
+candidate_hash="$(sha256sum "$candidate_bin" | cut -d' ' -f1)"
+mkdir -p "$work/source" "$work/target"
+cargo() {
+  [[ "$*" == "build --release --locked --offline" ]]
+  mkdir "$CARGO_TARGET_DIR/release"
+  printf '%s' "$APOLLO_OFFICE_BUILD_COMMIT" >"$CARGO_TARGET_DIR/release/apollo-office"
+  chmod 700 "$CARGO_TARGET_DIR/release/apollo-office"
+}
+bash() {
+  [[ "$1" == "$root/quality/run_isolated_benchmark.sh" ]]
+  [[ "$2" == */quality/check_release_identity.py ]]
+  [[ "$(cat "$3")" == "$4" ]]
+  printf '%s\n' "$4" >>"$root/checked"
+  [[ "$4" != "$reject" ]]
+}
+reject=$4
+'''
+        base, candidate = "a" * 40, "b" * 40
+        for comparison, stamp, reject, expected in (
+                ("historical", candidate, "", [candidate]),
+                ("incremental", candidate, "", [candidate, base]),
+                ("websocket_incremental", candidate, "", [candidate, base]),
+                ("incremental", base, "", None),
+                ("incremental", candidate, base, None)):
+            with self.subTest(comparison=comparison, stamp=stamp, reject=reject), tempfile.TemporaryDirectory() as tmp:
+                result = subprocess.run(["bash", "-c", setup + build, "_", tmp, comparison, stamp, reject],
+                                        capture_output=True, text=True, timeout=10)
+                if expected is None:
+                    self.assertNotEqual(result.returncode, 0)
+                else:
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual((Path(tmp) / "checked").read_text().splitlines(), expected)
+
     def test_exact_report_reader_rejects_ambiguous_evidence_before_provenance(self):
         source = (ROOT / "quality/benchmark_release_pair.sh").read_text()
         reader = source.split("<<'PY'\n", 1)[1].split("\nPY\n", 1)[0]

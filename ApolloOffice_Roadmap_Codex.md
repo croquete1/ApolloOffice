@@ -1,5 +1,15 @@
 # Apollo Office — Roadmap de continuidade e handoff para Codex
 
+**29/12/2026 · P4.14 e F15.2** — [#692](https://github.com/croquete1/ApolloOffice/pull/692) integrada em `703c8626`. Nesse SHA, Windows passou e Linux falhou no ciclo Docker do worker. A [#700](https://github.com/croquete1/ApolloOffice/pull/700) trata a revisão de Python em separado. Mantêm-se os 39 critérios em 16 fases.
+
+Em `codex/p414-queue-approvals-20261229`, a [fila](docs/operational-roadmap.md#aprovações-individuais-na-fila) distingue indisponibilidade de SQLite de falta de aprovação individual. As decisões da fila são informativas. O scheduler volta a consultar a autorização na admissão. Ver KB-QUEUE-APPROVALS e repetir o ensaio histórico com `[perf-acceptance]` no título. O modo incremental mede a alteração face à base da PR. Sem alteração de esquema, do canvas ou das condições de produção.
+
+Na [#695](https://github.com/croquete1/ApolloOffice/pull/695), as nove comparações passaram em `e2c48ded`, incluindo a referência WebSocket `d951568c` de KB-WS-STAR. A indisponibilidade dos recibos, custos ou quotas passou a produzir 503 nas duas rotas. A recuperação preservou os custos. Ver KB-QUEUE-LIMITS. O caso de Hunter exigiu também testar repositórios desativados, conforme KB-QUEUE-HUNTER. Repetir no novo SHA as falhas, a recuperação e os ensaios de paridade, e confirmar os dois estados de CI.
+
+Em KB-SETTINGS-REPORT, as rotas de configuração e custos exigem a versão persistida válida. O serviço conserva a última configuração legível para a pausa. Não há migração de esquema. Se os dados estiverem danificados, preservar uma cópia e repor as definições válidas antes de retomar. Nunca substituir um limite ilegível por zero.
+
+KB-DIAGNOSTICS-READ cobre os detalhes de tarefas, relatórios, falhas e Steward. Uma leitura indisponível devolve 503. Confirmar no executável o regresso a 200 após repor as tabelas e 404 para um ID ausente. As correspondências de revisão exigem identificadores Git completos, válidos e iguais.
+
 A #689 foi integrada em `017d8a1ddb61ba412d8b497e6f31ff0af6267cc3` após aprovação dos dois checks locais em `e48a428`. Não houve revisão externa ou CI de push. O estado Linux referia seis partes por correr. A [aceitação local](docs/local-acceptance.md) identifica-as pelo nome e define a cobertura exigida. O executor local passa a correr todas as etapas aplicáveis do workflow no commit em teste, numa VM Linux descartável e na VM Windows, e a validar também a main depois do merge. Confirmar no GitHub os dois estados no SHA exato antes de prosseguir. O GitHub Actions continua desativado.
 
 **28/12/2026 · [PR #689](https://github.com/croquete1/ApolloOffice/pull/689) · atualização de branches privadas**

@@ -62,12 +62,7 @@ fn validate_settings(settings: &Value) -> Result<()> {
     if let Some(n) = fields.get("hunters") {
         require(n.as_i64().is_some_and(|i| (0..=12).contains(&i)))?;
     }
-    if let Some(n) = fields.get("tokday") {
-        require(n.as_i64().is_some_and(|i| i >= 0))?;
-    }
-    if let Some(n) = fields.get("budday") {
-        require(n.as_f64().is_some_and(|x| (0.0..=100_000.0).contains(&x)))?;
-    }
+    require(crate::db::daily_budget_limits(settings)?.usd_limit <= 100_000.0)?;
     if let Some(v) = fields.get("resource_profile") {
         require(
             v.as_str()
@@ -93,7 +88,11 @@ fn validate_settings(settings: &Value) -> Result<()> {
             })
         }))?;
     }
-    if let Some(prices) = fields.get("px") {
+    validate_prices(settings)
+}
+
+pub(super) fn validate_prices(settings: &Value) -> Result<()> {
+    if let Some(prices) = settings.get("px") {
         let prices = prices.as_object().ok_or(InvalidQuery)?;
         require(prices.len() <= 100)?;
         for (k, v) in prices {

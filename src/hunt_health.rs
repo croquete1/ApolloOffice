@@ -4,6 +4,7 @@ use crate::app::Ax;
 use crate::db::{now, Job};
 use regex::Regex;
 use serde_json::{json, Value};
+use std::collections::{BTreeSet, HashMap};
 
 const LIMIT: i64 = 3;
 const COOLDOWN_MS: i64 = 30 * 60 * 1000;
@@ -140,11 +141,7 @@ pub fn blocked(a: &Ax, repo: &str) -> bool {
     status(a, repo)["blocked"] == true
 }
 
-fn snapshot_status(
-    a: &Ax,
-    repo: &str,
-    values: Option<&std::collections::HashMap<String, Value>>,
-) -> Value {
+fn snapshot_status(a: &Ax, repo: &str, values: Option<&HashMap<String, Value>>) -> Value {
     let unavailable = || json!({"blocked":true,"failures":null,"until":null,"stage":"state_unavailable","exit_code":null});
     let storage_failed = || json!({"blocked":true,"failures":null,"until":null,"stage":"storage_write_failed","exit_code":null});
     if a.hunt_storage_holds.lock().unwrap().contains(repo) {
@@ -182,6 +179,42 @@ fn snapshot_status(
     })
 }
 
+fn snapshot_values<'a>(
+    a: &Ax,
+    repos: impl Iterator<Item = &'a str>,
+) -> rusqlite::Result<HashMap<String, Value>> {
+    let keys: Vec<String> = repos.flat_map(|repo| [key(repo), hold_key(repo)]).collect();
+    let mut values = HashMap::new();
+    if keys.is_empty() {
+        return Ok(values);
+    }
+    let rows = a.db.try_all(
+        "select k,v from kv where k in (select value from json_each(?))",
+        crate::pa![json!(keys).to_string()],
+    )?;
+    for mut row in rows {
+        let name = row["k"]
+            .as_str()
+            .ok_or(rusqlite::Error::InvalidQuery)?
+            .to_owned();
+        if values.insert(name, row["v"].take()).is_some() {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
+    }
+    Ok(values)
+}
+
+/// A fila inclui Hunters já criados mesmo em repositórios entretanto desativados.
+pub(crate) fn queue_blocked_repos<'a>(
+    a: &Ax,
+    repos: impl Iterator<Item = &'a str>,
+) -> rusqlite::Result<BTreeSet<&'a str>> {
+    let mut blocked: BTreeSet<_> = repos.collect();
+    let values = snapshot_values(a, blocked.iter().copied())?;
+    blocked.retain(|repo| snapshot_status(a, repo, Some(&values))["blocked"] == true);
+    Ok(blocked)
+}
+
 /// Lista suspensões ativas para o painel autenticado.
 pub(crate) fn try_blocked_repos(a: &Ax) -> rusqlite::Result<Vec<Value>> {
     let rows = a.db.try_all(
@@ -197,21 +230,7 @@ pub(crate) fn try_blocked_repos(a: &Ax) -> rusqlite::Result<Vec<Value>> {
                 .ok_or(rusqlite::Error::InvalidQuery)
         })
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    let keys: Vec<String> = repos
-        .iter()
-        .flat_map(|repo| [key(repo), hold_key(repo)])
-        .collect();
-    let values = if keys.is_empty() {
-        std::collections::HashMap::new()
-    } else {
-        a.db.try_all(
-            "select k,v from kv where k in (select value from json_each(?))",
-            crate::pa![json!(keys).to_string()],
-        )?
-        .into_iter()
-        .filter_map(|row| Some((row["k"].as_str()?.to_owned(), row["v"].clone())))
-        .collect()
-    };
+    let values = snapshot_values(a, repos.iter().map(String::as_str))?;
     Ok(repos
         .iter()
         .filter_map(|repo| {
@@ -221,7 +240,8 @@ pub(crate) fn try_blocked_repos(a: &Ax) -> rusqlite::Result<Vec<Value>> {
         .collect())
 }
 
-/// Lista suspensões ativas; a falha de lote mantém o helper compatível.
+/// Compara o diagnóstico estrito com a versão histórica nos testes.
+#[cfg(test)]
 pub fn blocked_repos(a: &Ax) -> Vec<Value> {
     try_blocked_repos(a).unwrap_or_else(|_| blocked_repos_compat(a))
 }
@@ -287,6 +307,7 @@ pub fn fail(a: &Ax, repo: &str, stage: &str, code: i32) {
     }
 }
 
+#[cfg(test)]
 fn blocked_repos_compat(a: &Ax) -> Vec<Value> {
     a.db.all(
         "select full from rp where on_=1 and hunt=1 order by full",
@@ -525,6 +546,7 @@ mod tests {
         );
         a.db.ks(&key("o/expired"), &json!({"failures":2,"until":0}));
         a.db.ks(&hold_key("o/held"), &json!(true));
+        a.db.ks(&hold_key("o/off"), &json!(true));
         a.db.run(
             "insert into kv(k,v) values(?,?)",
             crate::pa![
@@ -545,7 +567,49 @@ mod tests {
         assert_eq!(blocked[1]["health"]["stage"], "state_unavailable");
         assert_eq!(blocked[2]["health"]["stage"], "storage_write_failed");
         assert_eq!(blocked[3]["health"]["stage"], "storage_write_failed");
+        a.hunt_storage_holds
+            .lock()
+            .unwrap()
+            .insert("o/memory".to_owned());
+        let repos = [
+            "o/off",
+            "o/memory",
+            "o/active",
+            "o/expired",
+            "o/file",
+            "o/held",
+            "o/bad",
+            "o/file",
+        ];
+        let queued = queue_blocked_repos(&a, repos.into_iter()).unwrap();
+        assert_eq!(
+            queued,
+            BTreeSet::from(["o/active", "o/bad", "o/file", "o/held", "o/memory", "o/off"])
+        );
+        for repo in repos {
+            assert_eq!(queued.contains(repo), super::blocked(&a, repo));
+        }
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn duplicate_hunter_state_invalidates_queue_and_panel() {
+        let a = app();
+        a.db.run(
+            "insert into rp(full,on_,hunt) values('o/a',1,1)",
+            crate::pa![],
+        );
+        a.db.ks(&hold_key("o/a"), &json!(true));
+        a.db.0
+            .lock()
+            .unwrap()
+            .execute_batch(
+                "alter table kv rename to kv_source;
+             create view kv as select k,v from kv_source union all select k,v from kv_source",
+            )
+            .unwrap();
+        assert!(try_blocked_repos(&a).is_err());
+        assert!(queue_blocked_repos(&a, ["o/a"].into_iter()).is_err());
     }
 
     #[test]
@@ -561,6 +625,11 @@ mod tests {
             .execute_batch("alter table kv rename to kv_unavailable")
             .unwrap();
 
+        assert!(try_blocked_repos(&a).is_err());
+        assert!(queue_blocked_repos(&a, ["o/a"].into_iter()).is_err());
+        assert!(queue_blocked_repos(&a, std::iter::empty())
+            .unwrap()
+            .is_empty());
         let blocked = blocked_repos(&a);
         assert_eq!(blocked.len(), 2);
         assert!(blocked
