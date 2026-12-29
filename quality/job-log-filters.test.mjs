@@ -7,10 +7,10 @@ const start=source.indexOf("  // Task drawer logs only:");
 const end=source.indexOf("  const job = async",start);
 assert.ok(start>=0 && end>start);
 const events=[{t:0,w:"fixer",m:"Build FAILED\nline 2"},{t:1,w:"ci",m:"Build passed"},{t:2,w:"ci",m:"<script>"}];
-function fixture(){
+function fixture(runtime={}){
   const nodes=Object.fromEntries(["jobLogWorker","jobLogSearch","jobLogWrap","jobLogRows","jobLogCount","jobLogRefresh","jobLogStatus"].map(k=>[k,{value:"",checked:true,disabled:false,classList:{toggle(name,on){this[name]=on;}}}]));
   const esc=v=>String(v??"").replaceAll("&","&amp;").replaceAll("<","&lt;").replaceAll(">","&gt;").replaceAll('"',"&quot;");
-  const fn=runInNewContext("(()=>{"+source.slice(start,end)+";return {filterJobLogs,jobLogPanel,bindJobLogs};})()",{esc,$:id=>nodes[id]});
+  const fn=runInNewContext("(()=>{"+source.slice(start,end)+";return {filterJobLogs,jobLogPanel,bindJobLogs};})()",{esc,$:id=>nodes[id],...runtime});
   return {fn,nodes};
 }
 test("search and worker filters combine, ignoring case and surrounding whitespace",()=>{
@@ -90,4 +90,28 @@ test("log refresh opts out of global authentication reload and preserves the def
   assert.equal(nodes.jobLogCount.textContent,"3 de 3 mensagens recebidas");
   await assert.rejects(get("/api/state"),/login/);
   assert.equal(reloads,1);
+});
+
+test("log rows use one formatter per populated render and preserve exact date and escape behaviour",()=>{
+  let formatters=0, localeCalls=0;
+  class ObservedDate extends Date {
+    toLocaleTimeString(...args){localeCalls++;return super.toLocaleTimeString(...args);}
+  }
+  const runtime={Date:ObservedDate,Intl:{DateTimeFormat:function(...args){formatters++;return new Intl.DateTimeFormat(...args);}}};
+  const {fn,nodes}=fixture(runtime);
+  const dates=[Date.UTC(2026,0,1,0,0),Date.UTC(2026,2,29,1,0),Date.UTC(2026,9,25,1,0),"2026-12-29T18:42:00Z",null,true,"not a date",undefined];
+  const rows=Array.from({length:80},(_,i)=>({t:dates[i%dates.length],w:i%2?"ci":"fixer",m:`line <&> ${i} ação`}));
+  const escape=v=>String(v??"").replaceAll("&","&amp;").replaceAll("<","&lt;").replaceAll(">","&gt;").replaceAll('"',"&quot;");
+  const expected=items=>items.map(e=>`<div><span class="tm">${escape(new Date(e.t).toLocaleTimeString("en-GB",{hour:"2-digit",minute:"2-digit"}))}</span><span>${escape(e.w)}</span><span>${escape(e.m)}</span></div>`).join("");
+  fn.bindJobLogs(rows);
+  assert.equal(nodes.jobLogRows.innerHTML,expected(rows));
+  assert.equal(formatters,1);
+  assert.equal(localeCalls,20); // invalid dates retain the old invalid-date behaviour
+  nodes.jobLogWorker.value="ci";nodes.jobLogWorker.onchange();
+  assert.equal(nodes.jobLogRows.innerHTML,expected(rows.filter(e=>e.w==="ci")));
+  assert.equal(formatters,2); // a fresh formatter observes the active timezone
+  assert.equal(localeCalls,30);
+  nodes.jobLogSearch.value="absent";nodes.jobLogSearch.oninput();
+  assert.equal(formatters,2);
+  assert.match(nodes.jobLogRows.innerHTML,/Sem mensagens/);
 });
