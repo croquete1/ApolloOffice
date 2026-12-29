@@ -19,6 +19,18 @@ def git(repo, *args):
                           check=True, stdout=subprocess.PIPE).stdout
 
 
+def index_entries_visible(raw):
+    """Only ordinary cached entries may support a clean-worktree decision."""
+    # ls-files -v uses lowercase for assume-unchanged and S for skip-worktree.
+    # An empty index is valid; otherwise require complete NUL-delimited records.
+    if not raw:
+        return True
+    if not raw.endswith(b"\0"):
+        return False
+    return all(record.startswith(b"H ") and len(record) > 2
+               for record in raw[:-1].split(b"\0"))
+
+
 def run(repo, commit, command, parent=None):
     if not re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", commit) or not command:
         raise ValueError("An exact commit SHA and foreground command are required")
@@ -33,7 +45,9 @@ def run(repo, commit, command, parent=None):
         branch = git(worktree, "rev-parse", "--abbrev-ref", "HEAD").strip()
         changes = git(worktree, "status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignored", "--ignore-submodules=none")
         history = git(worktree, "reflog", "show", "--format=%H", "HEAD").splitlines()
-        if head != commit.encode("ascii") or branch != b"HEAD" or changes or history != [head]:
+        if (head != commit.encode("ascii") or branch != b"HEAD" or changes or
+                history != [head] or
+                not index_entries_visible(git(worktree, "ls-files", "-v", "-z"))):
             print(f"Retained worktree: {worktree}", file=sys.stderr)
             return result.returncode or 1
         git(repo, "worktree", "remove", str(worktree))
