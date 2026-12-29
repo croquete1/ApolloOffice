@@ -84,6 +84,27 @@ class InventoryTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             m.parse_worktrees(bare + bare)
 
+    def test_only_lock_and_prune_flags_may_have_reasons(self):
+        prefix = b"worktree " + os.fsencode(os.path.abspath("fixture")) + b"\0"
+        head = b"HEAD " + b"a" * 40 + b"\0"
+        for metadata in (
+            b"bare unexpected\0\0",
+            b"bare \0\0",
+            head + b"detached unexpected\0\0",
+            head + b"detached \0\0",
+        ):
+            with self.subTest(metadata=metadata), self.assertRaises(ValueError):
+                m.parse_worktrees(prefix + metadata)
+        self.assertEqual(m.parse_worktrees(prefix + b"bare\0\0")[0]["flags"], ["bare"])
+        for flags, expected in (
+            (b"detached\0locked reason with spaces\0\0", ["detached", "locked"]),
+            (b"detached\0prunable missing gitdir\0\0", ["detached", "prunable"]),
+            (b"detached\0locked\0\0", ["detached", "locked"]),
+            (b"detached\0prunable\0\0", ["detached", "prunable"]),
+        ):
+            with self.subTest(flags=flags):
+                self.assertEqual(m.parse_worktrees(prefix + head + flags)[0]["flags"], expected)
+
     def test_real_bare_repo_and_linked_worktree(self):
         with tempfile.TemporaryDirectory() as tmp:
             seed = Path(tmp) / "seed"

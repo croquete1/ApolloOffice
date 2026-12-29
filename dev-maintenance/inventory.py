@@ -51,13 +51,15 @@ def parse_worktrees(raw):
             raise ValueError("Duplicate worktree path")
         seen_paths.add(normalized_path)
         for field in fields[1:]:
-            key, _, value = field.partition(b" ")
+            key, separator, value = field.partition(b" ")
             if key in (b"HEAD", b"branch"):
                 name = key.decode("ascii")
                 if name in item or not value:
                     raise ValueError("Duplicate or missing worktree metadata")
                 item[name] = os.fsdecode(value)
             elif key in (b"detached", b"bare", b"locked", b"prunable"):
+                if key in (b"detached", b"bare") and separator:
+                    raise ValueError("Unexpected value for worktree flag")
                 flag = key.decode("ascii")
                 if flag in item["flags"]:
                     raise ValueError("Duplicate worktree flag")
