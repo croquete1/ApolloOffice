@@ -14,7 +14,9 @@ import sys
 import tempfile
 from datetime import datetime, timedelta, timezone
 
-from operational_json import loads
+from local_evidence import (MANIFEST_LIMIT, check_docker, check_executable, check_log,
+                            check_manifest, check_run, inventory)
+from worker_evidence import decode, read_evidence
 
 ROOT = Path(__file__).resolve().parents[1]
 # Only execute the reviewed shell blocks. A workflow change requires review here too.
@@ -30,6 +32,8 @@ PROFILES = ("chromium", *STEPS)
 PRIVILEGED = {"process", "ssh", "docker"}
 MINUTES = {"release": 50, "process": 25, "firefox": 5, "docker": 240, "ssh": 10}
 RETENTION_DAYS = 30
+INVALID_EVIDENCE = (OSError, LookupError, TypeError, ValueError, AssertionError, AttributeError,
+                    OverflowError, RecursionError)
 # Every workflow step has an explicit class. A new or renamed step fails the
 # coverage test until somebody decides how a local executor must run it.
 COVERAGE = {
@@ -91,9 +95,13 @@ def step_block(source, name):
     return "\n".join(line[10:] for line in lines if line.startswith("          "))
 
 
-def shell_block(source, profile):
+def check_workflow(source):
     if hashlib.sha256(source.encode()).hexdigest() != WORKFLOW_SHA256:
         raise ValueError("Workflow changed. Review the commands before updating the pin.")
+
+
+def shell_block(source, profile):
+    check_workflow(source)
     names = STEPS[profile]
     names = (names,) if isinstance(names, str) else names
     # Separate subshells keep the options and traps of each step independent.
@@ -114,14 +122,11 @@ def check_artifacts(directory, profile):
         for name, size in (("desktop", (1656, 1146)), ("mobile", (390, 844))):
             validate_png(directory / "visual-reference" / f"{name}-active.png", size)
     if profile == "docker":
-        reports = directory / "worker-trivy"
-        for name in ("source", "image", "xdo", "rust", "inventory", "result", "independent"):
-            path = reports / f"{name}.json"
-            if not path.is_file() or path.is_symlink() or not path.stat().st_size:
-                raise ValueError(f"Missing evidence {name}")
+        check_docker(directory / "worker-trivy")
 
 
 def run_profile(profile, directory, source, sha):
+    before = None
     env = {key: os.environ[key] for key in (
         "PATH", "HOME", "USERPROFILE", "SystemRoot", "TEMP", "TMP", "LANG",
         "CARGO_HOME", "RUSTUP_HOME", "CARGO_NET_OFFLINE", "CHROME_BIN",
@@ -130,6 +135,7 @@ def run_profile(profile, directory, source, sha):
                APOLLO_OFFICE_BUILD_COMMIT=sha,
                RUSTUP_TOOLCHAIN=(ROOT / "quality/rust-version.txt").read_text().strip())
     if profile == "chromium":
+        check_workflow(source)
         shots = directory / "visual-reference"
         cmd = [sys.executable, "quality/browser_smoke.py", "--screenshot",
                str(shots / "desktop-active.png"), "--mobile-screenshot",
@@ -146,7 +152,8 @@ def run_profile(profile, directory, source, sha):
                        APOLLO_OFFICE_CONTAINER=f"apollo-ci-{secrets.randbits(64)}-1")
         if profile == "process":
             # Never exercise an executable built for another commit.
-            release_identity(sha)
+            before = release_identity(sha)
+            check_executable(before, sha)
         cmd = ["timeout", "--kill-after=30s", f"{MINUTES[profile]}m", "bash", "-ec",
                shell_block(source, profile)]
     with tempfile.TemporaryDirectory(prefix=".apollo-", dir=Path.home()) if profile == "ssh" \
@@ -158,40 +165,29 @@ def run_profile(profile, directory, source, sha):
         with (directory / f"{profile}.log").open("xb") as log:
             subprocess.run(cmd, check=True, cwd=ROOT, env=env, stdout=log, stderr=subprocess.STDOUT,
                            timeout=600 if profile == "chromium" else None)
+    observed = None
+    if profile in ("release", "process"):
+        observed = release_identity(sha)
+        check_executable(observed, sha)
+        if before is not None and observed != before:
+            raise ValueError("Executable changed during process acceptance")
+    check_log(directory, profile, observed)
     check_artifacts(directory, profile)
-
-
-def inventory(directory):
-    hashes = {}
-    for path in directory.rglob("*"):
-        if path.is_symlink() or not (path.is_dir() or path.is_file()):
-            raise ValueError("Unexpected artifact type")
-        if path.is_file():
-            with path.open("rb") as stream:
-                hashes[path.relative_to(directory).as_posix()] = hashlib.file_digest(stream, "sha256").hexdigest()
-    return hashes
+    return observed
 
 
 def verify_evidence(directory, profiles, **expected):
     """Accept only intact evidence of this exact run identity with every profile passed."""
-    path = directory / "manifest.json"
-    if path.is_symlink() or not path.is_file():
-        raise ValueError("Missing manifest")
-    report = loads(path.read_text(encoding="utf-8"))
-    for key, value in expected.items():
-        if type(report.get(key)) is not type(value) or report[key] != value:
-            raise ValueError(f"Evidence belongs to another run: {key}")
-    if any(report["profiles"].get(profile) != "PASS" for profile in profiles):
-        raise ValueError("A required profile did not pass")
-    finished, until = (datetime.fromisoformat(report[key]) for key in ("finished", "retain_until"))
-    if until - finished < timedelta(days=RETENTION_DAYS):
-        raise ValueError("Retention below the minimum")
+    report = decode(read_evidence(directory / "manifest.json", MANIFEST_LIMIT))
+    passed = check_manifest(report, profiles, expected, available=PROFILES,
+                            workflow=WORKFLOW_SHA256, retention=RETENTION_DAYS)
     found = inventory(directory)
-    found.pop("manifest.json")
+    found.pop("manifest.json", None)
     if not found or found != report["sha256"]:
         raise ValueError("Evidence missing, changed or unexpected")
-    if set(profiles) & {"release", "process"} and report["executable"]["source_commit"] != report["sha"]:
-        raise ValueError("Executable built for another commit")
+    for profile in sorted(passed):
+        check_log(directory, profile, report["executable"])
+        check_artifacts(directory, profile)
     return report
 
 
@@ -212,16 +208,19 @@ def main():
     args = parser.parse_args()
     if args.verify:
         try:
-            verify_evidence(args.evidence.resolve(strict=True), args.profile, sha=args.sha,
+            verify_evidence(args.evidence, args.profile, sha=args.sha,
                             repository=args.repository, pr=args.pr)
-        except (OSError, KeyError, TypeError, ValueError) as error:
-            print("INVALID", error, file=sys.stderr)
+        except INVALID_EVIDENCE as error:
+            print("INVALID", type(error).__name__, file=sys.stderr)
             return 1
         print("VERIFIED")
         return 0
     if set(args.profile) & PRIVILEGED and not args.disposable_vm:
         parser.error("Use a disposable Linux VM and confirm with --disposable-vm")
+    check_run(args.repository, args.pr, args.sha)
     check_checkout(args.sha)
+    source = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+    check_workflow(source)
     base = args.evidence.resolve()
     if base.is_relative_to(ROOT):
         parser.error("Evidence must be outside the checkout")
@@ -229,16 +228,17 @@ def main():
     attempt = previous_attempts(base, args.sha) + 1
     directory = Path(tempfile.mkdtemp(prefix=args.sha + "-", dir=base))
     print(directory, flush=True)
-    source = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
     statuses = dict.fromkeys(PROFILES, "NOT_RUN")
     executable = None
     for profile in dict.fromkeys(args.profile):
         check_checkout(args.sha)
         try:
-            run_profile(profile, directory, source, args.sha)
-            if profile in ("release", "process"):
-                executable = release_identity(args.sha)
-        except (OSError, ValueError, AssertionError, subprocess.SubprocessError) as error:
+            observed = run_profile(profile, directory, source, args.sha)
+            if observed is not None:
+                if executable is not None and observed != executable:
+                    raise ValueError("Different executables in the same run")
+                executable = observed
+        except (*INVALID_EVIDENCE, subprocess.SubprocessError) as error:
             statuses[profile] = "FAIL"
             print(profile, type(error).__name__, getattr(error, "returncode", ""), file=sys.stderr)
         else:

@@ -77,3 +77,17 @@ python3 quality/local_acceptance.py --verify --evidence "$RUN_FOLDER" \
 ```
 
 A verificação recusa ficheiros em falta, alterados ou a mais, outro commit, outra PR, outro repositório, perfis sem PASS e executáveis de outro commit. O manifesto não tem assinatura: guardar o resumo dele fora da pasta quando a origem não for de confiança. Não substituir por este programa os testes de base, Python, Rust e Windows nem os critérios de distribuição.
+
+### Como interpretar a verificação
+
+O programa verifica a integridade de **todos os perfis declarados com PASS**. O argumento `--profile` indica os que têm de ter passado. A tentativa deve ser positiva, o inventário de estados deve estar completo e o workflow deve corresponder à versão revista pelo verificador. Uma pasta antiga deve ser verificada com a versão correspondente do verificador após confirmar a sua origem. Não alterar um manifesto para o fazer passar.
+
+| Perfil | Prova exigida na pasta |
+| --- | --- |
+| release | Registo dos dois testes de recursos incorporados e identidade completa do executável Linux. |
+| process | Identidade do executável, um recibo de cada uma das sete suites e o resumo final. A execução compara também as identidades antes e depois dos ensaios. |
+| chromium | Fim do ensaio e duas imagens PNG válidas, de 1656 × 1146 e 390 × 844. |
+| firefox e ssh | Marcador do ensaio de perda de túnel ou resultado do teste de transporte, conforme o perfil. |
+| docker | Recibos dos cinco ensaios, relatórios da mesma imagem e registos locais dos CVE. A conferência é offline e preserva os avisos que exigem revisão. |
+
+`VERIFIED` confirma a coerência da pasta. Para atribuir a prova ao executor, comparar o SHA-256 do manifesto com o valor conservado por um canal independente. Uma prova Docker íntegra pode conter alertas que impedem a distribuição do worker.

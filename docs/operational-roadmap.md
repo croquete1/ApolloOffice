@@ -2,6 +2,14 @@
 
 A [aceitação local](local-acceptance.md) cobre as seis partes do workflow antes excluídas: trabalho Windows, ensaios de processo com namespaces, Docker, SSH e conservação dos dois conjuntos de artefactos. O ensaio P4 A/B continua condicional ao título da PR. Nenhum critério adicional encerrado: esta alteração repõe a prova exigida pelo CI e não acrescenta funcionalidades.
 
+### Conferência de provas da aceitação local
+
+**29/12/2026 · F15.1 e aceitação transversal** — Codex continua a #692 a partir de `703c8626` na branch `codex/local-acceptance-evidence-20261229`. Reserva os módulos e testes de aceitação local em `quality/` e o [guia de conferência](local-acceptance.md#como-interpretar-a-verificação). A #695 partilha os registos de continuidade em secções diferentes. Rever a versão do workflow se a #694 mudar a base. Mantêm-se 39/39 critérios e 16/16 fases.
+
+| Percurso e condição | Prova negativa | Controlo e evidência | Falta confirmar |
+| --- | --- | --- | --- |
+| [Validação de cada PASS](../quality/local_evidence.py) com workflow revisto, recibos completos e artefactos coerentes | A base aceitava a ausência de capturas e relatórios, identidade parcial ou um hash de workflow diferente. Um manifesto que não era um objeto causava uma exceção. | [18 testes](../quality/test_local_acceptance.py) em Linux e Windows, com registos sintéticos, análise offline de relatórios de uma imagem de teste e rejeição de um executável trocado. Ver KB-LOCAL-EVIDENCE. | Execução integral do CI nas duas plataformas no SHA publicado. A identidade do executor depende da conservação independente do manifesto. |
+
 **28/12/2026 · [PR #689](https://github.com/croquete1/ApolloOffice/pull/689) · atualização de branches privadas**
 
 A branch incorporou a main `286eb84b2ee3bd6086b1d325c06f45d0fa14a5ae` em `6c083ddd977f12693cecb299af45d82056dc0458`. A validação da PR exige os estados `ci-local/linux` e `ci-local/windows` no novo HEAD. O workflow de push está desativado. Confirmar no GitHub os resultados, a revisão e o estado de integração antes de prosseguir. A checklist publicada tem 39 caixas marcadas nas 16 fases. Nenhum critério novo encerrado. Os requisitos adicionais do [plano de produção](plano-producao-apollo.md) continuam bloqueantes.

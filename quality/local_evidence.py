@@ -1,0 +1,131 @@
+"""Offline checks for the evidence retained by local_acceptance."""
+from datetime import datetime, timedelta
+import hashlib
+import re
+import stat
+
+from check_release_identity import LINUX, identity
+from scripts.private_release import MAX_SIZE, digest
+from worker_evidence import decode, read_evidence, require, sha256
+
+MANIFEST_LIMIT = 4 * 1024 * 1024
+LOG_LIMIT = 128 * 1024 * 1024
+FIELDS = {"repository", "pr", "sha", "attempt", "platform", "machine", "profiles",
+          "executable", "workflow_sha256", "finished", "retain_until", "sha256"}
+
+
+def inventory(directory):
+    """Do not follow links or silently skip directories that cannot be listed."""
+    hashes = {}
+    pending = [directory]
+    while pending:
+        path = pending.pop()
+        info = path.lstat()
+        require(not (getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT),
+                "Unexpected reparse point")
+        if stat.S_ISDIR(info.st_mode):
+            pending.extend(path.iterdir())
+        else:
+            require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1, "Unexpected artifact type")
+            hashes[path.relative_to(directory).as_posix()] = sha256(path)
+    return hashes
+
+
+def check_run(repository, pr, sha):
+    require(isinstance(repository, str) and re.fullmatch(r"[\w.-]+/[\w.-]+", repository, re.ASCII)
+            and type(pr) is int and pr >= 0 and isinstance(sha, str)
+            and re.fullmatch("[0-9a-f]{40}", sha) and sha != "0" * 40, "Invalid run identity")
+
+
+def check_executable(executable, sha):
+    require(isinstance(executable, dict)
+            and set(executable) == {"asset", "v", "source_commit", "size", "sha256"}
+            and executable["asset"] == LINUX and executable["source_commit"] == sha
+            and type(executable["size"]) is int and 0 < executable["size"] <= MAX_SIZE
+            and digest(executable["sha256"]), "Invalid executable evidence")
+    identity(executable["v"], sha)
+
+
+def check_manifest(report, profiles, expected, *, available, workflow, retention):
+    require(isinstance(report, dict) and set(report) == FIELDS, "Invalid manifest")
+    check_run(report["repository"], report["pr"], report["sha"])
+    for key, value in expected.items():
+        require(key in report and type(report[key]) is type(value) and report[key] == value,
+                f"Evidence belongs to another run: {key}")
+    require(report["workflow_sha256"] == workflow, "Unreviewed workflow")
+    require(type(report["attempt"]) is int and report["attempt"] > 0, "Invalid attempt")
+    statuses = report["profiles"]
+    require(isinstance(statuses, dict) and set(statuses) == set(available)
+            and all(value in ("PASS", "FAIL", "NOT_RUN") for value in statuses.values()),
+            "Invalid profile inventory")
+    passed = {key for key, value in statuses.items() if value == "PASS"}
+    require(profiles and set(profiles) <= passed, "A required profile did not pass")
+    require(all(isinstance(report[key], str) and report[key].strip() for key in ("platform", "machine"))
+            and (passed <= {"chromium"} or report["platform"] == "linux"), "Invalid platform")
+    if passed & {"release", "process"}:
+        require(report["machine"].lower() in ("amd64", "x86_64"), "Unsupported executable architecture")
+        check_executable(report["executable"], report["sha"])
+    else:
+        require(report["executable"] is None, "Unexpected executable")
+    finished, until = (datetime.fromisoformat(report[key]) for key in ("finished", "retain_until"))
+    require(finished.utcoffset() == until.utcoffset() == timedelta()
+            and until - finished >= timedelta(days=retention), "Invalid evidence retention")
+    return passed
+
+
+def check_log(directory, profile, executable=None):
+    """Replay the completion receipts emitted by the reviewed workflow."""
+    data = read_evidence(directory / f"{profile}.log", LOG_LIMIT).replace(b"\r\n", b"\n")
+    if profile == "process":
+        from ci_process_acceptance import LANES
+
+        markers = [f"APOLLO_CI_PROCESS_COMPLETE {name}" for lane in LANES for name, _ in lane]
+        require(data.rstrip(b"\n").rsplit(b"\n", 1)[-1].startswith(b"CI process acceptance: 7/7 passed; "),
+                "Incomplete process summary")
+    elif profile == "docker":
+        markers = [f"test sh::t::real_docker_{case} ... ok" for case in (
+            "worker_lifecycle", "untrusted_repositories_are_isolated", "private_workers",
+            "image_migration_preserves_worker_data", "jobs_get_no_credentials_and_stop_with_their_transport")]
+    else:
+        markers = {
+            "release": ("test ai::release_embedded_prompts_match_sources ... ok",
+                        "test web::release_embedded_ui_matches_sources ... ok"),
+            "chromium": ("PASS: módulos, filtros, pipeline staged, produtividade e recursos.",),
+            "firefox": ("APOLLO_VPN_BROWSER_COMPLETE",),
+            "ssh": ("test sh::t::real_ssh_worker_transport ... ok",),
+        }[profile]
+    if profile == "release":
+        # check_release_identity.py prints the verified fields in this order.
+        # Reconstruct that line from the typed manifest, never evaluate a log.
+        receipt = {key: executable[key] for key in ("asset", "v", "source_commit", "size", "sha256")}
+        markers = (*markers, str(receipt))
+    for marker in markers:
+        matches = re.finditer(rb"^" + re.escape(marker.encode()) + rb"(?=\n)", data, re.MULTILINE)
+        require(next(matches, None) and not next(matches, None), f"Missing or repeated {profile} receipt")
+
+
+def check_docker(reports):
+    """Replay the recorded scan without fetching advisories or issuing release approval."""
+    from worker_advisories import cvss_review, read_cve
+    from worker_security_gate import REPORT_LIMIT, replay_snapshot, snapshot
+
+    files = snapshot(reports)
+    review = decode(read_evidence(reports / "independent.json", REPORT_LIMIT))
+    require(isinstance(review, dict) and review.get("capture") == "fresh"
+            and review.get("rust_verified") is True
+            and review.get("trivy_result_sha256") == hashlib.sha256(files["result.json"]).hexdigest(),
+            "Independent report does not match the scan")
+    replay_snapshot(files, review["image_id"], live=False)
+    rows, records = review["entries"], review["cves"]
+    require(isinstance(rows, list) and isinstance(records, dict)
+            and {cve for row in rows for cve in row["cves"]} == set(records), "Incomplete CVE coverage")
+    packages = {key: set() for key in records}
+    for row in rows:
+        for cve in row["cves"]:
+            packages[cve].add(row["package"])
+    for cve, info in records.items():
+        checked = read_cve(reports / "cves", cve, offline=True)
+        require({**checked, "packages": sorted(packages[cve])} == info, "CVE evidence changed")
+    unknown, attention = cvss_review(rows, records)
+    require(review["unclassified"] == unknown and review["review_required"] == attention,
+            "Independent findings changed")
