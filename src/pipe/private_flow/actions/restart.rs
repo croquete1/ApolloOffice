@@ -40,6 +40,10 @@ async fn stop_after_stage() {
         std::fs::read(root.join("fixture")).unwrap(),
         nonce.as_bytes()
     );
+    assert_eq!(
+        std::env::temp_dir().canonicalize().unwrap(),
+        root.canonicalize().unwrap()
+    );
     let _lock = crate::test_support::lock_provider_command_env().await;
     let (a, approval, provider) = with_provider(file_endpoint(&root.join("vet.db"), false));
     REMOTE_IO
@@ -92,6 +96,11 @@ async fn pending_private_approval_recovers_offline_after_process_exit() {
         ])
         .env("APOLLO_VET_FIXTURE", &nonce)
         .env_remove("APOLLO_OFFICE_CLAUDE")
+        // The abrupt exit intentionally skips the worker permit's destructor.
+        // Its synthetic receipt must belong to the parent's cleanup guard.
+        .env("TMPDIR", &root)
+        .env("TMP", &root)
+        .env("TEMP", &root)
         .current_dir(&root)
         .status()
         .unwrap();
@@ -147,4 +156,5 @@ async fn pending_private_approval_recovers_offline_after_process_exit() {
     assert_offline(&final_app);
     drop(final_app);
     cleanup.cleanup().unwrap();
+    assert!(!root.try_exists().unwrap());
 }

@@ -1329,10 +1329,15 @@ mod quota_reservation_tests {
     #[test]
     fn provider_status_reports_breaker_state_and_recovery_time() {
         use crate::db::ProviderAdmission;
-        let a = App::new(Db::mem(), std::env::temp_dir(), 1, "x".into());
+        let (root, cleanup) = crate::test_support::protected_directory();
+        let a = App::new(Db::mem(), root.clone(), 1, "x".into());
         let at = now();
         assert_eq!(state(&a, at, "codex")["state"], "ready");
         a.record_provider_failure("codex", "quota", at).unwrap();
+        assert!(std::fs::read_dir(provider_hold_dir(&root))
+            .unwrap()
+            .next()
+            .is_none());
         let cooling = state(&a, at + 1, "codex");
         assert_eq!(cooling["state"], "cooldown");
         assert_eq!(cooling["kind"], "quota");
@@ -1350,6 +1355,9 @@ mod quota_reservation_tests {
         assert_eq!(state(&a, until + 4, "codex")["state"], "ready");
         a.db.ks("provider:cooldown:codex", &json!({"kind":"bogus"}));
         assert_eq!(state(&a, until + 5, "codex")["state"], "unavailable");
+        std::mem::drop(a);
+        cleanup.cleanup().unwrap();
+        assert!(!root.try_exists().unwrap());
     }
 
     #[test]

@@ -6,9 +6,9 @@ use std::time::{Duration, Instant};
 
 // E2E children must not inherit user credentials, Git configuration, provider
 // overrides, or updater settings. Keep only the OS/tool discovery essentials.
-fn fixture_command(root: &Path, program: &str) -> Command {
+fn tool_command(program: &str) -> Command {
     let mut command = Command::new(program);
-    command.env_clear().current_dir(root);
+    command.env_clear();
     for key in [
         "PATH",
         "SystemRoot",
@@ -23,6 +23,70 @@ fn fixture_command(root: &Path, program: &str) -> Command {
             command.env(key, value);
         }
     }
+    #[cfg(windows)]
+    command.env("PYTHON_MANAGER_AUTOMATIC_INSTALL", "false");
+    command
+}
+
+// WindowsApps may resolve "python" to the install manager. After LOCALAPPDATA
+// is redirected it sees an empty installation and can download a new runtime.
+// Discover the real interpreter once, outside the synthetic profile. Only the
+// isolated interpreter probe gets the three profile locations.
+#[cfg(windows)]
+fn python_probe(program: &str, args: &[&str]) -> std::io::Result<std::process::Output> {
+    const SCRIPT: &str = "import sys\nif sys.version_info.major != 3: sys.exit(1)\n\
+                          sys.stdout.buffer.write(sys.executable.encode('utf-8'))";
+    let mut command = tool_command(program);
+    for key in ["USERPROFILE", "APPDATA", "LOCALAPPDATA"] {
+        if let Some(value) = std::env::var_os(key) {
+            command.env(key, value);
+        }
+    }
+    command
+        .args(args)
+        .args(["-I", "-S", "-c", SCRIPT])
+        .stdin(Stdio::null())
+        .output()
+}
+
+#[cfg(windows)]
+fn windows_fixture_path() -> &'static std::ffi::OsStr {
+    use std::ffi::{OsStr, OsString};
+    use std::sync::OnceLock;
+
+    static PATH: OnceLock<OsString> = OnceLock::new();
+    PATH.get_or_init(|| {
+        let output = python_probe("python", &[])
+            .or_else(|error| match error.kind() {
+                std::io::ErrorKind::NotFound => python_probe("py", &["-3"]),
+                _ => Err(error),
+            })
+            .expect("an installed Python 3 interpreter is required for Windows E2E");
+        assert!(output.status.success(), "Windows Python 3 discovery failed");
+        let python =
+            PathBuf::from(String::from_utf8(output.stdout).expect("Python path is not UTF-8"));
+        assert!(
+            python.is_absolute()
+                && python.is_file()
+                && python
+                    .file_name()
+                    .is_some_and(|name| name.eq_ignore_ascii_case(OsStr::new("python.exe"))),
+            "expected the absolute path to the Python 3 executable"
+        );
+        let original = std::env::var_os("PATH").unwrap_or_default();
+        std::env::join_paths(
+            std::iter::once(python.parent().unwrap().to_path_buf())
+                .chain(std::env::split_paths(&original)),
+        )
+        .expect("invalid Windows E2E PATH")
+    })
+}
+
+fn fixture_command(root: &Path, program: &str) -> Command {
+    let mut command = tool_command(program);
+    command.current_dir(root);
+    #[cfg(windows)]
+    command.env("PATH", windows_fixture_path());
     let home = root.join("home");
     let tmp = root.join("tmp");
     command
@@ -678,6 +742,40 @@ fn fixture_environment_uses_private_git_and_provider_configuration() {
         }
         assert!(!root.join("disabled-codex").exists());
     }
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_fixture_runs_the_same_installed_python_directly_and_through_cmd() {
+    let (root, _cleanup) = FixtureRoot::create();
+    prepare_fixture_environment(&root);
+    let script = root.join("python check.py");
+    std::fs::write(
+        &script,
+        r#"
+import json, os, sys
+print(json.dumps([sys.executable, os.environ["LOCALAPPDATA"],
+                  os.environ["PYTHON_MANAGER_AUTOMATIC_INSTALL"]]))
+"#,
+    )
+    .unwrap();
+    let wrapper = wrap(&root, "check", &script);
+    let installed = std::env::split_paths(windows_fixture_path())
+        .next()
+        .unwrap()
+        .join("python.exe");
+    let expected = json!([installed, root.join("home").join("localappdata"), "false"]);
+    let mut direct = fixture_command(&root, FIXTURE_PYTHON);
+    direct.arg(&script);
+    for mut command in [direct, fixture_command(&root, wrapper.to_str().unwrap())] {
+        let output = command.output().unwrap();
+        assert!(output.status.success());
+        assert_eq!(
+            serde_json::from_slice::<Value>(&output.stdout).unwrap(),
+            expected
+        );
+    }
+    assert!(!root.join("home/localappdata/Python").exists());
 }
 
 #[tokio::test(flavor = "multi_thread")]
