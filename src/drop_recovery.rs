@@ -102,12 +102,13 @@ fn recovery_job(a: &Ax, id: i64) -> Result<(Job, RecoverySnapshot), &'static str
         .filter(|value| !value.is_empty())
         .ok_or(RECOVERY_INVALID)?
         .to_owned();
-    let grant = Grant::read(
-        &a.db,
+    let grant = crate::repository::snapshot(
+        &a.db.0.lock().unwrap(),
         row["repo"].as_str().ok_or(RECOVERY_INVALID)?,
         Some(id),
     )
-    .map_err(|_| RECOVERY_INVALID)?;
+    .map_err(|_| RECOVERY_READ_ERROR)?
+    .ok_or(RECOVERY_INVALID)?;
     let raw = row["retry_raw_data"].as_str().ok_or(RECOVERY_INVALID)?;
     if crate::codex_usage::unique_json(raw).ok().as_ref() != Some(&row["d"]) {
         return Err(RECOVERY_INVALID);
@@ -582,40 +583,59 @@ async fn scan_with<F, Fut, I, InventoryFut>(
     }
 }
 
-pub fn report(a: &Ax, repo: &str) -> Value {
-    let enabled = a.db.n(
-        "select count(*) from rp where full=? and on_=1 and auto_recover_drops=1",
-        pa![repo.to_string()],
-    ) == 1;
-    let total = a.db.n(
-        "select count(*) from jobs where repo=? and st='drop'",
-        pa![repo.to_string()],
-    );
-    let rows: Vec<Value> =
-        a.db.all(
-            "select *, case when typeof(d)='text' and json_valid(d) then json_type(d)='object' else 0 end as valid_metadata, exists(select 1 from kv where k='submit_publication:' || jobs.id) as publication_pending from jobs where repo=? and st='drop' order by t1 desc limit 25",
+pub fn report(a: &Ax, repo: &str) -> rusqlite::Result<Value> {
+    let (enabled, total, rows) = {
+        let mut c = a.db.0.lock().unwrap();
+        let tx = c.transaction()?;
+        let (enabled, total) = tx.query_row(
+            "select on_=1 and auto_recover_drops=1,
+             (select count(*) from jobs where repo=rp.full and st='drop') from rp where full=?",
+            [repo],
+            |r| Ok((r.get::<_, bool>(0)?, r.get::<_, i64>(1)?)),
+        )?;
+        let rows = crate::db::Db::strict_rows(
+            &tx,
+            "select id,repo,num,kind,st,title,why,pr,t0,d as raw_data,
+             exists(select 1 from kv where k='submit_publication:' || jobs.id) as publication_pending
+             from jobs where repo=? and st='drop' order by t1 desc limit 25",
             pa![repo.to_string()],
-        )
-        .into_iter()
-        .map(|row| {
-            let valid_metadata = row["valid_metadata"] == 1;
-            let publication_pending = row["publication_pending"] == 1;
-            let j = Job::of(row);
-            let cause = category(&j.why);
-            let can_retry = valid_metadata && !publication_pending && eligible(&j, true)
-                && recovery_job(a,j.id).is_ok_and(|(current,_)| current.d==j.d && current.why==j.why && eligible(&current,true));
-            let used = if valid_metadata { attempts(&j) } else { None };
-            json!({
-                "id": j.id,
-                "title": j.title,
-                "reason": j.why,
-                "category": cause,
-                "safe_auto": can_retry,
-                "attempts": used,
-            })
-        })
-        .collect();
-    json!({"enabled":enabled,"total":total,"jobs":rows})
+        )?;
+        tx.commit()?;
+        (enabled, total, rows)
+    };
+    let mut jobs = Vec::with_capacity(rows.len());
+    for mut row in rows {
+        // Keep damaged jobs visible, but never offer an automatic retry for them.
+        let data = row["raw_data"]
+            .as_str()
+            .and_then(|raw| crate::codex_usage::unique_json(raw).ok())
+            .filter(Value::is_object);
+        let valid_metadata = data.is_some();
+        row["d"] = data.unwrap_or(Value::Null);
+        let unpublished = row["publication_pending"] == 0;
+        let j = Job::of(row);
+        let can_retry = if valid_metadata && unpublished && eligible(&j, true) {
+            match recovery_job(a, j.id) {
+                Ok((current, _)) => {
+                    current.d == j.d && current.why == j.why && eligible(&current, true)
+                }
+                Err(RECOVERY_READ_ERROR) => return Err(rusqlite::Error::InvalidQuery),
+                Err(_) => false,
+            }
+        } else {
+            false
+        };
+        let used = if valid_metadata { attempts(&j) } else { None };
+        jobs.push(json!({
+            "id": j.id,
+            "title": j.title,
+            "reason": j.why,
+            "category": category(&j.why),
+            "safe_auto": can_retry,
+            "attempts": used,
+        }));
+    }
+    Ok(json!({"enabled":enabled,"total":total,"jobs":jobs}))
 }
 
 #[cfg(test)]
@@ -667,6 +687,32 @@ mod tests {
     }
 
     #[test]
+    fn report_distinguishes_revocation_from_unreadable_approval() {
+        let a = setup();
+        let id = dropped(&a, "machine kept failing: timed out", json!({}));
+        let before = report(&a, "org/repo").unwrap();
+        assert_eq!(before["jobs"][0]["safe_auto"], true);
+        a.db.0
+            .lock()
+            .unwrap()
+            .execute_batch("alter table repository_jobs rename to offline_jobs")
+            .unwrap();
+        assert!(report(&a, "org/repo").is_err());
+        a.db.0
+            .lock()
+            .unwrap()
+            .execute_batch("alter table offline_jobs rename to repository_jobs")
+            .unwrap();
+        assert_eq!(report(&a, "org/repo").unwrap(), before);
+        a.db.run("delete from repository_jobs where job=?", pa![id]);
+        assert_eq!(
+            report(&a, "org/repo").unwrap()["jobs"][0]["safe_auto"],
+            false
+        );
+        assert_eq!(a.db.jg(id).unwrap().st, "drop");
+    }
+
+    #[test]
     fn durable_publication_intent_blocks_drop_recovery() {
         let a = setup();
         let id = dropped(&a, "machine kept failing: timed out", json!({}));
@@ -674,7 +720,10 @@ mod tests {
         a.db.ks(&key, &json!({"number":42}));
         assert!(retry(&a, id, false).is_err());
         assert!(retry(&a, id, true).is_err());
-        assert_eq!(report(&a, "org/repo")["jobs"][0]["safe_auto"], false);
+        assert_eq!(
+            report(&a, "org/repo").unwrap()["jobs"][0]["safe_auto"],
+            false
+        );
         assert_eq!(a.db.kg(&key)["number"], 42);
         assert_eq!(a.db.jg(id).unwrap().st, "drop");
     }
@@ -707,7 +756,10 @@ mod tests {
             assert!(retry(&a, id, false).is_err());
             assert!(retry(&a, id, true).is_err());
             assert_eq!(a.db.jg(id).unwrap().st, "drop");
-            assert_eq!(report(&a, "org/repo")["jobs"][0]["safe_auto"], false);
+            assert_eq!(
+                report(&a, "org/repo").unwrap()["jobs"][0]["safe_auto"],
+                false
+            );
         }
     }
 

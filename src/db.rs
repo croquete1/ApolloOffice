@@ -3348,6 +3348,7 @@ impl Db {
         Ok(Some(job))
     }
 
+    #[cfg(test)]
     pub fn jg(&self, id: i64) -> Option<Job> {
         self.one("select * from jobs where id=?", crate::pa![id])
             .map(Job::of)

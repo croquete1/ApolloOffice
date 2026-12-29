@@ -1,5 +1,8 @@
 mod access;
 mod auth;
+mod diagnostics;
+#[cfg(test)]
+mod diagnostics_tests;
 mod google;
 mod repository_settings;
 mod transfer;
@@ -1255,8 +1258,11 @@ fn try_pr_steward_state(a: &Ax) -> rusqlite::Result<Value> {
         for row in rows {
             let (repo, raw_report, raw_error) = row?;
             let mut report = match raw_report {
-                Some(raw) => serde_json::from_str::<Value>(&raw)
-                    .map_err(|_| rusqlite::Error::InvalidQuery)?,
+                Some(raw) => {
+                    let report = diagnostics::metadata(&raw)?;
+                    diagnostics::validate_steward(&repo, &report)?;
+                    report
+                }
                 None => Value::Null,
             };
             let summary = report.get("summary").cloned().unwrap_or(Value::Null);
@@ -1274,12 +1280,17 @@ fn try_pr_steward_state(a: &Ax) -> rusqlite::Result<Value> {
             };
             let at = report.get("at").cloned().unwrap_or(Value::Null);
             let error = match raw_error {
-                Some(raw) => serde_json::from_str::<Value>(&raw)
-                    .map_err(|_| rusqlite::Error::InvalidQuery)?,
+                Some(raw) => diagnostics::steward_error(
+                    crate::codex_usage::unique_json(&raw)
+                        .map_err(|_| rusqlite::Error::InvalidQuery)?,
+                )?,
                 None => Value::Null,
             };
 
-            total += report_total;
+            // Each validated counter is in 0..=report_total, including state counts.
+            total = total
+                .checked_add(report_total)
+                .ok_or(rusqlite::Error::InvalidQuery)?;
             review_requested += summary["review_requested"].as_i64().unwrap_or(0);
             ci_failed += summary["ci_failed"].as_i64().unwrap_or(0);
             draft += summary["draft"].as_i64().unwrap_or(0);
@@ -3409,54 +3420,61 @@ fn rep(a: &Ax, proof: &access::Proof, b: &Value) -> Result<Value, (StatusCode, S
     Ok(json!({"id": id, "new": true}))
 }
 
-// Report tokens may submit reports but do not grant private source/review access.
-fn repst(a: &Ax, id: i64) -> Option<Value> {
-    let mut j=a.db.one("select id,repo,num,st,why,pr,t0,t1,json_extract(d,'$.acceptance_proof.ok') acceptance_ok from jobs where id=? and json_extract(d,'$.api')=1",pa![id])?;
-    j["routing_models"] = json!(a
-        .db
-        .all(
-            "select distinct json_extract(v,'$.model') model from kv where k like ? limit 32",
-            pa![format!("routing:{id}:%")]
-        )
-        .iter()
-        .filter_map(|r| r["model"].as_str().map(str::to_string))
-        .collect::<Vec<_>>());
-    Some(j)
+fn job_detail(a: &Ax, id: i64) -> rusqlite::Result<Option<Value>> {
+    // Drop the database lock before consulting the in-memory scheduler.
+    let Some(view) = diagnostics::job_view(&a.db, id)? else {
+        return Ok(None);
+    };
+    let job = view.job;
+    let j = json!({
+        "id":job.id, "repo":job.repo,"num":job.num, "kind":job.kind, "st":job.st,
+        "title":job.title,"url":job.url,"why":job.why,"d":job.d,"pr":job.pr,"t0":job.t0,
+    });
+    let (route, route_status) = match job.d.get("adaptive_route") {
+        None | Some(Value::Null) => (Value::Null, "none"),
+        Some(r) if r.is_object() && r["model"].is_string() => (r.clone(), "recorded"),
+        Some(_) => return Err(rusqlite::Error::InvalidQuery),
+    };
+    let editable = job.st == "ready"
+        && job.kind == "fix"
+        && job.d["rs"] != true
+        && job.d["rp"] != true
+        && !a.lk.lock().unwrap().contains(&id);
+    Ok(Some(json!({
+        "id":job.id, "repo":job.repo, "num":job.num, "kind":job.kind,
+        "work_class":work_class(&j), "title":job.title, "url":job.url, "st":job.st, "why":job.why,
+        "schedule":view.schedule,"adaptive_route":route, "adaptive_route_status":route_status,
+        "schedule_editable":editable, "dependencies":view.dependencies, "failure": j["d"]["failure"],
+        "pt":job.d["pt"],"pb":job.d["pb"], "df":job.d["df"],
+        "revision":crate::pipe::approval::revision(&job), "proof":job.d["proof"],
+        "known":job.d["known"], "h":job.d["h"], "ext":external_job_source(&j),
+        "cost":view.cost, "ev":view.events
+    })))
 }
 
-fn repdetail(a: &Ax, id: i64) -> Option<Value> {
-    let j = a.db.one(
-        "select id,repo,num,st,why,pr,t0,t1 from jobs where id=? and json_extract(d,'$.api')=1",
-        pa![id],
+fn failure_diagnostics(a: &Ax) -> rusqlite::Result<Value> {
+    let mut jobs = a.db.try_all(
+        "select id,repo,kind,title,why,t1,d as metadata from jobs where st='drop' and coalesce(why,'') not in ('dropped by the owner','repository removed') order by t1 desc limit 80",
+        pa![],
     )?;
-    let pu = j["pr"].as_i64().map(|n| {
-        format!(
-            "https://github.com/{}/pull/{n}",
-            j["repo"].as_str().unwrap_or("")
-        )
-    });
-    let detail = a.db.jg(id).map(|j| j.d).unwrap_or(Value::Null);
-    let lessons =
-        a.db.all(
-            "select v from kv where k like ?",
-            pa![format!("lesson:{id}:%")],
-        )
-        .iter()
-        .filter_map(|r| serde_json::from_str::<Value>(r["v"].as_str()?).ok())
-        .collect::<Vec<_>>();
-    let routing =
-        a.db.all(
-            "select v from kv where k like ?",
-            pa![format!("routing:{id}:%")],
-        )
-        .iter()
-        .filter_map(|r| serde_json::from_str::<Value>(r["v"].as_str()?).ok())
-        .collect::<Vec<_>>();
-    let evidence =
-        crate::routing::evidence_summary(&routing, &detail, j["st"].as_str().unwrap_or(""));
-    Some(
-        json!({"evidence_summary":evidence,"requirements":{"base":detail["preflight"]["base"],"tools":detail["preflight"]["tools"],"min_sdk":detail["preflight"]["min_sdk"],"unresolved_dependencies":detail["preflight"]["unresolved_dependencies"]},"acceptance":detail["acceptance_proof"],"diff":detail["df"],"proof":detail["proof"],"result":detail["f"],"review":detail["last_review"],"lessons":lessons,"routing":routing,"id": j["id"], "repo": j["repo"], "issue": if j["num"].as_i64().unwrap_or(0) > 0 { j["num"].clone() } else { Value::Null }, "st": j["st"], "why": j["why"], "pr": pu, "t0": j["t0"], "t1": j["t1"]}),
-    )
+    for row in &mut jobs {
+        let data = row
+            .as_object_mut()
+            .and_then(|object| object.remove("metadata"))
+            .ok_or(rusqlite::Error::InvalidQuery)?;
+        let d = diagnostics::metadata(data.as_str().ok_or(rusqlite::Error::InvalidQuery)?)?;
+        let failure = &d["failure"];
+        if (!failure.is_null() && !failure.is_object())
+            || (!failure["stage"].is_null() && !failure["stage"].is_string())
+            || (!failure["exit_code"].is_null() && !failure["exit_code"].is_i64())
+        {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
+        row["stage"] = failure["stage"].clone();
+        row["exit_code"] = failure["exit_code"].clone();
+    }
+    let blocked = crate::hunt_health::try_blocked_repos(a)?;
+    Ok(json!({"jobs":jobs,"blocked":blocked}))
 }
 
 pub fn trk(v: &Value) -> Option<Value> {
@@ -3649,30 +3667,13 @@ async fn v1(a: &Ax, m: &Method, p: &str, q: &str, hd: &HeaderMap, b: Body) -> Re
                 Err((c, e)) => er(c, &e),
             }
         }
-        ("GET", "/v1/report") => match access::parameter(q, "id")
-            .ok()
-            .flatten()
-            .and_then(|id| id.parse().ok())
-            .and_then(|id| repst(a, id))
-        {
-            Some(v) => js(v),
-            None => er(StatusCode::NOT_FOUND, "no report with this id"),
-        },
-        ("GET", "/v1/reports") => js(json!(a
-            .db
-            .all(
-                "select id from jobs where json_extract(d,'$.api')=1 order by id desc limit 50",
-                pa![]
-            )
-            .iter()
-            .filter_map(|x| repst(a, x["id"].as_i64().unwrap_or(0)))
-            .collect::<Vec<_>>())),
-        ("GET", "/v1/repos") => js(json!(a
-            .db
-            .all("select full from rp where on_=1 order by full", pa![])
-            .iter()
-            .filter_map(|x| x["full"].as_str().map(String::from))
-            .collect::<Vec<_>>())),
+        ("GET", "/v1/report") => diagnostics::detail(q, "no report with this id", |id| {
+            diagnostics::public_report(a, id)
+        }),
+        ("GET", "/v1/reports") => diagnostics::response(diagnostics::public_reports(a)),
+        ("GET", "/v1/repos") => {
+            diagnostics::response(diagnostics::repositories(a).map(|repos| json!(repos)))
+        }
         _ => er(StatusCode::NOT_FOUND, "unknown endpoint"),
     }
 }
@@ -3868,11 +3869,11 @@ fn rid(s: &str) -> Option<String> {
     }
 }
 
+fn same_sha(left: &Value, right: &Value) -> bool {
+    crate::origin::oid(left).is_ok() && left == right
+}
+
 fn branch_update_matches_pr(update: &Value, head: &Value, base: &Value) -> bool {
-    let same_sha = |left: &Value, right: &Value| {
-        left.as_str()
-            .is_some_and(|sha| !sha.is_empty() && right.as_str() == Some(sha))
-    };
     match update["status"].as_str() {
         Some("attempted" | "accepted" | "uncertain" | "error" | "blocked") => {
             same_sha(&update["head"], head)
@@ -3895,15 +3896,44 @@ fn branch_update_report(mut record: Value) -> Value {
     record
 }
 
-fn steward_report(a: &Ax, repo: &str) -> Value {
-    let mut report = a.db.kg(&format!("steward:{repo}"));
-    if !report.is_object() {
-        return report;
+fn steward_diagnostics(a: &Ax) -> rusqlite::Result<Value> {
+    let repos = diagnostics::repositories(a)?;
+    let mut entries = Vec::with_capacity(repos.len());
+    for repo in repos {
+        let diagnostic = |kind: &str| {
+            a.db.try_kg_strict(&format!("steward:{kind}:{repo}"))?
+                .map(diagnostics::steward_error)
+                .transpose()
+        };
+        entries.push(json!({
+            "repo":repo,
+            "report":steward_report(a, &repo)?,
+            "error":diagnostic("error")?,
+            "merge_error":diagnostic("merge_error")?,
+            "repair_error":diagnostic("repair_error")?,
+            "close_error":diagnostic("close_error")?,
+            "drops":crate::drop_recovery::report(a,&repo)?
+        }));
     }
-    let jobs = a.db.all(
-        "select id,st,t0,t1,why,d,pr from jobs where repo=? and kind='mergecheck' and (st not in ('done','drop') or t0>=?) order by id desc",
+    Ok(json!({"repos":entries}))
+}
+
+fn steward_report(a: &Ax, repo: &str) -> rusqlite::Result<Value> {
+    let Some(mut report) = a.db.try_kg_strict(&format!("steward:{repo}"))? else {
+        return Ok(Value::Null);
+    };
+    diagnostics::validate_steward(repo, &report)?;
+    let mut jobs = a.db.try_all(
+        "select id,st,t0,t1,why,d as raw_data,pr from jobs where repo=? and kind='mergecheck' and (st not in ('done','drop') or t0>=?) order by id desc",
         pa![repo.to_string(), now() - 90 * 86_400_000],
-    );
+    )?;
+    for job in &mut jobs {
+        job["d"] = diagnostics::metadata(
+            job["raw_data"]
+                .as_str()
+                .ok_or(rusqlite::Error::InvalidQuery)?,
+        )?;
+    }
     let at = now();
     let active: Vec<_> = jobs
         .iter()
@@ -3911,7 +3941,16 @@ fn steward_report(a: &Ax, repo: &str) -> Value {
         .collect();
     if let Some(prs) = report["prs"].as_array_mut() {
         for pr in prs {
-            let number = pr["number"].as_i64().unwrap_or(0);
+            // Legacy summaries may have no PR number. Never attach evidence for #0.
+            let Some(number) = pr.get("number") else {
+                pr["recheck"] = Value::Null;
+                pr["branch_update"] = Value::Null;
+                continue;
+            };
+            let number = number
+                .as_i64()
+                .filter(|n| *n > 0)
+                .ok_or(rusqlite::Error::InvalidQuery)?;
             let latest = jobs.iter().find(|j| j["pr"].as_i64() == Some(number));
             pr["recheck"] = latest.map(|job| {
                 let expected_head = job["d"]["expected_head"].as_str().unwrap_or("");
@@ -3930,12 +3969,15 @@ fn steward_report(a: &Ax, repo: &str) -> Value {
                     "id":job["id"], "state":job["st"], "started_at":job["t0"], "updated_at":job["t1"],
                     "age_ms":age_ms, "why":job["why"],
                     "expected_head":expected_head, "expected_base":expected_base,
-                    "matches_head":expected_head == pr["head_sha"].as_str().unwrap_or(""),
-                    "matches_base":expected_base == pr["base_sha"].as_str().unwrap_or("")
+                    "matches_head":same_sha(&job["d"]["expected_head"], &pr["head_sha"]),
+                    "matches_base":same_sha(&job["d"]["expected_base"], &pr["base_sha"])
                 })
             }).unwrap_or(Value::Null);
-            let update = a.db.kg(&format!("steward:update:{repo}#{number}"));
-            let blocked = a.db.kg(&format!("steward:update_blocked:{repo}#{number}"));
+            let record = |kind: &str| {
+                a.db.try_kg_strict(&format!("steward:{kind}:{repo}#{number}"))
+            };
+            let update = record("update")?.unwrap_or(Value::Null);
+            let blocked = record("update_blocked")?.unwrap_or(Value::Null);
             let matches =
                 |record: &Value| branch_update_matches_pr(record, &pr["head_sha"], &pr["base_sha"]);
             pr["branch_update"] = if matches(&update) {
@@ -3951,7 +3993,7 @@ fn steward_report(a: &Ax, repo: &str) -> Value {
         "pending_rechecks":active.len(),
         "oldest_age_ms":active.iter().map(|j| at.saturating_sub(j["t0"].as_i64().unwrap_or(at))).max().unwrap_or(0)
     });
-    report
+    Ok(report)
 }
 
 #[cfg(test)]
@@ -4170,61 +4212,11 @@ async fn api(a: &Ax, m: &Method, p: &str, q: &str, b: Value) -> Response<Body> {
                 "queue could not be read; retry when the database recovers",
             ),
         },
-        ("GET", "/api/failures") => js(json!({
-            "jobs": a.db.all(
-                "select id,repo,kind,title,why,t1, json_extract(d,'$.failure.stage') stage, json_extract(d,'$.failure.exit_code') exit_code from jobs where st='drop' and coalesce(why,'') not in ('dropped by the owner','repository removed') order by t1 desc limit 80",
-                pa![],
-            ),
-            "blocked": crate::hunt_health::blocked_repos(a),
-        })),
-        ("GET", "/api/report") => match repdetail(a, qv("id").parse().unwrap_or(0)) {
-            Some(value) => js(value),
-            None => er(StatusCode::NOT_FOUND, "no report with this id"),
-        },
-        ("GET", "/api/job") => {
-            let id: i64 = qv("id").parse().unwrap_or(0);
-            // F08.2: one strict read (`try_jg`: single row, typed columns,
-            // object `d` without duplicate keys). A read failure is 503,
-            // never "no such job" or "no decision".
-            let job = match a.db.try_jg(id) {
-                Ok(job) => job,
-                Err(_) => {
-                    return er(
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        "job could not be read; retry when the database recovers",
-                    )
-                }
-            };
-            let rows: Vec<Value> = job
-                .into_iter()
-                .map(|job| {
-                    json!({"id": job.id, "repo": job.repo, "num": job.num, "kind": job.kind,
-                        "revision": crate::pipe::approval::revision(&job),
-                        "title": job.title, "url": job.url, "st": job.st, "why": job.why,
-                        "d": job.d, "pr": job.pr, "t0": job.t0})
-                })
-                .collect();
-            match rows.as_slice() {
-                [j] => {
-                    let (route, route_status) = match j["d"].get("adaptive_route") {
-                        None | Some(Value::Null) => (Value::Null, "none"),
-                        Some(r) if r.is_object() && r["model"].is_string() => {
-                            (r.clone(), "recorded")
-                        }
-                        Some(_) => {
-                            return er(
-                                StatusCode::SERVICE_UNAVAILABLE,
-                                "adaptive route record is unreadable",
-                            )
-                        }
-                    };
-                    js(
-                        json!({"id": j["id"], "repo": j["repo"], "num": j["num"], "kind": j["kind"], "work_class": work_class(j), "title": j["title"], "url": j["url"], "st": j["st"], "why": j["why"], "schedule": a.db.one("select manual_priority,retry_after,retry_reason from job_schedule where job=?",pa![id]), "adaptive_route": route, "adaptive_route_status": route_status, "schedule_editable": j["st"]=="ready" && j["kind"]=="fix" && j["d"]["rs"]!=true && j["d"]["rp"]!=true && !a.lk.lock().unwrap().contains(&id), "dependencies": a.db.all("select d.prerequisite,j.st,p.st pr_state from job_dependencies d left join jobs j on j.id=d.prerequisite left join prs p on p.repo=j.repo and p.num=j.pr where d.job=? order by d.prerequisite",pa![id]), "failure": j["d"]["failure"], "pt": j["d"]["pt"], "pb": j["d"]["pb"], "df": j["d"]["df"], "revision": j["revision"], "proof": j["d"]["proof"], "known": j["d"]["known"], "h": j["d"]["h"], "ext": external_job_source(j), "cost": a.db.one("select sum(case when sub=0 then usd end) usd, sum(case when sub=1 then usd end) val, sum(tin+tcw+tcr) ti, sum(tout) tou, count(*) n from cost where job=?", pa![id]), "ev": a.db.all("select t,w,m from ev where j=? order by id desc limit 80", pa![id])}),
-                    )
-                }
-                _ => er(StatusCode::NOT_FOUND, "no such job"),
-            }
-        }
+        ("GET", "/api/failures") => diagnostics::response(failure_diagnostics(a)),
+        ("GET", "/api/report") => diagnostics::detail(q, "no report with this id", |id| {
+            diagnostics::private_report(a, id)
+        }),
+        ("GET", "/api/job") => diagnostics::detail(q, "no such job", |id| job_detail(a, id)),
         ("POST", "/api/act") => {
             let id = b["id"].as_i64().unwrap_or(0);
             match b["a"].as_str().unwrap_or("") {
@@ -4557,23 +4549,7 @@ async fn api(a: &Ax, m: &Method, p: &str, q: &str, b: Value) -> Response<Body> {
                 Err(e) => js(json!({"ok": false, "m": crate::wk::errm(&e)})),
             }
         }
-        ("GET", "/api/steward") => js(json!({
-            "repos": a.db.all("select full from rp where on_=1 order by full", pa![])
-                .iter()
-                .map(|row| {
-                    let repo = row["full"].as_str().unwrap_or("");
-                    json!({
-                        "repo": repo,
-                        "report": steward_report(a, repo),
-                        "error": a.db.kg(&format!("steward:error:{repo}")),
-                        "merge_error": a.db.kg(&format!("steward:merge_error:{repo}")),
-                        "repair_error": a.db.kg(&format!("steward:repair_error:{repo}")),
-                        "close_error": a.db.kg(&format!("steward:close_error:{repo}")),
-                        "drops": crate::drop_recovery::report(a, repo)
-                    })
-                })
-                .collect::<Vec<Value>>()
-        })),
+        ("GET", "/api/steward") => diagnostics::response(steward_diagnostics(a)),
         ("GET", "/api/watcher-outbox") => {
             let offset = if qv("offset").is_empty() {
                 0
@@ -8502,7 +8478,7 @@ mod t {
             1,
             "x".into(),
         ));
-        let public = repst(&a, id).unwrap();
+        let public = diagnostics::public_report(&a, id).unwrap().unwrap();
         assert_eq!(public["st"], "approve");
         assert!(!public.to_string().contains("PRIVATE_"));
         for field in [
@@ -8516,7 +8492,10 @@ mod t {
         ] {
             assert!(public.get(field).is_none());
         }
-        assert_eq!(repdetail(&a, id).unwrap()["diff"], "PRIVATE_PATCH");
+        assert_eq!(
+            diagnostics::private_report(&a, id).unwrap().unwrap()["diff"],
+            "PRIVATE_PATCH"
+        );
     }
 
     #[test]
@@ -8654,7 +8633,7 @@ mod t {
                 {"number":44,"head_sha":"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee","base_sha":"ffffffffffffffffffffffffffffffffffffffff"}
             ]}),
         );
-        let report = steward_report(&a, repo);
+        let report = steward_report(&a, repo).unwrap();
         assert_eq!(report["queue"]["pending_rechecks"], 1);
         assert_eq!(report["prs"][0]["recheck"]["state"], "ready");
         assert_eq!(report["prs"][0]["recheck"]["matches_head"], true);
@@ -8674,15 +8653,18 @@ mod t {
                 &key,
                 &json!({"status":status,"head":old,"base":base,"at":now()}),
             );
-            assert!(steward_report(&a, repo)["prs"][0]["branch_update"].is_null());
+            assert!(steward_report(&a, repo).unwrap()["prs"][0]["branch_update"].is_null());
         }
         a.db.ks(&blocked_key, &blocked);
-        assert_eq!(steward_report(&a, repo)["prs"][0]["branch_update"], blocked);
+        assert_eq!(
+            steward_report(&a, repo).unwrap()["prs"][0]["branch_update"],
+            blocked
+        );
         let observed =
             json!({"status":"observed","head":old,"base":base,"observed_head":head,"at":now()});
         a.db.ks(&key, &observed);
         assert_eq!(
-            steward_report(&a, repo)["prs"][0]["branch_update"],
+            steward_report(&a, repo).unwrap()["prs"][0]["branch_update"],
             observed
         );
         let mut private = observed.clone();
@@ -8694,7 +8676,7 @@ mod t {
         private["error"] = json!({"nested":"hidden"});
         a.db.ks(&key, &private);
         assert_eq!(
-            steward_report(&a, repo)["prs"][0]["branch_update"],
+            steward_report(&a, repo).unwrap()["prs"][0]["branch_update"],
             observed
         );
         assert_eq!(a.db.kg(&key), private);
@@ -8706,7 +8688,7 @@ mod t {
             &blocked_key,
             &json!({"status":"blocked","head":old,"base":base}),
         );
-        assert!(steward_report(&a, repo)["prs"][0]["branch_update"].is_null());
+        assert!(steward_report(&a, repo).unwrap()["prs"][0]["branch_update"].is_null());
         assert!(!branch_update_matches_pr(
             &json!({"status":"updated"}),
             &Value::Null,
@@ -8716,14 +8698,20 @@ mod t {
 
     #[test]
     fn stale_branch_update_errors_do_not_follow_a_new_pr_head() {
-        let head = json!("new-head");
-        let base = json!("same-base");
-        let error = json!({"status":"error","head":"old-head","base":"same-base"});
-        let blocked = json!({"status":"blocked","head":"old-head","base":"same-base"});
-        let updated = json!({"status":"updated","head":"old-head","base":"same-base"});
+        let head = json!("a".repeat(40));
+        let base = json!("b".repeat(40));
+        let old = json!("c".repeat(40));
+        let error = json!({"status":"error","head":old,"base":base});
+        let blocked = json!({"status":"blocked","head":old,"base":base});
+        let updated = json!({"status":"updated","head":old,"base":base});
         assert!(!branch_update_matches_pr(&error, &head, &base));
         assert!(!branch_update_matches_pr(&blocked, &head, &base));
         assert!(branch_update_matches_pr(&updated, &head, &base));
+        assert!(!branch_update_matches_pr(
+            &json!({"status":"updated","head":"old-head","base":"same-base"}),
+            &json!("new-head"),
+            &json!("same-base"),
+        ));
     }
 
     #[test]
@@ -9393,7 +9381,7 @@ mod t {
         );
     }
 
-    fn reports_enabled() -> Ax {
+    pub(super) fn reports_enabled() -> Ax {
         let mut a = crate::app::App::new(
             crate::db::Db::mem(),
             std::env::temp_dir(),

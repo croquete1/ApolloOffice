@@ -240,7 +240,8 @@ pub(crate) fn try_blocked_repos(a: &Ax) -> rusqlite::Result<Vec<Value>> {
         .collect())
 }
 
-/// Lista suspensões ativas; a falha de lote mantém o helper compatível.
+/// Compara o diagnóstico estrito com a versão histórica nos testes.
+#[cfg(test)]
 pub fn blocked_repos(a: &Ax) -> Vec<Value> {
     try_blocked_repos(a).unwrap_or_else(|_| blocked_repos_compat(a))
 }
@@ -306,6 +307,7 @@ pub fn fail(a: &Ax, repo: &str, stage: &str, code: i32) {
     }
 }
 
+#[cfg(test)]
 fn blocked_repos_compat(a: &Ax) -> Vec<Value> {
     a.db.all(
         "select full from rp where on_=1 and hunt=1 order by full",
