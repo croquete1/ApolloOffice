@@ -1914,6 +1914,8 @@ Comparar full_name com o repositório solicitado antes de guardar metadados. Tes
 
 Em #689, uma análise verde da imagem Wolfi deixou avisos sem versão corrigida fora da cobertura do Trivy. Conferir os bytes das camadas, o inventário instalado por pacote, versão e origem e os payloads de outra distribuição. Consultar também avisos abertos por arquitetura, incluindo intervalos reabertos, e preservar o maior CVSS disponível. Os testes em `quality/test_worker_advisories.py` e `quality/test_worker_security_gate.py` distinguem cobertura incompleta, metadados ambíguos e alertas reais. A alteração de base não invalida a necessidade de provar as correções nos consumidores.
 
+**Revisão fixada e repositório móvel (29/12/2026):** o Wolfi pode publicar uma revisão nova entre duas compilações do mesmo commit. A cache do BuildKit esconde a diferença até a camada de pacotes ser refeita, por isso uma PR pode passar e a main falhar a seguir. Perante a recusa na verificação final, comparar as listas de pacotes das duas execuções, rever a alteração a montante e os avisos e só depois atualizar a revisão na receita e nos ensaios. Não retirar a verificação.
+
 ### KB-064 — migração de autorizações
 
 Um nome igual ou o bit de ativação anterior não comprovam consentimento para o ID atual. Em #689, suspender entradas legadas sem reconstruir o histórico, revalidar a identidade da conta e do repositório e associar novos trabalhos à autorização na mesma transação. Não exigir acesso à rede para consumir um recibo local já confirmado. Manter a reconciliação de efeitos incertos distinta da autorização para novo despacho.
