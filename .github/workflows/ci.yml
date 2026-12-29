@@ -15,6 +15,10 @@ concurrency:
 
 jobs:
   test:
+    env:
+      # Keep file and line information without full debug symbols in CI.
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+      CARGO_PROFILE_TEST_DEBUG: line-tables-only
     strategy:
       fail-fast: false
       matrix:

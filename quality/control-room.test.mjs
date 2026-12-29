@@ -164,7 +164,7 @@ test("metrics and host connectivity never imply unavailable totals", () => {
   assert.match(modern, /Total registado no sistema/);
   assert.match(modern, /PRs abertos/);
   assert.match(modern, /Relatório do steward/);
-  assert.match(modern, /countTotals\(s\)/);
+  assert.match(modern, /const totals = countTotals\(s, repoCounts\)/);
   assert.match(modern, /key !== "done" && key !== "drop"/);
   assert.match(modern, /age < 120_000/);
   assert.match(modern, /Dados recentes/);
@@ -195,11 +195,41 @@ test("initial agent states are unknown rather than fictitious idle activity", ()
 
 test("all pipeline values derive from the server's untruncated status counts", () => {
   assert.match(modern, /const pipelineSteps = \[/);
-  assert.match(modern, /const renderPipeline = \(s\)/);
-  assert.match(modern, /const counts = s\.n && typeof s\.n === "object" \? s\.n : \{\}/);
-  assert.match(modern, /renderPipeline\(s\)/);
+  assert.match(modern, /const renderPipeline = \(s, repoCounts = countsForRepo\(s\)\)/);
+  assert.match(modern, /const repoCounts = countsForRepo\(s\);/);
+  assert.match(modern, /renderPipeline\(s, repoCounts\)/);
+  assert.match(modern, /renderOfficeCheck\(s, repoCounts\)/);
+  assert.match(modern, /renderLists\(s, repoCounts\)/);
   assert.match(modern, /lastPipelineSignature/);
   assert.match(css, /\.ao-pipeline-stage\.is-busy/);
+});
+
+test("shared counts respect the repository filter even with a truncated queue", () => {
+  const start = modern.indexOf("  const countsForRepo =");
+  const end = modern.indexOf("  const hourLabel =", start);
+  assert.ok(start >= 0 && end > start);
+  const counts = new Script(`(selectedRepo, s) => {
+    const safeArray = value => Array.isArray(value) ? value : [];
+    ${modern.slice(start, end)}
+    const shared = countsForRepo(s);
+    return [shared, countTotals(s, shared), countTotals(s)];
+  }`).runInNewContext();
+  const state = {
+    n: {fix: 30, done: 12, drop: 8},
+    q: [{repo: "other", st: "fix"}],
+    byRepo: [
+      {repo: "selected", st: "fix", n: "7"},
+      {repo: "selected", st: "done", n: 3},
+      {repo: "selected", st: "drop", n: 2},
+      {repo: "other", st: "fix", n: 23},
+    ],
+  };
+  for (const [repo, active, done] of [["", 30, 12], ["selected", 7, 3], ["absent", 0, 0]]) {
+    const [shared, supplied, fallback] = counts(repo, state);
+    assert.equal(shared.fix ?? 0, active);
+    assert.deepEqual({...supplied}, {active, done});
+    assert.deepEqual({...fallback}, {active, done});
+  }
 });
 
 test("celebrations require a recently observed finished job and reduced-motion permission", () => {

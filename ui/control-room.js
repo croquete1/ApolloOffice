@@ -265,21 +265,44 @@
     paused:"Em pausa", unknown:"Sem dados"
   };
   const resultText = {ok:"Último resultado: OK",sad:"Último resultado: problema",err:"Último resultado: erro"};
-  const lastCommands = (worker) => safeArray(worker.cmds).filter((entry) =>
-    Array.isArray(entry) && entry.length >= 2 && typeof entry[1] === "string").slice(-4).reverse();
+  const lastCommands = (worker, limit = 4) => {
+    const commands = safeArray(worker.cmds);
+    const recent = [];
+    for (let i = commands.length - 1; i >= 0 && recent.length < limit; i--) {
+      const entry = commands[i];
+      if (Array.isArray(entry) && entry.length >= 2 && typeof entry[1] === "string") {
+        recent.push(entry);
+      }
+    }
+    return recent;
+  };
   const updateAgents = (s) => {
+    const wanted = new Set();
+    for (const role of roles) {
+      const id = s.w?.[role]?.job;
+      if (id != null) wanted.add(String(id));
+    }
+    const jobsById = new Map();
+    if (wanted.size) {
+      for (const item of safeArray(s.q)) {
+        const key = String(item.id);
+        if (wanted.delete(key)) jobsById.set(key, item);
+        if (!wanted.size) break;
+      }
+    }
     let working = 0;
     for (const role of roles) {
       const w = s.w?.[role] || {}, el = stationNodes[role], state = mode(s, role);
       if (state === "work") working++;
       const activeJob = w.job;
       const priorJob = el.dataset.lastJob;
-      const completed = Number.isFinite(Number(s.t)) && safeArray(s.dn).some((job) => {
+      const completed = el.dataset.mode === "work" && state !== "work" && priorJob &&
+        Number.isFinite(Number(s.t)) && safeArray(s.dn).some((job) => {
         const finishedAt = Number(job.t1), age = Number(s.t) - finishedAt;
-        return priorJob && String(job.id) === priorJob && job.st === "done" && job.t1 != null &&
+        return String(job.id) === priorJob && job.st === "done" && job.t1 != null &&
           Number.isFinite(finishedAt) && age >= 0 && age <= 60_000;
       });
-      if (el.dataset.mode === "work" && state !== "work" && completed && !paused(s) && animationsOn &&
+      if (completed && !paused(s) && animationsOn &&
           !document.hidden && !window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches) {
         el.classList.remove("ao-celebrate");
         void el.offsetWidth;
@@ -287,7 +310,7 @@
       }
       if (state === "work" && activeJob != null) el.dataset.lastJob = String(activeJob);
       else if (state !== "work") delete el.dataset.lastJob;
-      const latestCommand = lastCommands(w)[0];
+      const latestCommand = lastCommands(w, 1)[0];
       if (latestCommand) {
         const commandKey = String(latestCommand[0]) + ":" + latestCommand[1];
         if (el.dataset.lastCommand && el.dataset.lastCommand !== commandKey && state === "work" && animationsOn &&
@@ -299,8 +322,10 @@
         el.dataset.lastCommand = commandKey;
       }
       const row = agentList.querySelector('[data-role="' + role + '"]');
+      const job = (row || el) && w.job != null
+        ? jobsById.get(String(w.job))
+        : null;
       if (row) {
-        const job = w.job != null ? safeArray(s.q).find((item) => String(item.id) === String(w.job)) : null;
         const activity = row.querySelector(".ao-agent-activity");
         const model = row.querySelector(".ao-agent-model");
         const stateNode = row.querySelector(".ao-agent-status");
@@ -324,7 +349,7 @@
       const result = Object.hasOwn(resultText, w.mood) ? w.mood : "";
       el.dataset.mood = result;
       el.querySelector(".ao-result-mark").textContent = result === "ok" ? "✓" : result === "err" ? "!" : result === "sad" ? "!" : "";
-      const stage = w.job != null ? safeArray(s.q).find((job) => String(job.id) === String(w.job))?.st : null;
+      const stage = w.job != null ? job?.st : null;
       const stateLabel = statusText[state];
       // Live state → the role's work verb when really working, else the generic state.
       el.querySelector(".ao-station-state").textContent = state === "work" ? (workVerb[role] || stateLabel) : stateLabel;
@@ -351,7 +376,12 @@
     hunt: "checklist.svg", vet: "checklist.svg", repro: "code.svg", fix: "code.svg",
     ci: "flask.svg", review: "pulls.svg", gate: "pulls.svg", approve: "pulls.svg", submit: "pulls.svg"
   }[stage] || "tasks.svg");
-  const projectName = (repo) => String(repo || "Projeto").split("/").filter(Boolean).pop() || "Projeto";
+  const projectName = (repo) => {
+    const path = String(repo || "Projeto");
+    let end = path.length;
+    while (end && path[end - 1] === "/") end--;
+    return end ? path.slice(path.lastIndexOf("/", end - 1) + 1, end) : "Projeto";
+  };
   const taskRowHTML = (job) => {
     const progress = stageProgress[job.st] ?? null;
     const bar = progress == null ? "" :
@@ -400,21 +430,34 @@
   const eventRowHTML = (e) =>
     '<div class="ao-event"><img class="ao-event-mark" src="/assets/icons/complete.svg" alt="" aria-hidden="true"><time datetime="' + escapeHTML(isoDate(e.t)) + '">' + datum(e.t) + '</time><span class="ao-event-agent">' + escapeHTML(names[e.w] || e.w || "Sistema") +
     '</span><span class="ao-event-message" title="' + escapeHTML(e.m) + '">' + escapeHTML(e.m) + '</span></div>';
-  const filtered = (items) => safeArray(items).filter((x) => !selectedRepo || x.repo === selectedRepo);
+  const inSelectedRepo = (item) => !selectedRepo || item.repo === selectedRepo;
   /**
    * Render the limited task, pull-request and activity previews.
    * Preserves keyboard focus on an equivalent row after live updates.
    * @param {object} s Latest server state.
    */
-  const renderLists = (s) => {
+  const renderLists = (s, repoCounts) => {
     const matchesTask = (job) => !taskFilterText || [job.title, job.repo, job.num, job.kind, job.why, stageLabels[job.st] || job.st]
       .filter(Boolean).join(" ").toLocaleLowerCase("pt-PT").includes(taskFilterText);
-    const q = filtered(s.q).filter(matchesTask), prs = filtered(s.pr);
-    const totals = countTotals(s);
-    const openPRs = prs.filter((x) => x.st === "open");
+    const queueItems = safeArray(s.q);
+    const prItems = safeArray(s.pr);
+    const q = selectedRepo || taskFilterText
+      ? queueItems.filter((job) => inSelectedRepo(job) && matchesTask(job))
+      : queueItems;
+    const prs = selectedRepo ? prItems.filter(inSelectedRepo) : prItems;
+    const totals = countTotals(s, repoCounts);
     const stages = indexPRStages(safeArray(s.q));
     const stageFor = (p) => stages.get(p.repo)?.get(String(p.num));
-    const reviewPRs = openPRs.filter((p) => stageFor(p) === "review");
+    const openPRs = [];
+    let reviewCount = 0;
+    const prStages = prs.map((pr) => {
+      const stage = stageFor(pr);
+      if (pr.st === "open") {
+        openPRs.push(pr);
+        if (stage === "review") reviewCount++;
+      }
+      return stage;
+    });
     byId("aoMetricQueue").textContent = formatNum(totals.active);
     const qbar = byId("aoMetricQueueBar");
     qbar.hidden = totals.active <= 0;
@@ -425,16 +468,19 @@
     const navPulls = byId("aoNavPulls");
     if (navPulls) { navPulls.hidden = openPRs.length <= 0; navPulls.textContent = formatNum(openPRs.length); }
     const prSub = byId("aoMetricPRSub");
-    prSub.hidden = reviewPRs.length === 0;
-    if (!prSub.hidden) prSub.textContent = formatNum(reviewPRs.length) + " em revisão";
+    prSub.hidden = reviewCount === 0;
+    if (!prSub.hidden) prSub.textContent = formatNum(reviewCount) + " em revisão";
     byId("aoMetricDone").textContent = formatNum(s.delivery?.merged_fixes);
-    const activeStages = ["hunt", "repro", "fix", "ci", "review", "gate", "submit"];
-    const activeTasks = q.filter((job) => activeStages.includes(job.st));
-    const approvals = q.filter((job) => job.st === "approve");
-    const otherOpenTasks = q.filter((job) => !activeStages.includes(job.st) && !["approve", "done", "drop"].includes(job.st));
-    const signature = JSON.stringify([selectedRepo, taskFilterText, q, prs, prs.map(stageFor), safeArray(s.ev).slice(0, 8), s.pr_steward]);
+    const signature = JSON.stringify([selectedRepo, taskFilterText, q, prs, prStages, safeArray(s.ev), s.pr_steward]);
     if (signature === lastListSignature) return;
     lastListSignature = signature;
+    const activeStages = ["hunt", "repro", "fix", "ci", "review", "gate", "submit"];
+    const activeTasks = [], approvals = [], otherOpenTasks = [];
+    for (const job of q) {
+      if (activeStages.includes(job.st)) activeTasks.push(job);
+      else if (job.st === "approve") approvals.push(job);
+      else if (job.st !== "done" && job.st !== "drop") otherOpenTasks.push(job);
+    }
     // A backend update should not unexpectedly reset keyboard navigation.
     // Capture only a focused work item, never an unrelated control.
     const active = document.activeElement;
@@ -448,14 +494,15 @@
     const events = safeArray(s.ev);
     byId("aoTaskSummary").textContent = formatNum(activeTasks.length);
     byId("aoPRSummary").textContent = formatNum(openPRs.length);
-    byId("aoActivitySummary").textContent = formatNum(events.slice(0, 8).length);
+    byId("aoActivitySummary").textContent = formatNum(Math.min(events.length, 8));
     const allTaskRows = activeTasks.map(taskRowHTML).concat(
       otherOpenTasks.map((j) => rowHTML(j.title, j.repo + (j.num ? " · #" + j.num : ""), stageLabels[j.st] || j.st, "data-job", j.id, {progress: stageProgress[j.st] ?? null})),
       approvals.map((j) => rowHTML(j.title, j.repo + (j.num ? " · #" + j.num : ""), "Aprovação pendente", "data-job", j.id, {extraClass: "is-approval", badgeTone: "ao-badge-wait"}))
     );
     const allTasksHTML = allTaskRows.join("") || '<p class="ao-empty">Sem tarefas ou decisões pendentes.</p>';
-    const allPRsHTML = prs.map((p) => pullRowHTML(stageFor(p), p)).join("") || '<p class="ao-empty">Sem pull requests registados.</p>';
-    const allEventsHTML = events.map(eventRowHTML).join("") || '<p class="ao-empty">Sem atividade recente.</p>';
+    const allPRsHTML = prs.map((p, index) => pullRowHTML(prStages[index], p)).join("") || '<p class="ao-empty">Sem pull requests registados.</p>';
+    const eventRows = events.map(eventRowHTML);
+    const allEventsHTML = eventRows.join("") || '<p class="ao-empty">Sem atividade recente.</p>';
     listDialogData = {tasks: allTasksHTML, prs: allPRsHTML, activity: allEventsHTML};
     const previewTasks = taskFilterText ? activeTasks.concat(otherOpenTasks, approvals) : activeTasks;
     byId("aoTasksList").innerHTML = previewTasks.slice(0, 4).map((job) =>
@@ -465,9 +512,10 @@
       '<p class="ao-empty">Sem tarefas em aberto.</p>';
     byId("aoPRList").innerHTML = openPRs.slice(0, 3).map((p) => pullRowHTML(stageFor(p), p)).join("") ||
       '<p class="ao-empty">Sem pull requests registados.</p>';
-    byId("aoEventList").innerHTML = events.slice(0, 8).map(eventRowHTML).join("") ||
+    byId("aoEventList").innerHTML = eventRows.slice(0, 8).join("") ||
       '<p class="ao-empty">Sem atividade recente.</p>';
-    const stewardPRs = safeArray(s.pr_steward?.prs).filter((pr) => !selectedRepo || pr.repo === selectedRepo);
+    const allStewardPRs = safeArray(s.pr_steward?.prs);
+    const stewardPRs = selectedRepo ? allStewardPRs.filter((pr) => pr.repo === selectedRepo) : allStewardPRs;
     const stewardRepo = safeArray(s.pr_steward?.repos).find((repo) => repo.repo === selectedRepo);
     const stewardTotalValue = selectedRepo ? stewardRepo?.total : s.pr_steward?.total;
     const stewardBlockedValue = selectedRepo ? stewardRepo?.blocked : s.pr_steward?.blocked;
@@ -500,8 +548,18 @@
   const stagedFeedback = byId("aoStagedFeedback");
   const renderRepos = (s) => {
     const configured = safeArray(s.rp);
-    const repos = [...new Set(configured.map((v) => v.repo).concat(safeArray(s.q), safeArray(s.dn), safeArray(s.pr)).map((v) => typeof v === "string" ? v : v.repo).filter(Boolean))].sort();
-    if (selectedRepo && !repos.includes(selectedRepo)) selectedRepo = "";
+    const names = new Set();
+    for (const entry of configured) {
+      if (entry.repo) names.add(entry.repo);
+    }
+    for (const items of [s.q, s.dn, s.pr]) {
+      for (const item of safeArray(items)) {
+        const name = typeof item === "string" ? item : item?.repo;
+        if (name) names.add(name);
+      }
+    }
+    const repos = [...names].sort();
+    if (selectedRepo && !names.has(selectedRepo)) selectedRepo = "";
     const signature = JSON.stringify([repos, configured.map((entry) => [entry.repo, !!entry.on_]), selectedRepo]);
     const projectSelect = byId("aoRepoFilter");
     const optionSignature = JSON.stringify(repos);
@@ -513,15 +571,25 @@
     projectSelect.value = selectedRepo;
     if (signature === lastRepoSignature) return;
     lastRepoSignature = signature;
-    byId("aoProjectCount").textContent = formatNum(configured.filter((entry) => !!entry.on_).length);
+    let activeCount = 0;
     const wrap = byId("aoRepos");
     const restoreFocus = wrap.contains(document.activeElement);
     wrap.replaceChildren();
+    const enabled = new Map();
+    const activeRepos = new Set();
+    for (const entry of configured) {
+      if (entry.on_) {
+        activeCount++;
+        activeRepos.add(entry.repo);
+      }
+      if (!enabled.has(entry.repo)) enabled.set(entry.repo, !!entry.on_);
+    }
+    byId("aoProjectCount").textContent = formatNum(activeCount);
     for (const repo of repos) {
       const item = document.createElement("button");
       item.type = "button"; item.className = "ao-repo-item" + (selectedRepo === repo ? " is-selected" : "");
-      item.innerHTML = '<span class="ao-repo-dot ' + (configured.find((entry) => entry.repo === repo)?.on_ ? 'is-enabled' : '') + '" aria-hidden="true"></span><span>' + escapeHTML(repo.split("/").at(-1)) + '</span>';
-      item.title = repo + (configured.some((entry) => entry.repo === repo && entry.on_) ? " · ativo" : " · configurado / sem atividade");
+      item.innerHTML = '<span class="ao-repo-dot ' + (enabled.get(repo) ? 'is-enabled' : '') + '" aria-hidden="true"></span><span>' + escapeHTML(repo.split("/").at(-1)) + '</span>';
+      item.title = repo + (activeRepos.has(repo) ? " · ativo" : " · configurado / sem atividade");
       item.dataset.repo = repo;
       item.addEventListener("click", () => { selectedRepo = repo; renderRepos(snapshot); renderLists(snapshot); renderPipeline(snapshot); renderOfficeCheck(snapshot); });
       wrap.appendChild(item);
@@ -573,10 +641,7 @@
    * Present full job totals grouped by the backend's ten distinct statuses.
    * @param {object} s Server state with untruncated s.n status counts.
    */
-  const renderPipeline = (s) => {
-    const counts = s.n && typeof s.n === "object" ? s.n : {};
-    const repoCounts = selectedRepo ? safeArray(s.byRepo).filter((row) => row.repo === selectedRepo)
-      .reduce((total, row) => { total[row.st] = Number(row.n) || 0; return total; }, {}) : counts;
+  const renderPipeline = (s, repoCounts = countsForRepo(s)) => {
     const values = pipelineSteps.map(({statuses}) =>
       statuses.reduce((sum, key) => sum + Math.max(0, Number(repoCounts[key]) || 0), 0)
     );
@@ -591,10 +656,7 @@
     }
   };
   let lastOfficeCheckSignature = "";
-  const renderOfficeCheck = (s) => {
-    const counts = s.n && typeof s.n === "object" ? s.n : {};
-    const repoCounts = selectedRepo ? safeArray(s.byRepo).filter((row) => row.repo === selectedRepo)
-      .reduce((total, row) => { total[row.st] = Number(row.n) || 0; return total; }, {}) : counts;
+  const renderOfficeCheck = (s, repoCounts = countsForRepo(s)) => {
     const values = officePhases.map(({statuses}) => statuses.reduce((sum, key) =>
       sum + Math.max(0, Number(repoCounts[key]) || 0), 0));
     const signature = JSON.stringify(values);
@@ -621,10 +683,19 @@
     const repos = safeArray(config.repos).filter((repo) => typeof repo === "string");
     if (config.active !== true || !repos.length) return {visible:false};
     const belongs = (job) => job && repos.includes(job.repo) && ["fix", "hunt"].includes(job.kind);
-    const open = safeArray(s.q).filter(belongs);
     const fixer = s.w?.fixer || {};
-    const current = open.find((job) => String(job.id) === String(fixer.job));
-    const job = current || open[0] || safeArray(s.dn).find((item) => item.st === "drop" && belongs(item));
+    const fixerId = String(fixer.job);
+    let firstMatch;
+    let current;
+    for (const candidate of safeArray(s.q)) {
+      if (!belongs(candidate)) continue;
+      firstMatch ??= candidate;
+      if (String(candidate.id) === fixerId) {
+        current = candidate;
+        break;
+      }
+    }
+    const job = current || firstMatch || safeArray(s.dn).find((item) => item.st === "drop" && belongs(item));
     if (!job) return {
       visible:true, config, job:null,
       phases:stagedPhases.map((phase) => ({...phase, state:"pending"})),
@@ -711,16 +782,21 @@
       ? view.notice.label + (jobTag ? " · " + jobTag : "") + (view.notice.message ? " · " + view.notice.message : "")
       : "";
   };
-  const countTotals = (s) => {
-    const allCounts = s.n && typeof s.n === "object" ? s.n : {};
-    const counts = selectedRepo ? safeArray(s.byRepo).filter((row) => row.repo === selectedRepo)
-      .reduce((total, row) => { total[row.st] = Number(row.n) || 0; return total; }, {}) : allCounts;
+  const countsForRepo = (s) => {
+    if (!selectedRepo) return s.n && typeof s.n === "object" ? s.n : {};
+    const counts = {};
+    for (const row of safeArray(s.byRepo)) {
+      if (row.repo === selectedRepo) counts[row.st] = Number(row.n) || 0;
+    }
+    return counts;
+  };
+  const countTotals = (s, counts = countsForRepo(s)) => {
     const active = Object.entries(counts)
       .filter(([key]) => key !== "done" && key !== "drop")
       .reduce((total, [, amount]) => total + Math.max(0, Number(amount) || 0), 0);
     return {active, done:Math.max(0, Number(counts.done) || 0)};
   };
-  const hourLabel = (ago) => { const d = new Date(Date.now() - ago * 3600000); return String(d.getHours()).padStart(2, "0") + "h"; };
+  const hourLabel = (ago, now) => { const d = new Date(now - ago * 3600000); return String(d.getHours()).padStart(2, "0") + "h"; };
   /** Draw the backend's UTC merge counts over a rolling 30-day window. */
   const renderMerges = (s) => {
     const now = Date.now();
@@ -728,13 +804,16 @@
     const signature = JSON.stringify([s.mg, todayUtc]);
     if (signature === lastMergeSignature) return;
     lastMergeSignature = signature;
-    const counts = new Map(safeArray(s.mg).map((item) => [item.d, Number(item.n) || 0]));
+    const counts = new Map();
+    for (const item of safeArray(s.mg)) counts.set(item.d, Number(item.n) || 0);
     const days = [];
+    let max = 1;
     for (let i = 29; i >= 0; i--) {
       const key = new Date(now - i * 86400000).toISOString().slice(0, 10);
-      days.push({date:key, count:counts.get(key) || 0});
+      const count = counts.get(key) || 0;
+      max = Math.max(max, count);
+      days.push({date:key, count});
     }
-    const max = Math.max(1, ...days.map((day) => day.count));
     byId("aoMergeChart").innerHTML = '<div class="ao-merge-graph" role="img" aria-label="Gráfico de integrações dos últimos 30 dias">' +
       days.map((day) => '<span title="' + day.date + ': ' + day.count + ' PRs" style="height:' + Math.max(2, day.count / max * 100) + '%" class="' + (day.count ? "ao-bar-live" : "ao-bar-zero") + '"></span>').join("") +
       '</div><div class="ao-trend-labels"><span>Há 30 dias</span><span>Hoje (UTC)</span></div>';
@@ -745,20 +824,30 @@
    */
   const renderProductivity = (s) => {
     const rows = safeArray(s.prod24);
-    const signature = JSON.stringify([rows, Math.floor(Date.now() / 3600000)]);
+    const now = Date.now();
+    const signature = JSON.stringify([rows, Math.floor(now / 3600000)]);
     if (signature === lastProdSignature) return;
     lastProdSignature = signature;
-    const total = rows.reduce((t, r) => t + (Number(r.n) || 0), 0);
-    const counts = new Map(rows.map((r) => [Number(r.g), Number(r.n) || 0]));
+    let total = 0;
+    const counts = new Map();
+    for (const row of rows) {
+      const count = Number(row.n) || 0;
+      total += count;
+      counts.set(Number(row.g), count);
+    }
     const hours = [];
-    for (let i = 23; i >= 0; i--) hours.push({ago: i, n: counts.get(i) || 0});
-    const max = Math.max(1, ...hours.map((h) => h.n));
+    let max = 1;
+    for (let i = 23; i >= 0; i--) {
+      const n = counts.get(i) || 0;
+      max = Math.max(max, n);
+      hours.push({ago:i, n, label:hourLabel(i, now)});
+    }
     const top = max <= 4 ? 5 : Math.ceil(max / 5) * 5;
     const yTicks = total
       ? [top, Math.round(top * 0.75), Math.round(top * 0.5), Math.round(top * 0.25), 0]
       : ["", "", "", "", 0];
     const xIdx = [0, 4, 8, 12, 16, 20, 23];
-    const xLabels = xIdx.map((i) => hours[i].ago === 0 ? "Agora" : hourLabel(hours[i].ago));
+    const xLabels = xIdx.map((i) => hours[i].ago === 0 ? "Agora" : hours[i].label);
     byId("aoProductivityChart").innerHTML =
       '<div class="ao-prod">' +
         '<div class="ao-prod-yaxis" aria-hidden="true">' + yTicks.map((t) => '<span>' + t + '</span>').join("") + '</div>' +
@@ -766,7 +855,7 @@
         '<div class="ao-merge-graph" role="img" aria-label="' + (total
           ? "Tarefas concluídas por hora nas últimas 24 horas"
           : "Nenhuma tarefa concluída nas últimas 24 horas") + '">' +
-            hours.map((h) => '<span title="' + hourLabel(h.ago) + ': ' + h.n + ' tarefas" style="height:' + (h.n ? Math.max(2, h.n / top * 100) : 0) + '%" class="' + (h.n ? "ao-bar-live" : "ao-bar-zero") + '"></span>').join("") +
+            hours.map((h) => '<span title="' + h.label + ': ' + h.n + ' tarefas" style="height:' + (h.n ? Math.max(2, h.n / top * 100) : 0) + '%" class="' + (h.n ? "ao-bar-live" : "ao-bar-zero") + '"></span>').join("") +
           '</div>' +
           (total ? "" : '<span class="ao-prod-empty">Sem conclusões registadas</span>') +
           '<div class="ao-prod-xaxis" aria-hidden="true">' + xLabels.map((l) => '<span>' + l + '</span>').join("") + '</div>' +
@@ -890,7 +979,10 @@
     state.className = "ao-status-chip" + (isPaused || isWarn || isOffline ? " is-paused" : "");
     const statusLabel = isOffline ? "Serviços externos indisponíveis" : isPaused ? "Escritório em pausa" : isWarn ? "Aviso de utilização" : "Sistema operacional";
     if (state.textContent !== statusLabel) state.textContent = statusLabel;
-    const approvalsPending = safeArray(s.q).filter((j) => j.st === "approve" && (!selectedRepo || j.repo === selectedRepo)).length;
+    let approvalsPending = 0;
+    for (const job of safeArray(s.q)) {
+      if (job.st === "approve" && (!selectedRepo || job.repo === selectedRepo)) approvalsPending++;
+    }
     const bellDot = byId("aoBell")?.querySelector(".ao-bell-dot");
     if (bellDot) bellDot.hidden = approvalsPending === 0;
     byId("aoBell")?.setAttribute("aria-label", approvalsPending ? approvalsPending + " decisão(ões) pendente(s)" : "Sem notificações");
@@ -907,7 +999,9 @@
     pauseButton.title = pauseLabel;
     pauseButton.dataset.state = isPaused ? "paused" : "running";
     pauseButton.disabled = !s.o;
-    renderDiagnostics(s); updateAgents(s); renderPipeline(s); renderOfficeCheck(s); renderStagedPipeline(s); renderRepos(s); renderLists(s); renderMerges(s); renderProductivity(s); renderMachines(s);
+    renderDiagnostics(s); updateAgents(s); renderRepos(s);
+    const repoCounts = countsForRepo(s);
+    renderPipeline(s, repoCounts); renderOfficeCheck(s, repoCounts); renderStagedPipeline(s); renderLists(s, repoCounts); renderMerges(s); renderProductivity(s); renderMachines(s);
     if (selected) showAgent(selected, false);
   };
   const overlay = byId("aoAgentOverlay");
@@ -922,9 +1016,6 @@
     const stale = app.classList.contains("ao-data-stale");
     const stage = stale ? "unknown" : mode(snapshot, role);
     selected = role;
-    byId("aoDetailTitle").textContent = names[role];
-    const avatar = byId("aoDetailAvatar");
-    if (avatar) { avatar.src = "/assets/agents/" + role + ".webp"; avatar.alt = names[role]; }
     const jobs = safeArray(snapshot.q);
     const job = w.job != null ? jobs.find((j) => String(j.id) === String(w.job)) : null;
     const recent = lastCommands(w);
@@ -932,6 +1023,9 @@
     const signature = JSON.stringify([role, stage, stale, w.md, w.say, w.mood, recent, job?.id, job?.title]);
     if (!focus && signature === lastDetailSignature) return;
     lastDetailSignature = signature;
+    byId("aoDetailTitle").textContent = names[role];
+    const avatar = byId("aoDetailAvatar");
+    if (avatar) { avatar.src = "/assets/agents/" + role + ".webp"; avatar.alt = names[role]; }
     const rows = [
       ["Estado",stale ? "Por confirmar — dados desatualizados" : statusText[stage]],
       ["Modelo",w.md ? A.mdn(w.md) : "Sem modelo atribuído"],
