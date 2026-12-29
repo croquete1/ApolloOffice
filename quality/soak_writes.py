@@ -2,13 +2,13 @@
 import argparse
 from contextlib import closing
 from datetime import datetime, timezone
-import hashlib
 import json
 import os
 from pathlib import Path
 import sqlite3
 import time
 
+from benchmark_queue import digest
 from benchmark_writes import fixture, prepare_writer, verify, write_job
 
 
@@ -22,7 +22,7 @@ def run(binary, output, minutes):
             os.fsync(log.fileno())
 
         record(kind="synthetic-writes", minutes=minutes, sqlite=sqlite3.sqlite_version,
-               binary_sha256=hashlib.sha256(binary.read_bytes()).hexdigest())
+               binary_sha256=digest(binary))
         start = time.monotonic()
         wall = time.time()
         count = 0

@@ -5,6 +5,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 import json
+import hashlib
 
 import soak_writes
 
@@ -88,3 +89,21 @@ class PairedWriteTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "sampling gap"):
                 soak_writes.run(Path(__file__), output, 1)
         self.assertNotIn("verified_jobs", (output / "samples.jsonl").read_text())
+
+    def test_soak_digest_streams_binary_and_preserves_receipt(self):
+        binary = self.paths["before"].parent / "binary"
+        payload = bytes(range(256)) * 2049 + b"tail"
+        binary.write_bytes(payload)
+        expected = hashlib.sha256(payload).hexdigest()
+        output = binary.parent / "streamed"
+        # Fixture DB is disposable, and no binary is executed. Do not allow
+        # whole-file materialization even for a binary spanning several chunks.
+        with patch.object(soak_writes, "fixture", return_value=self.paths["before"]), \
+                patch.object(soak_writes, "time") as clock, \
+                patch.object(Path, "read_bytes", side_effect=AssertionError("whole-file read")):
+            clock.monotonic.side_effect = [0, 0, 0, 0, 60, 60]
+            clock.time.side_effect = [0, 0, 60]
+            soak_writes.run(binary, output, 1)
+        rows = [json.loads(line) for line in (output / "samples.jsonl").read_text().splitlines()]
+        self.assertEqual(rows[0]["binary_sha256"], expected)
+        self.assertEqual(rows[-1]["verified_jobs"], 10)
