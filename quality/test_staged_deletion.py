@@ -3,6 +3,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from git_fixture import init_git_fixture
 from rustfmt_preflight import require_staged_format_snapshot
 
 
@@ -14,11 +15,7 @@ class StagedDeletionTests(unittest.TestCase):
             def git(*args):
                 return subprocess.run(['git', *args], cwd=root, check=True, capture_output=True).stdout
 
-            git('init', '-q')
-            git('config', 'user.email', 'test@example.invalid')
-            git('config', 'user.name', 'test')
-            git('config', 'commit.gpgsign', 'false')
-            git('config', 'core.autocrlf', 'false')
+            init_git_fixture(self, root)
             config = root / 'rustfmt.toml'
             config.write_text('max_width = 100\n', encoding='utf-8')
             git('add', 'rustfmt.toml')

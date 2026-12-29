@@ -672,8 +672,13 @@ class CiMetricsTests(unittest.TestCase):
         def command(source):
             return [sys.executable, "-c", source]
 
-        self.assertEqual(capture_response(command("print('x' * 63)"), limit=64, timeout=5),
+        # Send wire bytes, independent of the platform's text newline.
+        self.assertEqual(capture_response(command(r"import sys; sys.stdout.buffer.write(b'x' * 63 + b'\n')"),
+                                          limit=64, timeout=5),
                          b"x" * 63 + b"\n")
+        with self.assertRaises(ValueError):
+            capture_response(command(r"import sys; sys.stdout.buffer.write(b'x' * 63 + b'\r\n')"),
+                             limit=64, timeout=5)
         for size in (65, 8 * 1024 * 1024):
             with self.subTest(size=size), self.assertRaises(ValueError):
                 capture_response(command(f"import sys; sys.stdout.buffer.write(b'x' * {size})"),
@@ -682,7 +687,7 @@ class CiMetricsTests(unittest.TestCase):
             capture_response(command("import sys; print('ok'); sys.exit(7)"),
                              limit=64, timeout=5)
         self.assertEqual(capture_response(
-            command("import sys; sys.stderr.buffer.write(b'e' * 8388608); print('ok')"),
+            command(r"import sys; sys.stderr.buffer.write(b'e' * 8388608); sys.stdout.buffer.write(b'ok\n')"),
             limit=64, timeout=5), b"ok\n")
 
     def test_capture_deadline_applies_to_read_and_exit(self):

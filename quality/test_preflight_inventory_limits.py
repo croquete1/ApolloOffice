@@ -7,23 +7,17 @@ import unittest
 from unittest.mock import patch
 
 import preflight
+from git_fixture import init_git_fixture
 
 
 class InventoryLimitTests(unittest.TestCase):
     def setUp(self):
-        env = {key: value for key, value in os.environ.items() if not key.startswith('GIT_')}
-        env.update(GIT_CONFIG_NOSYSTEM='1', GIT_CONFIG_GLOBAL=os.devnull, GIT_TERMINAL_PROMPT='0')
-        isolated = patch.dict(os.environ, env, clear=True)
-        isolated.start()
-        self.addCleanup(isolated.stop)
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
+        init_git_fixture(self, Path(temp.name))
         previous = Path.cwd()
         os.chdir(temp.name)
         self.addCleanup(os.chdir, previous)
-        self.git('init', '-q')
-        self.git('config', 'user.name', 'Fixture')
-        self.git('config', 'user.email', 'fixture@localhost')
 
     def git(self, *args, data=None):
         return subprocess.check_output(['git', *args], input=data).decode().strip()
@@ -65,8 +59,13 @@ class InventoryLimitTests(unittest.TestCase):
         self.assertEqual([item['value'] for item in facts['min_sdk']], [21, 35])
 
     def test_untrusted_line_hint_preserves_bounded_evidence(self):
-        raw = ''.join(f'line {index:04d} ' + 'x' * 100 + '\n' for index in range(1, 401))
-        Path('Example.java').write_text(raw)
+        for ending in ('\n', '\r\n'):
+            with self.subTest(ending=repr(ending)):
+                self.check_line_hint(ending)
+
+    def check_line_hint(self, ending):
+        raw = ''.join(f'line {index:04d} ' + 'x' * 100 + ending for index in range(1, 401))
+        Path('Example.java').write_bytes(raw.encode('ascii'))
         self.git('add', 'Example.java')
         self.git('commit', '-qm', 'root')
         base = self.git('rev-parse', 'HEAD')
@@ -83,11 +82,11 @@ class InventoryLimitTests(unittest.TestCase):
         remote.assert_not_called()
 
     def test_replace_ref_cannot_substitute_requested_commit(self):
-        Path('build.gradle').write_text('minSdkVersion 21\n')
+        Path('build.gradle').write_bytes(b'minSdkVersion 21\n')
         self.git('add', 'build.gradle')
         self.git('commit', '-qm', 'original')
         original = self.git('rev-parse', 'HEAD')
-        Path('build.gradle').write_text('minSdkVersion 35\n')
+        Path('build.gradle').write_bytes(b'minSdkVersion 35\n')
         self.git('add', 'build.gradle')
         self.git('commit', '-qm', 'replacement')
         replacement = self.git('rev-parse', 'HEAD')

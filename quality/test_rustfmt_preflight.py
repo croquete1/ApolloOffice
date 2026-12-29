@@ -5,6 +5,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+from git_fixture import init_git_fixture
 from rustfmt_preflight import FORMAT_PATHS, pinned_version, preflight, require_staged_format_snapshot
 
 
@@ -82,18 +83,14 @@ class RustfmtPreflightTests(unittest.TestCase):
                 ["git", *args], cwd=self.root, check=True, capture_output=True,
             )
 
-        git("init", "-q")
-        git("config", "user.email", "test@example.invalid")
-        git("config", "user.name", "test")
-        git("config", "commit.gpgsign", "false")
-        git("config", "core.autocrlf", "false")
+        init_git_fixture(self, self.root)
         path = self.root / "a.rs"
-        path.write_text("fn main() {}\n", encoding="utf-8")
+        path.write_bytes(b"fn main() {}\n")
         git("add", "a.rs", "quality/rust-version.txt")
         git("commit", "-qm", "base")
-        path.write_text('fn main(){println!("hello");}\n', encoding="utf-8")
+        path.write_bytes(b'fn main(){println!("hello");}\n')
         git("add", "a.rs")
-        path.write_text('fn main() {\n    println!("hello");\n}\n', encoding="utf-8")
+        path.write_bytes(b'fn main() {\n    println!("hello");\n}\n')
         git("diff", "--check")
         git("diff", "--cached", "--check")
         with self.assertRaisesRegex(ValueError, "restage explicitly"):
@@ -114,7 +111,7 @@ class RustfmtPreflightTests(unittest.TestCase):
         require_staged_format_snapshot(self.root)
         git("reset", "-q", "HEAD", "--", "rustfmt.toml")
         config.unlink()
-        path.write_text("fn main() {}\n", encoding="utf-8")
+        path.write_bytes(b"fn main() {}\n")
         git("reset", "-q", "HEAD", "--", "a.rs")
         require_staged_format_snapshot(self.root)
 
@@ -124,11 +121,7 @@ class RustfmtPreflightTests(unittest.TestCase):
                 ["git", *args], cwd=self.root, check=True, capture_output=True,
             ).stdout
 
-        git("init", "-q")
-        git("config", "user.email", "test@example.invalid")
-        git("config", "user.name", "test")
-        git("config", "commit.gpgsign", "false")
-        git("config", "core.autocrlf", "false")
+        init_git_fixture(self, self.root)
         nested = self.root / "src" / "nested"
         nested.mkdir(parents=True)
         module = nested / "mod.rs"
